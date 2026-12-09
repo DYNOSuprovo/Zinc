@@ -1501,6 +1501,155 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
     }
 }
 
+// k_gdn_conv_head1n over n rows (dk = dv = 128, K <= 8): rows step sequentially in the
+// kernel, each row's arithmetic and reduction order exactly k_gdn_conv_head1n's, so n rows
+// here are bit-identical to n launches of that kernel. The state column and the conv
+// histories stay in registers across rows (the history shift is a register shift; the rep
+// blocks of a key head hold identical q/k registers, so only the first writes the final
+// history), and the state is read once and written once. raw/z/a/b are the round layout
+// ([n][cd], [n][vd], [n][nv] twice); cd/key_dim/nv come from rep and the grid.
+// tree == ~0: in place (final state and history written). Otherwise tree is a gdn_tree
+// word: the base state/history are read only, reloaded at each branch's first row, and
+// nothing is written back -- a speculative round's pass. snap, when set, is
+// [n][state + hist] floats: each row's state then history after that row, the per-row
+// states a cut back can resume from (production keeps the base and replays instead).
+__device__ __forceinline__ float convReg(const float *conv, unsigned K, unsigned ch, const float *hv, float in) {
+    float acc = conv[ch * K + K - 1] * in;
+#pragma unroll
+    for (unsigned k = 0; k < 7; k++)
+        if (k + 1 < K) acc += conv[ch * K + k] * hv[k];
+    return siluf(acc);
+}
+__device__ __forceinline__ void histShift(float *hv, unsigned K, float in) {
+#pragma unroll
+    for (unsigned k = 0; k < 6; k++)
+        if (k + 2 < K) hv[k] = hv[k + 1];
+    if (K > 1) hv[K - 2] = in;
+}
+__device__ __forceinline__ void histStore(float *dst, unsigned cd, unsigned K, unsigned ch, const float *hv) {
+#pragma unroll
+    for (unsigned k = 0; k < 7; k++)
+        if (k + 1 < K) dst[k * cd + ch] = hv[k];
+}
+
+extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head_rowsn(float *S_all, const float *raw, const float *conv, float *hist,
+                                                                       const float *z, const float *a, const float *b, const float *a_exp,
+                                                                       const float *dt_bias, const float *normw, float *o_all, float *snap,
+                                                                       unsigned K, unsigned rep, unsigned n, float eps, unsigned gate_silu,
+                                                                       float qscale, unsigned long long tree) {
+    __shared__ float sq[128], sk[128], sv[128], red[4][128], nrm[4], nq[4], nk[4];
+    if (n == 0) return;
+    unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
+    unsigned h = blockIdx.x, j = cg * 32 + lane, kh = h / rep, nv = gridDim.x;
+    unsigned key_dim = (nv / rep) * 128, vd = nv * 128, cd = 2 * key_dim + vd;
+    bool inplace = tree == ~0ULL;
+    unsigned cq = kh * 128 + t, ck = key_dim + cq, cv = 2 * key_dim + h * 128 + t;
+    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+    size_t state_len = (size_t)nv * 128 * 128, hist_len = K > 1 ? (size_t)(K - 1) * cd : 0;
+    float c[32], hq[7], hk[7], hv[7];
+    for (unsigned row = 0; row < n; row++) {
+        const float *rawr = raw + (size_t)row * cd;
+        if (row == 0 || (!inplace && treeStart(row, tree) == row)) {
+#pragma unroll
+            for (int r = 0; r < 32; r++) c[r] = S[r * 128];
+            if (t < 128) {
+#pragma unroll
+                for (unsigned k = 0; k < 7; k++)
+                    if (k + 1 < K) {
+                        hq[k] = hist[k * cd + cq];
+                        hk[k] = hist[k * cd + ck];
+                        hv[k] = hist[k * cd + cv];
+                    }
+            }
+        }
+        float iq = 0.f, ik = 0.f, iv = 0.f;
+        if (t < 128) {
+            iq = rawr[cq];
+            float qv = convReg(conv, K, cq, hq, iq);
+            ik = rawr[ck];
+            float kv = convReg(conv, K, ck, hk, ik);
+            iv = rawr[cv];
+            sv[t] = convReg(conv, K, cv, hv, iv);
+            float a2 = warpSum(qv * qv), b2 = warpSum(kv * kv);
+            if (lane == 0) {
+                nq[w] = a2;
+                nk[w] = b2;
+            }
+            sq[t] = qv;
+            sk[t] = kv;
+        }
+        __syncthreads();
+        if (t < 128) {
+            sq[t] *= qscale * rsqrtf(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
+            sk[t] *= rsqrtf(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
+        }
+        __syncthreads();
+        float ax = a[(size_t)row * nv + h] + dt_bias[h];
+        float sp = ax > 20.f ? ax : log1pf(__expf(ax));
+        float decay = __expf(-a_exp[h] * sp), beta = sigm(b[(size_t)row * nv + h]);
+        float p = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r++) {
+            c[r] *= decay;
+            p += c[r] * sk[rg * 32 + r];
+        }
+        red[rg][j] = p;
+        __syncthreads();
+        float delta = (sv[j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
+        __syncthreads();
+        float o = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r++) {
+            c[r] += sk[rg * 32 + r] * delta;
+            o += c[r] * sq[rg * 32 + r];
+        }
+        red[rg][j] = o;
+        __syncthreads();
+        if (rg == 0) {
+            o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+            float s = warpSum(o * o);
+            if (lane == 0) nrm[cg] = s;
+        }
+        __syncthreads();
+        if (rg == 0) {
+            float inv = rsqrtf((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + eps);
+            float zz = z[(size_t)row * vd + h * 128 + j];
+            float gate = gate_silu ? siluf(zz) : sigm(zz);
+            o_all[(size_t)row * vd + h * 128 + j] = normw[j] * (o * inv) * gate;
+        }
+        if (t < 128) {
+            histShift(hq, K, iq);
+            histShift(hk, K, ik);
+            histShift(hv, K, iv);
+        }
+        if (snap != nullptr) {
+            float *sn = snap + (size_t)row * (state_len + hist_len);
+            float *sss = sn + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+#pragma unroll
+            for (int r = 0; r < 32; r++) sss[r * 128] = c[r];
+            if (t < 128) {
+                float *sh = sn + state_len;
+                if (h % rep == 0) {
+                    histStore(sh, cd, K, cq, hq);
+                    histStore(sh, cd, K, ck, hk);
+                }
+                histStore(sh, cd, K, cv, hv);
+            }
+        }
+        __syncthreads();
+    }
+    if (!inplace) return;
+#pragma unroll
+    for (int r = 0; r < 32; r++) S[r * 128] = c[r];
+    if (t < 128) {
+        if (h % rep == 0) {
+            histStore(hist, cd, K, cq, hq);
+            histStore(hist, cd, K, ck, hk);
+        }
+        histStore(hist, cd, K, cv, hv);
+    }
+}
+
 // ---- prefill GEMM: Y[t][r] = W[r] . X[t], int8 weights and int8 activations (scale per 64) ----
 // A block takes 64 rows x 32 tokens. Per 64-column group it stages the weight tile and the
 // activation tile in shared memory (rows padded to 80 bytes: no bank conflicts on 16-byte

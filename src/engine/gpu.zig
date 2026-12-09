@@ -1556,7 +1556,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core", "k_gdn_conv_head_rowsn" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
