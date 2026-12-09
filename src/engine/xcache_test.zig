@@ -403,6 +403,222 @@ test "the cache's silu is the CPU's bit for bit, out to the clamps" {
     }
 }
 
+test "grouped rows (n = 2, 3, 4, 8) match per-row rows bit for bit, resident and cached" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!xcache.groupedOn()) return @import("../testkit.zig").skip("grouped expert kernels are CUDA-only", .{});
+    // the env switch reads once into xe_group; the checks below flip it and restore
+    const saved_group = xcache.xe_group;
+    defer xcache.xe_group = saved_group;
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x7c6);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    const EE = 8;
+    var gus: [EE]bp3.Bp3Matrix = undefined;
+    var dns: [EE]q4.Q4Matrix = undefined;
+    for (0..EE) |e| {
+        const wg = try a.alloc(f32, 2 * I * H);
+        for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const wd = try a.alloc(f32, H * I);
+        for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
+        dns[e] = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+    }
+    var xg: [EE]bpx.XMat = undefined;
+    var xd: [EE]bpx.XMat = undefined;
+    for (0..EE) |e| {
+        xg[e] = .ofBp3(gus[e]);
+        xd[e] = .ofQ4(dns[e]);
+    }
+    const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
+    const slot_bytes = xcache.XCache.slotBytes(H, I);
+    const x = (try xcache.XCache.init(gpa, gpu, 1, EE, H, I, EE * slot_bytes, 8, .{})).?;
+    defer x.deinit();
+    x.setLayer(bp);
+    for (0..EE / 2) |t| {
+        x.beginToken();
+        for (0..2) |k| {
+            try x.missed(0, 2 * t + k, bp);
+            try x.missed(0, 2 * t + k, bp);
+        }
+        try x.flushFills();
+    }
+    try x.makeResident(0, bp);
+    const mh = xcache.max_hits;
+    const nmax = 8;
+    var slot_of: [EE]u32 = undefined;
+    for (0..EE) |e| slot_of[e] = x.lookup(0, e).?;
+    // device rows: inputs and their int8 copies for all rows at once
+    const dx = try gpu.allocF32(nmax * H);
+    defer gpu.freeDev(dx);
+    const xq = try gpu.allocF32(nmax * H / 4);
+    defer gpu.freeDev(xq);
+    const xs = try gpu.allocF32(nmax * H / 64);
+    defer gpu.freeDev(xs);
+    const xv = try a.alloc(f32, nmax * H);
+    for (xv) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(dx, xv);
+    {
+        var px = dx;
+        var pq = xq;
+        var ps = xs;
+        var cols: u32 = @intCast(nmax * H);
+        var p = [_]?*anyopaque{ &px, &pq, &ps, &cols };
+        try gpu.launch(try gpu.func("k_xe_quant"), .{ @intCast((nmax * H / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+    const tbl = try a.alloc(u32, nmax * (1 + mh));
+    const tbl_dev = try gpu.allocF32(nmax * (1 + mh));
+    defer gpu.freeDev(tbl_dev);
+    const ord_dev = try gpu.allocF32(nmax * (1 + mh));
+    defer gpu.freeDev(ord_dev);
+    const w_dev = try gpu.allocF32(nmax * mh);
+    defer gpu.freeDev(w_dev);
+    const yk_g = try gpu.allocF32(nmax * mh * H);
+    defer gpu.freeDev(yk_g);
+    const yk_r = try gpu.allocF32(nmax * mh * H);
+    defer gpu.freeDev(yk_r);
+    const y_g = try gpu.allocF32(nmax * H);
+    defer gpu.freeDev(y_g);
+    const y_r = try gpu.allocF32(nmax * H);
+    defer gpu.freeDev(y_r);
+    const ws: xcache.GroupWs = .{
+        .gu = try gpu.allocF32(nmax * mh * 2 * I),
+        .aq = try gpu.allocF32(nmax * mh * I / 4),
+        .as_ = try gpu.allocF32(nmax * mh * (I / 64)),
+        .work = try gpu.allocF32(4 * nmax * mh + 3),
+    };
+    defer gpu.freeDev(ws.gu);
+    defer gpu.freeDev(ws.aq);
+    defer gpu.freeDev(ws.as_);
+    defer gpu.freeDev(ws.work);
+    const yk_host = try a.alloc(f32, nmax * mh * H);
+    const yk_ref = try a.alloc(f32, nmax * mh * H);
+    const y_host = try a.alloc(f32, nmax * H);
+    const y_ref = try a.alloc(f32, nmax * H);
+    const wts = try a.alloc(f32, nmax * mh);
+    for (wts) |*v| v.* = rnd.float(f32);
+    // per n, overlapping (mode 0: every row picks the same experts) and disjoint-ish
+    // choices (mode 1: rows partition the experts, varying counts, an empty last row)
+    for ([_]usize{ 2, 3, 4, 8 }) |n| {
+        for (0..2) |mode| {
+            var cnts: [nmax]u32 = undefined;
+            var total: u32 = 0;
+            for (0..n) |r| {
+                const cnt: u32 = if (mode == 0) 3 else if (r == n - 1) 0 else @intCast(1 + r % 2);
+                cnts[r] = cnt;
+                total += cnt;
+                tbl[r * (1 + mh)] = cnt;
+                for (0..cnt) |j| {
+                    const e: usize = if (mode == 0) j else (r * (1 + j)) % EE;
+                    tbl[r * (1 + mh) + 1 + j] = @intCast(e); // resident slot = expert, replaced below for cached
+                }
+            }
+            for (0..2) |kind| { // 0: cached slots, 1: resident (expert numbers)
+                const resident = kind == 1;
+                for (0..n) |r| for (0..cnts[r]) |j| {
+                    const e: usize = if (mode == 0) j else (r * (1 + j)) % EE;
+                    tbl[r * (1 + mh) + 1 + j] = if (resident) @intCast(e) else slot_of[e];
+                };
+                try gpu.put(tbl_dev, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(tbl[0 .. n * (1 + mh)])));
+                const pool = if (resident) x.res[0] else x.pool;
+                const stride = if (resident) x.slot_bytes else x.stride;
+                try x.hitsGrouped(pool, stride, tbl_dev, n, xq, xs, yk_g, ws, nmax * mh, total);
+                for (0..n) |r| try x.hitsRow(pool, tbl_dev + r * (1 + mh) * 4, xq + r * H, xs + r * (H / 64) * 4, yk_r + r * mh * H * 4, cnts[r]);
+                try gpu.get(yk_host[0 .. n * mh * H], yk_g);
+                try gpu.get(yk_ref[0 .. n * mh * H], yk_r);
+                try testing.expectEqualSlices(u32, @ptrCast(yk_ref[0 .. n * mh * H]), @ptrCast(yk_host[0 .. n * mh * H]));
+                // the rows' sums over their hits, in routing order (identity orders)
+                const ord = try a.alloc(u32, n * (1 + mh));
+                for (0..n) |r| {
+                    ord[r * (1 + mh)] = cnts[r];
+                    for (0..cnts[r]) |j| ord[r * (1 + mh) + 1 + j] = @intCast(j);
+                }
+                try gpu.put(ord_dev, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(ord)));
+                try gpu.put(w_dev, wts[0 .. n * mh]);
+                try x.sumRows(n, ord_dev, w_dev, yk_g, 0, y_g);
+                try x.sumRows(n, ord_dev, w_dev, yk_r, 0, y_r);
+                try gpu.get(y_host[0 .. n * H], y_g);
+                try gpu.get(y_ref[0 .. n * H], y_r);
+                try testing.expectEqualSlices(u32, @ptrCast(y_ref[0 .. n * H]), @ptrCast(y_host[0 .. n * H]));
+            }
+        }
+    }
+    // routed resident: one routing launch vs per-row route + runRouted, final sums alike
+    const lg = try gpu.allocF32(nmax * EE);
+    defer gpu.freeDev(lg);
+    const lv = try a.alloc(f32, nmax * EE);
+    for (lv) |*v| v.* = rnd.floatNorm(f32) * 2;
+    try gpu.put(lg, lv);
+    for ([_]bool{ true, false }) |norm| {
+        for ([_]usize{ 2, 3, 4, 8 }) |n| {
+            const k = 3;
+            try x.routeN(lg, n, EE, k, norm, tbl_dev, ord_dev, w_dev);
+            try x.hitsGrouped(x.res[0], x.slot_bytes, tbl_dev, n, xq, xs, yk_g, ws, nmax * mh, @intCast(n * k));
+            try x.sumRows(n, ord_dev, w_dev, yk_g, 0, y_g);
+            try gpu.get(y_host[0 .. n * H], y_g);
+            var ref_w: [mh]f32 = undefined;
+            const got_tbl = try a.alloc(u32, n * (1 + mh));
+            const got_w = try a.alloc(f32, n * mh);
+            try gpu.get(std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(got_tbl)), tbl_dev);
+            try gpu.get(got_w, w_dev);
+            for (0..n) |r| {
+                try x.route(lg + r * EE * 4, EE, k, norm);
+                var tb: [1 + mh]f32 = undefined;
+                try gpu.get(&tb, x.table);
+                try gpu.get(&ref_w, x.wts);
+                const tb_ids: [1 + mh]u32 = @bitCast(tb);
+                try testing.expectEqualSlices(u32, tb_ids[0 .. k + 1], got_tbl[r * (1 + mh) ..][0 .. k + 1]);
+                try testing.expectEqualSlices(f32, ref_w[0..k], got_w[r * mh ..][0..k]);
+                try x.runRouted(0, k, xq + r * H, xs + r * (H / 64) * 4, y_r + r * H * 4);
+                const one_ref = try a.alloc(f32, H);
+                try gpu.get(one_ref, y_r + r * H * 4);
+                try testing.expectEqualSlices(u32, @ptrCast(one_ref), @ptrCast(y_host[r * H ..][0..H]));
+            }
+        }
+    }
+    // 1000 launches: the layer's expert stages grouped vs per row (n = 8, cached,
+    // overlapping tables from the loop above rebuilt with 3 hits a row)
+    {
+        const n = 8;
+        for (0..n) |r| {
+            tbl[r * (1 + mh)] = 3;
+            for (0..3) |j| tbl[r * (1 + mh) + 1 + j] = slot_of[j];
+        }
+        try gpu.put(tbl_dev, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(tbl[0 .. n * (1 + mh)])));
+        const sync = struct {
+            fn f(g: *Gpu) void {
+                @import("../gpu/hal.zig").Backend.syncStream(g.stream) catch {};
+            }
+        }.f;
+        const t0g = Gpu.now();
+        for (0..1000) |_| try x.hitsGrouped(x.pool, x.stride, tbl_dev, n, xq, xs, yk_g, ws, nmax * mh, 24);
+        sync(gpu);
+        const grouped_ns = Gpu.now() - t0g;
+        const t0r = Gpu.now();
+        for (0..1000) |_| for (0..n) |r| try x.hitsRow(x.pool, tbl_dev + r * (1 + mh) * 4, xq + r * H, xs + r * (H / 64) * 4, yk_r + r * mh * H * 4, 3);
+        sync(gpu);
+        const perrow_ns = Gpu.now() - t0r;
+        std.debug.print("grouped vs per-row hits (n=8, 1000 iterations): {d} ns/it grouped, {d} ns/it per-row\n", .{ grouped_ns / 1000, perrow_ns / 1000 });
+    }
+    // the env switch: 0 (or false here) forces the per-row path
+    xcache.xe_group = false;
+    try testing.expect(!xcache.groupedOn());
+    xcache.xe_group = true;
+    try testing.expect(xcache.groupedOn());
+    try testing.expect(!gpu.failed);
+}
+
 test "tcq3 layers stay off the VRAM cache (the CPU runs them)" {
     var d: [384]u8 = @splat(0);
     var s: [8]u16 = @splat(0);
