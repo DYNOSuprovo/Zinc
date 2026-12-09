@@ -47,6 +47,7 @@ const gpu = [_][]const u8{
     "ZINC_PTX=61 loads",
     "on the GPU",
     "GPU trunk",
+    "fused multi-row GDN",
     "device",
     "drafts kept and cut per request",
     "VRAM slot",
