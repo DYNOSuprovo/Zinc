@@ -94,7 +94,7 @@ pub const Want = struct {
     experts_ram: ?bool = null, // ZINC_EXPERTS_RAM
     ple: u64 = 0, // what the PLE cache would hold (0: none)
     need: ?usize = null, // the context this run can reach (gen): the mirror past it goes to experts
-    mirror_ctx: ?usize = null, // ZINC_MIRROR_CTX: tokens the plan reserves for the mirror
+    mirror_ctx: ?usize = null, // ZINC_MIRROR_CTX: tokens the plan reserves for the mirror (else the need, or mirror_start)
 
     pub fn fromEnv(w: Want) Want {
         var o = w;
@@ -184,7 +184,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.attn_full = p.attn_max == full;
         // Reserve a short context, or the whole need when the run knows it: the mirror grows
         // on demand (attn_dev.build) up to attn_max, and in serve xadapt gives it the room.
-        const seed = if (w.need != null) full else mirrorCap(w.mirror_ctx orelse mirror_start, z.mirror_align);
+        const seed = if (w.mirror_ctx) |n| mirrorCap(n, z.mirror_align) else if (w.need != null) full else mirrorCap(mirror_start, z.mirror_align);
         p.attn_cap = @min(p.attn_max, seed);
         p.attn_bytes = p.attn_cap * z.mirror_tok;
         left -= p.attn_bytes;
@@ -428,6 +428,11 @@ test "a run that needs 4K tokens: the short mirror, its growth capped there" {
 test "too little VRAM for 8 slots a layer: a resident layer instead, as before" {
     const p = plan(qwen4, 2900 * MiB, null, .{});
     try t.expect(p.xcache_mb == 0 and p.xres_layers == 1);
+}
+
+test "a mirror seed set by hand sizes the reserve" {
+    const p = plan(qwen4, owner_vram, null, .{ .mirror_ctx = 8192 });
+    try t.expectEqual(mirrorCap(8192, qwen4.mirror_align), p.attn_cap);
 }
 
 test "a 16K context: the mirror may grow to it and the plan still holds layers" {

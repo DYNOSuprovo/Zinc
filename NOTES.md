@@ -74,7 +74,7 @@ The same free figure with a 16K context: before 36 layers + 512 MB cache, after
 ## Tests
 
 - `zig build test`: 972 passed, 10 skipped, 0 failed.
-- `zig build test -Dtest-filter=placement`: 82 passed.
+- `zig build test -Dtest-filter=placement`: 83 passed.
 - `zig build test-gpu -Dtest-filter='widened tiny model'` under
   `flock /tmp/zinc-gpu.lock`: passed, including the new checks that `d.pf`,
   the F16 GEMM copy and the GDN scratch are empty after prefill.
