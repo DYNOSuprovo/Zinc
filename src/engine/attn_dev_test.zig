@@ -434,14 +434,16 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
     var prng = std.Random.DefaultPrng.init(0xbe17);
     const r = prng.random();
     // under budget; crossing the budget mid-round (255: ng passes kb at the last row);
-    // past it (sparse top-k every row), aligned and with an open group; the last with
-    // NVFP4 KV and FP8 index keys (the prep_rows flags=3 path)
-    const cases = [_]struct { p0: usize, n: usize, nv4: bool }{
-        .{ .p0 = 3, .n = 2, .nv4 = false },
-        .{ .p0 = 6, .n = 3, .nv4 = false },
-        .{ .p0 = 255, .n = 5, .nv4 = false },
-        .{ .p0 = 400, .n = 8, .nv4 = false },
-        .{ .p0 = 401, .n = 8, .nv4 = true },
+    // past it (sparse top-k every row), aligned and with an open group; then every
+    // NVFP4/FP8 combination (the prep_rows flags paths), past the threshold
+    const cases = [_]struct { p0: usize, n: usize, nv4: bool, f8: bool }{
+        .{ .p0 = 3, .n = 2, .nv4 = false, .f8 = false },
+        .{ .p0 = 6, .n = 3, .nv4 = false, .f8 = false },
+        .{ .p0 = 255, .n = 5, .nv4 = false, .f8 = false },
+        .{ .p0 = 400, .n = 8, .nv4 = false, .f8 = false },
+        .{ .p0 = 401, .n = 8, .nv4 = true, .f8 = true },
+        .{ .p0 = 401, .n = 8, .nv4 = true, .f8 = false },
+        .{ .p0 = 400, .n = 8, .nv4 = false, .f8 = true },
     };
     for (cases) |cs| {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -471,7 +473,7 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
         const keys0 = try ar.alloc(f32, @max(1, ng0) * D);
         for (keys0) |*v| v.* = r.floatNorm(f32);
         const codes8 = blk: {
-            if (!cs.nv4) break :blk @as([]u8, &.{});
+            if (!cs.f8) break :blk @as([]u8, &.{});
             const codes = try ar.alloc(u8, ng0 * fp8.rowBytes(D));
             for (0..ng0) |g| fp8.encodeRow(keys0[g * D ..][0..D], codes[g * fp8.rowBytes(D) ..][0..fp8.rowBytes(D)]);
             break :blk codes;
@@ -483,8 +485,8 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
 
         const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
         defer a.deinit();
-        a.nv4 = cs.nv4; // with FP8 index keys in the nv4 case
-        a.f8 = cs.nv4;
+        a.nv4 = cs.nv4;
+        a.f8 = cs.f8;
         try a.reserve(cap);
         const x: attn_dev.Layer = .{
             .k = try B.alloc(cap * kvd * 2),
@@ -515,7 +517,7 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
         const proj_p = [2][]f32{ try ar.alloc(f32, n * pw), try ar.alloc(f32, n * pw) };
         const stage_p = [2][]f32{ try ar.alloc(f32, n * sw), try ar.alloc(f32, n * sw) };
         const kv_p = [2][]u8{ try ar.alloc(u8, 2 * n * kvrow), try ar.alloc(u8, 2 * n * kvrow) };
-        const grow = if (cs.nv4) fp8.rowBytes(D) else D * 4;
+        const grow = if (cs.f8) fp8.rowBytes(D) else D * 4;
         const grp_p = [2][]u8{ try ar.alloc(u8, ngf * grow), try ar.alloc(u8, ngf * grow) };
         const tail_p = [2][]f32{ try ar.alloc(f32, D), try ar.alloc(f32, D) };
         const sel_p = [2][]f32{ try ar.alloc(f32, n * m.kb), try ar.alloc(f32, n * m.kb) };
@@ -533,7 +535,7 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
                 }
             }
             if (ng0 > 0) {
-                if (cs.nv4) try B.upload(x.g, codes8, gpu.stream) else try gpu.put(x.g, keys0[0 .. ng0 * D]);
+                if (cs.f8) try B.upload(x.g, codes8, gpu.stream) else try gpu.put(x.g, keys0[0 .. ng0 * D]);
             }
             try gpu.put(x.tail, tail0);
             try gpu.put(dproj, proj);
@@ -555,7 +557,7 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
             if (ngf > 0) try B.download(grp_p[pass], x.g, gpu.stream);
             try gpu.get(tail_p[pass], x.tail);
         }
-        std.debug.print("layerRows vs layerAt from {d} tokens, {d} rows (nv4/f8: {}): out, proj, stages, KV, groups, tail, sel bit-identical\n", .{ p0, n, cs.nv4 });
+        std.debug.print("layerRows vs layerAt from {d} tokens, {d} rows (nv4: {}, f8: {}): out, proj, stages, KV, groups, tail, sel bit-identical\n", .{ p0, n, cs.nv4, cs.f8 });
         try testing.expectEqualSlices(u32, @ptrCast(out_p[0]), @ptrCast(out_p[1]));
         try testing.expectEqualSlices(u32, @ptrCast(proj_p[0]), @ptrCast(proj_p[1]));
         try testing.expectEqualSlices(u32, @ptrCast(stage_p[0]), @ptrCast(stage_p[1]));
