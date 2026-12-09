@@ -170,7 +170,7 @@ pub fn layer(d: anytype, c: anytype, st: anytype, r: *XRoute, li: usize, m: *con
     }
     xc.setLayer(m.bp.?);
     xc.note(li, c.top_k); // the routed path skips the host's note()
-    try xc.hitsRow(xc.pool, xc.table, xin[0], xin[1], xc.yk);
+    try xc.hitsRow(xc.pool, xc.table, xin[0], xin[1], xc.yk, 0);
     try gpu.segEnd();
     try drain(d, c, st, r);
     r.pend = .{ .li = li, .m = m };

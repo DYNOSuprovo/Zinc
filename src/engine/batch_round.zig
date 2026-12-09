@@ -350,7 +350,7 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, p.r0 + r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
-            try xc.?.runRouted(li, q[0], q[1], off(bf.y, r * H));
+            try xc.?.runRouted(li, k, q[0], q[1], off(bf.y, r * H));
         }
         return;
     }

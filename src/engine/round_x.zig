@@ -99,7 +99,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         for (0..n) |r| {
             const q = try rowX(d, x, rx, bp, H, r);
             try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
-            try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
+            try x.runRouted(li, k, q[0], q[1], off(bf.y, r * H));
         }
         return cnt;
     }
@@ -164,7 +164,7 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     const pool = if (resident) x.res[li] else x.pool;
     for (0..n) |r| {
         const q = try xr.row(r);
-        try x.hitsRow(pool, off(rx.tw, r * (1 + mh)), q[0], q[1], off(rx.yk, r * mh * H));
+        try x.hitsRow(pool, off(rx.tw, r * (1 + mh)), q[0], q[1], off(rx.yk, r * mh * H), 0);
     }
     try d.gpu.segEnd(); // the GPU's share runs while the CPU runs the rest
     moe.batchSlots(c, st, mo, li, mb, n, xs);
