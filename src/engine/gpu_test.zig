@@ -598,6 +598,7 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     d.gdn_on_dev = false;
     d.kn = null;
     d.k128 = null;
+    d.krows = null;
     d.kc = null;
     d.scr = 0;
     d.scr_cap = 0;

@@ -59,6 +59,7 @@ pub fn Rig(comptime s: Shape) type {
             x.d.gdn_on_dev = true;
             x.d.kn = null;
             x.d.k128 = null;
+            x.d.krows = null;
             x.d.kc = null;
             x.d.kt = null;
             x.d.scr = 0;
