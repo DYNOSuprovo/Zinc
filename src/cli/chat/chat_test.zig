@@ -180,6 +180,48 @@ test "the thinking budget ends the thinking; a cut reply continues from its own 
     try std.testing.expect(eng.last.reused >= r.prompt);
 }
 
+test "answer now during thinking closes it and the reply answers (tiny model)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 20 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, std.testing.io, .{ .local = &eng }, &out.writer, false);
+    defer c.deinit();
+    try std.testing.expect(try c.line("/think 400"));
+    // press "answer now" after a couple of tokens, as Ctrl+A would
+    var now_calls: usize = 0;
+    const Now = struct {
+        calls: *usize,
+        fn f(ctx: *anyopaque) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.calls.* += 1;
+            return s.calls.* >= 3;
+        }
+    };
+    var now: Now = .{ .calls = &now_calls };
+    c.disp.poll_now = .{ .ctx = &now, .f = Now.f };
+    try std.testing.expect(try c.line("tell me a story"));
+    c.disp.poll_now = null;
+    const r = eng.last;
+    try std.testing.expect(r.answered_now);
+    try std.testing.expect(r.think_cut or r.answered_now);
+    try std.testing.expect(r.tokens > 0);
+    try std.testing.expect(c.convo.last() != null and std.mem.eql(u8, @tagName(c.convo.last().?.role), "assistant"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "error:") == null);
+}
+
 test "Ctrl+C during a speculative reply ends it normally" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);

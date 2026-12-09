@@ -60,7 +60,9 @@ pub const Slots = struct {
     /// quota[l] slots for layer l.
     pub fn init(gpa: std.mem.Allocator, experts: usize, quota: []const usize, o: Opts) !Slots {
         const L = quota.len;
-        var s: Slots = .{ .layers = L, .experts = experts, .o = o, .base = &.{}, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .cnt = &.{}, .at = &.{}, .cand = &.{}, .vic = &.{}, .vsc = &.{}, .vok = &.{} };
+        var oo = o;
+        if (!(oo.half > 0)) oo.half = 64; // 0/-1/NaN would NaN every score (inf: no decay, kept)
+        var s: Slots = .{ .layers = L, .experts = experts, .o = oo, .base = &.{}, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .cnt = &.{}, .at = &.{}, .cand = &.{}, .vic = &.{}, .vsc = &.{}, .vok = &.{} };
         s.o.fills = @min(o.fills, max_fills);
         s.fills_left = s.o.fills;
         errdefer s.deinit(gpa);
@@ -285,6 +287,16 @@ pub const Slots = struct {
         return from;
     }
 
+    /// Empty slot sl: no owner, and its expert's slot_of is -1.
+    pub fn evict(s: *Slots, sl: usize) void {
+        const e = s.owner[sl];
+        if (e >= 0) for (0..s.layers) |l| if (sl >= s.base[l] and sl < s.base[l + 1]) {
+            s.slot_of[l * s.experts + @as(usize, @intCast(e))] = -1;
+            break;
+        };
+        s.owner[sl] = -1;
+    }
+
     /// Forget the pending fills: their slots stay empty.
     fn drop(s: *Slots) void {
         for (s.pending[0..s.n_pending]) |p| {
@@ -294,6 +306,18 @@ pub const Slots = struct {
         s.n_pending = 0;
     }
 };
+
+test "init: a half that is not > 0 becomes the default (inf keeps: no decay)" {
+    const gpa = std.testing.allocator;
+    for ([_]f32{ 0, -1, std.math.nan(f32) }) |h| {
+        var s = try Slots.init(gpa, 8, &.{3}, .{ .half = h });
+        defer s.deinit(gpa);
+        try std.testing.expectEqual(@as(f32, 64), s.o.half);
+    }
+    var s = try Slots.init(gpa, 8, &.{3}, .{ .half = std.math.inf(f32) });
+    defer s.deinit(gpa);
+    try std.testing.expectEqual(std.math.inf(f32), s.o.half);
+}
 
 test "resize keeps each layer's strongest entries and drops the rest" {
     const gpa = std.testing.allocator;

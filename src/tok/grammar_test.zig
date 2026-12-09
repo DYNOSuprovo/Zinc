@@ -51,10 +51,10 @@ test "schemas: types, enums, required, order, nesting, arrays, lengths, unions, 
         \\ "required":["name","tags"]}
     , &.{
         "{\"name\": \"bob\", \"tags\": [\"x\"]}",
+        "{\"tags\": [\"x\"], \"name\": \"b\"}", // any key order is valid JSON Schema
         "{\"name\": \"\", \"age\": -3, \"tags\": [\"y\", \"x\"], \"pet\": {\"kind\": \"cat\"}}",
     }, &.{
         "{\"name\": \"bobby\", \"tags\": [\"x\"]}", // too long
-        "{\"tags\": [\"x\"], \"name\": \"b\"}", // out of order
         "{\"name\": \"b\"}", // required tags
         "{\"name\": \"b\", \"tags\": []}", // minItems
         "{\"name\": \"b\", \"tags\": [\"x\", \"x\", \"x\"]}", // maxItems
@@ -236,8 +236,9 @@ test "forced bytes: the next byte is unique in keys, punctuation and closing tag
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // single-property object: the key is forced (any order, but only one key)
     const g = try schema.fromSchema(a, try parse(a,
-        \\{"type":"object","properties":{"name":{"enum":["get"]},"n":{"type":"integer"}},"required":["name","n"]}
+        \\{"type":"object","properties":{"name":{"enum":["get"]}},"required":["name"]}
     ));
     var s = grammar.jsonRoot();
     try testing.expect(grammar.nextBytes(&g, &s).count() > 1); // whitespace or '{'
@@ -248,5 +249,5 @@ test "forced bytes: the next byte is unique in keys, punctuation and closing tag
         try forced.append(a, b);
         try testing.expect(grammar.step(&g, &s, b));
     }
-    try testing.expectEqualStrings("\"name\": \"get\", \"n\": ", forced.items);
+    try testing.expectEqualStrings("\"name\": \"get\"}", forced.items);
 }

@@ -21,6 +21,9 @@ pub const Sink = struct {
     text: *const fn (*anyopaque, []const u8) anyerror!void,
     /// true: stop at this token (Ctrl+C)
     stop: *const fn (*anyopaque) bool,
+    /// true once when "answer now" is pressed (Ctrl+A, or /now typed during the reply):
+    /// close the thinking at the next token (the thinking budget's bridge).
+    answer_now: ?*const fn (*anyopaque) bool = null,
     /// prompt tokens read so far, of the total
     progress: ?*const fn (*anyopaque, usize, usize) void = null,
 };
@@ -41,6 +44,8 @@ pub const Stats = struct {
     /// thinking tokens, and whether the budget ended the thinking
     thought: usize = 0,
     think_cut: bool = false,
+    /// "answer now" closed the thinking
+    answered_now: bool = false,
     /// the answer budget in force (0: unknown)
     max: usize = 0,
 
@@ -193,7 +198,10 @@ pub const Engine = struct {
         // the thinking budget: past it a bridge and </think>; the answer has its own
         const answer = e.answerCap(ids.len + (cap orelse 0));
         var budget = if (cap) |c| try think_budget.init(arena, e.tok, c, answer) else null;
-        if (budget) |*b| s.think = b;
+        if (budget) |*b| {
+            b.answer_now = &g.asked;
+            s.think = b;
+        }
         defer s.think = null;
         const max = if (budget) |b| b.limit + b.bridge.len + 1 + answer else answer;
         // SIGINT / SIGTERM stop the reply too (a prefill between chunks)
@@ -227,6 +235,7 @@ pub const Engine = struct {
             .truncated = cut,
             .thought = if (budget) |b| b.thought else 0,
             .think_cut = if (budget) |b| b.cut else false,
+            .answered_now = if (budget) |b| b.asked else false,
             .max = answer,
         };
         g.out.shrinkRetainingCapacity(text.completePrefix(g.out.items).len);
@@ -254,6 +263,8 @@ pub const Engine = struct {
         think: std.ArrayList(u8) = .empty,
         buf: std.ArrayList(u8) = .empty,
         stopped: bool = false,
+        /// "answer now" was pressed: the budget closes the thinking at the next token
+        asked: std.atomic.Value(bool) = .init(false),
         total: usize = 0,
         ids: std.ArrayList(u32) = .empty,
         /// still inside <think>
@@ -273,6 +284,7 @@ pub const Engine = struct {
 
         fn onToken(g: *Gen, id: u32) !void {
             g.e.session.st.chunk_hook = null; // the prefill is over
+            if (g.sink.answer_now) |f| if (f(g.sink.ctx)) g.asked.store(true, .release);
             if (shutdown.requested() or g.sink.stop(g.sink.ctx)) {
                 g.stopped = true;
                 return error.StopSequence; // a normal end: the reply so far stays

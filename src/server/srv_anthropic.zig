@@ -2,6 +2,7 @@
 //! (thinking, text with citations, server_tool_use + web_search_tool_result /
 //! web_fetch_tool_result, client tool_use), streamed as SSE or returned as one message.
 const std = @import("std");
+const conv_store = @import("conv_store.zig");
 const http = @import("http.zig");
 const tools = @import("../tools/tools.zig");
 const srv = @import("../tok/chat_srv.zig");
@@ -102,13 +103,6 @@ pub const Out = struct {
 
     const Cite = struct { type: []const u8 = "web_search_result_location", url: []const u8, title: []const u8, encrypted_index: []const u8, cited_text: []const u8 };
 
-    /// The longest prefix of `s` of at most `max` bytes that ends on a UTF-8 character boundary.
-    fn utf8Prefix(s: []const u8, max: usize) usize {
-        var n = @min(s.len, max);
-        while (n > 0 and n < s.len and (s[n] & 0xC0) == 0x80) n -= 1;
-        return n;
-    }
-
     /// The search results the text cites as [n].
     fn citations(o: *Out, t: []const u8) ![]const Cite {
         var out: std.ArrayList(Cite) = .empty;
@@ -122,7 +116,7 @@ pub const Out = struct {
             for (o.sources.items) |s| if (s.n == n) {
                 try seen.append(o.a(), n);
                 const idx = try srv.seal(o.a(), t[i..e]);
-                try out.append(o.a(), .{ .url = s.url, .title = s.title, .encrypted_index = idx, .cited_text = s.title[0..utf8Prefix(s.title, 150)] });
+                try out.append(o.a(), .{ .url = s.url, .title = s.title, .encrypted_index = idx, .cited_text = s.title[0..conv_store.utf8Cut(s.title, 150)] });
                 break;
             };
         }
@@ -168,6 +162,7 @@ pub const Out = struct {
                 if (!seen) try o.use(s.id, s.name, s.args);
                 try o.whole(try o.result(s));
             },
+            .answer_now => {},
             .client_call => |c| {
                 try o.close();
                 const id = try std.fmt.allocPrint(o.a(), "toolu_zinc_{x}_{d}", .{ o.id, o.index() });

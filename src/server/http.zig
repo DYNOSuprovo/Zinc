@@ -1464,6 +1464,8 @@ fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Re
     if (cfg.conv_store) |st| {
         if (std.mem.eql(u8, method, "POST")) if (conv_api.split(std.mem.sliceTo(target, '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stop"))
             return try jsonResponse(alloc, .{ .stopped = conv_turn.stop(sp.id) });
+        if (std.mem.eql(u8, method, "POST")) if (conv_api.split(std.mem.sliceTo(target, '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/answer-now"))
+            return try jsonResponse(alloc, .{ .answer_now = conv_turn.answerNow(sp.id) });
         if (try conv_api.handle(a, st, method, target, body)) |r| return .{ .status = r.status, .content_type = r.content_type, .body = try alloc.dupe(u8, r.body) };
     }
     const path = std.mem.sliceTo(target, '?');

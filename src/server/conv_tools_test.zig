@@ -46,7 +46,9 @@ test "conversation turns with tools: the step is stored and sent again next turn
     defer tmp.cleanup();
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     var store: cs.Store = .{ .io = testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
-    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 200, .read_timeout_ms = 5000, .conv_store = &store, .home = home, .tools = &rt };
+    // 400: the tiny model's path through a forced call depends on the prompt's text
+    // (the system prompt grew it; the /v1 loop tests got the same raise)
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .read_timeout_ms = 5000, .conv_store = &store, .home = home, .tools = &rt };
 
     const id = try store.create(a, ""); // untitled: the title and the prefix prime run
     const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{id});

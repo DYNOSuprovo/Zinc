@@ -60,6 +60,9 @@ fn format(api: Api, root: Obj) !?struct { schema: ?Value, object: bool = false }
     return .{ .schema = s };
 }
 
+/// Constrain tool calls when the client did not ask for it (tool_choice auto). Off by default.
+pub var auto_tools = false;
+
 /// What the request constrains, if anything. `tools` is the list the prompt shows.
 pub fn spec(arena: std.mem.Allocator, api: Api, root: Obj, tools: []const Value) !?Spec {
     const choice = try toolChoice(root);
@@ -67,8 +70,10 @@ pub fn spec(arena: std.mem.Allocator, api: Api, root: Obj, tools: []const Value)
     if (tools.len > 0) switch (choice) {
         .required => return .{ .mode = .tools_required, .g = try schema.fromTools(arena, tools, null) },
         .tool => |name| return .{ .mode = .tools_required, .g = try schema.fromTools(arena, tools, name) },
-        // not asked for: tools the engine cannot hold (over 64) go unconstrained, no 400
-        .auto => if (json == null) return if (schema.fromTools(arena, tools, null)) |g| .{ .mode = .tools_auto, .g = g } else |e| switch (e) {
+        // not asked for: unconstrained unless switched on (zn serve --tool-grammar). On by default
+        // it steered Claude Code and pi into the wrong tool and forced optional args (2026-12-09
+        // A/B: 0/3 passed with it, 3/3 without). Tools over 64 also go unconstrained, no 400.
+        .auto => if (json == null and auto_tools) return if (schema.fromTools(arena, tools, null)) |g| .{ .mode = .tools_auto, .g = g } else |e| switch (e) {
             error.OutOfMemory => e,
             else => null,
         },
@@ -160,6 +165,9 @@ test "request shapes: response_format, text.format, output_format, tool_choice" 
     try std.testing.expectEqual(@as(?gc.Mode, .json), try P.mode(a, .responses, "{\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"x\",\"schema\":{\"type\":\"integer\"}}}}"));
     try std.testing.expectEqual(@as(?gc.Mode, .json), try P.mode(a, .anthropic, "{\"output_format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"integer\"}}}"));
     try std.testing.expectEqual(@as(?gc.Mode, null), try P.mode(a, .openai, "{\"response_format\":{\"type\":\"text\"}}"));
+    try std.testing.expectEqual(@as(?gc.Mode, null), try P.mode(a, .openai, "{" ++ tool ++ "}"));
+    auto_tools = true;
+    defer auto_tools = false;
     try std.testing.expectEqual(@as(?gc.Mode, .tools_auto), try P.mode(a, .openai, "{" ++ tool ++ "}"));
     try std.testing.expectEqual(@as(?gc.Mode, null), try P.mode(a, .openai, "{\"tool_choice\":\"none\"," ++ tool ++ "}"));
     try std.testing.expectEqual(@as(?gc.Mode, .tools_required), try P.mode(a, .openai, "{\"tool_choice\":\"required\"," ++ tool ++ "}"));

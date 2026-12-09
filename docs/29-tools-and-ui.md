@@ -235,7 +235,11 @@ files when stale. Code: `src/server/conv_*.zig`.
   the next token, the reply so far stored with `stopped:true`. The reply is stored as
   `streaming:true` at the start and every 2 s, then replaced.
 - `GET /zinc/conversations/:id/stream`: the running reply's events from its start, then on to the
-  end; 404 when none runs. `POST …/stop` → `{stopped}`.
+  end; 404 when none runs. `POST …/stop` → `{stopped}`. `POST …/answer-now` → `{answer_now}`:
+  the running turn stops thinking/tool use at the next safe point (the thinking budget's bridge
+  and `</think>`, or the pending calls cancelled with a short "cancelled by the user" result,
+  pairing kept) and answers with what it has; the web UI's "Answer now" button and `zn chat`'s
+  Ctrl+A / `/now` set it.
 - After the first exchange a 12-token title (thinking off, greedy) and the `title` event.
 - `GET  /zinc/conversations/:id/export?format=json|md`; `POST /zinc/conversations/import` (the raw
   body: our export, upstream llama.cpp UI JSON or JSONL sessions, branch at currNode) → `{id, ids}`

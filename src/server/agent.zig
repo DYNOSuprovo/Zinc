@@ -212,6 +212,7 @@ const Gen = struct {
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
         var think = try think_req.budget(a, g.tok, root, g.thinking);
+        if (sink.answer_now != null and think != null) think.?.answer_now = sink.answer_now;
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
@@ -219,7 +220,9 @@ const Gen = struct {
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .stop = live.filt.hit, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        const asked = if (think) |b| b.asked else false;
+        if (asked) live.calls.clearRetainingCapacity(); // the bridge closed the thinking: this reply is the answer
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .answered_now = asked, .stop = live.filt.hit, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 
@@ -371,7 +374,7 @@ const Out = struct {
             },
             // zinc's extension: only for a client that sent "zinc_tools": true
             .zinc => |z| if (o.zinc_events) try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}) else return,
-            .step => return,
+            .step, .answer_now => return,
             .client_call => |c| {
                 try o.closeThink();
                 try b.appendSlice(o.alloc, http.chunkHead());

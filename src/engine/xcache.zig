@@ -19,6 +19,8 @@ pub const max_hits = 8;
 /// slab a rank of slots on the tiny model).
 pub var slab_bytes: usize = 64 << 20;
 pub var slot_stride: ?usize = null;
+/// Tests: that setQuotas copy (of the moved entries) fails.
+pub var fail_copy: ?usize = null;
 /// Make a cache with no slots rather than none (serve, when xadapt may grow it).
 pub var keep_empty = false;
 
@@ -31,7 +33,10 @@ pub fn envOpts() xslots.Opts {
     if (std.c.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
     if (o.policy == .lru2) o.fills = 2;
     if (std.c.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills);
-    if (std.c.getenv("ZINC_XCACHE_HALF")) |v| o.half = std.fmt.parseFloat(f32, std.mem.span(v)) catch o.half;
+    if (std.c.getenv("ZINC_XCACHE_HALF")) |v| { // inf ok (no decay); 0/-1/NaN would NaN the counts
+        const h = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (h > 0) o.half = h;
+    }
     if (std.c.getenv("ZINC_XCACHE_WEIGHTED")) |v| o.weighted = v[0] != '0';
     if (std.c.getenv("ZINC_XCACHE_STRATA")) |v| o = xslots.Opts.strata(@min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16)); // (rowbuf: fills x a slot, pinned)
     if (std.c.getenv("ZINC_XCACHE_REBAL")) |v| o.rebal = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
@@ -260,7 +265,8 @@ pub const XCache = struct {
         if (slabs > r.mapped) try r.resize(slabs);
         const cap = if (r.fixed) r.bytes() / x.stride else slabs * r.slab / x.stride;
         const phys = try x.gpa.alloc(u32, total);
-        errdefer x.gpa.free(phys);
+        var phys_owned = true; // until installed below (errdefer frees the rest)
+        errdefer if (phys_owned) x.gpa.free(phys);
         var taken = try std.DynamicBitSetUnmanaged.initEmpty(x.gpa, @max(cap, 1));
         defer taken.deinit(x.gpa);
         x.n_staged = 0;
@@ -274,18 +280,38 @@ pub const XCache = struct {
                 taken.set(p.*);
             }
         }
+        // s has the new layout now: phys is installed before any return below, so the
+        // two never disagree. A failed copy evicts its entry (and later moved ones,
+        // their copies skipped); the slabs stay mapped for the caller to retry.
         var next: u32 = 0;
-        for (from, phys) |f, *p| if (p.* == none) {
+        var moved: usize = 0;
+        var failed: ?anyerror = null;
+        for (from, phys, 0..) |f, *p, sl| if (p.* == none) {
             while (taken.isSet(next)) next += 1;
             taken.set(next);
-            if (f >= 0) try hal.Backend.copy(x.pool + next * x.stride, x.pool + x.phys[@intCast(f)] * x.stride, x.slot_bytes, x.gpu.stream);
+            if (f >= 0) {
+                if (failed != null) {
+                    x.s.evict(sl);
+                } else if (fail_copy != null and fail_copy.? == moved) {
+                    failed = error.GpuTransferFailed;
+                    x.s.evict(sl);
+                } else {
+                    hal.Backend.copy(x.pool + next * x.stride, x.pool + x.phys[@intCast(f)] * x.stride, x.slot_bytes, x.gpu.stream) catch |e| {
+                        failed = e;
+                        x.s.evict(sl);
+                    };
+                }
+                moved += 1;
+            }
             p.* = next;
         };
         x.gpa.free(x.phys);
         x.phys = phys;
+        phys_owned = false;
         x.quota = quota;
+        if (failed) |e| return e;
         if (slabs < r.mapped) {
-            try hal.Backend.syncStream(x.gpu.stream); // copies and kernels done reading
+            hal.Backend.syncStream(x.gpu.stream) catch |e| return e; // slots and phys agree; slabs stay mapped
             try r.resize(slabs);
         }
     }

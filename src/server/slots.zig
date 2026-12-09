@@ -14,6 +14,7 @@ const engine = @import("../engine/model.zig");
 const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
 const shutdown = @import("../sys/shutdown.zig");
+const max_streams = @import("../engine/batch_dev.zig").max_streams;
 
 /// What every slot's Session gets (serve's settings).
 pub const Settings = struct {
@@ -74,6 +75,7 @@ pub const Slots = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, model: *const engine.Model, settings: Settings, n: usize, budget: usize) !Slots {
+        if (n > max_streams) return error.TooManySessions; // the rounds' stack arrays hold max_streams
         const sessions = try gpa.alloc(?Session, @max(1, n));
         errdefer gpa.free(sessions);
         @memset(sessions, null);

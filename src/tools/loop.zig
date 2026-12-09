@@ -17,6 +17,9 @@ pub const Event = union(enum) {
     zinc: []const u8, // one `event: zinc` payload (JSON)
     client_call: struct { name: []const u8, arguments: []const u8 },
     step: Step, // a built-in call ran (after its tool_end): for API-shaped results
+    /// "Answer now": stop thinking/tool use at the next safe point and answer with what
+    /// there is. The loop consumes it; sinks need not forward it.
+    answer_now,
 };
 
 pub const Sink = struct {
@@ -24,6 +27,8 @@ pub const Sink = struct {
     f: *const fn (ctx: *anyopaque, ev: Event) anyerror!void,
     /// Runs while a call waits for approval: keep-alives, and an error when the client left.
     tick: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    /// The server's "answer now" flag for this turn (null: no such button).
+    answer_now: ?*const std.atomic.Value(bool) = null,
     /// The client sees tool_approval events (a stream): else calls that need one are denied.
     can_ask: bool = true,
 
@@ -39,6 +44,9 @@ pub const StepOut = struct {
     ids: []const u32, // the reply's tokens (no stop token)
     calls: []const []const u8, // raw <tool_call> bodies
     truncated: bool = false,
+    /// "Answer now" closed the thinking (the bridge went in): this reply already answers,
+    /// so its calls (none can follow </think> in that reply) are not run.
+    answered_now: bool = false,
     stop: ?[]const u8 = null, // the request stop string that ended the reply
     reused: usize = 0, // prompt tokens the session already had
     prompt_ns: u64 = 0,
@@ -105,6 +113,8 @@ pub const Outcome = struct {
     truncated: bool = false,
     /// The request stop string that ended the last reply.
     stop: ?[]const u8 = null,
+    /// "Answer now" ended the thinking or the tool rounds: this reply is the answer.
+    answered_now: bool = false,
     /// Untrusted content (web pages, files, MCP results) entered the context this turn.
     tainted: bool = false,
     /// The next source number ([n]), counted over the turn.
@@ -156,7 +166,7 @@ const Tee = struct {
     }
 
     fn sink(t: *Tee) Sink {
-        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask };
+        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask, .answer_now = t.out.answer_now };
     }
 };
 
@@ -178,8 +188,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     var gens: std.ArrayList(Gen) = .empty;
     var ids: []const u32 = turn.prompt;
     var n: usize = 0;
+    var finishing = false; // answer now: one last `none` step, then the turn ends
     while (true) : (n += 1) {
-        const last = n + 1 >= env.max_steps;
+        const last = finishing or n + 1 >= env.max_steps;
         const choice: Choice = if (last) .none else if (n == 0) .request else .auto;
         const r = env.gen.step(env.gen.ctx, a, ids, choice, sink) catch |e| {
             // a later step past the context ends the turn with what it has
@@ -191,7 +202,12 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         o.ids = history;
         o.truncated = r.truncated;
         o.stop = r.stop;
+        if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
         if (r.truncated or r.calls.len == 0 or last) break;
+        // "Answer now" while this step generated: its calls are cancelled (pairing kept
+        // below), never run; the answer follows with no tools.
+        const now_flag = out.answer_now != null and out.answer_now.?.load(.acquire);
+        if (now_flag) finishing = true;
 
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
         var client: std.ArrayList(Call) = .empty;
@@ -208,7 +224,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         var segs: std.ArrayList(Seg) = .empty;
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
         for (builtin.items) |p| {
-            const s = try callOne(o, env, turn.conversation, p.name, p.arguments, true, sink);
+            const s = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing);
             try steps.append(a, s.step);
             try sink.send(.{ .step = s.step });
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
@@ -250,8 +266,27 @@ fn nowMs() u64 {
 /// Approve when asked to, run, report one built-in call; its text for the model. Manual
 /// mode asks for every call except the free ones (web_search, fetch_url) and "always" ones
 /// in this conversation; auto mode never asks. Every call is logged.
-/// `ask` false: the user's own request in auto mode (pasted URLs).
-pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !struct { step: Step, text: []const u8 } {
+/// `ask` false: the user's own request in auto mode (pasted URLs). `cancelled` (answer
+/// now): the call is not run and gets a short cancelled result, so call/result pairing
+/// stays intact for the final answer.
+pub const Called = struct { step: Step, text: []const u8 };
+
+fn cancelledStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u8) !Called {
+    const a = o.arena.allocator();
+    var idb: [approvals.id_len]u8 = undefined;
+    const id = try a.dupe(u8, approvals.nextId(&idb));
+    const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = "Cancelled by the user", .ms = 0, .preview = "", .text = "Cancelled by the user (answer now): the call was not run. Answer with what you have." };
+    try sendEnd(a, sink, step);
+    return .{ .step = step, .text = step.text };
+}
+
+pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !Called {
+    return callOneFlag(o, env, conversation, name, arguments, ask, sink, false);
+}
+
+fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cancelled_flag: bool) !Called {
+    if (cancelled_flag) return cancelledStep(o, sink, name, arguments);
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
     var idb: [approvals.id_len]u8 = undefined;
@@ -270,11 +305,12 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
         }
         const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
         try sink.send(.{ .zinc = ev });
-        const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick);
+        const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
         if (d == .deny) {
-            step.summary = "Denied";
+            const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
+            step.summary = if (now_asked) "Cancelled by the user" else "Denied";
             try sendEnd(a, sink, step);
-            step.text = "The user denied this tool call.";
+            step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else "The user denied this tool call.";
             return .{ .step = step, .text = step.text };
         }
     }

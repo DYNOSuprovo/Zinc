@@ -38,6 +38,11 @@ pub fn stop(id: []const u8) bool {
     return live.stop(id);
 }
 
+/// POST /zinc/conversations/:id/answer-now: true when a turn was running.
+pub fn answerNow(id: []const u8) bool {
+    return live.answerNow(id);
+}
+
 /// SSE out to the client and to the turn's replay buffer; a client that left gets no more.
 pub const Sink = struct {
     fd: std.c.fd_t,
@@ -121,6 +126,8 @@ pub const Turn = struct {
     msgs: []const Value = &.{},
     sink: *Sink,
     stop: *const std.atomic.Value(bool),
+    /// "Answer now" (conv_live.zig); null outside conversation turns.
+    answer_now: ?*const std.atomic.Value(bool) = null,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     /// Tool steps (the tool_end records), stored on the message as `tools`.
@@ -167,6 +174,7 @@ pub fn generate(t: *Turn) !void {
     defer lm.generation_usage = null;
     const root = std.json.parseFromSliceLeaky(std.json.Value, t.a, t.body, .{}) catch null;
     var think = try think_req.budget(t.a, tok, if (root) |r| (if (r == .object) r.object else null) else null, prompt.thinking);
+    if (t.answer_now != null and think != null) think.?.answer_now = t.answer_now;
     lm.think = if (think) |*b| b else null;
     defer lm.think = null;
     var g: Gen = .{ .t = t, .lm = lm, .dec = .initWithThinking(t.a, prompt.thinking) };
@@ -511,7 +519,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });
     var progress: Progress = .{ .store = store, .conv = id, .reply_id = reply_id };
     progress.save(a, "", "") catch {};
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, conv.msgs.items, s, id), .msgs = conv.msgs.items, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items), .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, conv.msgs.items, s, id), .msgs = conv.msgs.items, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items), .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written

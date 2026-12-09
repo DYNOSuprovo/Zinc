@@ -15,11 +15,14 @@ const Script = struct {
     prompts: std.ArrayList([]const u32) = .empty,
     choices: std.ArrayList(loop.Choice) = .empty,
     last: []const u32 = &.{},
+    /// set during the first step (the "answer now" race in tests)
+    flag: ?*std.atomic.Value(bool) = null,
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const s: *Script = @ptrCast(@alignCast(ctx));
         try s.prompts.append(a, prompt);
         try s.choices.append(a, choice);
+        if (s.flag) |f| if (s.prompts.items.len == 1) f.store(true, .release); // pressed mid-step
         const i = @min(s.prompts.items.len - 1, s.replies.len - 1);
         const text = s.replies[i];
         var calls: std.ArrayList([]const u8) = .empty;
@@ -121,6 +124,45 @@ test "a client tool ends the turn; the step limit ends it without tools" {
         try testing.expectEqual(loop.Choice.none, script.choices.items[2]);
         const p1 = try tok.decode(a, script.prompts.items[1]);
         try testing.expect(std.mem.endsWith(u8, p1, "<|im_start|>assistant\n<think>"));
+    }
+}
+
+test "answer now during a tool round cancels the call (pairing kept) and an answer follows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    // pressed: the call is cancelled, pairing kept, the final step is `none`, then an answer
+    {
+        var flag = std.atomic.Value(bool).init(false);
+        var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "done" }, .flag = &flag };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f, .answer_now = &flag });
+        defer o.deinit();
+        try testing.expectEqualStrings("done", o.content);
+        try testing.expectEqual(@as(usize, 1), o.steps.len);
+        try testing.expect(!o.steps[0].ok);
+        try testing.expectEqualStrings("Cancelled by the user", o.steps[0].summary);
+        try testing.expectEqual(loop.Choice.none, script.choices.items[1]);
+        const p1 = try tok.decode(a, script.prompts.items[1]);
+        // pairing: the call was in the reply; its cancelled result follows in the tool turn
+        try testing.expect(std.mem.indexOf(u8, p1, "<tool_call>") != null);
+        try testing.expect(std.mem.indexOf(u8, p1, "Cancelled by the user (answer now)") != null);
+    }
+    // not pressing changes nothing: the call runs
+    {
+        var flag = std.atomic.Value(bool).init(false);
+        var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "done" } };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f, .answer_now = &flag });
+        defer o.deinit();
+        try testing.expect(o.steps[0].ok);
+        try testing.expectEqualStrings("Read 1 page", o.steps[0].summary);
     }
 }
 

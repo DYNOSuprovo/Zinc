@@ -144,6 +144,13 @@ class ChatStore {
 		if (id === this.loadingConv) this.stopGeneration();
 	}
 
+	/** "Answer now": the reply keeps streaming; zn ends the thinking/tools and answers with what it has */
+	answerNow(): void {
+		const id = this.loadingConv;
+		if (id && conversationsStore.mode === 'full')
+			void call(`/zinc/conversations/${encodeURIComponent(id)}/answer-now`, { method: 'POST' }).catch(() => {});
+	}
+
 	/** manual mode: Allow / Deny / Always for a waiting tool call */
 	async approve(step: ToolStep, decision: 'allow' | 'deny' | 'always'): Promise<void> {
 		step.waiting = false;
