@@ -579,7 +579,7 @@ pub const AttnDev = struct {
     }
 
     /// The round buffers (metas, stages) for n tokens, made once at their largest size.
-    fn roundBufs(a: *AttnDev, n: usize) !void {
+    pub fn roundBufs(a: *AttnDev, n: usize) !void {
         const mw = a.metaWords();
         const sw = a.layers.len * a.m.stageWords();
         if (n <= a.rcap) return;

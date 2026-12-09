@@ -417,6 +417,156 @@ test "NVFP4 attend at the real shapes is the CPU's within rounding" {
     try testing.expect(!gpu.failed);
 }
 
+test "batched round rows (layerRows) are bit-identical to per-row layerAt, short and past the sparse threshold" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.metal or hal.vulkan() or hal.hip) return error.SkipZigTest; // CUDA only (attn_dev.rowsBatched)
+    const f32ToBf16 = @import("../pack/safetensors.zig").f32ToBf16;
+    const m: attn_dev.Dims = .{ .nh = 8, .nkv = 2, .hd = 256, .rot = 64, .ih = 4, .D = 128, .gsz = 4, .kb = 64, .eps = 1e-6 };
+    const qd = m.nh * m.hd;
+    const kvd = m.nkv * m.hd;
+    const D = m.D;
+    const r2 = m.rot / 2;
+    const mw = 4 + 2 * m.rot;
+    const pw = 2 * qd + 2 * kvd + (m.ih + 1) * D;
+    const sw = kvd + 2 * D; // Dims.stageWords, one layer
+    var prng = std.Random.DefaultPrng.init(0xbe17);
+    const r = prng.random();
+    // under budget; crossing the budget mid-round (255: ng passes kb at the last row);
+    // past it (sparse top-k every row), aligned and with an open group; the last with
+    // NVFP4 KV and FP8 index keys (the prep_rows flags=3 path)
+    const cases = [_]struct { p0: usize, n: usize, nv4: bool }{
+        .{ .p0 = 3, .n = 2, .nv4 = false },
+        .{ .p0 = 6, .n = 3, .nv4 = false },
+        .{ .p0 = 255, .n = 5, .nv4 = false },
+        .{ .p0 = 400, .n = 8, .nv4 = false },
+        .{ .p0 = 401, .n = 8, .nv4 = true },
+    };
+    for (cases) |cs| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        const p0 = cs.p0;
+        const n = cs.n;
+        const cap = p0 + n + 8 * m.gsz;
+        const ng0 = p0 / m.gsz;
+        const ngf = (p0 + n) / m.gsz;
+        const norms = try ar.alloc(f32, 2 * m.hd + 2 * D);
+        for (norms) |*v| v.* = 1 + 0.2 * r.floatNorm(f32);
+        var kv0: []u16 = &.{};
+        var kv4: []u8 = &.{}; // encoded K rows, then V rows (nv4 cases)
+        if (cs.nv4) {
+            kv4 = try ar.alloc(u8, 2 * p0 * m.nkv * m.rb());
+            var xf: [256]f32 = undefined;
+            for (0..2 * p0 * m.nkv) |i| {
+                for (&xf) |*v| v.* = r.floatNorm(f32);
+                nvfp4.encodeRow(&xf, kv4[i * m.rb() ..][0..m.rb()]);
+            }
+        } else {
+            kv0 = try ar.alloc(u16, 2 * p0 * kvd); // K rows, then V rows
+            for (kv0) |*v| v.* = f32ToBf16(r.floatNorm(f32));
+        }
+        const kvrow = if (cs.nv4) m.nkv * m.rb() else kvd * 2; // bytes a token's K (or V) row
+        const keys0 = try ar.alloc(f32, @max(1, ng0) * D);
+        for (keys0) |*v| v.* = r.floatNorm(f32);
+        const codes8 = blk: {
+            if (!cs.nv4) break :blk @as([]u8, &.{});
+            const codes = try ar.alloc(u8, ng0 * fp8.rowBytes(D));
+            for (0..ng0) |g| fp8.encodeRow(keys0[g * D ..][0..D], codes[g * fp8.rowBytes(D) ..][0..fp8.rowBytes(D)]);
+            break :blk codes;
+        };
+        const tail0 = try ar.alloc(f32, D);
+        for (tail0) |*v| v.* = r.floatNorm(f32);
+        const proj = try ar.alloc(f32, n * pw);
+        for (proj) |*v| v.* = r.floatNorm(f32);
+
+        const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
+        defer a.deinit();
+        a.nv4 = cs.nv4; // with FP8 index keys in the nv4 case
+        a.f8 = cs.nv4;
+        try a.reserve(cap);
+        const x: attn_dev.Layer = .{
+            .k = try B.alloc(cap * kvd * 2),
+            .v = try B.alloc(cap * kvd * 2),
+            .g = try gpu.allocF32(cap / m.gsz * D),
+            .tail = try gpu.allocF32(D),
+            .norms = try gpu.allocF32(norms.len),
+        };
+        a.layers[0] = x; // freed with a
+        try a.roundBufs(n);
+        try a.ensureRows(n);
+        for (0..n) |t| {
+            const rm = a.host_metas[t * mw ..][0..mw];
+            @memset(rm, 0);
+            @as([*]u32, @ptrCast(rm.ptr))[0] = @intCast(p0 + t + 1);
+            for (rm[4..]) |*v| v.* = @cos(r.float(f32) * 6);
+            _ = r2;
+        }
+        try gpu.put(a.metas, a.host_metas[0 .. n * mw]);
+        try gpu.put(x.norms, norms);
+
+        const dproj = try gpu.allocF32(proj.len);
+        defer gpu.freeDev(dproj);
+        const dout = try gpu.allocF32(n * qd);
+        defer gpu.freeDev(dout);
+        // both passes captured: out, the in-place proj, staged rows, new KV, groups, tail, sel
+        const out_p = [2][]f32{ try ar.alloc(f32, n * qd), try ar.alloc(f32, n * qd) };
+        const proj_p = [2][]f32{ try ar.alloc(f32, n * pw), try ar.alloc(f32, n * pw) };
+        const stage_p = [2][]f32{ try ar.alloc(f32, n * sw), try ar.alloc(f32, n * sw) };
+        const kv_p = [2][]u8{ try ar.alloc(u8, 2 * n * kvrow), try ar.alloc(u8, 2 * n * kvrow) };
+        const grow = if (cs.nv4) fp8.rowBytes(D) else D * 4;
+        const grp_p = [2][]u8{ try ar.alloc(u8, ngf * grow), try ar.alloc(u8, ngf * grow) };
+        const tail_p = [2][]f32{ try ar.alloc(f32, D), try ar.alloc(f32, D) };
+        const sel_p = [2][]f32{ try ar.alloc(f32, n * m.kb), try ar.alloc(f32, n * m.kb) };
+        const sel_one = try ar.alloc(f32, m.kb);
+
+        for ([_]bool{ true, false }, 0..) |batched, pass| {
+            // the round's starting mirror state, as before the round
+            if (p0 > 0) {
+                if (cs.nv4) {
+                    try B.upload(x.k, kv4[0 .. p0 * kvrow], gpu.stream);
+                    try B.upload(x.v, kv4[p0 * kvrow ..], gpu.stream);
+                } else {
+                    try B.upload(x.k, std.mem.sliceAsBytes(kv0[0 .. p0 * kvd]), gpu.stream);
+                    try B.upload(x.v, std.mem.sliceAsBytes(kv0[p0 * kvd ..]), gpu.stream);
+                }
+            }
+            if (ng0 > 0) {
+                if (cs.nv4) try B.upload(x.g, codes8, gpu.stream) else try gpu.put(x.g, keys0[0 .. ng0 * D]);
+            }
+            try gpu.put(x.tail, tail0);
+            try gpu.put(dproj, proj);
+            if (batched) {
+                try a.layerRows(0, n, dproj, dout);
+                try gpu.get(sel_p[pass], a.rsel);
+            } else {
+                for (0..n) |t| {
+                    try a.layerAt(0, t, dproj + t * pw * 4, dout + t * qd * 4);
+                    try gpu.get(sel_one, a.sel);
+                    @memcpy(sel_p[pass][t * m.kb ..][0..m.kb], sel_one);
+                }
+            }
+            try gpu.get(out_p[pass], dout);
+            try gpu.get(proj_p[pass], dproj);
+            try gpu.get(stage_p[pass], a.stages);
+            try B.download(kv_p[pass][0 .. n * kvrow], x.k + p0 * kvrow, gpu.stream);
+            try B.download(kv_p[pass][n * kvrow ..], x.v + p0 * kvrow, gpu.stream);
+            if (ngf > 0) try B.download(grp_p[pass], x.g, gpu.stream);
+            try gpu.get(tail_p[pass], x.tail);
+        }
+        std.debug.print("layerRows vs layerAt from {d} tokens, {d} rows (nv4/f8: {}): out, proj, stages, KV, groups, tail, sel bit-identical\n", .{ p0, n, cs.nv4 });
+        try testing.expectEqualSlices(u32, @ptrCast(out_p[0]), @ptrCast(out_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(proj_p[0]), @ptrCast(proj_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(stage_p[0]), @ptrCast(stage_p[1]));
+        try testing.expectEqualSlices(u8, kv_p[0], kv_p[1]);
+        try testing.expectEqualSlices(u8, grp_p[0], grp_p[1]);
+        try testing.expectEqualSlices(u32, @ptrCast(tail_p[0]), @ptrCast(tail_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(sel_p[0]), @ptrCast(sel_p[1]));
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "ZINC_ATTN_BENCH=1: GPU attention a layer at 100K tokens, BF16 vs NVFP4 KV, f32 vs FP8 keys" {
     if (std.c.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
