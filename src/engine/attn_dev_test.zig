@@ -497,7 +497,7 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
         };
         a.layers[0] = x; // freed with a
         try a.roundBufs(n);
-        try a.ensureRows(n);
+        try testing.expect(try a.ensureRows(n));
         for (0..n) |t| {
             const rm = a.host_metas[t * mw ..][0..mw];
             @memset(rm, 0);
@@ -512,18 +512,22 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
         defer gpu.freeDev(dproj);
         const dout = try gpu.allocF32(n * qd);
         defer gpu.freeDev(dout);
-        // both passes captured: out, the in-place proj, staged rows, new KV, groups, tail, sel
-        const out_p = [2][]f32{ try ar.alloc(f32, n * qd), try ar.alloc(f32, n * qd) };
-        const proj_p = [2][]f32{ try ar.alloc(f32, n * pw), try ar.alloc(f32, n * pw) };
-        const stage_p = [2][]f32{ try ar.alloc(f32, n * sw), try ar.alloc(f32, n * sw) };
-        const kv_p = [2][]u8{ try ar.alloc(u8, 2 * n * kvrow), try ar.alloc(u8, 2 * n * kvrow) };
+        // every pass captured: out, the in-place proj, staged rows, new KV, groups, tail, sel
+        const out_p = [3][]f32{ try ar.alloc(f32, n * qd), try ar.alloc(f32, n * qd), try ar.alloc(f32, n * qd) };
+        const proj_p = [3][]f32{ try ar.alloc(f32, n * pw), try ar.alloc(f32, n * pw), try ar.alloc(f32, n * pw) };
+        const stage_p = [3][]f32{ try ar.alloc(f32, n * sw), try ar.alloc(f32, n * sw), try ar.alloc(f32, n * sw) };
+        const kv_p = [3][]u8{ try ar.alloc(u8, 2 * n * kvrow), try ar.alloc(u8, 2 * n * kvrow), try ar.alloc(u8, 2 * n * kvrow) };
         const grow = if (cs.f8) fp8.rowBytes(D) else D * 4;
-        const grp_p = [2][]u8{ try ar.alloc(u8, ngf * grow), try ar.alloc(u8, ngf * grow) };
-        const tail_p = [2][]f32{ try ar.alloc(f32, D), try ar.alloc(f32, D) };
-        const sel_p = [2][]f32{ try ar.alloc(f32, n * m.kb), try ar.alloc(f32, n * m.kb) };
+        const grp_p = [3][]u8{ try ar.alloc(u8, ngf * grow), try ar.alloc(u8, ngf * grow), try ar.alloc(u8, ngf * grow) };
+        const tail_p = [3][]f32{ try ar.alloc(f32, D), try ar.alloc(f32, D), try ar.alloc(f32, D) };
+        const sel_p = [3][]f32{ try ar.alloc(f32, n * m.kb), try ar.alloc(f32, n * m.kb), try ar.alloc(f32, n * m.kb) };
         const sel_one = try ar.alloc(f32, m.kb);
 
-        for ([_]bool{ true, false }, 0..) |batched, pass| {
+        // layerRows; the per-row loop the switch (ZINC_ATTN_ROWS=0) and every other backend
+        // take; and layerRows with no room for its buffers (a failed allocation): the
+        // per-row loop inside it
+        const Mode = enum { batched, per_row, no_room };
+        for ([_]Mode{ .batched, .per_row, .no_room }, 0..) |mode, pass| {
             // the round's starting mirror state, as before the round
             if (p0 > 0) {
                 if (cs.nv4) {
@@ -539,15 +543,26 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
             }
             try gpu.put(x.tail, tail0);
             try gpu.put(dproj, proj);
-            if (batched) {
-                try a.layerRows(0, n, dproj, dout);
-                try gpu.get(sel_p[pass], a.rsel);
-            } else {
-                for (0..n) |t| {
+            switch (mode) {
+                .batched => {
+                    try a.layerRows(0, n, dproj, dout);
+                    try gpu.get(sel_p[pass], a.rsel);
+                },
+                .per_row => for (0..n) |t| {
                     try a.layerAt(0, t, dproj + t * pw * 4, dout + t * qd * 4);
                     try gpu.get(sel_one, a.sel);
                     @memcpy(sel_p[pass][t * m.kb ..][0..m.kb], sel_one);
-                }
+                },
+                .no_room => { // layerRows' own fallback: no batched-row buffers
+                    const bc = a.bcap;
+                    a.bcap = 0;
+                    errdefer a.bcap = bc;
+                    try a.layerRows(0, n, dproj, dout);
+                    a.bcap = bc;
+                    // layerAt ran inside layerRows: only the last row's selection is still there
+                    try gpu.get(sel_one, a.sel);
+                    @memcpy(sel_p[pass][(n - 1) * m.kb ..][0..m.kb], sel_one);
+                },
             }
             try gpu.get(out_p[pass], dout);
             try gpu.get(proj_p[pass], dproj);
@@ -557,14 +572,22 @@ test "batched round rows (layerRows) are bit-identical to per-row layerAt, short
             if (ngf > 0) try B.download(grp_p[pass], x.g, gpu.stream);
             try gpu.get(tail_p[pass], x.tail);
         }
-        std.debug.print("layerRows vs layerAt from {d} tokens, {d} rows (nv4: {}, f8: {}): out, proj, stages, KV, groups, tail, sel bit-identical\n", .{ p0, n, cs.nv4, cs.f8 });
+        std.debug.print("layerRows vs layerAt from {d} tokens, {d} rows (nv4: {}, f8: {}): batched, per-row and the no-room fallback bit-identical (out, proj, stages, KV, groups, tail, sel)\n", .{ p0, n, cs.nv4, cs.f8 });
         try testing.expectEqualSlices(u32, @ptrCast(out_p[0]), @ptrCast(out_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(out_p[0]), @ptrCast(out_p[2]));
         try testing.expectEqualSlices(u32, @ptrCast(proj_p[0]), @ptrCast(proj_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(proj_p[0]), @ptrCast(proj_p[2]));
         try testing.expectEqualSlices(u32, @ptrCast(stage_p[0]), @ptrCast(stage_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(stage_p[0]), @ptrCast(stage_p[2]));
         try testing.expectEqualSlices(u8, kv_p[0], kv_p[1]);
+        try testing.expectEqualSlices(u8, kv_p[0], kv_p[2]);
         try testing.expectEqualSlices(u8, grp_p[0], grp_p[1]);
+        try testing.expectEqualSlices(u8, grp_p[0], grp_p[2]);
         try testing.expectEqualSlices(u32, @ptrCast(tail_p[0]), @ptrCast(tail_p[1]));
+        try testing.expectEqualSlices(u32, @ptrCast(tail_p[0]), @ptrCast(tail_p[2]));
         try testing.expectEqualSlices(u32, @ptrCast(sel_p[0]), @ptrCast(sel_p[1]));
+        // the fallback's last row is the per-row pass's last row
+        try testing.expectEqualSlices(u32, @ptrCast(sel_p[0][(n - 1) * m.kb ..]), @ptrCast(sel_p[2][(n - 1) * m.kb ..]));
     }
     try testing.expect(!gpu.failed);
 }

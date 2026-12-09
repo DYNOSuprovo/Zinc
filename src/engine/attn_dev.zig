@@ -562,20 +562,22 @@ pub const AttnDev = struct {
     }
 
     /// Room for n batched rows' q, selection, scores and partials (scores a row needs
-    /// cap/gsz floats). Called from beginRound, before any launch of the round.
-    pub fn ensureRows(a: *AttnDev, n: usize) !void {
+    /// cap/gsz floats). Called from beginRound, before any launch of the round. False (out
+    /// of VRAM, or the kernels are missing): the per-row loop, as with the switch off.
+    pub fn ensureRows(a: *AttnDev, n: usize) !bool {
         const need = @max(1, a.cap / a.m.gsz);
-        if (n <= a.bcap and need <= a.rscores_n) return;
-        try a.loadRows();
+        if (n <= a.bcap and need <= a.rscores_n) return true;
+        a.loadRows() catch return false;
         try a.gpu.segEnd(); // allocating syncs: not inside a capture
         a.freeRows();
         const m = a.m;
-        a.rq = try a.gpu.allocF32(n * m.nh * m.hd);
-        a.rsel = try a.gpu.allocF32(n * m.kb);
-        a.rpart = try a.gpu.allocF32(n * m.nh * a.splits * (m.hd + 2));
-        a.rscores = try a.gpu.allocF32(n * need);
+        a.rq = a.gpu.allocF32(n * m.nh * m.hd) catch return false;
+        a.rsel = a.gpu.allocF32(n * m.kb) catch return false;
+        a.rpart = a.gpu.allocF32(n * m.nh * a.splits * (m.hd + 2)) catch return false;
+        a.rscores = a.gpu.allocF32(n * need) catch return false;
         a.bcap = n;
         a.rscores_n = need;
+        return true;
     }
 
     /// The round buffers (metas, stages) for n tokens, made once at their largest size.
@@ -605,7 +607,7 @@ pub const AttnDev = struct {
         for (segs) |l| n += l;
         const mw = a.metaWords();
         try a.roundBufs(n);
-        if (segs.len == 1 and a.rowsBatched()) try a.ensureRows(n);
+        if (segs.len == 1 and a.rowsBatched()) _ = try a.ensureRows(n);
         const r2 = a.m.rot / 2;
         const one = a.host_meta;
         defer a.host_meta = one;
@@ -660,13 +662,18 @@ pub const AttnDev = struct {
     /// [n][2q | k | v | idx] (the indexer queries are normed in place, as layerAt's).
     pub fn layerRows(a: *AttnDev, li: usize, n: usize, proj: Ptr, out: Ptr) !void {
         if (n == 0) return;
-        try a.loadRows();
-        std.debug.assert(a.bcap >= n and a.metas != 0 and a.stages != 0);
-        const x = a.layers[li].?;
+        std.debug.assert(a.metas != 0 and a.stages != 0 and n <= a.rcap); // beginRound(n)
         const m = a.m;
         const qd = m.nh * m.hd;
         const kvd = m.kvd();
-        var proj_stride: u32 = @intCast(2 * qd + 2 * kvd + (m.ih + 1) * m.D);
+        const pw = 2 * qd + 2 * kvd + (m.ih + 1) * m.D;
+        if (n > a.bcap or !a.rows_on or a.cap / m.gsz > a.rscores_n) { // no room: the per-row loop
+            for (0..n) |t| try a.layerAt(li, t, proj + t * pw * 4, out + t * qd * 4);
+            return;
+        }
+        try a.loadRows();
+        const x = a.layers[li].?;
+        var proj_stride: u32 = @intCast(pw);
         var q_stride: u32 = @intCast(qd);
         var meta_stride: u32 = @intCast(a.metaWords());
         var stage_stride: u32 = @intCast(a.layers.len * m.stageWords());
