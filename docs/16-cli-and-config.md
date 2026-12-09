@@ -45,6 +45,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_PLE_CACHE_MB` | PLE n-gram rows kept in RAM (as stored, 256 B a BF16 row); `0` off. Default 512, at most 1/8 of available RAM. Decode's read-ahead threads come with it. |
 | `ZINC_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
 | `ZINC_GPU_ATTN` | `0`: decode attention on the CPU. Default: on the GPU. |
+| `ZINC_ATTN_ROWS` | `0`: a speculative round's rows go through attention one `layerAt` at a time (five launches a row). Default: the whole round in one set of launches a layer, each row's result bit-identical. CUDA only; Vulkan, HIP and Metal take the per-row loop. |
 | `ZINC_NO_FUSE` | A/B switch: no fused decode kernels. |
 | `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
 | `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
