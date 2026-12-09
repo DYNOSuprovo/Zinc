@@ -294,6 +294,10 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
         g.prefill_chunk = 6; // chunks of 6, 6 and 2 (the last on the CPU)
         const l0 = xpf.XPf.launches;
         out.* = try a.dupe(f32, (try model.prefill(&g, &toks, true, null)).?);
+        // prefill's chunk buffers, the GEMMs' F16 copy and the GDN scratch are back
+        try testing.expectEqual(@as(usize, 0), dev.pf.cap);
+        try testing.expectEqual(@as(usize, 0), dev.gpu.bcap);
+        try testing.expectEqual(@as(usize, 0), dev.scr_cap);
         kl.* = @import("kld.zig").kl(want, out.*);
         try testing.expectEqual(share >= 0, dev.xpf != null);
         try testing.expectEqual(share >= 0, xpf.XPf.launches > l0);
