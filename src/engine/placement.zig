@@ -265,7 +265,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
             if (p.attn_max > p.attn_cap) try out.print(" (grows to {d}K)", .{p.attn_max / 1024});
             if (!p.attn_full) try out.writeAll(" (short of the working context)");
         }
-        if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
+        if (p.attn_max > 0 and p.ctx > p.attn_max) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else "" });
         if (p.dflash_bytes > 0) try out.print(", DFlash2 drafter {d:.2} GiB", .{gib(p.dflash_bytes)});
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
