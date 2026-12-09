@@ -21,8 +21,7 @@ pub const max_hits = 8;
 pub var xe_group: ?bool = null;
 pub fn groupedOn() bool {
     if (xe_group == null) {
-        const v = std.c.getenv("ZINC_XE_GROUP");
-        xe_group = v == null or !std.mem.eql(u8, std.mem.span(v), "0");
+        xe_group = if (std.c.getenv("ZINC_XE_GROUP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     }
     // CUDA only: Vulkan, HIP and Metal keep the per-row path (the grouped kernels are
     // in the CUDA-only list of the Vulkan manifest test, gpu.zig).

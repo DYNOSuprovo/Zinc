@@ -138,7 +138,7 @@ pub const BatchDev = struct {
     }
 
     /// The cached experts' rows for cap rows (round_x.mixed), made once a round needs them.
-    pub fn scratch(b: *BatchDev, H: usize) !*round_x.Scratch {
+    pub fn scratch(b: *BatchDev, H: usize, I: usize) !*round_x.Scratch {
         if (b.rx == null) {
             const A = struct {
                 b: *BatchDev,
@@ -146,7 +146,7 @@ pub const BatchDev = struct {
                     return s.b.alloc(n);
                 }
             };
-            b.rx = try round_x.Scratch.make(A{ .b = b }, b.d, b.gpa, H, b.cap);
+            b.rx = try round_x.Scratch.make(A{ .b = b }, b.d, b.gpa, H, I, b.cap);
         }
         return &b.rx.?;
     }

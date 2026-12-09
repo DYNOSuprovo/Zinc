@@ -347,6 +347,19 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     const ys = ch.ys[p.r0 * H ..][0 .. n * H];
     if (l.groute) { // nothing comes back
         if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n);
+        if (xcache.groupedOn() and n > 1) {
+            // one routing launch, the experts once per part for all rows (round_x.end)
+            const rx = try b.scratch(H, c.moe_inter);
+            const mh = xcache.max_hits;
+            if (mo.bp.?.rot) |rt| {
+                try xc.?.rotXGrouped(bf.x, n, rx.xq, rx.xs, rt.gu_seed);
+                xc.?.rot_seed = rt.dn_seed;
+            } else try round_x.quantFrom(d, rx, bf.x, H, n);
+            try xc.?.routeN(bf.logits, n, E, k, c.norm_topk_prob, rx.tw, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)));
+            try xc.?.hitsGrouped(xc.?.res[li], xc.?.slot_bytes, rx.tw, n, rx.xq, rx.xs, rx.yk, rx.ws(), rx.cap * mh, @intCast(n * k));
+            try xc.?.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, 0, bf.y);
+            return;
+        }
         for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, p.r0 + r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
@@ -382,17 +395,24 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     if (st0.routes) |g| g.put(li, n, mb.sel, k); // (a stream alone logs: spec_sel)
     if (d.dfr) |f| try defer_rows.split(f, m, st0, li, res, &mb, n); // deferred: weight 0
     // each row summed as the CPU sums it (round_x.mixed): the cache changes no bit
+    const rx = try b.scratch(H, c.moe_inter);
     const R = struct {
         b: *BatchDev,
         x: *xcache.XCache,
         mo: @TypeOf(mo),
         H: usize,
         r0: usize,
+        rx: *round_x.Scratch,
+        xp: Ptr, // this part's rows in pf.x (view base)
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.b, r.x, r.mo, r.H, r.r0 + i);
         }
+        /// Every part row's int8 x in rx's slices for mixed's grouped launches.
+        pub fn quantAll(r: @This(), nr: usize) !void {
+            if (r.mo.bp.?.rot) |rt| try r.x.rotXGrouped(r.xp, nr, r.rx.xq, r.rx.xs, rt.gu_seed) else try round_x.quantFrom(r.b.d, r.rx, r.xp, r.H, nr);
+        }
     };
-    _ = try round_x.mixed(d, xc.?, try b.scratch(H), c, st0, mo, li, &mb, n, xs, false, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0 }, bf.y);
+    _ = try round_x.mixed(d, xc.?, rx, c, st0, mo, li, &mb, n, xs, false, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0, .rx = rx, .xp = bf.x }, bf.y);
 }
 
 /// The gated shared expert's parts for n rows (add_sig adds them).

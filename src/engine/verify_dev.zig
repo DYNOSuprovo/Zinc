@@ -88,7 +88,7 @@ pub const Verify = struct {
         v.proj = try v.alloc(d, cap * pw);
         v.hproj = try a.alloc(f32, cap * pw);
         v.ch = try prefill.Chunk.init(a, m, cap);
-        v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, cap);
+        v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, c.moe_inter, cap);
         return v;
     }
 
