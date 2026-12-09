@@ -126,7 +126,12 @@ test "DFlash2 drafts leave greedy output unchanged; the drafter's context is the
     try testing.expect(drafted > 0);
 }
 
-test "the DFlash2 drafter on the GPU (BF16 weights) matches the CPU one, across the ring's wrap" {
+test "the DFlash2 drafter on the GPU (BF16 and int8 weights) matches the CPU one, across the ring's wrap" {
+    // int8: only the matrices with a multiple of 64 columns (here o_proj) go int8, the rest BF16
+    for ([_]bool{ true, false }) |bf16| try devMatchesCpu(bf16);
+}
+
+fn devMatchesCpu(bf16: bool) !void {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -143,7 +148,7 @@ test "the DFlash2 drafter on the GPU (BF16 weights) matches the CPU one, across 
     defer cpu.deinit();
     const dev = try tinyDrafter(a, &model);
     defer dev.deinit();
-    dev.bf16 = true; // the drafter's matrices as stored: only the float order differs
+    dev.bf16 = bf16; // BF16: the drafter's matrices as stored, only the float order differs
     try dev.useGpu(gpu);
 
     var prng = std.Random.DefaultPrng.init(7);
@@ -177,6 +182,10 @@ test "the DFlash2 drafter on the GPU (BF16 weights) matches the CPU one, across 
 }
 
 test "DFlash2 on the device trunk: greedy output unchanged, taps from device steps and rounds" {
+    for ([_]bool{ true, false }) |bf16| try deviceTrunkGreedy(bf16);
+}
+
+fn deviceTrunkGreedy(bf16: bool) !void {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -193,7 +202,7 @@ test "DFlash2 on the device trunk: greedy output unchanged, taps from device ste
     defer dev.deinit();
     const df = try tinyDrafter(a, &model);
     defer df.deinit();
-    df.bf16 = true;
+    df.bf16 = bf16;
     try df.useGpu(gpu);
     const ref = try tinyDrafter(a, &model);
     defer ref.deinit();

@@ -77,7 +77,8 @@ pub const Want = struct {
     ctx: usize = 1 << 20,
     sessions: usize = 1,
     mtp: bool = false,
-    dflash: u64 = 0, // the DFlash2 drafter's VRAM (gen --dflash; 0: none)
+    dflash: u64 = 0, // the DFlash2 drafter's int8 VRAM (gen --dflash; 0: none)
+    dflash_bf16: u64 = 0, // the same drafter in BF16 (0: unavailable or disabled)
     gpu_attn: bool = true,
     trunk: enum { auto, bf16, q8 } = .auto, // ZINC_GPU_WEIGHTS
     xcache_mb: ?u64 = null, // ZINC_XCACHE_MB pins it
@@ -114,6 +115,8 @@ pub const Plan = struct {
     mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
     mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
     dflash_bytes: u64 = 0, // the DFlash2 drafter's (0: none, or no room)
+    dflash_bf16: bool = false, // its weights in BF16 (else int8)
+    dflash_bf16_kept_int8: bool = false, // BF16 fit, but would have left no experts in VRAM
     mtp_cap: usize = 0, // tokens the head's mirror holds (its own, not attn_cap)
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
@@ -178,7 +181,22 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.mtp_x = true;
         left -= z.mtp_experts;
     }
-    if (w.dflash > 0 and w.dflash <= left) {
+    if (w.dflash_bf16 > 0 and w.dflash_bf16 <= left) {
+        // BF16 only spends what is left after the trunk, mirror and MTP head; if it
+        // would leave no experts in VRAM (cache slot or resident layer) where int8 keeps
+        // some, int8 wins.
+        const bf = split(z, left - w.dflash_bf16, w);
+        const int8 = if (w.dflash > 0 and w.dflash <= left) split(z, left - w.dflash, w) else null;
+        if (int8) |i| {
+            if ((i.slots > 0 or i.layers > 0) and bf.slots == 0 and bf.layers == 0) p.dflash_bf16_kept_int8 = true;
+        }
+        if (!p.dflash_bf16_kept_int8) {
+            p.dflash_bytes = w.dflash_bf16;
+            p.dflash_bf16 = true;
+            left -= w.dflash_bf16;
+        }
+    }
+    if (p.dflash_bytes == 0 and w.dflash > 0 and w.dflash <= left) {
         p.dflash_bytes = w.dflash;
         left -= w.dflash;
     }
@@ -247,7 +265,10 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
         if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else "" });
-        if (p.dflash_bytes > 0) try out.print(", DFlash2 drafter {d:.2} GiB", .{gib(p.dflash_bytes)});
+        if (p.dflash_bytes > 0) {
+            try out.print(", DFlash2 drafter {d:.2} GiB ({s})", .{ gib(p.dflash_bytes), if (p.dflash_bf16) "BF16" else "int8" });
+            if (p.dflash_bf16_kept_int8) try out.writeAll(" (BF16 would leave no experts in VRAM)");
+        }
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
         try out.writeAll(";");
@@ -428,6 +449,41 @@ test "parseSize refuses what does not fit in u64 bytes (and NaN) instead of conv
     try t.expectEqual(@as(?u64, null), parseSize("20000000000000")); // 2e13 MiB
     try t.expectEqual(@as(?u64, null), parseSize("17179869184G")); // 2^34 GiB = 2^64 bytes
     try t.expectEqual(@as(?u64, ((1 << 34) - 1) * GiB), parseSize("17179869183G"));
+}
+
+test "DFlash2 drafter: BF16 where both fit, int8 where only it fits; int8 alone plans as before" {
+    const q8 = 420 * MiB;
+    const bf = 790 * MiB;
+    // int8 only (ZINC_DFLASH_BF16=0): main's plan for this ask
+    const o = plan(qwen4, collab_vram, null, .{ .ctx = 32768, .dflash = q8 });
+    try t.expect(o.tier == .int8 and o.attn_cap == 40960 and o.mtp_bytes == 0 and o.dflash_bytes == q8 and !o.dflash_bf16);
+    try t.expect(o.xres_layers == 26 and o.xcache_mb == 1792 and o.xcache_slots == 98);
+    // both fit: BF16, its bytes exactly, the experts give up what it takes past int8
+    const b = plan(qwen4, collab_vram, null, .{ .ctx = 32768, .dflash = q8, .dflash_bf16 = bf });
+    try t.expect(b.dflash_bf16 and !b.dflash_bf16_kept_int8 and b.dflash_bytes == bf);
+    try t.expect(b.tier == o.tier and b.attn_cap == o.attn_cap and b.mtp_bytes == o.mtp_bytes);
+    try t.expect(b.xres_layers == 24 and b.xcache_mb == 2048 and b.xcache_slots == 98);
+    // with MTP too: the head and the mirror keep their bytes, BF16 only spends what is left
+    const m8 = plan(qwen4, collab_vram, null, .{ .ctx = 32768, .mtp = true, .dflash = q8 });
+    const mb = plan(qwen4, collab_vram, null, .{ .ctx = 32768, .mtp = true, .dflash = q8, .dflash_bf16 = bf });
+    try t.expect(mb.dflash_bf16 and mb.mtp_bytes == m8.mtp_bytes and mb.mtp_x == m8.mtp_x and mb.attn_cap == m8.attn_cap and mb.tier == m8.tier);
+    // only int8 fits
+    const s = plan(qwen4, owner_vram, null, .{ .ctx = 32768, .dflash = q8, .dflash_bf16 = bf });
+    try t.expect(!s.dflash_bf16 and !s.dflash_bf16_kept_int8 and s.dflash_bytes == q8);
+    // BF16 fits, but would take the cache's last slots (or the one resident layer): int8
+    const k = plan(qwen4, 4900 * MiB, null, .{ .ctx = 32768, .dflash = q8, .dflash_bf16 = bf });
+    try t.expect(!k.dflash_bf16 and k.dflash_bf16_kept_int8 and k.dflash_bytes == q8 and k.xcache_slots == 9);
+    const l = plan(qwen4, 4700 * MiB, null, .{ .ctx = 32768, .dflash = q8, .dflash_bf16 = bf });
+    try t.expect(!l.dflash_bf16 and l.dflash_bf16_kept_int8 and l.xres_layers == 1);
+    // forced BF16 (no int8 on offer) takes it anyway, and none if it does not fit
+    try t.expect(plan(qwen4, 4900 * MiB, null, .{ .ctx = 32768, .dflash_bf16 = bf }).dflash_bf16);
+    try t.expectEqual(@as(u64, 0), plan(qwen4, owner_vram, null, .{ .ctx = 32768, .dflash_bf16 = bf }).dflash_bytes);
+    for ([_]Plan{ o, b, k }, [_][]const u8{ "DFlash2 drafter 0.41 GiB (int8)", "DFlash2 drafter 0.77 GiB (BF16)", "(int8) (BF16 would leave no experts in VRAM)" }) |p, line| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try format(p, &w);
+        try t.expect(std.mem.indexOf(u8, w.buffered(), line) != null);
+    }
 }
 
 test "the line names every decision" {

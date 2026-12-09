@@ -79,11 +79,15 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     engine.placement.want.mtp = mtp_path != null;
-    if (dflash_dir) |d| engine.placement.want.dflash = DFlash.vramFor(io, arena, d) catch |e| {
-        try out.print("zn gen: cannot read the DFlash2 drafter's config in '{s}': {s}\n", .{ d, @errorName(e) });
-        try out.flush();
-        return 4;
-    };
+    const df_prec = DFlash.precEnv(if (std.c.getenv("ZINC_DFLASH_BF16")) |v| std.mem.span(v) else null);
+    if (dflash_dir) |d| {
+        const b = DFlash.vramFor(io, arena, d) catch |e| {
+            try out.print("zn gen: cannot read the DFlash2 drafter's config in '{s}': {s}\n", .{ d, @errorName(e) });
+            try out.flush();
+            return 4;
+        };
+        engine.placement.want.dflash, engine.placement.want.dflash_bf16 = DFlash.wantFor(df_prec, b);
+    }
     engine.placement.want.ctx = ctx;
     // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
     engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
@@ -138,7 +142,8 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var dflash: DFlash = .{};
     defer dflash.deinit();
     if (dflash_dir) |path| {
-        session.speculative = dflash.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
+        session.speculative = dflash.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0, df_prec) catch |e| {
+            if (e == error.NoVramForDrafter and df_prec == .bf16) try out.writeAll("zn gen: ZINC_DFLASH_BF16=1: the plan has no room for the drafter in BF16 (ZINC_DFLASH_BF16=0 or unset: int8)\n");
             try out.print("zn gen: cannot load the DFlash2 drafter '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try out.flush();
             return 4;
@@ -274,7 +279,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         };
         for (mix.srcs[0..mix.n]) |s| try out.print("  {t}: picked {d}, drafted {d}, accepted {d}; draft 1..4 held {d:.2} / {d:.2} / {d:.2} / {d:.2}; {d:.2} ms a proposal + {d:.2} a draft\n", .{ s.kind, s.picked, s.drafted, s.accepted, s.p[0], s.p[1], s.p[2], s.p[3], s.fixed_ms, s.per_ms });
         if (dflash.df) |df| try out.print("  DFlash2 drafter: {d} blocks, {d:.2} ms a block; commits {d:.2}s ({s})\n", .{
-            df.drafts, ms(df.draft_ns) / @as(f64, @floatFromInt(@max(df.drafts, 1))), @as(f64, @floatFromInt(df.commit_ns)) / 1e9, if (df.dev != null) "GPU" else "CPU",
+            df.drafts, ms(df.draft_ns) / @as(f64, @floatFromInt(@max(df.drafts, 1))), @as(f64, @floatFromInt(df.commit_ns)) / 1e9, if (df.dev == null) "CPU" else if (df.bf16) "GPU, BF16" else "GPU, int8",
         });
         try mtp.report(out, ss.rounds);
     }
@@ -410,19 +415,44 @@ pub const Mtp = struct {
 pub const DFlash = struct {
     df: ?*engine.dflash.DFlash = null,
 
-    /// The VRAM the drafter takes, from DIR/config.json (the plan reserves it).
-    pub fn vramFor(io: std.Io, arena: std.mem.Allocator, dir: []const u8) !u64 {
+    /// ZINC_DFLASH_BF16: unset, BF16 weights when the startup plan has room (else int8);
+    /// 0, int8; anything else, BF16 or no drafter.
+    pub const Prec = enum { auto, int8, bf16 };
+
+    pub fn precEnv(v: ?[]const u8) Prec {
+        const s = v orelse return .auto;
+        return if (s.len == 0) .auto else if (std.mem.eql(u8, s, "0")) .int8 else .bf16;
+    }
+
+    pub const Bytes = struct { int8: u64, bf16: u64 };
+
+    /// The VRAM the drafter takes in int8 and in BF16, from DIR/config.json (the plan reserves one).
+    pub fn vramFor(io: std.Io, arena: std.mem.Allocator, dir: []const u8) !Bytes {
         const path = try std.fs.path.join(arena, &.{ dir, "config.json" });
         const json = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
         const c = try engine.dflash.parseConfig(arena, json);
-        return engine.dflash.DFlash.gpuBytes(c, std.c.getenv("ZINC_DFLASH_BF16") != null);
+        return .{ .int8 = engine.dflash.DFlash.gpuBytes(c, false), .bf16 = engine.dflash.DFlash.gpuBytes(c, true) };
     }
 
-    pub fn load(self: *DFlash, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, dir: []const u8, depth: usize) !engine.spec.Options {
-        const df = try engine.dflash.DFlash.load(io, gpa, dir, model.embed, model.lm_head, model.layers.len);
+    /// placement.Want's dflash and dflash_bf16 (0: that precision not on offer).
+    pub fn wantFor(prec: Prec, b: Bytes) struct { u64, u64 } {
+        return switch (prec) {
+            .auto => .{ b.int8, b.bf16 },
+            .int8 => .{ b.int8, 0 },
+            .bf16 => .{ 0, b.bf16 },
+        };
+    }
+
+    /// The GPU side's precision: the plan's choice, or (no plan with VRAM) the one asked for.
+    pub fn bf16From(prec: Prec, p: ?engine.placement.Plan) bool {
+        if (p) |q| if (q.vram != null) return q.dflash_bf16;
+        return prec == .bf16;
+    }
+
+    pub fn load(self: *DFlash, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, dir: []const u8, depth: usize, prec: Prec) !engine.spec.Options {
+        const df = try engine.dflash.DFlash.load(io, gpa, dir, model.embed, model.lm_head, model.layers.len, bf16From(prec, engine.placement.current));
         self.df = df;
         df.pool = pool;
-        df.bf16 = std.c.getenv("ZINC_DFLASH_BF16") != null;
         if (gpu) |g| {
             if (engine.placement.current) |p| if (p.vram != null and p.dflash_bytes == 0) return error.NoVramForDrafter;
             defer engine.placement.mtp_pending = 0; // its room is taken now
@@ -533,4 +563,28 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
     const accepted = speculative.written()[spec_end + acc_at + accepted_key.len ..];
     const acc_end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
     try testing.expect(try std.fmt.parseInt(u64, accepted[0..acc_end], 10) > 0);
+}
+
+test "ZINC_DFLASH_BF16: unset lets the plan pick, 0 forces int8, 1 forces BF16" {
+    const testing = std.testing;
+    const b: DFlash.Bytes = .{ .int8 = 420, .bf16 = 790 };
+    const cases = [_]struct { env: ?[]const u8, prec: DFlash.Prec, want: struct { u64, u64 } }{
+        .{ .env = null, .prec = .auto, .want = .{ 420, 790 } },
+        .{ .env = "", .prec = .auto, .want = .{ 420, 790 } },
+        .{ .env = "0", .prec = .int8, .want = .{ 420, 0 } },
+        .{ .env = "1", .prec = .bf16, .want = .{ 0, 790 } },
+    };
+    for (cases) |c| {
+        const prec = DFlash.precEnv(c.env);
+        try testing.expectEqual(c.prec, prec);
+        const q8, const bf = DFlash.wantFor(prec, b);
+        try testing.expectEqual(c.want[0], q8);
+        try testing.expectEqual(c.want[1], bf);
+        // with VRAM the plan decides; without a plan (or a GPU), only a forced BF16 is BF16
+        for ([_]bool{ false, true }) |chose| {
+            try testing.expectEqual(chose, DFlash.bf16From(prec, .{ .vram = 1 << 34, .dflash_bytes = 1, .dflash_bf16 = chose }));
+        }
+        try testing.expectEqual(prec == .bf16, DFlash.bf16From(prec, null));
+        try testing.expectEqual(prec == .bf16, DFlash.bf16From(prec, .{}));
+    }
 }
