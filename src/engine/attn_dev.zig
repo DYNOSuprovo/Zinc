@@ -78,8 +78,9 @@ pub var min_room: usize = 1024;
 /// The most tokens the mirror may hold (placement's plan, counted in BF16 rows): its
 /// bytes are the mirror's budget; past it, layers on the CPU core.
 pub var max_cap: usize = std.math.maxInt(usize);
-/// VRAM the mirror leaves free (scratch allocated later).
-pub var vram_keep: usize = 256 << 20;
+/// VRAM the mirror leaves free (scratch allocated later: the GEMMs' int8 copy, a round's
+/// buffers). The plan's headroom covers the rest; a long context grows through `grant`.
+pub var vram_keep: usize = 96 << 20;
 /// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
 pub var idx_fp8 = false;
 /// The mirror's VRAM budget in place of free - vram_keep (tests).
@@ -290,6 +291,7 @@ pub const AttnDev = struct {
                 x.tail = try B.alloc(m.D * 4);
                 x.on = true;
             };
+            @import("gpu.zig").noteVram();
         }
         try a.gpu.segEnd();
         for (st.layers, a.layers) |*ls, l| if (l) |x| if (x.on) try a.upLayer(&ls.attn.?, x, 0);
