@@ -80,6 +80,19 @@ pub var min_room: usize = 1024;
 pub var max_cap: usize = std.math.maxInt(usize);
 /// VRAM the mirror leaves free (scratch allocated later).
 pub var vram_keep: usize = 256 << 20;
+/// Batched round rows (layerRows); ZINC_ATTN_ROWS=0 forces the per-row loop (read once,
+/// then cached here; tests may set it). CUDA only: Vulkan/HIP/Metal take the old path.
+pub var attn_rows: ?bool = null;
+
+const RowsF = struct {
+    prep: hal.Func = null,
+    score: hal.Func = null,
+    score8: hal.Func = null,
+    topk: hal.Func = null,
+    attend: hal.Func = null,
+    attend4: hal.Func = null,
+    combine: hal.Func = null,
+};
 /// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
 pub var idx_fp8 = false;
 /// The mirror's VRAM budget in place of free - vram_keep (tests).
@@ -126,6 +139,15 @@ pub const AttnDev = struct {
     host_metas: []f32 = &.{},
     host_stages: []u32 = &.{},
     rring: hal.HostRing = .{},
+    // batched rounds (layerRows, CUDA only): per-row q, selection, scores and partials
+    rf: RowsF = .{},
+    rows_on: bool = false,
+    bcap: usize = 0, // rows rq/rsel/rpart/rscores hold
+    rscores_n: usize = 0, // floats a row of rscores holds (cap/gsz at allocation)
+    rq: Ptr = 0,
+    rsel: Ptr = 0,
+    rpart: Ptr = 0,
+    rscores: Ptr = 0,
 
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, m: Dims, n_layers: usize) !*AttnDev {
         if (!m.ok()) return error.UnsupportedShape;
@@ -496,7 +518,17 @@ pub const AttnDev = struct {
         return 4 + 2 * a.m.rot;
     }
 
+    fn freeRows(a: *AttnDev) void {
+        for ([_]*Ptr{ &a.rq, &a.rsel, &a.rpart, &a.rscores }) |p| {
+            if (p.* != 0) B.free(p.*);
+            p.* = 0;
+        }
+        a.bcap = 0;
+        a.rscores_n = 0;
+    }
+
     fn freeRound(a: *AttnDev) void {
+        a.freeRows();
         for ([_]Ptr{ a.metas, a.stages }) |p| if (p != 0) B.free(p);
         a.gpa.free(a.host_metas);
         if (a.rring.host_ptr != null) B.freeHostRing(&a.rring) else a.gpa.free(a.host_stages);
@@ -508,28 +540,72 @@ pub const AttnDev = struct {
         a.rcap = 0;
     }
 
+    /// Whether rounds run batched (layerRows): CUDA only, unless ZINC_ATTN_ROWS=0.
+    pub fn rowsBatched(a: *const AttnDev) bool {
+        _ = a;
+        if (hal.metal or hal.vulkan() or hal.hip) return false;
+        if (attn_rows) |v| return v;
+        attn_rows = if (std.c.getenv("ZINC_ATTN_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        return attn_rows.?;
+    }
+
+    fn loadRows(a: *AttnDev) !void {
+        if (a.rows_on) return;
+        a.rf.prep = try a.gpu.func("k_attn_prep_rows");
+        a.rf.score = try a.gpu.func("k_attn_score_rows");
+        a.rf.score8 = try a.gpu.func("k_attn_score8_rows");
+        a.rf.topk = try a.gpu.func("k_attn_topk_rows");
+        a.rf.attend = try a.gpu.func("k_attn_attend_rows");
+        a.rf.attend4 = try a.gpu.func("k_attn_attend4_rows");
+        a.rf.combine = try a.gpu.func("k_attn_combine_rows");
+        a.rows_on = true;
+    }
+
+    /// Room for n batched rows' q, selection, scores and partials (scores a row needs
+    /// cap/gsz floats). Called from beginRound, before any launch of the round.
+    pub fn ensureRows(a: *AttnDev, n: usize) !void {
+        const need = @max(1, a.cap / a.m.gsz);
+        if (n <= a.bcap and need <= a.rscores_n) return;
+        try a.loadRows();
+        try a.gpu.segEnd(); // allocating syncs: not inside a capture
+        a.freeRows();
+        const m = a.m;
+        a.rq = try a.gpu.allocF32(n * m.nh * m.hd);
+        a.rsel = try a.gpu.allocF32(n * m.kb);
+        a.rpart = try a.gpu.allocF32(n * m.nh * a.splits * (m.hd + 2));
+        a.rscores = try a.gpu.allocF32(n * need);
+        a.bcap = n;
+        a.rscores_n = need;
+    }
+
+    /// The round buffers (metas, stages) for n tokens, made once at their largest size.
+    fn roundBufs(a: *AttnDev, n: usize) !void {
+        const mw = a.metaWords();
+        const sw = a.layers.len * a.m.stageWords();
+        if (n <= a.rcap) return;
+        try a.gpu.segEnd(); // allocating syncs: not inside a capture
+        a.freeRound();
+        a.metas = try a.gpu.allocF32(n * mw);
+        a.stages = try a.gpu.allocF32(n * sw);
+        a.host_metas = try a.gpa.alloc(f32, n * mw);
+        if (B.allocHostRing(n * sw * 4)) |r| {
+            a.rring = r;
+            a.host_stages = @as([*]u32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. n * sw];
+        } else |_| a.host_stages = try a.gpa.alloc(u32, n * sw);
+        a.rcap = n;
+        for (a.layers) |*l| if (l.*) |*x| {
+            if (x.tail0 == 0) x.tail0 = try a.gpu.allocF32(a.m.D);
+        };
+    }
+
     /// A round of n tokens from st.pos: their positions and rope tables go up (one copy).
     /// segs: the round's paths, each from st.pos (a tree's branches; one for a chain).
     pub fn beginRound(a: *AttnDev, st: *State, segs: []const usize) !void {
         var n: usize = 0;
         for (segs) |l| n += l;
         const mw = a.metaWords();
-        const sw = a.layers.len * a.m.stageWords();
-        if (n > a.rcap) {
-            try a.gpu.segEnd(); // allocating syncs: not inside a capture
-            a.freeRound();
-            a.metas = try a.gpu.allocF32(n * mw);
-            a.stages = try a.gpu.allocF32(n * sw);
-            a.host_metas = try a.gpa.alloc(f32, n * mw);
-            if (B.allocHostRing(n * sw * 4)) |r| {
-                a.rring = r;
-                a.host_stages = @as([*]u32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. n * sw];
-            } else |_| a.host_stages = try a.gpa.alloc(u32, n * sw);
-            a.rcap = n;
-            for (a.layers) |*l| if (l.*) |*x| {
-                if (x.tail0 == 0) x.tail0 = try a.gpu.allocF32(a.m.D);
-            };
-        }
+        try a.roundBufs(n);
+        if (segs.len == 1 and a.rowsBatched()) try a.ensureRows(n);
         const r2 = a.m.rot / 2;
         const one = a.host_meta;
         defer a.host_meta = one;
@@ -573,6 +649,98 @@ pub const AttnDev = struct {
         a.meta = a.metas + t * a.metaWords() * 4;
         a.stage = a.stages + t * a.layers.len * a.m.stageWords() * 4;
         try a.layer(li, proj, out);
+    }
+
+    /// Layer li's cores for the round's n chain rows in one set of launches: prep writes
+    /// every row's K/V and closed group first (its tail block takes the rows in turn, the
+    /// head blocks in parallel), then select, attend and combine run per row under the
+    /// grid's row dimension with each row's own meta, q, selection and partials. Every
+    /// block does its row's per-row work in the same order, so each row's out, staged
+    /// rows, KV, groups and tail are bit-identical to n layerAt calls. proj is the rows'
+    /// [n][2q | k | v | idx] (the indexer queries are normed in place, as layerAt's).
+    pub fn layerRows(a: *AttnDev, li: usize, n: usize, proj: Ptr, out: Ptr) !void {
+        if (n == 0) return;
+        try a.loadRows();
+        std.debug.assert(a.bcap >= n and a.metas != 0 and a.stages != 0);
+        const x = a.layers[li].?;
+        const m = a.m;
+        const qd = m.nh * m.hd;
+        const kvd = m.kvd();
+        var proj_stride: u32 = @intCast(2 * qd + 2 * kvd + (m.ih + 1) * m.D);
+        var q_stride: u32 = @intCast(qd);
+        var meta_stride: u32 = @intCast(a.metaWords());
+        var stage_stride: u32 = @intCast(a.layers.len * m.stageWords());
+        var nn: u32 = @intCast(n);
+        // prep: every row's KV and groups land before anything reads them
+        {
+            var p = proj;
+            var q = a.rq;
+            var k = x.k;
+            var v = x.v;
+            var g = x.g;
+            var t = x.tail;
+            var sg = a.stages + li * m.stageWords() * 4;
+            var me = a.metas;
+            var nr = x.norms;
+            var u = [_]u32{ @intCast(m.nh), @intCast(m.nkv), @intCast(m.hd), @intCast(m.rot), @intCast(m.ih), @intCast(m.D), @intCast(m.gsz) };
+            var eps = m.eps;
+            var rb: u32 = @intCast(m.rb());
+            var flags: u32 = @as(u32, @intFromBool(a.nv4)) | @as(u32, @intFromBool(a.f8)) << 1;
+            var ps = [_]?*anyopaque{ &p, &q, &k, &v, &g, &t, &sg, &me, &nr, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &eps, &rb, &flags, &proj_stride, &q_stride, &meta_stride, &stage_stride, &nn };
+            try a.gpu.launch(a.rf.prep, .{ @intCast(m.nh + m.nkv + m.ih + 1), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &ps);
+        }
+        // select: each row scores and picks over its own closed groups (meta caps them)
+        var scores_stride: u32 = @intCast(a.rscores_n);
+        var sel_stride: u32 = @intCast(m.kb);
+        {
+            var g = x.g;
+            var iq = proj + 4 * (2 * qd + 2 * kvd);
+            var me = a.metas;
+            var sc = a.rscores;
+            var ih: u32 = @intCast(m.ih);
+            var D: u32 = @intCast(m.D);
+            var gs: u32 = @intCast(m.gsz);
+            var kb: u32 = @intCast(m.kb);
+            var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.D)));
+            var p1 = [_]?*anyopaque{ &g, &iq, &me, &sc, &ih, &D, &gs, &kb, &inv, &proj_stride, &meta_stride, &scores_stride };
+            const ng = a.cap / m.gsz;
+            try a.gpu.launch(if (a.f8) a.rf.score8 else a.rf.score, .{ @intCast(@max(1, (ng + 63) / 64)), @intCast(n), 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
+            var se = a.rsel;
+            var p2 = [_]?*anyopaque{ &sc, &me, &se, &gs, &kb, &scores_stride, &meta_stride, &sel_stride };
+            try a.gpu.launch(a.rf.topk, .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
+        }
+        // attend: each row over its selection and open tail, capped by its meta
+        var part_stride: u32 = @intCast(m.nh * a.splits * (m.hd + 2));
+        {
+            var q = a.rq;
+            var kk = x.k;
+            var vv = x.v;
+            var se = a.rsel;
+            var me = a.metas;
+            var pa = a.rpart;
+            var u = [_]u32{ @intCast(m.nh), @intCast(m.nkv), @intCast(m.hd), @intCast(m.gsz), @intCast(m.kb), @intCast(a.chunk) };
+            var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.hd)));
+            var rb: u32 = @intCast(m.rb());
+            var p1 = [_]?*anyopaque{ &q, &kk, &vv, &se, &me, &pa, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &scale, &rb, &q_stride, &meta_stride, &sel_stride, &part_stride };
+            const grid = [3]u32{ @intCast(m.nh), @intCast(a.splits), @intCast(n) };
+            if (a.nv4) {
+                try a.gpu.launch(a.rf.attend4, grid, .{ 128, 1, 1 }, 0, &p1);
+            } else {
+                // the BF16 kernel takes no rb: its params are p1 without &rb (index 13)
+                var p0 = [_]?*anyopaque{ &q, &kk, &vv, &se, &me, &pa, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &scale, &q_stride, &meta_stride, &sel_stride, &part_stride };
+                try a.gpu.launch(a.rf.attend, grid, .{ 128, 1, 1 }, 0, &p0);
+            }
+        }
+        // combine: each row merged and gated into its out row
+        {
+            var pa = a.rpart;
+            var pr = proj;
+            var o = out;
+            var sp: u32 = @intCast(a.splits);
+            var hd: u32 = @intCast(m.hd);
+            var p2 = [_]?*anyopaque{ &pa, &pr, &o, &sp, &hd, &part_stride, &proj_stride, &q_stride };
+            try a.gpu.launch(a.rf.combine, .{ @intCast(m.nh), 1, @intCast(n) }, .{ @intCast(m.hd), 1, 1 }, 0, &p2);
+        }
     }
 
     /// Queue the round's n staged row sets down (land with the next download).
