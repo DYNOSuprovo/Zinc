@@ -520,10 +520,17 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
     @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
-    if (std.c.getenv("ZINC_MIRROR_BORROW")) |v| if (v[0] == '1') {
+    // The mirror grows on demand and takes its room back from the cache or resident
+    // layers (ZINC_MIRROR_BORROW=0: it keeps the plan's reserve instead).
+    if (std.c.getenv("ZINC_MIRROR_BORROW")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) {
+            engine.xadapt.borrow = true;
+            @import("../engine/attn_dev.zig").grant = engine.xadapt.mirrorGrant;
+        }
+    } else {
         engine.xadapt.borrow = true;
         @import("../engine/attn_dev.zig").grant = engine.xadapt.mirrorGrant;
-    };
+    }
     return a;
 }
 
