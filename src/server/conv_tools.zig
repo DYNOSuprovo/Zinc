@@ -49,7 +49,7 @@ const Tap = struct {
     saved_ms: i64 = 0,
 
     fn sink(p: *Tap) tools.loop.Sink {
-        return .{ .ctx = p, .f = f, .tick = tick };
+        return .{ .ctx = p, .f = f, .tick = tick, .answer_now = p.t.answer_now };
     }
     fn f(ctx: *anyopaque, ev: tools.loop.Event) anyerror!void {
         const p: *Tap = @ptrCast(@alignCast(ctx));
@@ -64,7 +64,7 @@ const Tap = struct {
                 t.sink.delta(t.a, "content", x);
             },
             .zinc => |z| t.sink.write(try std.fmt.allocPrint(t.a, "event: zinc\ndata: {s}\n\n", .{z})),
-            .client_call, .step => {}, // conversations send no client tools
+            .client_call, .step, .answer_now => {}, // conversations send no client tools
         }
         const now = cs.nowMs();
         if (t.progress) |cb| if (now - p.saved_ms >= 2000) {

@@ -25,6 +25,8 @@ pub const Cmd = union(enum) {
     exit,
     /// carry on with a reply cut at its budget
     cont,
+    /// "Answer now": close a running reply's thinking at once (a key during it; see /help)
+    now,
     /// a malformed or unknown command, with what to say
     bad: []const u8,
 };
@@ -32,7 +34,7 @@ pub const Cmd = union(enum) {
 pub const names = [_][]const u8{
     "/help",  "/clear",    "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed",    "/max",
     "/image", "/save",     "/load",   "/stats", "/retry", "/undo",  "/model", "/history", "/exit",
-    "/quit",  "/continue",
+    "/quit",  "/continue", "/now",
 };
 
 pub const help =
@@ -46,6 +48,8 @@ pub const help =
     \\  /seed <n>|random      seed each reply (random: fresh entropy)
     \\  /max <tokens>|auto    answer length limit (auto: 32K or more, as the context allows)
     \\  /continue             carry on with a reply cut at /max (or type: continue)
+    \\  /now                  answer now: end a running reply's thinking and answer with what it has
+    \\                        (during a reply: Ctrl+A, or type /now and Enter)
     \\  /image <path>         attach a PNG or JPEG to the next message
     \\  /save <file>  /load <file>   conversation as JSON (an OpenAI chat request)
     \\  /stats                last reply and session counters
@@ -55,7 +59,7 @@ pub const help =
     \\  /history [N|id]       saved conversations; N or an id continues one
     \\  /exit                 quit (also Ctrl+D)
     \\  keys: Shift+Enter, Alt+Enter or a trailing \ for a new line; Ctrl+C stops a reply
-    \\        or clears the line (twice at an empty prompt quits); Up/Down history; Tab
+    \\        or clears the line (twice at an empty prompt quits); Ctrl+A answers now; Up/Down history; Tab
     \\        completes commands; //text sends a line starting with /
     \\
 ;
@@ -90,6 +94,7 @@ pub fn parse(line: []const u8) ?Cmd {
     }
     if (eq(name, "max")) return .{ .max = if (arg.len == 0) null else if (eq(arg, "auto")) 0 else num(usize, arg, 1, 1 << 24) orelse return .{ .bad = "/max <tokens>|auto" } };
     if (eq(name, "continue")) return .cont;
+    if (eq(name, "now")) return .now;
     if (eq(name, "image")) return if (arg.len > 0) .{ .image = arg } else .{ .bad = "/image <path to a PNG or JPEG>" };
     if (eq(name, "save")) return if (arg.len > 0) .{ .save = arg } else .{ .bad = "/save <file>" };
     if (eq(name, "load")) return if (arg.len > 0) .{ .load = arg } else .{ .bad = "/load <file>" };
@@ -149,6 +154,7 @@ test "parsing commands and messages" {
     try std.testing.expectEqual(@as(?usize, 0), parse("/max auto").?.max);
     try std.testing.expectEqual(@as(?usize, null), parse("/max").?.max);
     try std.testing.expect(parse("/continue").? == .cont);
+    try std.testing.expect(parse("/now").? == .now);
     try std.testing.expectEqualStrings("be brief", parse("/system   be brief").?.system);
     try std.testing.expectEqual(@as(?u64, 42), parse("/seed 42").?.seed);
     try std.testing.expectEqual(@as(?u64, null), parse("/seed random").?.seed);

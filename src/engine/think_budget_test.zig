@@ -69,6 +69,72 @@ test "at the cap the bridge and </think> go in; only they are prefilled" {
     try testing.expectEqualSlices(u32, free, r2.ids.items);
 }
 
+test "answer now closes the thinking with the bridge; pressing nothing changes nothing" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const free = try plain.generate(gpa, &prompt, 12, null, .{});
+    defer gpa.free(free);
+    var end: u32 = 3;
+    while (std.mem.indexOfScalar(u32, free, end) != null) end += 1;
+    const bridge = [_]u32{ 5, 6 };
+    // not pressing: identical to the plain reply (no bridge, no cut)
+    {
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        var flag = std.atomic.Value(bool).init(false);
+        var b: Budget = .{ .limit = 50, .end = end, .bridge = &bridge, .answer = 50, .answer_now = &flag };
+        s.think = &b;
+        var r: Rec = .{};
+        defer r.ids.deinit(gpa);
+        _ = try s.generateStream(gpa, &prompt, 12, null, .{}, &r, Rec.on);
+        try testing.expect(!b.cut and !b.asked); // its own answer budget: the 50 cap stands, the flag never set
+        try testing.expectEqualSlices(u32, free, r.ids.items);
+    }
+    // pressing after 2 thinking tokens: bridge + </think>, then an answer follows
+    {
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        var flag = std.atomic.Value(bool).init(false);
+        var b: Budget = .{ .limit = 5000, .end = end, .bridge = &bridge, .answer = 6, .answer_now = &flag };
+        s.think = &b;
+        const Setter = struct {
+            flag: *std.atomic.Value(bool),
+            n: usize = 0,
+            fn on(self: *@This(), id: u32) !void {
+                _ = id;
+                self.n += 1;
+                if (self.n >= 3) self.flag.store(true, .release);
+            }
+        };
+        var setter: Setter = .{ .flag = &flag };
+        // drive through a wrapper on_token that flips the flag after 2 tokens, then records
+        const Wrap = struct {
+            setter: *Setter,
+            rec: *Rec,
+            fn on(w: *@This(), id: u32) !void {
+                try w.setter.on(id);
+                try w.rec.on(id);
+            }
+        };
+        var rec: Rec = .{};
+        defer rec.ids.deinit(gpa);
+        var wrap: Wrap = .{ .setter = &setter, .rec = &rec };
+        _ = try s.generateStream(gpa, &prompt, 40, null, .{}, &wrap, Wrap.on);
+        try testing.expect(b.cut and b.asked);
+        try testing.expect(b.thought < 5000);
+        try testing.expect(std.mem.indexOfScalarPos(u32, rec.ids.items, 0, end) != null);
+        const at = std.mem.indexOfScalarPos(u32, rec.ids.items, 0, end).?;
+        try testing.expect(at >= 2 and rec.ids.items.len > at + 1); // an answer after </think>
+    }
+}
+
 test "under one shared cap the thinking leaves room: an answer always follows" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);

@@ -19,7 +19,7 @@ pub const Runner = struct {
     epoch: U32 = .init(0),
     next: std.atomic.Value(u64) = .init(0), // epoch << 32 | next expert
     done: U32 = .init(0),
-    n: u32 = 0,
+    n: U32 = .init(0), // atomic: a late worker checks its index against it (Pool.n_tasks)
     stop: bool = false,
     pool: ?*Pool = null,
     // the job: written before kick, read by the threads
@@ -168,13 +168,13 @@ pub const Runner = struct {
         if (r.pool) |p| return p.start(n, r, task);
         if (r.nt == 0 or n == 0) {
             for (0..n) |i| r.work(i);
-            r.n = n;
+            r.n.store(n, .monotonic);
             r.done.store(n, .release);
             return;
         }
         const e = r.epoch.load(.monotonic) +% 1;
         r.next.store(@as(u64, e) << 32 | closed, .release); // a late thread claims nothing
-        r.n = n;
+        r.n.store(n, .release); // after closing: a late worker must not see the new count
         r.done.store(0, .release);
         r.next.store(@as(u64, e) << 32, .release);
         r.epoch.store(e, .release);
@@ -187,7 +187,7 @@ pub const Runner = struct {
         var spins: u32 = 0;
         while (true) {
             const d = r.done.load(.acquire);
-            if (d == r.n) return;
+            if (d == r.n.load(.monotonic)) return;
             if (spins < spin_limit) {
                 spins += 1;
                 std.atomic.spinLoopHint();
@@ -226,10 +226,11 @@ pub const Runner = struct {
                 const v = r.next.load(.acquire);
                 if (@as(u32, @truncate(v >> 32)) != seen) break;
                 const i: u32 = @truncate(v);
-                if (i >= r.n) break;
+                const n = r.n.load(.acquire); // job seen's count if the claim below succeeds
+                if (i >= n) break;
                 if (r.next.cmpxchgWeak(v, v + 1, .acq_rel, .acquire) != null) continue;
                 r.work(i);
-                if (r.done.fetchAdd(1, .acq_rel) + 1 == r.n) r.io.futexWake(u32, &r.done.raw, 1);
+                if (r.done.fetchAdd(1, .acq_rel) + 1 == n) r.io.futexWake(u32, &r.done.raw, 1);
             }
         }
     }
@@ -303,6 +304,55 @@ test "the runner's experts match bpx.experts bit for bit, whatever its threads" 
         try r.kickRows(l, &s2, &rw, &x2);
         r.join();
         for (max_n..s2.len) |i| try std.testing.expectEqualSlices(f32, want[(i % sel.len) * H ..][0..H], r.ys[i * H ..][0..H]);
+    }
+}
+
+test "own threads, task counts growing and shrinking: every result bit for bit, done ends at n" {
+    const gpa = std.testing.allocator;
+    const bp3 = @import("../quant/bp3.zig");
+    const q4 = @import("../quant/q4.zig");
+    const H = 256;
+    const I = 128;
+    const E = 6;
+    var prng = std.Random.DefaultPrng.init(9);
+    const rnd = prng.random();
+    var gp: [E][2 * I / 8 * (H / 128) * bp3.tile_bytes + 4]u8 align(64) = undefined;
+    var dp: [E][H / 8 * (I / 128) * q4.tile_bytes]u8 align(64) = undefined;
+    var gs: [2 * I * (H / 128)]u16 align(64) = @splat(@bitCast(@as(f16, 0.01)));
+    var ds: [H * (I / 128)]u16 align(64) = @splat(@bitCast(@as(f16, 0.01)));
+    var gus: [E]bpx.XMat = undefined;
+    var dns: [E]bpx.XMat = undefined;
+    for (&gus, &dns, &gp, &dp) |*g, *d, *a, *b| {
+        rnd.bytes(a);
+        rnd.bytes(b);
+        g.* = .init(.bp3, 2 * I, H, a, &gs);
+        d.* = .init(.q4, H, I, b, &ds);
+    }
+    const l: bpx.Layer = .{ .gu = &gus, .dn = &dns };
+    var x2: [2 * H]f32 = undefined;
+    for (&x2) |*v| v.* = rnd.floatNorm(f32);
+    const sel3 = [_]u32{ 4, 1, 5 };
+    var s2: [max_n + 3]u32 = undefined;
+    var rw: [max_n + 3]u32 = undefined;
+    for (&s2, &rw, 0..) |*e, *w, i| {
+        e.* = sel3[i % sel3.len];
+        w.* = if (i < max_n) 0 else 1;
+    }
+    const ref = try Runner.create(gpa, std.testing.io, 0, H, I);
+    defer ref.destroy();
+    for ([_]usize{ 1, 3 }) |nt| {
+        const r = try Runner.create(gpa, std.testing.io, nt, H, I);
+        defer r.destroy();
+        const counts = [_]usize{ 1, max_n + 3, 2, max_n };
+        for (0..3000) |k| {
+            const n = counts[k % counts.len];
+            try r.kickRows(l, s2[0..n], rw[0..n], &x2);
+            r.join();
+            try std.testing.expectEqual(@as(u32, @intCast(n)), r.done.load(.monotonic));
+            try ref.kickRows(l, s2[0..n], rw[0..n], &x2);
+            ref.join();
+            try std.testing.expectEqualSlices(f32, ref.ys[0 .. n * H], r.ys[0 .. n * H]);
+        }
     }
 }
 

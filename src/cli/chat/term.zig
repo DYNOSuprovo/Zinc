@@ -94,7 +94,8 @@ pub fn readSome(fd: posix.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
     return got;
 }
 
-/// During a reply: Ctrl+C on the input stops it; anything else typed is kept for the prompt.
+/// During a reply: Ctrl+C on the input stops it; Ctrl+A (or a typed /now line) asks it to
+/// answer now; anything else typed is kept for the prompt.
 pub const Poller = struct {
     fd: posix.fd_t = 0,
     gpa: std.mem.Allocator,
@@ -103,6 +104,10 @@ pub const Poller = struct {
     stopped_ms: i64 = 0,
     /// when Ctrl+C last cleared an empty prompt (a second one quits)
     cancel_ms: i64 = -10_000,
+    /// "answer now" pressed (consumed by `answerNowCheck`)
+    now: bool = false,
+    /// the current line being typed during the reply (for /now)
+    line: std.ArrayList(u8) = .empty,
 
     pub fn check(ctx: *anyopaque) bool {
         const p: *Poller = @ptrCast(@alignCast(ctx));
@@ -115,9 +120,32 @@ pub const Poller = struct {
                 p.stopped_ms = nowMs();
                 return true;
             }
+            if (b == 0x01) { // Ctrl+A
+                p.now = true;
+                continue;
+            }
+            if (b == '\r' or b == '\n') {
+                const t = std.mem.trim(u8, p.line.items, " \t");
+                if (std.mem.eql(u8, t, "/now")) {
+                    p.now = true;
+                    p.line.clearRetainingCapacity();
+                    continue;
+                }
+            }
+            if (b == 0x7f or b == 0x08) {
+                if (p.line.items.len > 0) p.line.shrinkRetainingCapacity(p.line.items.len - 1);
+            } else if (b != 0x1b) p.line.append(p.gpa, b) catch {};
             p.typeahead.append(p.gpa, b) catch {};
         }
         return false;
+    }
+
+    /// True once when answer-now was pressed since the last check.
+    pub fn answerNowCheck(ctx: *anyopaque) bool {
+        const p: *Poller = @ptrCast(@alignCast(ctx));
+        if (!p.now) return false;
+        p.now = false;
+        return true;
     }
 };
 

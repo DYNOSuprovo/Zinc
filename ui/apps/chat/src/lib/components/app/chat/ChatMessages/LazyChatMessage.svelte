@@ -5,6 +5,8 @@
 	interface Props {
 		chatActions: ChatMessageActions;
 		class?: string;
+		/** A message arriving after the list mounted fades in briefly; landing rows do not. */
+		fadeIn?: boolean;
 		/** Mount right away instead of waiting for the row to near the viewport. */
 		eager?: boolean;
 		isLastAssistantMessage?: boolean;
@@ -16,6 +18,7 @@
 	let {
 		chatActions,
 		class: className = '',
+		fadeIn = false,
 		eager = false,
 		isLastAssistantMessage = false,
 		isLastUserMessage = false,
@@ -53,7 +56,7 @@
 
 <div
 	bind:this={wrapperEl}
-	class={['chat-message', eager && 'chat-message--eager']}
+	class={['chat-message', eager && 'chat-message--eager', fadeIn && 'chat-message--fade-in']}
 >
 	{#if shouldMount}
 		<ChatMessage
@@ -86,5 +89,19 @@
 	 */
 	.chat-message--eager {
 		content-visibility: visible;
+	}
+
+	/* Short fade-in for a message that arrives after the list mounted. */
+	.chat-message--fade-in {
+		animation: chat-message-fade-in 150ms ease-out;
+	}
+
+	@keyframes chat-message-fade-in {
+		from { opacity: 0; }
+		to { opacity: 1; }
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.chat-message--fade-in { animation: none; }
 	}
 </style>

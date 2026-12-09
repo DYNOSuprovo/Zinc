@@ -57,6 +57,7 @@ pub const Out = struct {
                 try o.em.webStart();
                 o.started = true;
             },
+            .answer_now => {},
             .step => |s| {
                 if (!o.started) try o.em.webStart();
                 o.started = false;

@@ -60,8 +60,10 @@ pub fn allowAlways(conversation: []const u8, name: []const u8) !void {
 }
 
 /// Wait for `id`'s decision. `tick` runs about every 250 ms (an error ends the wait: the
-/// client left); past `timeout_ms` the call is denied.
-pub fn wait(id: []const u8, conversation: []const u8, name: []const u8, timeout_ms: u64, tick_ctx: *anyopaque, tick: ?*const fn (*anyopaque) anyerror!void) !Decision {
+/// client left); past `timeout_ms` the call is denied. `cancel`: answer now ends the wait
+/// as a deny (the caller worded it "cancelled" only before asking; a waiting call the user
+/// interrupts is denied here and the loop answers now).
+pub fn wait(id: []const u8, conversation: []const u8, name: []const u8, timeout_ms: u64, tick_ctx: *anyopaque, tick: ?*const fn (*anyopaque) anyerror!void, cancel: ?*const std.atomic.Value(bool)) !Decision {
     var p: Pending = .{ .conversation = conversation, .name = name };
     {
         take();
@@ -75,6 +77,7 @@ pub fn wait(id: []const u8, conversation: []const u8, name: []const u8, timeout_
     }
     var waited: u64 = 0;
     while (true) : (waited += 50) {
+        if (cancel) |f| if (f.load(.acquire)) return .deny;
         take();
         const d = p.decision;
         lock.unlock();
@@ -107,7 +110,7 @@ pub fn sleepMs(ms: u64) void {
 test "a waiting call gets its decision; always is remembered" {
     const T = struct {
         fn run(id: []const u8, out: *Decision) void {
-            out.* = wait(id, "c1", "web_search", 5000, undefined, null) catch .deny;
+            out.* = wait(id, "c1", "web_search", 5000, undefined, null, null) catch .deny;
         }
     };
     var buf: [id_len]u8 = undefined;
@@ -123,5 +126,8 @@ test "a waiting call gets its decision; always is remembered" {
     try std.testing.expect(alwaysAllowed("c1", "web_search"));
     try std.testing.expect(!alwaysAllowed("c2", "web_search") and !alwaysAllowed("", "web_search")); // not global
     try std.testing.expect(!decide(id, null, .allow)); // gone once decided
-    try std.testing.expectEqual(Decision.deny, try wait("tx", "c", "n", 0, undefined, null));
+    try std.testing.expectEqual(Decision.deny, try wait("tx", "c", "n", 0, undefined, null, null));
+    // answer now ends a wait as a deny at the next tick
+    var flag = std.atomic.Value(bool).init(true);
+    try std.testing.expectEqual(Decision.deny, try wait("ty", "c", "n", 5000, undefined, null, &flag));
 }

@@ -365,6 +365,7 @@
 				onFileRemove={fileUpload.handleFileRemove}
 				onFileUpload={fileUpload.handleFileUpload}
 				onSend={handleSendMessage}
+				onAnswerNow={() => chatStore.answerNow()}
 				onStop={() => chatStore.stopGeneration()}
 			/>
 		</div>

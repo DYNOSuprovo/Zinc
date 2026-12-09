@@ -22,6 +22,11 @@ pub const Budget = struct {
     thought: usize = 0,
     cut: bool = false,
     answered: usize = 0,
+    /// "Answer now" (server flag, CLI key): at the next token the bridge goes in as at
+    /// the cap. Null: never.
+    answer_now: ?*const std.atomic.Value(bool) = null,
+    /// the flag ended this thinking
+    asked: bool = false,
 };
 
 /// A budget of `limit` thinking and `answer` answer tokens; null if the tokenizer has no
@@ -64,6 +69,10 @@ pub fn run(
             if (w.think) {
                 if (id == w.b.end) {
                     w.think = false;
+                } else if (w.b.answer_now != null and w.b.answer_now.?.load(.acquire)) {
+                    w.b.asked = true;
+                    w.why = .think; // as at the cap: bridge and </think> follow
+                    return error.StopSequence;
                 } else if (w.b.thought >= w.limit) {
                     w.why = .think;
                     return error.StopSequence;
@@ -95,6 +104,7 @@ pub fn run(
     };
     b.thought = 0;
     b.cut = false;
+    b.asked = false;
     b.answered = 0;
     var w: W = .{ .b = b, .ctx = ctx, .alloc = alloc, .limit = thinkLimit(b, max_tokens) };
     defer w.ids.deinit(alloc);

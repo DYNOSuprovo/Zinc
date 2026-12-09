@@ -336,7 +336,7 @@ fn notify(g: *const Grammar, s: *State, r: u32) bool {
                 // key done: ": " then the value
                 const n = g.nodes.items[f.node];
                 const child: u16 = if (n.kind == .object) blk: {
-                    f.base = r + 1;
+                    f.mask |= @as(u64, 1) << @intCast(r);
                     break :blk g.props.items[n.a + r].node;
                 } else schema.any_node;
                 f.phase = 3; // the value's notify reaches us, the colon's stops at the value
@@ -398,20 +398,19 @@ fn value(g: *const Grammar, s: *State, b: u8) Res {
     return .refeed;
 }
 
-/// Object keys: the next declared property up to the first required one not yet written.
-fn keyMask(g: *const Grammar, n: schema.Node, next: u32) u64 {
+/// Object keys: any property not yet written (JSON Schema does not order keys,
+/// so a valid call in any order must survive the mask).
+fn keyMask(g: *const Grammar, n: schema.Node, seen: u64) u64 {
     var m: u64 = 0;
-    var j = next;
-    while (j < n.b - n.a) : (j += 1) {
-        m |= @as(u64, 1) << @intCast(j);
-        if (g.props.items[n.a + j].required) break;
+    for (g.props.items[n.a..n.b], 0..) |_, j| {
+        if (seen & (@as(u64, 1) << @intCast(j)) == 0) m |= @as(u64, 1) << @intCast(j);
     }
     return m;
 }
 
-fn canClose(g: *const Grammar, n: schema.Node, next: u32) bool {
+fn canClose(g: *const Grammar, n: schema.Node, seen: u64) bool {
     if (n.kind != .object) return true;
-    for (g.props.items[n.a + next .. n.b]) |p| if (p.required) return false;
+    for (g.props.items[n.a..n.b], 0..) |p, j| if (p.required and seen & (@as(u64, 1) << @intCast(j)) == 0) return false;
     return true;
 }
 
@@ -425,17 +424,17 @@ fn obj(g: *const Grammar, s: *State, b: u8) Res {
             return .consumed;
         },
         1, 7 => {
-            if (b == '}' and f.phase == 1 and canClose(g, n, f.base)) return .done_consumed;
+            if (b == '}' and f.phase == 1 and canClose(g, n, f.mask)) return .done_consumed;
             if (b != '"') return .reject;
             f.phase = 2;
             if (n.kind != .object) return if (s.push(.{ .kind = .str, .node = schema.str_node })) .refeed else .reject;
-            const m = keyMask(g, n, f.base);
+            const m = keyMask(g, n, f.mask);
             if (m == 0) return .reject;
             return if (s.push(lits(n.c, m))) .refeed else .reject;
         },
         5 => {
-            if (b == '}' and canClose(g, n, f.base)) return .done_consumed;
-            if (b != ',' or (n.kind == .object and keyMask(g, n, f.base) == 0)) return .reject;
+            if (b == '}' and canClose(g, n, f.mask)) return .done_consumed;
+            if (b != ',' or (n.kind == .object and keyMask(g, n, f.mask) == 0)) return .reject;
             f.phase = 6;
             return if (s.push(one(L.comma))) .refeed else .reject;
         },
@@ -604,4 +603,5 @@ pub fn inPlainRaw(s: *const State) bool {
 test {
     _ = @import("grammar_test.zig");
     _ = @import("grammar_fixture.zig");
+    _ = @import("grammar_real_test.zig");
 }

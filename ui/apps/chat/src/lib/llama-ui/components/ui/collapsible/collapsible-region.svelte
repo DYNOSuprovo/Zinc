@@ -1,15 +1,17 @@
 <script lang="ts">
 	import { cn } from '../utils';
-	import { COLLAPSIBLE_TRANSITION_MS } from '../../../constants';
+	import { COLLAPSIBLE_GENTLE_MS, COLLAPSIBLE_TRANSITION_MS } from '../../../constants';
 	import type { Snippet } from 'svelte';
 	import type { HTMLAttributes } from 'svelte/elements';
 
 	interface Props extends HTMLAttributes<HTMLDivElement> {
 		children?: Snippet;
 		open: boolean;
+		/** Thinking/tool blocks only: the gentler ~150 ms height + opacity open/close. */
+		gentle?: boolean;
 	}
 
-	let { children, class: className, open, ...restProps }: Props = $props();
+	let { children, class: className, gentle = false, open, ...restProps }: Props = $props();
 
 	// The body stays mounted through the collapse so it can play, and unmounts once
 	// it is over: a closed collapsible costs nothing, even while its content would
@@ -26,12 +28,12 @@
 			contentMounted = true;
 			return;
 		}
-		const timer = setTimeout(() => (contentMounted = false), COLLAPSIBLE_TRANSITION_MS);
+		const timer = setTimeout(() => (contentMounted = false), gentle ? COLLAPSIBLE_GENTLE_MS : COLLAPSIBLE_TRANSITION_MS);
 		return () => clearTimeout(timer);
 	});
 </script>
 
-<div {...restProps} class={cn('collapsible-region', className)} data-expanded={isOpen}>
+<div {...restProps} class={cn('collapsible-region', gentle && 'collapsible-region--gentle', className)} data-expanded={isOpen}>
 	{#if contentMounted}
 		<div class="collapsible-region-content">
 			{@render children?.()}
@@ -57,6 +59,28 @@
 	.collapsible-region[data-expanded='true'] {
 		height: auto;
 		visibility: visible;
+	}
+
+	/* Gentle variant (thinking/tools): ~150 ms height + opacity, off under reduced motion. */
+	.collapsible-region--gentle {
+		opacity: 0;
+		transition:
+			height 150ms cubic-bezier(0.23, 1, 0.32, 1),
+			opacity 150ms cubic-bezier(0.23, 1, 0.32, 1),
+			visibility 150ms;
+	}
+
+	.collapsible-region--gentle[data-expanded='true'] {
+		opacity: 1;
+	}
+
+	@supports not (interpolate-size: allow-keywords) {
+		.collapsible-region--gentle {
+			transition:
+				grid-template-rows 150ms cubic-bezier(0.23, 1, 0.32, 1),
+				opacity 150ms cubic-bezier(0.23, 1, 0.32, 1),
+				visibility 150ms;
+		}
 	}
 
 	@supports not (interpolate-size: allow-keywords) {

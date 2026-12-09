@@ -36,6 +36,7 @@
 		showAddButton?: boolean;
 		onAttachmentRemove?: (index: number) => void;
 		onFilesAdd?: (files: File[]) => void;
+		onAnswerNow?: () => void;
 		onStop?: () => void;
 		onSubmit?: () => void;
 		onUploadedFileRemove?: (fileId: string) => void;
@@ -50,6 +51,7 @@
 		isLoading = false,
 		onAttachmentRemove,
 		onFilesAdd,
+		onAnswerNow,
 		onStop,
 		onSubmit,
 		onUploadedFileRemove,
@@ -344,7 +346,7 @@
 						onFilesSelect={(f) => onFilesAdd?.(f)}
 						onFileUpload={() => fileInputRef?.click()}
 						onFolderUpload={() => folderInputRef?.click()}
-						{onStop}
+						{onAnswerNow} {onStop}
 						{showAddButton}
 					/>
 				</div>

@@ -85,15 +85,12 @@ const Compiler = struct {
         if (o.get("anyOf") orelse o.get("oneOf")) |alts| if (alts == .array and alts.array.items.len > 0) {
             var ids: std.ArrayList(Id) = .empty;
             for (alts.array.items) |alt| try ids.append(c.a, try c.node(alt));
+            if (c.ambiguous(ids.items)) return c.add(.{ .kind = .any }); // overlapping first bytes: raw value
             return c.union_(ids.items);
         };
         if (o.get("type")) |t| switch (t) {
             .string => |s| return c.typed(o, s),
-            .array => |list| {
-                var ids: std.ArrayList(Id) = .empty;
-                for (list.items) |x| if (x == .string) try ids.append(c.a, try c.typed(o, x.string));
-                if (ids.items.len > 0) return c.union_(ids.items);
-            },
+            .array => |list| return c.unionFromTypes(o, list),
             else => {},
         };
         if (o.get("properties") != null) return c.typed(o, "object");
@@ -105,6 +102,25 @@ const Compiler = struct {
         const a: u32 = @intCast(c.g.kids.items.len);
         try c.g.kids.appendSlice(c.a, ids);
         return c.add(.{ .kind = .union_, .a = a, .b = @intCast(c.g.kids.items.len) });
+    }
+
+    fn unionFromTypes(c: *Compiler, o: std.json.ObjectMap, list: std.json.Array) !Id {
+        var ids: std.ArrayList(Id) = .empty;
+        for (list.items) |x| if (x == .string) try ids.append(c.a, try c.typed(o, x.string));
+        if (ids.items.len == 0) return c.add(.{ .kind = .any });
+        if (c.ambiguous(ids.items)) return c.add(.{ .kind = .any });
+        return c.union_(ids.items);
+    }
+
+    /// A $ref under construction is a placeholder `.any` node whose real kind
+    /// is not known yet; a union holding one cannot be judged ambiguous by
+    /// first bytes (its real first byte is narrower), so keep the union.
+    fn ambiguous(c: *Compiler, ids: []const Id) bool {
+        for (ids) |id| {
+            var it = c.refs.valueIterator();
+            while (it.next()) |v| if (v.* == id and c.g.nodes.items[id].kind == .any) return false;
+        }
+        return ambiguousUnion(c.g, ids);
     }
 
     fn int(o: std.json.ObjectMap, key: []const u8, default: u32) u32 {
@@ -127,6 +143,9 @@ const Compiler = struct {
             const ps = o.get("properties") orelse return c.add(.{ .kind = .any_obj });
             if (ps != .object or ps.object.count() == 0) return c.add(.{ .kind = .any_obj });
             if (ps.object.count() > 64) return c.add(.{ .kind = .any_obj }); // too many to track: any keys
+            // additionalProperties (and friends) that admit undeclared keys: track
+            // declared keys but also allow any key, by degrading to any object
+            if (admitsExtraKeys(o)) return c.add(.{ .kind = .any_obj });
             const r = try c.props(ps.object, o.get("required"), false);
             return c.add(.{ .kind = .object, .a = r.a, .b = r.b, .c = r.c });
         }
@@ -193,6 +212,56 @@ const Compiler = struct {
         return id;
     }
 };
+
+/// True when the schema explicitly admits undeclared keys through a schema of
+/// their own (additionalProperties as a schema, patternProperties): forcing
+/// only the declared keys would reject valid values, so degrade to any object.
+/// A merely absent additionalProperties keeps the strict declared-key grammar
+/// (existing behaviour; a stray key drops the constraint instead of failing).
+fn admitsExtraKeys(o: std.json.ObjectMap) bool {
+    if (o.get("patternProperties") != null or o.get("propertyNames") != null) return true;
+    const ap = o.get("additionalProperties") orelse return false;
+    return ap != .bool;
+}
+
+/// First byte(s) a node kind can start with, for union ambiguity.
+fn firstBytes(g: *const Grammar, id: Id, out: *[256]bool) void {
+    const n = g.nodes.items[id];
+    switch (n.kind) {
+        .any => for ("{\"[-0123456789tfn") |b| {
+            out[b] = true;
+        },
+        .any_obj, .object => out['{'] = true,
+        .array => out['['] = true,
+        .string => out['"'] = true,
+        .integer, .number => {
+            out['-'] = true;
+            for ('0'..'9') |b| out[@intCast(b)] = true;
+        },
+        .boolean, .null_, .lits => {
+            for (g.lits.items[n.a..n.b]) |l| if (l.len > 0) {
+                out[l[0]] = true;
+            };
+        },
+        .union_ => for (g.kids.items[n.a..n.b]) |kid| firstBytes(g, kid, out),
+        .raw => {},
+    }
+}
+
+/// Two alternatives sharing a first byte cannot both be reached (the automaton
+/// commits to the first that takes the byte), so the union degrades to any.
+fn ambiguousUnion(g: *const Grammar, ids: []const Id) bool {
+    var seen: [256]bool = @splat(false);
+    for (ids) |id| {
+        var mine: [256]bool = @splat(false);
+        firstBytes(g, id, &mine);
+        for (0..256) |b| if (mine[b]) {
+            if (seen[b]) return true;
+            seen[b] = true;
+        };
+    }
+    return false;
+}
 
 fn required(req: ?Value, key: []const u8) bool {
     const r = req orelse return false;

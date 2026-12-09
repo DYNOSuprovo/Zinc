@@ -116,10 +116,12 @@ pub const ExpertCache = struct {
         for (0..self.n_layers) |l| {
             const row = self.slots[l * self.slots_per_layer .. l * self.slots_per_layer + self.active_slots];
             // Sort resident entries by recency descending so slots [0..new_slots] keep the hottest.
-            std.mem.sort(Slot, row, {}, struct {
-                fn gt(_: void, a: Slot, b: Slot) bool {
+            // Age is wrapping (clock -% last_used), matching access()'s victim choice.
+            const clock = self.clock;
+            std.mem.sort(Slot, row, clock, struct {
+                fn gt(clk: u32, a: Slot, b: Slot) bool {
                     if (a.state != b.state) return a.state == .resident;
-                    return a.last_used > b.last_used;
+                    return (clk -% a.last_used) < (clk -% b.last_used);
                 }
             }.gt);
             for (row[new_slots..]) |*sl| sl.* = .{};
@@ -195,4 +197,21 @@ test "expert cache: LRU still evicts the oldest after the clock wraps" {
     }
     try std.testing.expect(!has1);
     try std.testing.expect(has2);
+}
+
+test "expert cache: shrinkTo keeps the hottest after the clock wraps" {
+    const alloc = std.testing.allocator;
+    var cache = try ExpertCache.init(alloc, 1, 3, .lru);
+    defer cache.deinit();
+    cache.clock = 0xFFFFFFFE;
+    _ = cache.access(0, 1); // stamped 0xFFFFFFFF (oldest)
+    _ = cache.access(0, 2); // clock wraps to 0
+    _ = cache.access(0, 3); // stamped 1 (hottest)
+    cache.shrinkTo(2); // must keep 2 and 3, drop 1; raw sort would keep 1 (0xFFFFFFFF largest)
+    var has: [4]bool = .{ false, false, false, false };
+    for (cache.slots[0..2]) |sl| if (sl.state == .resident) {
+        has[sl.expert] = true;
+    };
+    try std.testing.expect(!has[1]);
+    try std.testing.expect(has[2] and has[3]);
 }

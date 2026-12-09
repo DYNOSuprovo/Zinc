@@ -35,8 +35,11 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     term.watchResize();
     var poller: term.Poller = .{ .gpa = c.gpa };
     defer poller.typeahead.deinit(c.gpa);
+    defer poller.line.deinit(c.gpa);
     c.disp.poll = .{ .ctx = &poller, .f = term.Poller.check };
+    c.disp.poll_now = .{ .ctx = &poller, .f = term.Poller.answerNowCheck };
     defer c.disp.poll = null;
+    defer c.disp.poll_now = null;
 
     var ed = ed_zig.Editor.init(c.gpa, &hist);
     defer ed.deinit();

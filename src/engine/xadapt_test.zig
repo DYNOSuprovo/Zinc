@@ -242,3 +242,42 @@ test "adaptive VRAM: entries moved out of a dropped slab and filled layers hold 
     try t.expect(x.resident(0) and x.resident(1));
     try expectIntact(x, m);
 }
+
+test "adaptive VRAM: a failed copy in setQuotas leaves slots and phys agreeing" {
+    const gpa = t.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.Backend.vmmGranularity() == 0) return error.SkipZigTest;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    xcache.slot_stride = 419328;
+    xcache.slab_bytes = 2 << 20;
+    defer xcache.slot_stride = null;
+    defer xcache.slab_bytes = 64 << 20;
+    const x = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
+    defer x.deinit();
+    try x.setQuota(0, 8);
+    var prng = std.Random.DefaultPrng.init(3);
+    for (0..200) |_| {
+        x.beginToken();
+        for (0..m.layers.len) |li| for (0..3) |_| {
+            const e = prng.random().uintLessThan(usize, c.num_experts);
+            if (x.lookup(li, e) == null) try x.missed(li, e, m.layers[li].moe.bp.?);
+        };
+        try x.flushFills();
+    }
+    try expectIntact(x, m);
+    const mapped = x.region.mapped;
+    xcache.fail_copy = 0;
+    defer xcache.fail_copy = null;
+    try t.expectError(error.GpuTransferFailed, x.setQuota(0, 3));
+    try t.expectEqual(x.s.total(), x.phys.len);
+    try expectIntact(x, m);
+    xcache.fail_copy = null;
+    try x.setQuota(0, 3);
+    try t.expect(x.region.mapped < mapped);
+    try expectIntact(x, m);
+}

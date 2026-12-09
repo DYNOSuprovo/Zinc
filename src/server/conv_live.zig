@@ -8,6 +8,7 @@ pub const Live = struct {
     id: [64]u8 = undefined,
     len: usize = 0,
     stop: std.atomic.Value(bool) = .init(false),
+    answer_now: std.atomic.Value(bool) = .init(false),
     buf: std.ArrayList(u8) = .empty,
     readers: usize = 0,
 
@@ -39,6 +40,7 @@ pub fn claim(id: []const u8) ?*Live {
         l.len = id.len;
         @memcpy(l.id[0..id.len], id);
         l.stop.store(false, .release);
+        l.answer_now.store(false, .release);
         l.buf.clearRetainingCapacity();
         return l;
     };
@@ -72,6 +74,18 @@ pub fn stop(id: []const u8) bool {
     defer unlock();
     for (&lives) |*l| if (l.is(id) and l.running) {
         l.stop.store(true, .release);
+        return true;
+    };
+    return false;
+}
+
+/// POST /zinc/conversations/:id/answer-now: the turn stops thinking/tool use at the next
+/// safe point and answers with what it has; true when a turn was running.
+pub fn answerNow(id: []const u8) bool {
+    lock();
+    defer unlock();
+    for (&lives) |*l| if (l.is(id) and l.running) {
+        l.answer_now.store(true, .release);
         return true;
     };
     return false;
@@ -153,4 +167,8 @@ test "live turns: one per conversation, replayed to a late reader" {
     try std.testing.expect(stop("c1"));
     try std.testing.expect(b.stop.load(.acquire));
     finish(b);
+    const c = claim("c1").?;
+    try std.testing.expect(answerNow("c1") and c.answer_now.load(.acquire));
+    try std.testing.expect(!c.stop.load(.acquire));
+    finish(c);
 }

@@ -18,8 +18,9 @@ pub const Display = struct {
     /// stdout is a terminal: the width is asked again each reply and each frame
     tty: bool = false,
     show_thinking: bool = false,
-    /// polled once a token: true stops the reply (Ctrl+C)
+    /// polled once a token: the sink's stop (Ctrl+C) and answer-now (Ctrl+A)
     poll: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) bool } = null,
+    poll_now: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) bool } = null,
 
     md: Renderer = undefined,
     dim: Renderer = undefined,
@@ -43,7 +44,7 @@ pub const Display = struct {
     ticker: ?std.Thread = null,
 
     pub fn sink(d: *Display) Sink {
-        return .{ .ctx = d, .thinking = onThinking, .text = onText, .stop = onStop, .progress = onProgress };
+        return .{ .ctx = d, .thinking = onThinking, .text = onText, .stop = onStop, .progress = onProgress, .answer_now = onNow };
     }
 
     /// Before the request: the spinner shows at once.
@@ -132,6 +133,12 @@ pub const Display = struct {
     fn onStop(ctx: *anyopaque) bool {
         const d = cast(ctx);
         const p = d.poll orelse return false;
+        return p.f(p.ctx);
+    }
+
+    fn onNow(ctx: *anyopaque) bool {
+        const d = cast(ctx);
+        const p = d.poll_now orelse return false;
         return p.f(p.ctx);
     }
 

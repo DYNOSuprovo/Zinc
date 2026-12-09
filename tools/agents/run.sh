@@ -27,6 +27,23 @@ mkdir -p "$logs" "$traces" "$cfg"
 [ -r "$brief" ] || { echo "no brief at $brief" >&2; exit 1; }
 [ -x "$pi" ] || { echo "pi is not installed" >&2; exit 1; }
 [ -e "$scratch/agent-lanes/hold" ] && { echo "hold: $scratch/agent-lanes/hold is there" >&2; exit 1; }
+# at most ZINC_LANE_CAP (default 8) ember AGENTS run at once (owner, 2026-12-09); later jobs wait their turn.
+# Count running agents (their timeout wrappers), not run.sh shells: counting the shells also counted the
+# waiters, so with 8 waiting none could ever start (found by the 2026-12-09 audit).
+if [ "$fg" = 1 ] && [ "$lane" = ember ]; then
+    while :; do
+        n=0
+        # pi renames its own process title to "pi", so count the `timeout ... pi --agent-dir pi-ember*`
+        # wrapper that runs each agent (one per running job)
+        for p in $(pgrep -f -- "pi --print --agent-dir [^ ]*/agent-lanes/pi-ember" || true); do
+            c=$(ps -o comm= -p "$p" 2>/dev/null || true)
+            if [ "$c" = timeout ]; then n=$((n + 1)); fi
+        done
+        if [ "$n" -lt "${ZINC_LANE_CAP:-8}" ]; then rm -f "$traces/queued"; break; fi
+        echo "$(date +%H:%M) waiting: $n ember agents running (cap ${ZINC_LANE_CAP:-8})" > "$traces/queued"
+        sleep $((60 + RANDOM % 60))
+    done
+fi
 
 case $lane in
 zinc)

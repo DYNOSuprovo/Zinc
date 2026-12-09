@@ -215,6 +215,10 @@ pub const Config = struct {
         const bad = Error.InvalidConfig;
         if (c.numLayers() == 0 or c.numLayers() > xl.max_layers) return bad;
         if (c.num_experts > xl.max_experts) return bad;
+        // CPU kernels hold fixed buffers indexed by these widths: moe.zig/bpx.zig [8192]
+        // activation rows (hidden and moe_inter), attn.zig attendGroup [16] head rows.
+        if (c.hidden_size > 8192 or c.moe_inter > 8192) return bad;
+        if (c.num_heads > 16 or c.num_kv_heads > 16 or c.head_dim > 256) return bad;
         if (c.hidden_size == 0 or c.vocab_size == 0 or c.hc_count == 0 or c.hc_lowrank == 0) return bad;
         if (c.conv_kernel == 0 or c.num_k_heads == 0 or c.num_v_heads % c.num_k_heads != 0) return bad;
         if (c.k_head_dim == 0 or c.v_head_dim == 0) return bad;
@@ -333,4 +337,52 @@ test "config: more experts than the CPU router's tables hold are refused" {
     const bad = try std.mem.replaceOwned(u8, a, tiny, "\"num_experts\": 8", "\"num_experts\": 1025");
     defer a.free(bad);
     try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+}
+
+fn expectBadConfig(a: std.mem.Allocator, tiny: []const u8, from: []const u8, to: []const u8) !void {
+    const bad = try std.mem.replaceOwned(u8, a, tiny, from, to);
+    defer a.free(bad);
+    try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+}
+
+test "config: widths past the CPU kernels' fixed buffers are refused" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const ok = try Config.parse(a, tiny);
+    a.free(ok.layer_kinds);
+    a.free(ok.ple_layer_ids);
+    // moe.zig/bpx.zig hold [8192] activation rows in hidden / moe_inter
+    try expectBadConfig(a, tiny, "\"hidden_size\": 48", "\"hidden_size\": 8193");
+    try expectBadConfig(a, tiny, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 8193");
+    // attn.zig attendGroup: max_s/row/inv are [16], widened blocks are [16]V16 (head_dim/16)
+    try expectBadConfig(a, tiny, "\"num_attention_heads\": 4", "\"num_attention_heads\": 17");
+    try expectBadConfig(a, tiny, "\"num_key_value_heads\": 2", "\"num_key_value_heads\": 17");
+    try expectBadConfig(a, tiny, "\"head_dim\": 32", "\"head_dim\": 257");
+}
+
+test "config: the real model's widths fit the CPU kernels' fixed buffers" {
+    // descr.zig qwen4_35b_a3b, the only real checkpoint's shapes (40 layers: xl.max_layers is 256)
+    const d = @import("descr.zig").qwen4_35b_a3b;
+    try std.testing.expect(d.hidden <= 8192);
+    try std.testing.expect(d.moe_inter <= 8192);
+    try std.testing.expect(d.q_heads <= 16 and d.kv_heads <= 16 and d.head_dim <= 256);
+    try std.testing.expect(@as(usize, 40) <= xl.max_layers);
+    // and a text_config carrying exactly those widths (tiny's layout) is accepted end to end
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const swaps = [_][2][]const u8{
+        .{ "\"hidden_size\": 48", "\"hidden_size\": 2048" },
+        .{ "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 512" },
+        .{ "\"num_attention_heads\": 4", "\"num_attention_heads\": 16" },
+        .{ "\"num_key_value_heads\": 2", "\"num_key_value_heads\": 2" },
+        .{ "\"head_dim\": 32", "\"head_dim\": 256" },
+        .{ "\"indexer_head_dim\": 16", "\"indexer_head_dim\": 128" }, // real width; rotary_dim must fit it
+    };
+    var txt = try aa.dupe(u8, tiny);
+    for (swaps) |s| txt = try std.mem.replaceOwned(u8, aa, txt, s[0], s[1]);
+    const cfg = try Config.parse(aa, txt);
+    try std.testing.expectEqual(@as(usize, d.hidden), cfg.hidden_size);
 }

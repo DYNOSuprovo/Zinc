@@ -25,6 +25,8 @@ pub const Where = enum { host, slot, resident };
 
 /// A stream's input to a round: its pending token, then its drafts.
 pub const Item = struct { st: *State, tokens: []const u32 };
+/// Streams a round's stack arrays hold; serve clamps --sessions to it, the guards refuse more.
+pub const max_streams = 64;
 
 pub const Slot = struct {
     st: ?*State = null,
@@ -437,7 +439,8 @@ pub const BatchDev = struct {
 
     /// One step for streams of one token each: logits [n][vocab].
     pub fn step(b: *BatchDev, m: *const Model, sts: []const *State, tokens: []const u32, logits: []f32) !void {
-        var items: [64]Item = undefined;
+        if (sts.len > max_streams) return error.TooManyStreams;
+        var items: [max_streams]Item = undefined;
         for (sts, tokens, items[0..sts.len]) |st, *t, *it| it.* = .{ .st = st, .tokens = t[0..1] };
         try b.round(m, items[0..sts.len], logits, null);
     }
@@ -468,6 +471,17 @@ pub const BatchDev = struct {
         s.len = 1;
     }
 };
+
+test "65 streams are refused by step and run before anything is touched; 65 sessions too" {
+    const bd: *BatchDev = undefined;
+    const m: *const Model = undefined;
+    var items: [max_streams + 1]Item = undefined;
+    var sts: [max_streams + 1]*State = undefined;
+    var toks: [max_streams + 1]u32 = undefined;
+    try std.testing.expectError(error.TooManyStreams, bd.step(m, &sts, &toks, &.{}));
+    try std.testing.expectError(error.TooManyStreams, @import("batch_round.zig").run(bd, m, &items, &.{}, null));
+    try std.testing.expectError(error.TooManySessions, @import("../server/slots.zig").Slots.init(std.testing.allocator, undefined, .{}, max_streams + 1, 0));
+}
 
 pub fn projWidth(c: anytype) usize {
     return 2 * c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim + (c.idx_heads + 1) * c.idx_head_dim;

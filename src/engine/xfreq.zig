@@ -40,7 +40,10 @@ pub fn encode(gpa: std.mem.Allocator, x: *const XCache) ![]u8 {
     @memcpy(b[0..4], magic);
     std.mem.writeInt(u16, b[4..6], @intCast(x.layers), .little);
     std.mem.writeInt(u16, b[6..8], @intCast(x.experts), .little);
-    for (0..n) |i| std.mem.writeInt(u32, b[8 + 4 * i ..][0..4], @bitCast(x.s.score(i)), .little);
+    for (0..n) |i| {
+        const v = x.s.score(i);
+        std.mem.writeInt(u32, b[8 + 4 * i ..][0..4], @bitCast(if (std.math.isFinite(v)) v else 0), .little); // a NaN count must not outlive the session
+    }
     return b;
 }
 
@@ -49,6 +52,10 @@ pub fn decode(b: []const u8, x: *const XCache, out: []f32) bool {
     const n = x.layers * x.experts;
     if (b.len != 8 + 4 * n or !std.mem.eql(u8, b[0..4], magic)) return false;
     if (std.mem.readInt(u16, b[4..6], .little) != x.layers or std.mem.readInt(u16, b[6..8], .little) != x.experts) return false;
+    for (0..n) |i| { // every value sane first: a bad file writes none of them
+        const v: f32 = @bitCast(std.mem.readInt(u32, b[8 + 4 * i ..][0..4], .little));
+        if (!std.math.isFinite(v) or v < 0) return false;
+    }
     for (out[0..n], 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, b[8 + 4 * i ..][0..4], .little));
     return true;
 }
@@ -120,6 +127,33 @@ test "counts round-trip; another shape is refused" {
     try t.expect(decode(b, &x, &got) and got[6] == 3 and got[0] == 0);
     x.experts = 8;
     try t.expect(!decode(b, &x, &got));
+}
+
+test "decode refuses a NaN, an inf and a -1, leaving out untouched; encode of a NaN writes 0" {
+    const t = std.testing;
+    var x: XCache = undefined;
+    x.layers = 2;
+    x.experts = 4;
+    x.s = try @import("xslots.zig").Slots.init(t.allocator, 4, &.{ 1, 1 }, .{ .half = 1e9 });
+    defer x.s.deinit(t.allocator);
+    x.s.beginToken();
+    for (0..3) |_| _ = x.s.lookup(1, 2);
+    const b = try encode(t.allocator, &x);
+    defer t.allocator.free(b);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -1 }) |bad| {
+        const bb = try t.allocator.dupe(u8, b);
+        defer t.allocator.free(bb);
+        std.mem.writeInt(u32, bb[8 + 4 * 6 ..][0..4], @bitCast(bad), .little);
+        var got: [8]f32 = @splat(7);
+        try t.expect(!decode(bb, &x, &got));
+        try t.expectEqualSlices(f32, &.{ 7, 7, 7, 7, 7, 7, 7, 7 }, &got);
+    }
+    x.s.cnt[6] = std.math.nan(f32);
+    x.s.at[6] = x.s.token;
+    const nb = try encode(t.allocator, &x);
+    defer t.allocator.free(nb);
+    var got: [8]f32 = undefined;
+    try t.expect(decode(nb, &x, &got) and got[6] == 0);
 }
 
 test "only the model's cache saves (an MTP head's would overwrite its counts)" {

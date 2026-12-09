@@ -26,6 +26,7 @@ const convs = new Map<string, Conv>();
 const files = new Map<string, { name: string; type: string; data: Uint8Array }>();
 const approvals = new Map<string, (d: string) => void>();
 const stopped = new Set<string>();
+const answerNow = new Set<string>();
 const always = new Set<string>();
 let settings = {
 	instructions: '',
@@ -43,6 +44,16 @@ const id = () => `c${Date.now().toString(36)}${seq++}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const now = () => Math.floor(Date.now() / 1000);
 
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAIAAACwpMoFAAABf0lEQVR4nO3VAQmAUBTFUOMYx/4YxhQyrh5YALl78x/3deLDCxz5F4BgR6BgR+AX/c8j8Ab3DgjuZ9pFwb0DgvuZdlFw74DgfqZdFNw7ILifaRcF9w4I7mfaRcG9A4L7mXZRcO+A4H6mXRTcOyC4n2kXBfcOCO5n2kXBvQOC+5l2UXDvgOB+pl0U3DsguJ9pFwX3DgjuZ9pFwb0DgvuZdlFw74DgfqZdFNw7ILifaRcF9w4I7mfaRcG9A4L7mXZR8Jk7eJUHGza5VwOZ8noAAAAASUVORK5CYII=';
+const IMAGES = `Images in a reply: an attached picture, an inline one and an outside one.
+
+![dot.png](${PNG})
+
+![inline dot](${PNG})
+
+![secret diagram](https://example.com/secret.png?d=chat) and ![](https://example.com/no-alt.png)
+
+Some closing text.`;
 const ANSWER = `Here is a short answer with **markdown**, a table and code.
 
 | Engine | Decode |
@@ -73,6 +84,7 @@ function seed() {
 		{ id: 'm3', role: 'user', content: 'search: what is new in zig 0.16' },
 		{ id: 'm4', role: 'assistant', content: 'Zig 0.16 brings the new `std.Io` interface [1].', tools: [{ id: 't1', name: 'web_search', args: { query: 'zig 0.16' }, summary: 'Searched “zig 0.16” · read 4 pages', ok: true, ms: 812, sources: SOURCES }] }
 	], 7200);
+	add('Images in a reply', [{ id: 'm8', role: 'user', content: 'Show the images' }, { id: 'm9', role: 'assistant', content: IMAGES, attachments: [{ id: 'att1', name: 'dot.png', kind: 'image' }] }], 200000);
 	add('Plot a sine wave', [{ id: 'm5', role: 'user', content: 'plot sin' }, { id: 'm6', role: 'assistant', content: 'Done.' }], 200000);
 	if (!argv.includes('--rich')) return;
 	add('Rich answers', [{ id: 'm7', role: 'user', content: 'Compare the engines' }, { id: 'm8', role: 'assistant', content: RICH }], 100);
@@ -118,6 +130,7 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 				try {
 					for (const w of THINK.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
+						if (answerNow.has(cid)) break; // answer now: skip the rest of the thinking
 						msg.reasoning += w;
 						delta({ reasoning_content: w });
 						await sleep(THINK_MS);
@@ -128,9 +141,10 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 						await tool('mcp__git__git_log', { n: 3 }, 'git log', { summary: 'Read the log', ms: 90 }, 'untrusted_content');
 					if (conv && tools.enabled && /python|plot/i.test(user))
 						await tool('run_code', { language: 'python', code: 'print(2**10)' }, 'Running Python', { summary: 'Ran Python', ms: 412, preview: '1024\n', files: [] });
-					const answer = (wantSettings as { rich?: unknown } | undefined)?.rich === true ? RICH : ANSWER;
+					const answer = (wantSettings as { rich?: unknown } | undefined)?.rich === true ? RICH : /show the images/i.test(user) ? IMAGES : ANSWER;
 					for (const w of answer.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
+						answerNow.delete(cid);
 						msg.content += w;
 						delta({ content: w });
 						await sleep(15);
@@ -262,6 +276,10 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 	if (sub === 'stop') {
 		stopped.add(conv.id);
 		return J({ ok: true });
+	}
+	if (sub === 'answer-now') {
+		answerNow.add(conv.id);
+		return J({ answer_now: true });
 	}
 	if (sub === 'export') {
 		if (url.searchParams.get('format') === 'md')

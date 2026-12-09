@@ -10,12 +10,12 @@ Status 2026-12-07: built and unit-tested on the tiny model (`src/tok/grammar*.zi
 | OpenAI chat | `response_format: {type: json_schema, json_schema: {schema}}` | the answer matches the schema |
 | Responses | `text: {format: {type: json_schema, schema}}` (or `json_object`) | same |
 | Anthropic | `output_format: {type: json_schema, schema}` | same |
-| all | `tools` with `tool_choice` auto (default) | prose stays free; once the model writes `<tool_call>` the name must be a declared tool, keys that tool's parameters, required ones present, values of their declared type |
+| all | `tools` with `tool_choice` auto (default), only with `zn serve --tool-grammar` | prose stays free; once the model writes `<tool_call>` the name must be a declared tool, keys that tool's parameters, required ones present, values of their declared type |
 | all | `tool_choice: required` (Anthropic `{type: any}`) | the answer is one or more tool calls |
 | all | `tool_choice: {type: function, function: {name}}` (Responses `{type: function, name}`, Anthropic `{type: tool, name}`) | calls to that tool only |
 | all | `tool_choice: none` | no constraint |
 
-Thinking (`<think>` ... `</think>`) is never constrained; the grammar starts after it. With both `tools` (auto) and a JSON format the answer is either that JSON or tool calls. An unknown tool name or unsupported format is a 400. `zn serve --no-grammar` turns all of it off.
+Thinking (`<think>` ... `</think>`) is never constrained; the grammar starts after it. With both `tools` (auto) and a JSON format the answer is either that JSON or tool calls. An unknown tool name or unsupported format is a 400. `zn serve --no-grammar` turns all of it off. Tool calls under `tool_choice` auto are not constrained by default: on 2026-12-09 the auto grammar steered Claude Code and pi into the wrong tool and filled every optional argument (0 of 3 real tasks passed with it, 3 of 3 without); `--tool-grammar` turns it back on until that is fixed.
 
 ## Schemas
 

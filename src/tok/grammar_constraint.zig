@@ -107,38 +107,37 @@ pub const Constraint = struct {
         }
     }
 
-    /// Tokens the grammar forces next (empty if it allows a choice).
+    /// Tokens the grammar forces next (empty if it allows a choice). A token is forced
+    /// only when it is the ONLY token the grammar allows, so forcing never rewrites
+    /// the model's tokenization: at a choice of tool names or property keys the
+    /// model's own tokens ("=Bash", "read>") survive under the mask in `apply`.
     pub fn forced(c: *Constraint) []const u32 {
         if (c.qlen > 0) return c.queue[c.qhead..][0..c.qlen];
         if (c.phase != .active) return &.{};
         var t: grammar.State = undefined;
         c.st.copy(&t);
-        var buf: [256]u8 = undefined;
-        var n: usize = 0;
-        while (n < 192 and t.len > 0 and !grammar.canEnd(c.g, &t)) {
-            const next = grammar.nextBytes(c.g, &t);
-            if (next.count() != 1) break;
-            buf[n] = @intCast(next.findFirstSet().?);
-            _ = grammar.step(c.g, &t, buf[n]);
-            n += 1;
-        }
-        n = utf8Whole(buf[0..n]);
-        if (n == 0) return &.{};
-        const ids = c.tok.encode(c.gpa, buf[0..n]) catch return &.{};
-        defer c.gpa.free(ids);
-        // keep tokens that decode to the forced bytes exactly
-        var at: usize = 0;
+        var run: [64]u32 = undefined;
         var k: usize = 0;
-        for (ids) |id| {
-            if (k == c.queue.len or id >= c.vocab.rows) break;
-            const s = c.vocab.text[id];
-            if (!std.mem.startsWith(u8, buf[at..n], s) or s.len == 0) break;
-            c.queue[k] = id;
+        while (k < run.len) {
+            const id = c.vocab.single(c.g, &t) orelse break;
+            // the single token must be consumed whole by the automaton
+            var st2: grammar.State = undefined;
+            t.copy(&st2);
+            var ok = true;
+            for (c.vocab.text[id]) |b| if (!grammar.step(c.g, &st2, b)) {
+                ok = false;
+                break;
+            };
+            if (!ok or c.vocab.text[id].len == 0) break;
+            run[k] = id;
             k += 1;
-            at += s.len;
+            t = st2;
+            if (t.len == 0 or grammar.canEnd(c.g, &t)) break;
         }
+        if (k == 0) return &.{};
         c.qhead = 0;
         c.qlen = @intCast(k);
+        @memcpy(c.queue[0..k], run[0..k]);
         c.forced_tokens += k;
         return c.queue[0..k];
     }
@@ -184,19 +183,4 @@ fn now() u64 {
 
 fn set(bits: []u64, id: u32) void {
     bits[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
-}
-
-/// The length of s without a trailing incomplete UTF-8 sequence.
-fn utf8Whole(s: []const u8) usize {
-    var i = s.len;
-    var back: usize = 0;
-    while (i > 0 and back < 4) {
-        i -= 1;
-        back += 1;
-        const b = s[i];
-        if (b & 0xc0 == 0x80) continue;
-        const need: usize = if (b < 0x80) 1 else if (b >> 5 == 6) 2 else if (b >> 4 == 14) 3 else 4;
-        return if (back >= need) s.len else i;
-    }
-    return s.len;
 }
