@@ -97,7 +97,12 @@ pub const Gpu = struct {
     batch: [3]hal.Func, // n tokens at once
     q8: [3]hal.Func, // int8 weights: warp, block, batch
     q8g: [3]hal.Func, // int8 with a scale per 2^gl, float activations
-    stream: hal.Stream,
+    stream: hal.Stream, // the base stream
+    cur: hal.Stream, // where launches, copies and waits go: stream, or a fork's side stream
+    fork_on: bool = false, // ZINC_MLP_FORK=1: independent chains of a block on side streams
+    side: [2]hal.Stream = .{ null, null }, // lazily made side streams (fork)
+    ev: [2]hal.Event = .{ null, null },
+    open: u2 = 0, // side streams opened since the base was last current
     regions: std.ArrayList(Region) = .empty, // sorted by host address
     resident_bytes: u64 = 0,
     dx: hal.DevPtr = 0,
@@ -167,7 +172,20 @@ pub const Gpu = struct {
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
     pub const bank_segs = 1024;
-    const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
+    /// A buffered launch, or the stream ordering (fork/join) around it, re-issued when a
+    /// segment's signature changed.
+    const Op = enum { launch, fork, unfork, join };
+    const Pending = struct {
+        op: Op = .launch,
+        f: hal.Func = null,
+        grid: [3]u32 = .{ 0, 0, 0 },
+        block: [3]u32 = .{ 0, 0, 0 },
+        smem: u32 = 0,
+        n: usize = 0,
+        vals: [max_params]u64 = @splat(0),
+        stream: hal.Stream = null, // the launch's stream, or the side a fork/join opens
+        slot: u2 = 0, // fork: the side; join: the mask of sides
+    };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
@@ -193,7 +211,8 @@ pub const Gpu = struct {
         };
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        const stream = B.createStream() orelse return error.NoGpu;
+        self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = stream, .cur = stream };
         errdefer self.params.deinit(gpa);
         self.mod80 = load80(self);
         self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
@@ -316,6 +335,8 @@ pub const Gpu = struct {
         B.free(self.q6w); // (0 is a no-op)
         B.free(self.q6y);
         B.destroyStream(self.stream);
+        for (self.side) |s| B.destroyStream(s);
+        for (self.ev) |e| B.destroyEvent(e);
         B.unloadModule(self.mod);
         if (self.mod80 != null) B.unloadModule(self.mod80);
         B.shutdown();
@@ -776,13 +797,14 @@ pub const Gpu = struct {
     pub fn put(self: *Gpu, d: hal.DevPtr, data: []const f32) !void {
         if (try self.hand.put(self, d, data)) return;
         try self.segEnd();
-        try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
+        try B.upload(d, std.mem.sliceAsBytes(data), self.cur);
     }
 
     /// VRAM -> VRAM, n floats, ordered on the stream.
     pub fn copy(self: *Gpu, dst: hal.DevPtr, src: hal.DevPtr, n: usize) !void {
+        try self.join();
         try self.segEnd();
-        try B.copy(dst, src, n * 4, self.stream);
+        try B.copy(dst, src, n * 4, self.cur);
     }
 
     /// Start of a device step: segments are numbered from here.
@@ -800,6 +822,7 @@ pub const Gpu = struct {
     /// Drop an open segment after an error: end a capture (its launches never ran) and
     /// forget buffered launches.
     pub fn segAbort(self: *Gpu) void {
+        self.join() catch {};
         if (self.mode == .capturing) B.graphDestroy(B.captureEnd(self.stream));
         self.mode = .direct;
         self.pend.clearRetainingCapacity();
@@ -809,9 +832,13 @@ pub const Gpu = struct {
     /// match), or issue the buffered launches if they changed.
     pub fn segEnd(self: *Gpu) !void {
         prof.primed = false;
-        if (self.mode == .direct) return self.pend.clearRetainingCapacity();
+        if (self.mode == .direct) {
+            try self.join();
+            return self.pend.clearRetainingCapacity();
+        }
         const r = if (prof.segs) prof.segBefore(self.stream) else null;
         defer prof.segAfter(r, self.waiting, self.stream);
+        try self.join(); // no side stream stays open across a segment end
         return self.segRun();
     }
 
@@ -839,11 +866,27 @@ pub const Gpu = struct {
                     if (!B.graphLaunch(sg.exec.?, self.stream)) return error.GpuLaunchFailed;
                     self.replays += 1;
                 } else {
-                    for (self.pend.items) |*pl| {
-                        var ptrs: [max_params]?*anyopaque = undefined;
-                        for (0..pl.n) |i| ptrs[i] = &pl.vals[i];
-                        try B.launch(pl.f, pl.grid, pl.block, pl.smem, self.stream, ptrs[0..pl.n]);
-                    }
+                    for (self.pend.items) |*pl| switch (pl.op) {
+                        .launch => {
+                            var ptrs: [max_params]?*anyopaque = undefined;
+                            for (0..pl.n) |i| ptrs[i] = &pl.vals[i];
+                            try B.launch(pl.f, pl.grid, pl.block, pl.smem, pl.stream, ptrs[0..pl.n]);
+                        },
+                        .fork => {
+                            try B.recordEvent(self.ev[pl.slot].?, self.stream);
+                            try B.waitEvent(pl.stream, self.ev[pl.slot].?);
+                        },
+                        .join => {
+                            var mask = pl.slot;
+                            while (mask != 0) {
+                                const i: u2 = @intCast(@ctz(mask));
+                                mask &= mask - 1;
+                                try B.recordEvent(self.ev[i].?, self.side[i].?);
+                                try B.waitEvent(self.stream, self.ev[i].?);
+                            }
+                        },
+                        .unfork => {},
+                    };
                     B.graphDestroy(sg.exec);
                     sg.* = .{}; // record it again next time
                     self.rerecords += 1;
@@ -859,6 +902,7 @@ pub const Gpu = struct {
     }
 
     pub fn getWithPinned(self: *Gpu, data: []f32, d: hal.DevPtr, pinned: bool) !void {
+        try self.join(); // a download reads everything queued before it, sides included
         self.waiting = true;
         defer self.waiting = false;
         const t0 = now();
@@ -866,7 +910,7 @@ pub const Gpu = struct {
         if (try self.hand.get(self, data, d)) {
             self.trips += 1;
             if (prof.on or prof.segs) {
-                try B.syncStream(self.stream); // the events after the flag
+                try B.syncStream(self.cur); // the events after the flag
                 prof.collect();
             }
             return;
@@ -874,9 +918,9 @@ pub const Gpu = struct {
         try self.segEnd();
         // wait (polled, with its deadline) first: a copy into pageable memory would block
         // in the driver until the queued work is done, with no limit
-        if (!pinned) try B.syncStream(self.stream);
-        try B.download(std.mem.sliceAsBytes(data), d, self.stream);
-        try B.syncStream(self.stream);
+        if (!pinned) try B.syncStream(self.cur);
+        try B.download(std.mem.sliceAsBytes(data), d, self.cur);
+        try B.syncStream(self.cur);
         self.trips += 1;
         if (prof.on or prof.segs) prof.collect();
     }
@@ -885,11 +929,11 @@ pub const Gpu = struct {
         self.launches += 1;
         if (prof.on) {
             if (!prof.primed) try self.spin();
-            const r = prof.before(f, grid, self.stream);
-            defer prof.after(r, self.stream);
-            return B.launch(f, grid, block, smem, self.stream, params);
+            const r = prof.before(f, grid, self.cur);
+            defer prof.after(r, self.cur);
+            return B.launch(f, grid, block, smem, self.cur, params);
         }
-        if (!self.graphs_on) return B.launch(f, grid, block, smem, self.stream, params);
+        if (!self.graphs_on) return B.launch(f, grid, block, smem, self.cur, params);
         const ps = self.params.get(f) orelse return error.PtxParams;
         errdefer self.segAbort(); // a failed launch ends the capture or the buffered run
         if (self.mode == .direct) { // first launch of a segment
@@ -899,7 +943,7 @@ pub const Gpu = struct {
                 self.mode = .buffering;
             } else if (B.captureBegin(self.stream)) {
                 self.mode = .capturing;
-            } else return B.launch(f, grid, block, smem, self.stream, params);
+            } else return B.launch(f, grid, block, smem, self.cur, params);
         }
         // signature: kernel, shape and every parameter in full
         var h = std.hash.Wyhash.init(self.sig);
@@ -907,11 +951,78 @@ pub const Gpu = struct {
         h.update(std.mem.sliceAsBytes(&grid));
         h.update(std.mem.sliceAsBytes(&block));
         h.update(std.mem.asBytes(&smem));
-        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined };
+        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined, .stream = self.cur };
         record(&pl, &h, ps, params);
         self.sig = h.final();
-        if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.stream, params);
+        if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.cur, params);
         try self.pend.append(self.gpa, pl);
+    }
+
+    /// Make both side streams and events, or fail before any work is queued (fork).
+    fn ensureFork(self: *Gpu) !void {
+        if (self.side[0] != null) return;
+        const s0 = B.createStream() orelse return error.NoStream;
+        errdefer B.destroyStream(s0);
+        const s1 = B.createStream() orelse return error.NoStream;
+        errdefer B.destroyStream(s1);
+        const e0 = B.createEvent() orelse return error.NoEvent;
+        errdefer B.destroyEvent(e0);
+        const e1 = B.createEvent() orelse return error.NoEvent;
+        errdefer B.destroyEvent(e1);
+        self.side = .{ s0, s1 };
+        self.ev = .{ e0, e1 };
+    }
+
+    /// Mix a fork structure into the segment's signature: a graph replays only for the same.
+    fn tag(self: *Gpu, op: Op, i: u2) void {
+        if (!self.graphs_on or self.mode == .direct) return;
+        var h = std.hash.Wyhash.init(self.sig);
+        h.update(std.mem.asBytes(&op));
+        h.update(std.mem.asBytes(&i));
+        self.sig = h.final();
+    }
+
+    /// Continue on side stream i after everything on the base queued so far. Only from the
+    /// base: two side chains are then independent of each other.
+    pub fn fork(self: *Gpu, i: u2) !void {
+        if (!self.fork_on) return error.ForkOff;
+        if (self.cur != self.stream) return error.ForkNested;
+        if (self.graphs_on and self.mode == .direct) return error.ForkOutsideSegment; // no capture to join
+        try self.ensureFork();
+        self.tag(.fork, i);
+        if (self.mode == .buffering) {
+            try self.pend.append(self.gpa, .{ .op = .fork, .slot = i, .stream = self.side[i] });
+        } else {
+            try B.recordEvent(self.ev[i].?, self.stream);
+            try B.waitEvent(self.side[i].?, self.ev[i].?);
+        }
+        self.open |= @as(u2, 1) << @as(u1, @intCast(i));
+        self.cur = self.side[i].?;
+    }
+
+    /// Back to the base stream, ordering nothing (join does).
+    pub fn unfork(self: *Gpu) void {
+        if (self.cur == self.stream) return;
+        self.cur = self.stream;
+        self.tag(.unfork, 0);
+    }
+
+    /// Join every side stream opened since the base was last current into it; the base is
+    /// current again.
+    pub fn join(self: *Gpu) !void {
+        const mask = self.open;
+        self.open = 0;
+        self.cur = self.stream;
+        if (mask == 0) return;
+        self.tag(.join, mask);
+        if (self.mode == .buffering) return self.pend.append(self.gpa, .{ .op = .join, .slot = mask });
+        var m = mask;
+        while (m != 0) {
+            const i: u2 = @intCast(@ctz(m));
+            m &= m - 1;
+            try B.recordEvent(self.ev[i].?, self.side[i].?);
+            try B.waitEvent(self.stream, self.ev[i].?);
+        }
     }
 
     /// Queue a 500 us spin so the launches after it queue up behind it (ZINC_GPU_PROF=1).
@@ -924,7 +1035,7 @@ pub const Gpu = struct {
         if (self.k_spin == null) self.k_spin = try self.func("k_spin");
         var ns = ns_;
         var p = [_]?*anyopaque{&ns};
-        try B.launch(self.k_spin, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, self.stream, &p);
+        try B.launch(self.k_spin, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, self.cur, &p);
         prof.primed = true;
     }
 
