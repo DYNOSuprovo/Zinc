@@ -32,6 +32,16 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     };
     errdefer gpu.deinit();
     engine.startup.mark("cuda");
+    // ZINC_TRUNK_Q6=1: q6 trunk matrices, before the plan sizes them; the device step sets spec.model only
+    // after the upload, and q6 matvecs need it from the first multiply
+    engine.gpu_prec.trunk_q6 = engine.Gpu.trunkQ6Usable();
+    if (engine.gpu_prec.trunk_q6) {
+        gpu.spec.model = engine.descr.match(&model.cfg);
+        if (gpu.spec.model == null) {
+            std.debug.print("zn: ZINC_TRUNK_Q6=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{});
+            engine.gpu_prec.trunk_q6 = false;
+        }
+    }
     // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
     const p = try plan.startup(model, gpu.freeVram(), out);
     const reserve: u64 = 512 << 20;
@@ -41,7 +51,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     try out.flush();
     engine.startup.mark("plan");
     gpu.cache = openCache(gpa, model);
-    const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve }) catch |e| {
+    const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6 }) catch |e| {
         closeCache(gpu, out);
         try out.print("zn: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();
@@ -55,6 +65,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     const name = if (info) |*d| d.nameSlice() else "?";
     try out.print("zn: {s}: {d} matrices, {d:.2} GiB in VRAM{s}", .{ name, s.matrices, @as(f64, @floatFromInt(s.bytes)) / gib, if (s.q8) " as int8" else "" });
     if (s.q8) try out.print(" ({d:.2} GiB int8 per {d}, {d:.2} GiB float)", .{ @as(f64, @floatFromInt(s.fine_bytes)) / gib, @as(u32, 1) << @intCast(engine.gpu_prec.fineGl()), @as(f64, @floatFromInt(s.raw_bytes)) / gib });
+    if (s.q6_bytes > 0) try out.print(" ({d:.2} GiB of the int8 as q6)", .{@as(f64, @floatFromInt(s.q6_bytes)) / gib});
     if (s.skipped_bytes > 0) try out.print(", {d:.2} GiB did not fit and stays on the CPU", .{@as(f64, @floatFromInt(s.skipped_bytes)) / gib});
     try out.writeAll("\n");
     if (std.c.getenv("ZINC_GPU_SIZES") != null) for (engine.offload.classSizes(model), 0..) |z, i| {

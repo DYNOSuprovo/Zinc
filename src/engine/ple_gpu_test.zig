@@ -6,6 +6,10 @@ const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
 const ple = @import("ple.zig");
 const Config = @import("config.zig").Config;
+const model_zig = @import("model.zig");
+const offload = @import("offload.zig");
+const tiny = @import("testdata.zig");
+const devstep = @import("devstep.zig");
 
 const H = 2048;
 const hc = 4;
@@ -126,4 +130,218 @@ test "ple_core on the GPU matches the CPU core over 12 tokens" {
         try testing.expect(err_r < tol);
     }
     std.debug.print("ple_core worst max rel err over {d} tokens: {e:.3}\n", .{ n_tokens, worst });
+}
+
+/// The tiny model, its weights in VRAM and the device trunk (as attn_dev_test's Tiny).
+const Tiny = struct {
+    ckpt: model_zig.Checkpoint,
+    model: model_zig.Model,
+    gpu: *Gpu,
+    dev: *devstep.Dev,
+
+    fn init(t: *Tiny) !void {
+        const gpa = testing.allocator;
+        t.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+        errdefer t.gpu.deinit();
+        t.ckpt = model_zig.Checkpoint.init(gpa);
+        errdefer t.ckpt.deinit();
+        try t.ckpt.addSafetensors(tiny.model);
+        t.model = try model_zig.Model.init(gpa, &t.ckpt, tiny.config);
+        errdefer t.model.deinit();
+        _ = try offload.upload(t.gpu, &t.model, .{ .reserve = 0 });
+        t.dev = try devstep.Dev.init(gpa, t.gpu, &t.model);
+    }
+
+    fn deinit(t: *Tiny) void {
+        t.dev.deinit();
+        t.model.deinit();
+        t.ckpt.deinit();
+        t.gpu.deinit();
+    }
+
+    /// 16 autoregressive steps on a fresh state (each token the argmax of the last logits),
+    /// A fresh state for the tiny model, its GDN state on the device.
+    fn begin(t: *Tiny, on: bool, st: *model_zig.State) !void {
+        st.* = try model_zig.State.init(testing.allocator, &t.model);
+        st.gpu = t.gpu;
+        devstep.ple_gpu = on;
+        try t.dev.push(st);
+        st.dev = t.dev;
+    }
+
+    /// One token: its logits out, the argmax as the next token. st stays at the caller's
+    /// address (a returned copy would dangle the trunk's resident-state pointer).
+    fn token(t: *Tiny, st: *model_zig.State, tok: u32, lg_out: []f32) !u32 {
+        const V = t.model.cfg.vocab_size;
+        const lg = (try t.model.step(st, tok, true)).?[0..V];
+        @memcpy(lg_out[0..V], lg);
+        var best: usize = 0;
+        for (lg, 0..) |v, j| if (v > lg[best]) {
+            best = j;
+        };
+        return @intCast(best);
+    }
+
+    /// 16 autoregressive steps on a fresh state (each token the argmax of the last logits),
+    /// with the GPU PLE path on or off; chosen tokens and logits out.
+    fn run(t: *Tiny, on: bool, toks: []u32, logits: []f32, st: *model_zig.State) !void {
+        const V = t.model.cfg.vocab_size;
+        try t.begin(on, st);
+        var tok: u32 = 3;
+        for (toks, 0..) |*out, i| {
+            tok = try t.token(st, tok, logits[i * V ..][0..V]);
+            out.* = tok;
+        }
+    }
+};
+
+test "decode on the GPU with the PLE core there matches the CPU round trip over 16 tokens" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer devstep.ple_gpu = false;
+    const V = t.model.cfg.vocab_size;
+    const want_toks = try gpa.alloc(u32, 16);
+    defer gpa.free(want_toks);
+    const got_toks = try gpa.alloc(u32, 16);
+    defer gpa.free(got_toks);
+    const want = try gpa.alloc(f32, 16 * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, 16 * V);
+    defer gpa.free(got);
+    var cpu: model_zig.State = undefined;
+    try t.run(false, want_toks, want, &cpu);
+    defer cpu.deinit();
+    // the off path allocates nothing and runs no PLE kernel (byte for byte the CPU round trip)
+    try testing.expectEqual(@as(u64, 0), t.dev.ple_steps);
+    for (t.dev.pledev) |pd| try testing.expect(pd == null);
+    var gst: model_zig.State = undefined;
+    try t.run(true, got_toks, got, &gst);
+    defer gst.deinit();
+    // the GPU PLE path ran (a launch a token), nothing fell back
+    try testing.expect(!t.dev.ple_off);
+    try testing.expect(t.dev.ple_steps >= 16);
+    var saw_ple = false;
+    for (t.model.layers, t.dev.pledev) |*l, pd| if (l.ple != null) {
+        saw_ple = true;
+        try testing.expect(pd != null);
+    };
+    try testing.expect(saw_ple);
+    try testing.expect(t.dev.ple_state == &gst);
+    try t.dev.pull(&gst);
+    try testing.expect(t.dev.ple_state == null);
+    try testing.expectEqualSlices(u32, want_toks, got_toks);
+    var worst: f32 = 0;
+    for (want, got) |w, g| worst = @max(worst, @abs(g - w) / (1 + @abs(w)));
+    std.debug.print("ple_gpu decode: worst logit rel err {e:.3}, tokens {any}\n", .{ worst, got_toks });
+    try testing.expect(worst < 1e-4);
+    for (cpu.layers, gst.layers) |*la, *lb| {
+        const pa = la.ple orelse continue;
+        const pb = lb.ple.?;
+        try testing.expectEqualSlices(u32, pa.hist, pb.hist);
+        try testing.expectEqual(pa.next, pb.next);
+        var w: f32 = 0;
+        for (pa.ring, pb.ring) |x, y| w = @max(w, @abs(y - x) / (1 + @abs(x)));
+        try testing.expect(w < 1e-4);
+    }
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "with ZINC_PLE_GPU unset two devices map origin/main's four handoff slots" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    // Dev.init reads the env: unset it for the test, put the old value back after
+    const old: ?[:0]const u8 = if (std.c.getenv("ZINC_PLE_GPU")) |v| try arena.allocator().dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (old) |v| {
+        _ = setenv("ZINC_PLE_GPU", v.ptr, 1);
+    } else {
+        _ = unsetenv("ZINC_PLE_GPU");
+    };
+    _ = unsetenv("ZINC_PLE_GPU");
+    const keep = devstep.ple_gpu;
+    defer devstep.ple_gpu = keep;
+    devstep.ple_gpu = false;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    // the MTP head has a device of its own: main + MTP map 2 rings each (xl, y), as
+    // origin/main did. The PLE gather's ring is a third a device only when the PLE core
+    // runs on the GPU; mapped unconditionally, two devices take all 6 slots and batch_pp's
+    // two rings no longer map (ping-pong rounds silently turn off).
+    const dev2 = try devstep.Dev.init(gpa, t.gpu, &t.model);
+    defer dev2.deinit();
+    for ([_]*devstep.Dev{ t.dev, dev2 }) |d| {
+        try testing.expectEqual(@as(usize, 0), d.host_ple.len);
+        try testing.expect(d.pinned[2].host_ptr == null);
+    }
+    var used: usize = 0;
+    for (t.gpu.hand.maps) |m| {
+        if (m.host_ptr != null) used += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), used);
+    try testing.expect(t.gpu.hand.maps.len - used >= 2); // batch_pp's rings still fit
+}
+
+test "two states on one device: the resident PLE ring comes back before the other steps" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer devstep.ple_gpu = false;
+    const V = t.model.cfg.vocab_size;
+    const n = 8;
+    const want_a = try gpa.alloc(u32, n);
+    defer gpa.free(want_a);
+    const want_b = try gpa.alloc(u32, n);
+    defer gpa.free(want_b);
+    const got_a = try gpa.alloc(u32, n);
+    defer gpa.free(got_a);
+    const got_b = try gpa.alloc(u32, n);
+    defer gpa.free(got_b);
+    const lwa = try gpa.alloc(f32, n * V);
+    defer gpa.free(lwa);
+    const lwb = try gpa.alloc(f32, n * V);
+    defer gpa.free(lwb);
+    const lga = try gpa.alloc(f32, n * V);
+    defer gpa.free(lga);
+    const lgb = try gpa.alloc(f32, n * V);
+    defer gpa.free(lgb);
+    var ca: model_zig.State = undefined;
+    try t.run(false, want_a, lwa, &ca);
+    defer ca.deinit();
+    var cb: model_zig.State = undefined;
+    try t.run(false, want_b, lwb, &cb);
+    defer cb.deinit();
+    // the same two, alternating on the GPU: each switch pulls the device's rings back and
+    // pushes the other state's (a stale host ring would show up as the wrong logits)
+    var a: model_zig.State = undefined;
+    try t.begin(true, &a);
+    defer a.deinit();
+    var b: model_zig.State = undefined;
+    try t.begin(true, &b);
+    defer b.deinit();
+    var ta: u32 = 3;
+    var tb: u32 = 3;
+    for (0..n) |i| {
+        try t.dev.push(&a); // a's state up (the previous pull left b's host current)
+        ta = try t.token(&a, ta, lga[i * V ..][0..V]);
+        got_a[i] = ta;
+        try t.dev.pull(&a);
+        try t.dev.push(&b);
+        tb = try t.token(&b, tb, lgb[i * V ..][0..V]);
+        got_b[i] = tb;
+        try t.dev.pull(&b);
+    }
+    try testing.expect(!t.dev.ple_off);
+    try testing.expectEqualSlices(u32, want_a, got_a);
+    try testing.expectEqualSlices(u32, want_b, got_b);
+    var worst: f32 = 0;
+    for (lwa, lga) |w, g| worst = @max(worst, @abs(g - w) / (1 + @abs(w)));
+    for (lwb, lgb) |w, g| worst = @max(worst, @abs(g - w) / (1 + @abs(w)));
+    std.debug.print("ple_gpu two states: worst logit rel err {e:.3}, tokens {any} {any}\n", .{ worst, got_a, got_b });
+    try testing.expect(worst < 1e-4);
 }

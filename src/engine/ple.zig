@@ -106,6 +106,9 @@ pub const PleState = struct {
 };
 
 pub fn step(c: *const Config, st: *State, p: *const Ple, ps: *PleState, token: u32) void {
+    // a GPU PLE step may hold this state's rings in VRAM (devstep.zig): bring them back
+    // first (a no-op unless they are resident for this state)
+    if (st.dev orelse st.trunk) |d| d.plePull(st) catch {};
     const H = c.hidden_size;
     gather(c, st, p, ps, token, st.ple_emb);
     // one GPU round trip for both (same input)

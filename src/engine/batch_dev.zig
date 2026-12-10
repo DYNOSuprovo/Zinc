@@ -240,6 +240,7 @@ pub const BatchDev = struct {
     pub fn detach(b: *BatchDev, st: *State) !void {
         const s = b.find(st) orelse return;
         defer s.st = null;
+        try b.d.plePull(st); // (its host rings may be stale after GPU PLE steps)
         if (s.ad) |a| a.dropMirror();
         switch (s.where) {
             .host => {},
@@ -260,6 +261,7 @@ pub const BatchDev = struct {
     pub fn quiesce(b: *BatchDev) !void {
         const st = b.resident orelse return;
         const s = b.find(st).?;
+        try b.d.plePull(st); // (the rounds below read the host rings)
         if (s.gdn.len == 0) {
             try b.d.pull(st);
             s.where = .host;

@@ -320,6 +320,8 @@ pub const State = struct {
                 p.next = 0;
             }
         }
+        // the host rings just changed: any resident device copies are stale now
+        if (self.dev orelse self.trunk) |d| d.pleInvalidate(self);
     }
 
     pub fn matvec(self: *const State, m: mat.Mat, x: []const f32, y: []f32) void {

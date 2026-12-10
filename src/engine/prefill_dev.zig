@@ -219,7 +219,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const own = st.streams;
     defer st.streams = own;
     // the GDN state goes up once and comes back once (was 4 MB a layer a chunk); on an error
-    // too, so a disconnect between chunks keeps a consistent state to resume from
+    // too, so a disconnect between chunks keeps a consistent state to resume from.
+    // A GPU PLE step may hold the rings in VRAM: plePart below runs the CPU core on the host.
+    try d.plePull(st);
     try d.push(st);
     pp.begin(gpu.stream);
     defer pp.report(tokens.len);

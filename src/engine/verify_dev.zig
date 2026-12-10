@@ -133,6 +133,8 @@ pub const Verify = struct {
     /// Before the round: the host's PLE state copied, the GDN state copied in VRAM unless
     /// the round runs without copies (tree: its word; the general kernel's scratch made).
     pub fn save(v: *Verify, d: *Dev, st: *const State, tree: ?u64) !void {
+        // a GPU PLE step may hold this state's rings in VRAM: the copies below read the host
+        try d.plePull(@constCast(st));
         v.p0 = st.pos;
         v.tree = tree;
         if (tree == null) try v.stateBufs(d, true) else if (v.scratch) try v.stateBufs(d, false);

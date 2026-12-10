@@ -49,6 +49,7 @@ pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
 pub const gpu_prec = @import("gpu_prec.zig");
+pub const descr = @import("descr.zig");
 pub const placement = @import("placement.zig");
 pub const ram_budget = @import("ram_budget.zig");
 pub const placement_mac = @import("placement_mac.zig");
@@ -381,6 +382,23 @@ pub const Model = struct {
         return self.stepFromStreams(st, token, want_logits, output);
     }
 
+    /// One greedy decode step on the GPU trunk: the argmax token only (Dev.stepArgmax);
+    /// null without a trunk (or tracing, which bypasses it), so the caller falls back
+    /// to the full-logits step. st.logits is not filled on the device path.
+    pub fn stepArgmax(self: *const Model, st: *State, token: u32) !?u32 {
+        if (st.trace != null) return null;
+        const d = st.dev orelse return null;
+        const start = st.decodeNow();
+        const profile = st.decode_profile;
+        st.decode_profile = null;
+        defer {
+            st.decode_profile = profile;
+            st.timeDecode(.device, start);
+        }
+        if (profile) |timing| timing.device_calls += 1;
+        return try d.stepArgmax(self, st, token);
+    }
+
     /// Run the decoder and output mixer with input HC streams already in st.streams.
     pub fn stepFromStreams(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
         const c = &self.cfg;
@@ -528,6 +546,8 @@ test {
     _ = @import("qch_dev.zig");
     _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");
+    _ = @import("q6_kernel_test.zig");
+    _ = @import("q6_dispatch_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");

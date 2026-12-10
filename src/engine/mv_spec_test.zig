@@ -9,7 +9,7 @@ const sf = @import("../pack/safetensors.zig");
 test "every descriptor width has its kernels in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
-            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16 }) |f| for (spec.choices(f, w)) |t| {
+            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| {
                 var buf: [64]u8 = undefined;
                 const name = try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}(", .{ @tagName(f), w, t });
                 try testing.expect(std.mem.indexOf(u8, ptx, name) != null);
@@ -27,6 +27,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
         .q8q8 => try gpu.uploadQ8(m),
         .q8g => try gpu.uploadQ8G(m, 5, true),
         .bf16 => try gpu.upload(m),
+        .q6q8 => unreachable, // (q6_dispatch_test)
     }
     const xh = try a.alloc(f32, cols);
     for (xh) |*v| v.* = rnd.floatNorm(f32);
@@ -71,4 +72,22 @@ test "specialized matvecs match the generic ones at the model's widths" {
             try check(gpu, arena.allocator(), prng.random(), f, rows, w);
         };
     }
+}
+
+test "q6q8 takes the T of the int8 matvec: tuned or default, one kernel name" {
+    var t: spec.Table = .{};
+    defer t.deinit(testing.allocator);
+    try t.parse(testing.allocator, "q8q8 2048 4096 128\n");
+    t.model = &descr.qwen4_35b_a3b;
+    const Ctx = struct {
+        fn f(_: @This(), _: [*:0]const u8) !@import("../gpu/hal.zig").Func {
+            return null;
+        }
+    };
+    const tuned = (try t.pick(testing.allocator, .{ .fmt = .q6q8, .rows = 2048, .cols = 4096 }, Ctx{}, Ctx.f)).?;
+    try testing.expectEqual(@as(u16, 128), tuned.t);
+    const dflt = (try t.pick(testing.allocator, .{ .fmt = .q6q8, .rows = 12352, .cols = 2048 }, Ctx{}, Ctx.f)).?;
+    try testing.expectEqual(spec.default(.q8q8, 12352, 2048), dflt.t);
+    _ = (try t.pick(testing.allocator, .{ .fmt = .q6q8, .rows = 12352, .cols = 2048, .multi = true }, Ctx{}, Ctx.f)).?;
+    try testing.expectEqualStrings("mms_q6q8_2048_32", t.names.items[t.names.items.len - 1]);
 }

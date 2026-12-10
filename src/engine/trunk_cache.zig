@@ -7,6 +7,7 @@
 const std = @import("std");
 const Mat = @import("mat.zig").Mat;
 const quantRowQ8G = @import("gpu.zig").quantRowQ8G;
+const quantRowQ6G = @import("gpu.zig").quantRowQ6G;
 
 pub const version: u32 = 1;
 
@@ -14,7 +15,7 @@ const Header = extern struct { magic: [4]u8 = "ZNTC".*, version: u32 = version, 
 const Entry = extern struct { key: u64, off: u64, len: u64 };
 
 /// What upload stores for a matrix.
-pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b' }; // bp4: mtp_x.zig
+pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
@@ -298,7 +299,33 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
             @memcpy(dst, b);
             continue;
         };
-        try convert(gpa, m, gl, dst, rb);
+        try convert(gpa, m, gl, dst, rb, false);
+        if (keyed) cache.?.put(keys[i], dst);
+    }
+    return buf;
+}
+
+/// q8Rows for the q6g layout (Gpu.q6gRowBytes): always converted from the matrix's floats, q8r64
+/// input included. Cached under Kind.q6, so int8 entries are never read as q6 or the reverse.
+pub fn q6Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
+    var keys: [8]u64 = undefined;
+    var lens: [8]usize = undefined;
+    var rows: usize = 0;
+    for (ms) |m| rows += m.rows;
+    const keyed = if (cache) |c| keysOf(c, ms, .q6, 6, rb, &keys, &lens) else false;
+    if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
+    const buf = try gpa.alloc(u8, rows * rb);
+    hold.* = buf;
+    @memset(buf, 0);
+    var at: usize = 0;
+    for (ms, 0..) |m, i| {
+        const dst = buf[at * rb ..][0 .. m.rows * rb];
+        at += m.rows;
+        if (keyed) if (cache.?.get(keys[i], dst.len)) |b| {
+            @memcpy(dst, b);
+            continue;
+        };
+        try convert(gpa, m, 6, dst, rb, true);
         if (keyed) cache.?.put(keys[i], dst);
     }
     return buf;
@@ -352,14 +379,14 @@ pub fn has(cache: ?*const Cache, ms: []const Mat, kind: Kind, gl: u8, rb: usize)
     return true;
 }
 
-/// m's rows as int8 into `dst` (rows of rb bytes, zeroed), on up to 8 threads when large.
-fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize) !void {
-    if (m.enc == .q8r64) return @memcpy(dst, m.data); // the GPU's layout already (gl 6)
+/// m's rows as int8 (q6: as q6g) into `dst` (rows of rb bytes, zeroed), on up to 8 threads when large.
+fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, q6: bool) !void {
+    if (m.enc == .q8r64 and !q6) return @memcpy(dst, m.data); // the GPU's layout already (gl 6)
     const Job = struct {
-        fn run(mm: Mat, g: u8, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32) void {
+        fn run(mm: Mat, g: u8, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32, six: bool) void {
             for (lo..hi) |i| {
                 mm.row(i, tmp);
-                quantRowQ8G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g));
+                if (six) quantRowQ6G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g)) else quantRowQ8G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g));
             }
         }
     };
@@ -372,8 +399,8 @@ fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize) !void {
         const lo = @min(m.rows, t * per);
         const hi = @min(m.rows, lo + per);
         const tt = tmp[t * m.cols ..][0..m.cols];
-        if (t + 1 < nt) ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, gl, dst, rb, lo, hi, tt }) catch null;
-        if (ts[t] == null) Job.run(m, gl, dst, rb, lo, hi, tt);
+        if (t + 1 < nt) ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, gl, dst, rb, lo, hi, tt, q6 }) catch null;
+        if (ts[t] == null) Job.run(m, gl, dst, rb, lo, hi, tt, q6);
     }
     for (ts) |t| if (t) |th| th.join();
 }

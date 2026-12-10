@@ -28,7 +28,7 @@ const Tensor = struct {
             },
             .rows = mat.rows,
             .cols = mat.cols,
-            .bytes = if (resident_q8 == true) mat.rows * engine.Gpu.q8RowBytes(mat.cols) else mat.data.len,
+            .bytes = if (resident_q8 == true) mat.rows * (if (gpu.?.residentQ6(mat)) @import("../engine/gpu.zig").q6gRowBytes(mat.cols, 64) else engine.Gpu.q8RowBytes(mat.cols)) else mat.data.len,
             .placement = if (resident_q8 != null) .gpu_vram else .cpu,
         };
     }

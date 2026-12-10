@@ -292,6 +292,99 @@ test "decode on the GPU-resident trunk matches the CPU step" {
     try testing.expect(!gpu.failed);
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "plain greedy decode: GPU argmax gives the full-logits chain's 32 tokens" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const s = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try testing.expectEqual(@as(u64, 0), s.skipped_bytes);
+    const sampler = @import("../tok/sampler.zig");
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    // Two chains: full rows down + host argmax, vs stepArgmax ids only (4 bytes down).
+    var want: [32]u32 = undefined;
+    var got: [32]u32 = undefined;
+    for ([_]bool{ false, true }) |argmax| {
+        const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+        defer dev.deinit();
+        var st = try model_zig.State.init(gpa, &model);
+        defer st.deinit();
+        st.gpu = gpu;
+        var tok = sampler.argmax((try model.prefill(&st, &prompt, true, null)).?);
+        try dev.push(&st);
+        st.dev = dev;
+        const out = if (argmax) &got else &want;
+        out[0] = tok;
+        for (out[1..]) |*nx| {
+            tok = if (argmax) (try model.stepArgmax(&st, tok)).? else sampler.argmax((try model.step(&st, tok, true)).?);
+            nx.* = tok;
+        }
+        st.dev = null;
+        dev.pull(&st) catch {};
+    }
+    try testing.expectEqualSlices(u32, &want, &got);
+
+    // The session's plain loop takes the same two paths (ZINC_HOST_ARGMAX=1: full rows).
+    const Session = @import("session.zig").Session;
+    const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    var runs: [2][]u32 = undefined;
+    const had_env = std.c.getenv("ZINC_HOST_ARGMAX") != null;
+    defer {
+        if (!had_env) _ = unsetenv("ZINC_HOST_ARGMAX");
+    }
+    for ([_]bool{ false, true }) |host| {
+        if (host) {
+            _ = setenv("ZINC_HOST_ARGMAX", "1", 1);
+        } else {
+            _ = unsetenv("ZINC_HOST_ARGMAX");
+        }
+        var sess = try Session.init(gpa, &model, null);
+        defer sess.deinit();
+        sess.st.gpu = gpu;
+        sess.st.dev = dev;
+        sess.st.trunk = dev;
+        runs[@intFromBool(host)] = try sess.generate(gpa, &prompt, 32, null, .{});
+    }
+    defer gpa.free(runs[0]);
+    defer gpa.free(runs[1]);
+    try testing.expect(runs[0].len >= 4);
+    try testing.expectEqualSlices(u32, runs[0], runs[1]);
+    try testing.expectEqualSlices(u32, want[0..runs[0].len], runs[0]);
+
+    // Fallback: the trunk vanishes after the first token (stepArgmax null):
+    // full rows from there, same tokens (no stale next_id).
+    _ = unsetenv("ZINC_HOST_ARGMAX");
+    {
+        const Drop = struct {
+            sess: *Session,
+            list: std.ArrayList(u32) = .empty,
+            fn on(c: *@This(), id: u32) anyerror!void {
+                try c.list.append(testing.allocator, id);
+                if (c.list.items.len == 1) c.sess.st.dev = null; // no trunk at the first step
+            }
+        };
+        var sess = try Session.init(gpa, &model, null);
+        defer sess.deinit();
+        sess.st.gpu = gpu;
+        sess.st.dev = dev;
+        sess.st.trunk = dev;
+        var drop: Drop = .{ .sess = &sess };
+        defer drop.list.deinit(gpa);
+        _ = try sess.generateStream(gpa, &prompt, 32, null, .{}, &drop, Drop.on);
+        try testing.expect(drop.list.items.len >= 4);
+        try testing.expectEqualSlices(u32, want[0..drop.list.items.len], drop.list.items);
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "prefill with the GDN recurrence on the GPU matches the CPU prefill" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();

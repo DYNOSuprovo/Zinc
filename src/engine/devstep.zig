@@ -36,6 +36,8 @@ pub var no_fuse = false;
 pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
+/// Decode's PLE core on the GPU (k_ple_core, CUDA only); ZINC_PLE_GPU=1 turns it on.
+pub var ple_gpu = false;
 /// zn bench step: the router's logits replaced by these, [layers][experts] in VRAM.
 pub var bench_logits: ?hal.DevPtr = null;
 const attn = @import("attn.zig");
@@ -45,6 +47,10 @@ const ple = @import("ple.zig");
 const Ptr = hal.DevPtr;
 
 pub const GdnDev = struct { s: Ptr, hist: Ptr, conv: Ptr, a_exp: Ptr, dt_bias: Ptr, norm: Ptr };
+
+/// One layer's PLE buffers in VRAM: the token embedding in, key then value out, the norm
+/// weights and conv taps uploaded once, and the conv ring (resident while ple_state is set).
+pub const PleDev = struct { emb: Ptr, kv: Ptr, key1p: Ptr, query1p: Ptr, conv1p: Ptr, convw: Ptr, scratch: Ptr, ring: Ptr, frames: usize };
 
 pub const Dev = struct {
     gpa: std.mem.Allocator,
@@ -78,7 +84,9 @@ pub const Dev = struct {
     gdn: []?GdnDev,
     host_xl: []f32,
     host_y: []f32,
-    pinned: [2]hal.HostRing = .{ .{}, .{} }, // page-locked memory behind host_xl, host_y
+    host_ple: []f32, // per layer, the PLE gather's output: page-locked, put by kernel in the
+    // segment (a layer's own slice: nothing the stream still reads is written again)
+    pinned: [3]hal.HostRing = .{ .{}, .{}, .{} }, // page-locked memory behind host_xl, host_y, host_ple
     k: Kernels,
     cnt: Ptr, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
@@ -111,11 +119,20 @@ pub const Dev = struct {
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
     greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
     k_argmax: ?[2]hal.Func = null,
+    greedy_step: bool = false, // stepFused argmaxes on the device, id only down (stepArgmax)
+    step_id: u32 = 0, // that id
+    am_part: Ptr = 0, // k_argmax stage one for one row: [argmax_split][2]
+    am_ids: Ptr = 0, // k_argmax's id for one row (as f32 bits)
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
     xr: ?*xroute.XRoute = null, // routing and cache lookups on the GPU (xroute.zig)
     xr_off: bool = false, // refused once: not asked again
+    pledev: []?PleDev = &.{}, // per layer, made at the first GPU PLE step
+    ple_state: ?*State = null, // the state whose PLE rings live in pledev (host rings stale)
+    ple_steps: u64 = 0, // PLE layers launched on the GPU (tests check the path ran)
+    k_ple: ?hal.Func = null,
+    ple_off: bool = false, // refused once: not asked again
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -155,15 +172,25 @@ pub const Dev = struct {
         d.dfr = null;
         d.greedy_rounds = false;
         d.k_argmax = null;
+        d.greedy_step = false;
+        d.step_id = 0;
+        d.am_part = 0;
+        d.am_ids = 0;
         d.xr = null;
         d.xr_off = false;
+        d.ple_state = null;
+        d.ple_steps = 0;
+        d.k_ple = null;
+        d.ple_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
         d.gdn = &.{};
+        d.pledev = &.{};
         d.host_xl = &.{};
         d.host_y = &.{};
-        d.pinned = .{ .{}, .{} };
+        d.host_ple = &.{};
+        d.pinned = .{ .{}, .{}, .{} };
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
@@ -197,6 +224,8 @@ pub const Dev = struct {
         d.scale = off(d.xl, H + c.num_experts);
         d.shy = try A.f(d, H);
         d.logits = try A.f(d, c.vocab_size);
+        d.am_part = try A.f(d, 2 * @import("round_dev.zig").argmax_split); // k_argmax stage one, one row
+        d.am_ids = try A.f(d, 1); // its chosen id (f32 bits)
         const q_dim = c.num_heads * c.head_dim;
         const kv_dim = c.num_kv_heads * c.head_dim;
         const idn = (c.idx_heads + 1) * c.idx_head_dim;
@@ -206,6 +235,8 @@ pub const Dev = struct {
         d.attn_norm = try gpa.alloc(Ptr, L);
         d.mlp_norm = try gpa.alloc(Ptr, L);
         d.gdn = try gpa.alloc(?GdnDev, L);
+        d.pledev = try gpa.alloc(?PleDev, L);
+        for (d.pledev) |*x| x.* = null;
         for (model.layers, 0..) |*l, li| {
             d.attn_norm[li] = try A.up(d, l.attn_hc.norm1p);
             d.mlp_norm[li] = try A.up(d, l.mlp_hc.norm1p);
@@ -223,7 +254,9 @@ pub const Dev = struct {
         // page-locked, so the copies each token are direct, not staged through the driver
         d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try hostBuf(gpa, &d.pinned[1], H);
-        for (d.pinned) |r| gpu.hand.map(r);
+        // host_ple (pinned[2]) is made at the first GPU PLE step: with the PLE core on the
+        // CPU it would only take a handoff slot from batch_pp's rings (handoff.zig has 6).
+        for (d.pinned[0..2]) |r| gpu.hand.map(r);
         // one graph per run of launches between copies (ZINC_NO_GRAPHS=1: plain launches)
         old_head = std.c.getenv("ZINC_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("ZINC_SERIAL_SHARED") != null;
@@ -232,11 +265,19 @@ pub const Dev = struct {
         if (std.c.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
+        // the PLE core on the GPU (ZINC_PLE_GPU=1; k_ple_core is CUDA-only, checked per step)
+        if (std.c.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("ZINC_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
-        gpu.spec.model = @import("descr.zig").match(c); // its shape-specialized kernels
+        // its shape-specialized kernels; a q6 trunk keeps the descriptor gpu_opt.setup picked
+        // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
+        if (@import("descr.zig").match(c)) |m| {
+            gpu.spec.model = m;
+        } else if (!@import("gpu_prec.zig").trunk_q6) {
+            gpu.spec.model = null;
+        }
         if (!@import("builtin").is_test) std.debug.print("kernels: {s}\n", .{if (gpu.spec.model) |m| m.name else "generic"});
         if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
         if (std.c.getenv("ZINC_XROUTE")) |v| {
@@ -300,7 +341,8 @@ pub const Dev = struct {
         d.gpa.free(d.attn_norm);
         d.gpa.free(d.mlp_norm);
         d.gpa.free(d.gdn);
-        for ([_][]f32{ d.host_xl, d.host_y }, &d.pinned) |b, *r| {
+        d.gpa.free(d.pledev); // (its buffers are in owned, freed above)
+        for ([_][]f32{ d.host_xl, d.host_y, d.host_ple }, &d.pinned) |b, *r| {
             d.gpu.hand.unmap(r.*);
             if (r.host_ptr != null) hal.Backend.freeHostRing(r) else d.gpa.free(b);
         }
@@ -335,6 +377,10 @@ pub const Dev = struct {
     }
 
     pub fn push(d: *Dev, st: *const State) !void {
+        // the PLE rings stay host-authoritative until a GPU PLE step uploads them: another
+        // state's resident rings come back first, this state's go stale-by-design (dropped)
+        if (d.ple_state) |old| if (!pleIs(old, @constCast(st))) try d.plePull(old);
+        d.pleInvalidate(@constCast(st));
         if (d.ad) |a| {
             a.stale = true;
             a.off = false;
@@ -355,6 +401,161 @@ pub const Dev = struct {
                 try d.gpu.get(ls.gdn.?.hist, gd.hist);
             }
         }
+        try d.plePull(st);
+    }
+
+    /// The resident PLE rings (ple_state's) back to their host buffers; a no-op for any
+    /// other state (its host rings are current). Call before anything reads a host ring:
+    /// snapshots, multi-row rounds, prefills and host steps (ple.zig step, prefill uses).
+    /// a and b are the same state (a State copied by value keeps its ring buffers), so
+    /// every PLE layer's ring must be the other's.
+    fn pleIs(a: *const State, b: *const State) bool {
+        if (a == b) return true;
+        if (a.layers.len != b.layers.len) return false;
+        var any = false;
+        for (a.layers, b.layers) |*la, *lb| {
+            if (la.ple) |pa| {
+                const pb = lb.ple orelse return false;
+                if (pa.ring.ptr != pb.ring.ptr or pa.ring.len != pb.ring.len) return false;
+                any = true;
+            } else if (lb.ple != null) return false;
+        }
+        return any;
+    }
+
+    pub fn plePull(d: *Dev, st: *State) !void {
+        const cur = d.ple_state orelse return;
+        if (!pleIs(cur, st)) return;
+        d.ple_state = null; // the host is authoritative again, even if a copy below fails
+        for (st.layers, d.pledev) |*ls, pd| {
+            if (ls.ple) |*ps| if (pd) |p| try d.gpu.get(ps.ring, p.ring);
+        }
+    }
+
+    /// Drop st's claim on the resident rings without copying: the host was just rewritten
+    /// (a reset, a snapshot restore), so the device rings are stale.
+    pub fn pleInvalidate(d: *Dev, st: *State) void {
+        if (d.ple_state) |cur| if (pleIs(cur, st)) {
+            d.ple_state = null;
+        };
+    }
+
+    /// Layer li's PLE buffers, made once (weights up, ring zeroed: the copy in on sync-in).
+    fn pleLayer(d: *Dev, c: anytype, p: anytype, ps: anytype, li: usize) !PleDev {
+        if (d.pledev[li]) |pd| return pd;
+        try d.gpu.segEnd(); // allocations sync the stream: not inside a graph capture
+        try d.owned.ensureUnusedCapacity(d.gpa, 8); // (the appends below cannot fail)
+        const H = c.hidden_size;
+        const H4 = H * c.hc_count;
+        const frames = ps.ring.len / H4;
+        var made: [8]Ptr = undefined;
+        var nmade: usize = 0;
+        errdefer for (made[0..nmade]) |x| d.gpu.freeDev(x);
+        const A = struct {
+            fn f(dv: *Dev, bag: *[8]Ptr, bn: *usize, n: usize) !Ptr {
+                const x = try dv.gpu.allocF32(n);
+                bag[bn.*] = x;
+                bn.* += 1;
+                return x;
+            }
+            fn up(dv: *Dev, bag: *[8]Ptr, bn: *usize, v: []const f32) !Ptr {
+                const x = try f(dv, bag, bn, v.len);
+                try dv.gpu.put(x, v);
+                return x;
+            }
+        };
+        const alloc = A.f;
+        const up = A.up;
+        const pd: PleDev = .{
+            .emb = try alloc(d, &made, &nmade, c.ple_embed_dim),
+            .kv = try alloc(d, &made, &nmade, H4 + H),
+            .key1p = try up(d, &made, &nmade, p.key1p),
+            .query1p = try up(d, &made, &nmade, p.query1p),
+            .conv1p = try up(d, &made, &nmade, p.conv1p),
+            .convw = try up(d, &made, &nmade, p.conv),
+            .scratch = try alloc(d, &made, &nmade, H4),
+            .ring = try alloc(d, &made, &nmade, frames * H4),
+            .frames = frames,
+        };
+        for (made[0..nmade]) |x| d.owned.appendAssumeCapacity(x);
+        d.pledev[li] = pd;
+        return pd;
+    }
+
+    /// host_ple, the gather's landing buffer, page-locked and mapped for puts by kernel.
+    /// Made at the first GPU PLE step only (ZINC_PLE_GPU=1), so handoff keeps its slots for
+    /// batch_pp when the PLE core runs on the CPU. With no free handoff slot the puts from
+    /// it are copies (Handoff.map does nothing): still correct, just not by kernel.
+    fn pleHost(d: *Dev, c: anytype) !void {
+        if (d.host_ple.len != 0) return;
+        d.host_ple = try hostBuf(d.gpa, &d.pinned[2], @max(1, d.pledev.len * c.ple_embed_dim));
+        d.gpu.hand.map(d.pinned[2]);
+    }
+
+    /// One token's PLE layer on the GPU (ple.zig step without the streams round trips):
+    /// gather on the host, the two projections and k_ple_core in VRAM, the ring resident.
+    /// False (nothing touched) when this layer cannot run there: the caller takes the CPU path.
+    fn pleStep(d: *Dev, c: anytype, st: *State, p: anytype, ps: *ple.PleState, token: u32, li: usize) !bool {
+        const gpu = d.gpu;
+        if (d.ple_off or hal.metal or hal.vulkan() or hal.hip) return false; // (CUDA only)
+        if (gpu.find(p.key) == null or gpu.find(p.value) == null) return false;
+        if (d.k_ple == null) d.k_ple = gpu.func("k_ple_core") catch {
+            d.ple_off = true;
+            return false;
+        };
+        const fresh = d.pledev[li] == null;
+        const pd = d.pleLayer(c, p, ps, li) catch {
+            d.ple_off = true;
+            return false;
+        };
+        try pleHost(d, c);
+        if (d.ple_state == null or !pleIs(d.ple_state.?, st)) { // sync this state's rings in
+            if (d.ple_state) |old| try d.plePull(old);
+            // every layer that has a device ring takes this state's (the others hold the
+            // previous state's content: one claim covers them all)
+            for (st.layers, d.pledev) |*ls, pdl| if (ls.ple) |*psl| if (pdl) |pl| {
+                try gpu.put(pl.ring, psl.ring);
+            };
+            d.ple_state = st;
+        } else if (fresh) {
+            // a layer's first GPU step while the claim holds: its ring is new, the host's is
+            try gpu.put(pd.ring, ps.ring);
+        }
+        var H: u32 = @intCast(c.hidden_size);
+        const H4 = c.hidden_size * c.hc_count;
+        const E = c.ple_embed_dim;
+        const hp = d.host_ple[li * E ..][0..E];
+        // the gather on the host, into this layer's page-locked ring: the put is a kernel in
+        // the segment (no copy call, no segment end), as host_y's puts are
+        ple.gather(c, st, p, ps, token, hp);
+        @memcpy(st.ple_emb[0..E], hp);
+        try gpu.put(pd.emb, hp);
+        try gpu.mvDevMany(&.{ p.key, p.value }, pd.emb, pd.kv);
+        // the ring position changes every token: launch outside graph capture/replay
+        try gpu.segEnd();
+        const graphs = gpu.graphs_on;
+        gpu.graphs_on = false;
+        defer gpu.graphs_on = graphs;
+        var streams = d.streams;
+        var key = pd.kv;
+        var value = off(pd.kv, H4);
+        var key1p = pd.key1p;
+        var query1p = pd.query1p;
+        var conv1p = pd.conv1p;
+        var convw = pd.convw;
+        var scratch = pd.scratch;
+        var ring = pd.ring;
+        var pos: u32 = @intCast(ps.next);
+        var frames: u32 = @intCast(pd.frames);
+        var hc: u32 = @intCast(c.hc_count);
+        var K: u32 = @intCast(p.kernel);
+        var dil: u32 = @intCast(p.dilation);
+        var eps: f32 = c.rms_norm_eps;
+        var pa = [_]?*anyopaque{ &streams, &key, &value, &key1p, &query1p, &conv1p, &convw, &scratch, &ring, &pos, &frames, &H, &hc, &K, &dil, &eps };
+        try gpu.launch(d.k_ple.?, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
+        ps.next = (ps.next + 1) % pd.frames;
+        d.ple_steps += 1;
+        return true;
     }
 
     fn freeChunk(d: *Dev) void {
@@ -741,6 +942,16 @@ pub const Dev = struct {
         return d.stepFused(model, st, token, want_logits, output, null);
     }
 
+    /// One decode step returning the greedy (argmax) token: the trunk runs as in step
+    /// with logits, but k_argmax picks on the device and only the id (4 bytes) comes
+    /// down; st.logits is left stale (nobody may read it for this step's row).
+    pub fn stepArgmax(d: *Dev, model: *const Model, st: *State, token: u32) !u32 {
+        d.greedy_step = true;
+        defer d.greedy_step = false;
+        _ = try d.stepFused(model, st, token, true, null, null);
+        return d.step_id;
+    }
+
     /// An MTP head's input: its normed embedding [H] and normed hidden streams [hc * H],
     /// fused on the GPU as fc_e(emb) + fc_h(each stream) instead of the token's embedding.
     pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat };
@@ -796,11 +1007,14 @@ pub const Dev = struct {
             if (layer.ple) |*p| {
                 std.debug.assert(!normed); // (the streams change on the CPU first)
                 if (xr) |r| try xroute.drain(d, c, st, r);
-                try gpu.get(st.streams, d.streams);
                 const t0 = Gpu.now();
-                ple.step(c, st, p, &ls.ple.?, token);
+                const done = if (ple_gpu) try d.pleStep(c, st, p, &ls.ple.?, token, li) else false;
+                if (!done) {
+                    try gpu.get(st.streams, d.streams);
+                    ple.step(c, st, p, &ls.ple.?, token);
+                    try gpu.put(d.streams, st.streams);
+                }
                 st.step_prof.ple += Gpu.now() - t0;
-                try gpu.put(d.streams, st.streams);
             }
             try d.pre(c, &layer.attn_hc, d.attn_norm[li], true, normed);
             if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, 1, c.hc_count, d.normed, d.gate, d.streams);
@@ -954,6 +1168,18 @@ pub const Dev = struct {
         };
         if (ga) |a| try a.send();
         const lg = st.logits[0..model.lm_head.rows]; // (an MTP head's draft vocabulary: fewer)
+        if (d.greedy_step) {
+            // stepArgmax: k_argmax over the row on the device, the id only down
+            // (output is null on that path). st.logits stays stale.
+            try @import("round_dev.zig").argmax(d, d.logits, model.lm_head.rows, 1, d.am_part, d.am_ids);
+            var id_bits: [1]f32 = undefined;
+            try gpu.get(&id_bits, d.am_ids);
+            d.step_id = @as(u32, @bitCast(id_bits[0]));
+            try d.streamsOut(st);
+            if (ga) |a| try a.land(st, pos);
+            try d.fill(st);
+            return null;
+        }
         try gpu.get(lg, d.logits);
         try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);

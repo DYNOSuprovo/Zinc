@@ -21,6 +21,7 @@ const gpu = [_][]const u8{
     "engine.defer_round_test.",
     "engine.defer_test.",
     "engine.handoff_test.",
+    "engine.ple_gpu_test.",
     "engine.pf_attn_test.",
     "engine.prefill_dev.",
     "engine.ttft_test.",
@@ -56,6 +57,8 @@ const gpu = [_][]const u8{
     "bitplane head experts",
     "PTX twin",
     "engine.fused_q_test.",
+    "engine.q6_kernel_test.",
+    "engine.q6_dispatch_test.",
     "gpu.vulkan.",
 };
 

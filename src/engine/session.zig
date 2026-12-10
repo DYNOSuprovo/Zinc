@@ -565,9 +565,13 @@ pub const Session = struct {
         self.truncated = false;
         defer self.truncated = budget != 0 and produced >= budget;
         var work_start = self.usageNow();
+        // Greedy on the device trunk: each step's token arrives as an id (stepArgmax)
+        // instead of a row to argmax here (greedyStep: nothing else reads the row).
+        var argmax_step = dev != null and self.greedyStep(params);
+        var next_id: ?u32 = null; // already chosen by the previous stepArgmax
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
-            const index = try sampler.sample(alloc, logits, params, self.prng.random());
+            const index = if (next_id) |id| id else try sampler.sample(alloc, logits, params, self.prng.random());
             self.st.timeDecode(.sample, sample_start);
             if (self.st.decode_profile) |profile| profile.samples += 1;
             const next = if (self.output) |o| o.ids[index] else index;
@@ -586,7 +590,17 @@ pub const Session = struct {
             if (produced == budget) break;
             work_start = self.usageNow();
             self.st.decode_profile = self.decode_profile;
-            logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
+            if (argmax_step) {
+                if (try self.model.stepArgmax(&self.st, next)) |id| {
+                    next_id = id;
+                } else {
+                    argmax_step = false; // no trunk after all: full rows from here
+                    next_id = null; // the fresh row decides the next token, not the stale id
+                    logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
+                }
+            } else {
+                logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
+            }
             try self.history.append(self.gpa, next);
             if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
         }
@@ -890,6 +904,15 @@ pub const Session = struct {
     /// (nothing else reads them then); ZINC_ROUND_ROWS=1 keeps the rows (A/B).
     fn greedyRounds(self: *const Session, params: sampler.SampleParams) bool {
         return params.temperature <= 0 and self.constraint == null and self.output == null and std.c.getenv("ZINC_ROUND_ROWS") == null;
+    }
+
+    /// Plain greedy decode here can likewise bring back only the argmax: at
+    /// temperature <= 0 sampling is exactly argmax (top_p/min_p/top_k never apply,
+    /// and there are no penalties or logit bias to apply), so the full row is read
+    /// by nobody once the conditions below hold. ZINC_HOST_ARGMAX=1, and a logit
+    /// dump, keep the full row. Read once per generation, as ZINC_HOST_VERIFY is.
+    fn greedyStep(self: *const Session, params: sampler.SampleParams) bool {
+        return params.temperature <= 0 and self.constraint == null and self.output == null and self.st.trace == null and self.st.calib == null and std.c.getenv("ZINC_HOST_ARGMAX") == null and std.c.getenv("ZINC_LOGITS_OUT") == null;
     }
 
     /// walk, where ids (if set) are the rows' argmaxes (what greedy sampling picks).

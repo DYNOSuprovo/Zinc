@@ -78,6 +78,8 @@ pub const Snapshot = struct {
     }
 
     pub fn save(self: *Snapshot, st: *State) !void {
+        // a GPU PLE step may hold this state's rings in VRAM (devstep.zig)
+        if (st.dev orelse st.trunk) |d| try d.plePull(st);
         for (self.layers, st.layers) |*l, *ls| if (ls.attn) |*as| {
             for (&l.kv.?, as.tables()) |*r, src| try r.reserve(self.gpa, src.pages.items.len);
         };
@@ -129,6 +131,8 @@ pub const Snapshot = struct {
                 p.next = l.ple_next;
             }
         }
+        // the host rings just changed: any resident device copies are stale now
+        if (st.dev orelse st.trunk) |d| d.pleInvalidate(st);
     }
 };
 

@@ -3,7 +3,10 @@ const std = @import("std");
 const Model = @import("model.zig").Model;
 const Mat = @import("mat.zig").Mat;
 const Hyper = @import("hyper.zig").Hyper;
-const Gpu = @import("gpu.zig").Gpu;
+const gpu_mod = @import("gpu.zig");
+const Gpu = gpu_mod.Gpu;
+const descr = @import("descr.zig");
+const mv_spec = @import("mv_spec.zig");
 
 /// router stays last (offload.n_classes).
 pub const Class = enum { lm_head, mixer, hyper_down, hyper_up, hyper_inj, gdn_ab, gdn_qkv, gdn_z, gdn_out, attn, shared, ple, router };
@@ -77,12 +80,43 @@ pub fn classOf(model: *const Model, m: Mat) ?Class {
     return null;
 }
 
-/// VRAM bytes of `m` as int8 per 64, fine int8 and bf16.
+/// ZINC_TRUNK_Q6=1 and usable (Gpu.trunkQ6Usable): set once by gpu_opt.setup, before the plan.
+pub var trunk_q6 = false;
+
+/// Whether `m`, were it stored as int8 per 64, goes up as q6 (Gpu.uploadQ6Many) instead: its
+/// model has the specialized kernels (so every one-row matvec on it has an mvs_q6q8 kernel for
+/// its width) and no fused kernel reads it as int8 (q6Excluded). The switch is `trunk_q6`'s.
+pub fn q6Role(model: *const Model, m: Mat) bool {
+    if (!Gpu.q8Ok(m)) return false;
+    if (!q6_test_any and (mv_spec.choices(.q6q8, m.cols).len == 0 or descr.match(&model.cfg) == null)) return false;
+    return !q6Excluded(model, m);
+}
+
+/// Tests: the tiny model has no descriptor and no model widths; q6Role skips those two checks.
+pub var q6_test_any = false;
+
+/// Matrices a fused kernel reads as int8 (k_hc_up_mix: the hyper-connections' up matvecs;
+/// k_mv_silu_q8_512: the shared experts' down), and those outside the plan's classes.
+pub fn q6Excluded(model: *const Model, m: Mat) bool {
+    const c = classOf(model, m) orelse return true;
+    if (c == .router or c == .hyper_up) return true;
+    const p = m.data.ptr;
+    if (p == model.mixer.up.data.ptr) return true;
+    for (model.layers) |*l| if (p == l.moe.sh_down.data.ptr) return true;
+    return false;
+}
+
+/// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6, `q8` is its q6 size
+/// where it goes up as q6 (offload.kindOf), so the plan sees the VRAM that frees.
 pub const Sizes = struct { q8: u64 = 0, fine: u64 = 0, bf16: u64 = 0 };
 
 pub fn sizes(m: Mat) Sizes {
+    return sizesFor(m, false);
+}
+
+pub fn sizesFor(m: Mat, q6: bool) Sizes {
     if (!Gpu.q8Ok(m)) return .{ .q8 = m.data.len, .fine = m.data.len, .bf16 = m.data.len };
-    return .{ .q8 = m.rows * Gpu.q8RowBytes(m.cols), .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
+    return .{ .q8 = m.rows * (if (q6) gpu_mod.q6gRowBytes(m.cols, 64) else Gpu.q8RowBytes(m.cols)), .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
 }
 
 test "class lists: names, groups and none" {

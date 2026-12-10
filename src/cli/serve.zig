@@ -299,9 +299,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             @as(*engine.devstep.Dev, @ptrCast(@alignCast(p))).dropXpf();
         }
     }.f };
-    const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-    if (!gov_off) g.start();
-    if (g.thread != null) sessions.hook = g.hook();
     // continuous batching (drafts too: each slot its own MTP head, rounds batched);
     // ZINC_SERIAL=1 serves one request at a time instead
     const sched: ?*Scheduler = if (!serial)
@@ -309,7 +306,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     else
         null;
     defer if (sched) |s| s.destroy();
-    if (sched) |s| try s.start();
     sp.mark("slots");
     try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null or vis_lazy != null) ", images on" else "", if (sched != null) ", batched" else "" });
     if (vis != null or vis_lazy != null) {
@@ -345,6 +341,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (tools_on) try startMcp(arena, gpa, io, data, &rt.reg, &mcps, out);
     // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
     try shutdown.install();
+    // the governor after the self-pipe exists: its poll only wakes on a Ctrl+C through it
+    const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    if (!gov_off) g.start();
+    if (g.thread != null) sessions.hook = g.hook();
+    // the scheduler after the hook: its thread may take a slot the moment it runs
+    if (sched) |s| try s.start();
     // the tools switch and mode for ZInC's clients come from /zinc/settings (settings.json)
     @import("../server/settings_api.zig").loadTools(io, home);
     @import("../tools/settings.zig").source = @import("../server/settings_api.zig").toolSettings;

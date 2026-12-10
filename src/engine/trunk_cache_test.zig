@@ -19,11 +19,13 @@ fn cases(a: std.mem.Allocator, m: *const model_zig.Model) ![]Case {
         if (!Gpu.q8Ok(x.*)) continue;
         try out.append(a, .{ .ms = one, .kind = .q8, .gl = 6 });
         try out.append(a, .{ .ms = one, .kind = .q8, .gl = 5 });
+        try out.append(a, .{ .ms = one, .kind = .q6, .gl = 6 });
     }
     const l = &m.layers[0];
     for ([_][]const Mat{ &.{ l.moe.sh_gate, l.moe.sh_up }, &.{ l.attn_hc.down, l.attn_hc.inject.? } }) |g| {
         try out.append(a, .{ .ms = try a.dupe(Mat, g), .kind = .raw, .gl = 0 });
         if (Gpu.q8Ok(g[0]) and g[0].cols == g[1].cols) try out.append(a, .{ .ms = try a.dupe(Mat, g), .kind = .q8, .gl = 6 });
+        if (Gpu.q8Ok(g[0]) and g[0].cols == g[1].cols) try out.append(a, .{ .ms = try a.dupe(Mat, g), .kind = .q6, .gl = 6 });
     }
     return out.toOwnedSlice(a);
 }
@@ -33,6 +35,7 @@ fn bytes(a: std.mem.Allocator, c: ?*tc.Cache, k: Case) ![]u8 {
     defer if (hold) |h| a.free(h);
     const b = switch (k.kind) {
         .q8 => try tc.q8Rows(a, c, k.ms, k.gl, Gpu.q8gRowBytes(k.ms[0].cols, k.gl), &hold),
+        .q6 => try tc.q6Rows(a, c, k.ms, @import("gpu.zig").q6gRowBytes(k.ms[0].cols, 64), &hold),
         .raw => try tc.rawBytes(a, c, k.ms, &hold),
         .q4, .bp4 => unreachable,
     };
@@ -106,6 +109,39 @@ test "trunk cache: cached bytes equal converted ones, and a mismatch rebuilds" {
     try g.writePositionalAll(testing.io, std.mem.asBytes(&(tc.version + 1)), 4);
     g.close(testing.io);
     try testing.expectEqual(@as(u64, 0), (try run(dir, 1, more)).hits);
+}
+
+test "trunk cache: q6 and int8 entries of one matrix are kept apart" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ckpt = model_zig.Checkpoint.init(testing.allocator);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var m = try model_zig.Model.init(testing.allocator, &ckpt, tiny.config);
+    defer m.deinit();
+    var list: std.ArrayList(Mat) = .empty;
+    try model_zig.offload.collect(a, &list, &m, false);
+    var both: std.ArrayList(Case) = .empty;
+    for (list.items) |*x| if (Gpu.q8Ok(x.*)) {
+        const one: []const Mat = x[0..1];
+        try both.append(a, .{ .ms = one, .kind = .q6, .gl = 6 });
+        try both.append(a, .{ .ms = one, .kind = .q8, .gl = 6 });
+    };
+    try testing.expect(both.items.len >= 2);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/gpu", .{tmp.sub_path});
+    const c = try tc.Cache.open(a, testing.io, dir, 1, &.{tiny.model});
+    const one = both.items[0].ms[0];
+    try testing.expect(c.key(one, .q6, 6).? != c.key(one, .q8, 6).?);
+    c.deinit();
+    // each stored under its own key: a warm run reads every one back as it was written
+    const cold = try run(dir, 1, both.items);
+    try testing.expect(cold.misses > 0 and cold.hits == 0);
+    const warm = try run(dir, 1, both.items);
+    try testing.expectEqual(@as(u64, 0), warm.misses);
+    try testing.expect(warm.hits >= cold.misses);
 }
 
 test "trunk cache: matrices outside the checkpoint's files are converted, not cached" {

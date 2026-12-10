@@ -220,6 +220,8 @@ pub fn fill(a: std.mem.Allocator, st: *State, in: *Source, prompt: []const u32, 
     }
     if (in.at != in.size) return error.BadState;
     st.pos = n;
+    // the host rings just changed: any resident device copies are stale now
+    if (st.dev orelse st.trunk) |d| d.pleInvalidate(st);
     return n;
 }
 

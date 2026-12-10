@@ -257,6 +257,9 @@ pub fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void 
 }
 
 pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState, ch: *Chunk, chunk: []const u32) void {
+    // a GPU PLE step may hold this state's rings in VRAM (devstep.zig): bring them back
+    // first (a no-op unless they are resident for this state)
+    if (st.dev orelse st.trunk) |d| d.plePull(st) catch {};
     const start = st.decodeNow();
     defer st.timeDecode(.ple, start);
     const H = cfg.hidden_size;

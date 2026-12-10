@@ -107,6 +107,59 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
     });
 }
 
+// The 16 six-bit codes of a q6g chunk (code i at bit 6i of its 12 bytes, little-endian) as four
+// int8 words, each holding 4 sign-extended codes in byte order (the int4 mvsQ8Q8 loads)
+__device__ __forceinline__ int4 q6Unpack16(const unsigned *p) {
+    const unsigned w[3] = {p[0], p[1], p[2]};
+    unsigned o[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (unsigned i = 0; i < 16; i++) {
+        const unsigned b = 6 * i, lo = b >> 5, off = b & 31;
+        unsigned f = w[lo] >> off;
+        if (off > 26) f |= w[lo + 1] << (32 - off);
+        o[i / 4] |= ((unsigned)(((int)(f << 26)) >> 26) & 0xffu) << (8 * (i & 3));
+    }
+    return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+}
+
+// int6 weights (q6g layout: a row is C * 3/4 packed bytes, then a f16 scale per 64, padded to
+// 16) x int8 activations (dp4a): mvsQ8Q8's loads, sums and scale math, 16 codes a 12-byte load
+template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void mvsQ6Q8(const unsigned char *w, const signed char *xq, const float *xs, float *y, unsigned rows, unsigned n) {
+    constexpr unsigned N = C / 16 / T;
+    constexpr size_t RB = (C / 4 * 3 + C / 32 + 15) & ~15u;
+    unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
+    if (T > 32 && row0 >= rows) return; // (T <= 32: rows clamped, no lane leaves a shuffle)
+    int4 v[RW][N];
+    float s[RW][N];
+#pragma unroll
+    for (unsigned q = 0; q < RW; q++) {
+        const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+        const __half *sc = (const __half *)(r + C / 4 * 3);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) v[q][k] = q6Unpack16((const unsigned *)(r + 12 * (t + k * T)));
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) s[q][k] = __half2float(sc[(t + k * T) / 4]);
+    }
+    rowsOut<T, N, 1, RW>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) {
+        const int4 *xi = (const int4 *)(xq + (size_t)i * C);
+        const float *si = xs + (size_t)i * (C / 64);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            unsigned j = t + k * T;
+            int4 a = xi[j];
+            float sx = si[j / 4];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                int d = __dp4a(v[q][k].x, a.x, 0);
+                d = __dp4a(v[q][k].y, a.y, d);
+                d = __dp4a(v[q][k].z, a.z, d);
+                d = __dp4a(v[q][k].w, a.w, d);
+                acc[q] += s[q][k] * sx * (float)d;
+            }
+        }
+    });
+}
+
 // int8 weights, a scale per 32 (gl 5), float activations (the fine class); the weights as
 // floats once when they fit in registers
 template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void mvsQ8G(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned n) {
@@ -208,14 +261,52 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
         mvsBf16<C, T, skinnyRW<C / 8 / T, T, 2>()>(w, x, y, rows, n);                                                     \
     }
 
+// mvs_q6q8_<C>_<T> and mms_q6q8_<C>_<T>: MVS_Q's shapes over the q6g row (mvsQ6Q8)
+#define MVS_Q6(C, T)                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q6q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
+                                                                         const float *xs, float *y, unsigned rows) {      \
+        mvsQ6Q8<C, T, 1>(w, xq, xs, y, rows, 1);                                                                          \
+    }                                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) mms_q6q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
+                                                                         const float *xs, float *y, unsigned rows,        \
+                                                                         unsigned n) {                                    \
+        mvsQ6Q8<C, T, skinnyRW<C / 16 / T, T, 1>()>(w, xq, xs, y, rows, n);                                              \
+    }
+
 // Instances: descr.zig's widths x mv_spec.choices (a test checks the PTX has each).
 MVS_Q(256, 4) MVS_Q(256, 8) MVS_Q(256, 16)
 MVS_Q(512, 4) MVS_Q(512, 8) MVS_Q(512, 16) MVS_Q(512, 32)
 MVS_Q(2048, 8) MVS_Q(2048, 16) MVS_Q(2048, 32) MVS_Q(2048, 64) MVS_Q(2048, 128)
 MVS_Q(4096, 16) MVS_Q(4096, 32) MVS_Q(4096, 64) MVS_Q(4096, 128) MVS_Q(4096, 256)
 MVS_Q(8192, 32) MVS_Q(8192, 64) MVS_Q(8192, 128) MVS_Q(8192, 256)
+MVS_Q6(256, 4) MVS_Q6(256, 8) MVS_Q6(256, 16)
+MVS_Q6(512, 4) MVS_Q6(512, 8) MVS_Q6(512, 16) MVS_Q6(512, 32)
+MVS_Q6(2048, 8) MVS_Q6(2048, 16) MVS_Q6(2048, 32) MVS_Q6(2048, 64) MVS_Q6(2048, 128)
+MVS_Q6(4096, 16) MVS_Q6(4096, 32) MVS_Q6(4096, 64) MVS_Q6(4096, 128) MVS_Q6(4096, 256)
+MVS_Q6(8192, 32) MVS_Q6(8192, 64) MVS_Q6(8192, 128) MVS_Q6(8192, 256)
 MVS_B(256, 4) MVS_B(256, 8) MVS_B(256, 16) MVS_B(256, 32)
 MVS_B(512, 4) MVS_B(512, 8) MVS_B(512, 16) MVS_B(512, 32) MVS_B(512, 64)
 MVS_B(2048, 16) MVS_B(2048, 32) MVS_B(2048, 64) MVS_B(2048, 128) MVS_B(2048, 256)
 MVS_B(4096, 32) MVS_B(4096, 64) MVS_B(4096, 128) MVS_B(4096, 256)
 MVS_B(8192, 64) MVS_B(8192, 128) MVS_B(8192, 256)
+
+// k_q6_unpack: q6g rows to the int8 rows uploadQ8 makes (the codes, the f16 scales, zero padding),
+// one block a row; the int8 GEMMs then read a q6 weight through a scratch copy
+extern "C" __global__ void __launch_bounds__(256) k_q6_unpack(const unsigned char *src, unsigned char *dst, unsigned rows, unsigned cols) {
+    const size_t rb6 = ((size_t)cols / 4 * 3 + cols / 32 + 15) & ~(size_t)15;
+    const size_t rb8 = ((size_t)cols + cols / 32 + 15) & ~(size_t)15;
+    if (blockIdx.x >= rows) return;
+    const unsigned char *s = src + blockIdx.x * rb6;
+    unsigned char *d = dst + blockIdx.x * rb8;
+    for (unsigned j = threadIdx.x; j < cols / 16; j += blockDim.x) ((int4 *)d)[j] = q6Unpack16((const unsigned *)(s + 12 * (size_t)j));
+    const unsigned ns = cols / 64;
+    for (unsigned j = threadIdx.x; j < ns; j += blockDim.x) ((unsigned short *)(d + cols))[j] = ((const unsigned short *)(s + cols / 4 * 3))[j];
+    for (size_t j = cols + 2 * (size_t)ns + threadIdx.x; j < rb8; j += blockDim.x) d[j] = 0;
+}
+
+// k_rows_scatter: a [n][crows] block of outputs into columns r0.. of a [n][rows] matrix
+extern "C" __global__ void __launch_bounds__(256) k_rows_scatter(const float *src, float *dst, unsigned crows, unsigned rows, unsigned r0, unsigned n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)n * crows) return;
+    dst[(i / crows) * rows + r0 + i % crows] = src[i];
+}

@@ -42,6 +42,8 @@ const Out = struct {
 pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State, tokens: []const u32, variant: u64) !void {
     // states with images or NVFP4 KV are not cached yet (the file has neither)
     if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len < key_tokens or st.spans.items.len > 0) return;
+    // a GPU PLE step may hold this state's rings in VRAM (devstep.zig)
+    if (st.dev orelse st.trunk) |d| try d.plePull(@constCast(st));
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     const final = try path(a, dir, tokens, variant);
     defer a.free(final);
@@ -196,6 +198,8 @@ fn fill(a: std.mem.Allocator, st: *State, in: *In, prompt: []const u32, variant:
     }
     if (in.at != in.size) return error.BadState;
     st.pos = n;
+    // the host rings just changed: any resident device copies are stale now
+    if (st.dev orelse st.trunk) |d| d.pleInvalidate(st);
     return n;
 }
 
