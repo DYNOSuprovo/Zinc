@@ -543,6 +543,7 @@ test {
     _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("mlp_fork_test.zig");
     _ = @import("qch_dev.zig");
     _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");

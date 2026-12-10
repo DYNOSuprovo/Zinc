@@ -33,6 +33,7 @@ const gpu = [_][]const u8{
     "gpu.kernels.",
     "server.defer_sched_test.",
     "engine.gpu_test.",
+    "engine.mlp_fork_test.",
     "engine.attn_dev_test.",
     "engine.determinism_test.",
     "engine.xcache_test.",
