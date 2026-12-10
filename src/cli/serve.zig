@@ -142,6 +142,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.placement.want.ctx = ctx;
     engine.placement.want.sessions = n_sessions;
     engine.placement.want.mtp = mtp_path != null;
+    engine.placement.want.grows = gpu_spec.mode != .off and adaptOn() and mirrorBorrows();
     engine.placement.ram_free = slots.knownRam(io);
     if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
     vram_cap = saved.vram_mib << 20;
@@ -234,7 +235,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (settings.conv) |cv| try out.print("zn serve: saved conversations and spilled prefixes: {d} GB budget ({s}, {s})\n", .{ cv.budget >> 30, cv.dir, if (cv.auto) "10% of the disk's free space, 2-20 GB" else "--conv-budget" });
     settings.gpu = gpu;
     // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
-    const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
+    const adapt_on = gpu != null and adaptOn();
     engine.xcache.keep_empty = adapt_on;
     @import("../engine/xfreq.zig").variant = variant; // the last session's counts seed the cache
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
@@ -524,18 +525,23 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
     @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
-    // The mirror grows on demand and takes its room back from the cache or resident
-    // layers (ZINC_MIRROR_BORROW=0: it keeps the plan's reserve instead).
-    if (std.c.getenv("ZINC_MIRROR_BORROW")) |v| {
-        if (!std.mem.eql(u8, std.mem.span(v), "0")) {
-            engine.xadapt.borrow = true;
-            @import("../engine/attn_dev.zig").grant = engine.xadapt.mirrorGrant;
-        }
-    } else {
+    if (mirrorBorrows()) {
         engine.xadapt.borrow = true;
         @import("../engine/attn_dev.zig").grant = engine.xadapt.mirrorGrant;
     }
     return a;
+}
+
+/// The VRAM governor over the expert cache (ZINC_VRAM_ADAPT=0: off).
+fn adaptOn() bool {
+    return if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+}
+
+/// The attention mirror grows on demand and takes its room back from the expert cache or
+/// resident layers, so the plan reserves only a short context for it (ZINC_MIRROR_BORROW=0:
+/// it reserves the working context, as before).
+fn mirrorBorrows() bool {
+    return if (std.c.getenv("ZINC_MIRROR_BORROW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
 }
 
 fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool, adapt: ?*engine.xadapt.Adapt) gov.Governor {

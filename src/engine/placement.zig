@@ -40,9 +40,9 @@ pub fn residentFor(slots: u64, layers: usize, experts: usize, first: usize) usiz
 }
 /// Context the attention mirror gets before the trunk goes above int8.
 pub const mirror_first = 16384;
-/// Context the startup plan reserves for the attention mirror when the run does not say
-/// how much it needs (serve): the mirror grows on demand up to the working context, and in
-/// serve it may take the room back from the expert cache or resident layers (xadapt).
+/// Context the startup plan reserves for the attention mirror when it can take more room
+/// back as it grows (`Want.grows`: serve's xadapt gives it the expert cache's or resident
+/// layers' VRAM); it grows on demand up to the working context.
 pub const mirror_start = 4096;
 /// Context the plan sizes for when --ctx is larger: longer conversations put mirror layers
 /// on the CPU (attn_fit) and their KV grows in pages as it goes.
@@ -94,7 +94,8 @@ pub const Want = struct {
     experts_ram: ?bool = null, // ZINC_EXPERTS_RAM
     ple: u64 = 0, // what the PLE cache would hold (0: none)
     need: ?usize = null, // the context this run can reach (gen): the mirror past it goes to experts
-    mirror_ctx: ?usize = null, // ZINC_MIRROR_CTX: tokens the plan reserves for the mirror (else the need, or mirror_start)
+    mirror_ctx: ?usize = null, // ZINC_MIRROR_CTX: tokens the plan reserves for the mirror
+    grows: bool = false, // the mirror takes its room back from the expert cache as it grows (serve's xadapt borrow)
 
     pub fn fromEnv(w: Want) Want {
         var o = w;
@@ -182,9 +183,9 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         const full = mirrorCap(@min(ctx, w.need orelse ctx), z.mirror_align);
         p.attn_max = @min(full, std.mem.alignBackward(usize, @intCast(left / z.mirror_tok), z.mirror_align));
         p.attn_full = p.attn_max == full;
-        // Reserve a short context, or the whole need when the run knows it: the mirror grows
-        // on demand (attn_dev.build) up to attn_max, and in serve xadapt gives it the room.
-        const seed = if (w.mirror_ctx) |n| mirrorCap(n, z.mirror_align) else if (w.need != null) full else mirrorCap(mirror_start, z.mirror_align);
+        // the whole need when the run knows it or nothing gives the mirror room later; a short
+        // context when it can take the room back as it grows (attn_dev.grant)
+        const seed = if (w.mirror_ctx) |n| mirrorCap(n, z.mirror_align) else if (w.need == null and w.grows) mirrorCap(mirror_start, z.mirror_align) else full;
         p.attn_cap = @min(p.attn_max, seed);
         p.attn_bytes = p.attn_cap * z.mirror_tok;
         left -= p.attn_bytes;
@@ -332,7 +333,7 @@ test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied"
     // asked for q8, with a context of 4K: tiered fits beside its mirror
     const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096, .trunk = .q8 });
     try t.expect(s.tier == .tiered and s.attn_full);
-    try t.expect(p.xcache_mb == 1792 and p.xcache_slots == 34 and p.xres_layers == 0);
+    try t.expect(p.xcache_mb == 1024 and p.xcache_slots == 19 and p.xres_layers == 0);
     try t.expect(p.experts_ram);
     const one = 32768 * qwen4.conv_tok + qwen4.conv_fixed;
     try t.expect(p.session_bytes > one and p.session_bytes < 3 * one); // half the spare RAM
@@ -349,26 +350,27 @@ test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
     try t.expect(plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram); // 12.97 + 2 GiB
 }
 
-test "collaborator: int8 trunk, full mirror, MTP, ~32 layers resident and a cache" {
+test "collaborator: int8 trunk, full mirror, MTP, ~28 layers resident and a cache" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
-    // the mirror's seed first leaves no room for them on a small card
-    const o = plan(qwen4, 2900 * MiB, null, .{ .ctx = 32768, .mtp = true });
+    // an 8 GB card with less free: the full mirror first leaves no room for them
+    const o = plan(qwen4, 3900 * MiB, null, .{ .ctx = 32768, .mtp = true });
     try t.expect(!o.mtp_x);
-    // ... but its matrices and mirror are on the GPU (not drafting on the host)
-    try t.expect(o.mtp_bytes > 0 and o.attn_max > 0);
-    // the runner's 8 GB card (5.7 GiB free): the head's experts too, the mirror grows past 16K
+    // ... but its matrices and mirror are on the GPU (not drafting on the host), the
+    // main mirror still whole
+    try t.expect(o.mtp_bytes > 0 and o.attn_full);
+    // the runner's 8 GB card (5.7 GiB free, the bf16 trunk): the head first, the mirror
+    // after it (here still past 16K tokens), the trunk stays bf16
     const r = plan(qwen4, 5700 * MiB, null, .{ .ctx = 32768, .mtp = true });
-    try t.expect(r.mtp_bytes > 0 and r.mtp_x and r.attn_max >= mirror_first); // (int8 trunk here)
-    // less: the mirror's seed after the head, its growth capped below the working context
-    const s = plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768, .mtp = true }); // (int8 trunk on main: a smaller card)
-    try t.expect(s.tier == .int8 and s.mtp_bytes > 0 and s.attn_max > 8192 and s.attn_max < mirrorCap(32768, qwen4.mirror_align));
-    try t.expect(s.attn_cap == mirrorCap(mirror_start, qwen4.mirror_align));
+    try t.expect(r.mtp_bytes > 0 and r.attn_cap >= mirror_first); // (main's int8 default: the trunk is int8 here)
+    // less: the head before the mirror's 16K, the trunk not lowered for it
+    const s = plan(qwen4, 2900 * MiB, null, .{ .ctx = 32768, .mtp = true }); // (int8 trunk on main: a smaller card)
+    try t.expect(s.tier == .int8 and s.mtp_bytes > 0 and s.attn_cap > 8192 and s.attn_cap < mirror_first);
     try t.expect(s.mtp_cap == mirrorCap(32768, qwen4.mirror_align)); // its mirror: the working context
-    try t.expectEqual(s.tier, plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768 }).tier);
+    try t.expectEqual(s.tier, plan(qwen4, 2900 * MiB, null, .{ .ctx = 32768 }).tier);
     // past cache_first slots a layer, whole layers (332 MiB of BP3/Q4 tiles) go resident
-    try t.expect(p.xres_layers == 32 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
+    try t.expect(p.xres_layers >= 26 and p.xres_layers <= 30 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
@@ -389,11 +391,7 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     // resident layers and the cache never take the trunk's or the mirror's room
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
     try t.expect(big.tier == .int8 and big.attn_full and big.xres_layers == 40);
-    // 16 GiB free: every layer resident, the cache gives way
-    const all = plan(qwen4, 16 * GiB, null, .{});
-    try t.expectEqual(@as(usize, 40), all.xres_layers);
-    try t.expectEqual(@as(u64, 0), all.xcache_mb);
-    const mid = plan(qwen4, 14 * GiB, null, .{});
+    const mid = plan(qwen4, 16 * GiB, null, .{});
     try t.expect(mid.xres_layers > 20 and mid.xres_layers < 40 and mid.xcache_slots >= cache_first);
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
     try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers); // the cache first
@@ -415,32 +413,33 @@ test "a 1M cap plans what a 32K one does, within free RAM" {
     try t.expect(std.mem.indexOf(u8, w.buffered(), "then the CPU, up to 1024K") != null);
 }
 
-test "a run that needs 4K tokens: the short mirror, its growth capped there" {
+test "a run that needs 4K tokens: the same int8 trunk, the mirror's room to the cache" {
     const a = plan(qwen4, owner_vram, null, .{});
     const b = plan(qwen4, owner_vram, null, .{ .need = 4096 });
-    try t.expect(b.tier == a.tier and b.attn_full and b.attn_max < a.attn_max);
-    try t.expect(b.attn_cap == a.attn_cap and b.xcache_mb == a.xcache_mb);
-    // a run that knows it needs the whole working context reserves it, and the cache shrinks
-    const c = plan(qwen4, owner_vram, null, .{ .need = 32768 });
-    try t.expect(c.attn_cap > a.attn_cap and c.xcache_mb < a.xcache_mb);
+    try t.expect(b.tier == a.tier and b.attn_full and b.attn_cap < a.attn_cap);
+    try t.expect(a.xcache_mb == 1024 and b.xcache_mb == 1792);
 }
 
 test "too little VRAM for 8 slots a layer: a resident layer instead, as before" {
-    const p = plan(qwen4, 2900 * MiB, null, .{});
+    const p = plan(qwen4, 3700 * MiB, null, .{});
     try t.expect(p.xcache_mb == 0 and p.xres_layers == 1);
 }
 
-test "a mirror seed set by hand sizes the reserve" {
-    const p = plan(qwen4, owner_vram, null, .{ .mirror_ctx = 8192 });
-    try t.expectEqual(mirrorCap(8192, qwen4.mirror_align), p.attn_cap);
-}
-
-test "a 16K context: the mirror may grow to it and the plan still holds layers" {
-    const p = plan(qwen4, 15893 * MiB, null, .{ .ctx = 16384 });
-    try t.expect(p.attn_max >= mirrorCap(16384, qwen4.mirror_align));
-    try t.expect(p.attn_cap < p.attn_max); // short seed, room to grow
-    try t.expect(p.xres_layers > 0);
-    try t.expect(p.attn_bytes <= @as(u64, p.attn_max) * qwen4.mirror_tok);
+test "a mirror that takes its room back as it grows: a short reserve, the same ceiling" {
+    const a = plan(qwen4, collab_vram, null, .{ .ctx = 32768 });
+    const g = plan(qwen4, collab_vram, null, .{ .ctx = 32768, .grows = true });
+    try t.expectEqual(mirrorCap(mirror_start, qwen4.mirror_align), g.attn_cap);
+    try t.expect(g.attn_max == a.attn_max and g.attn_full and a.attn_cap == a.attn_max);
+    try t.expect(g.xres_layers > a.xres_layers);
+    // a run that says what it needs reserves it whether or not the mirror can grow later
+    const n = plan(qwen4, collab_vram, null, .{ .need = 32768, .grows = true });
+    try t.expectEqual(n.attn_max, n.attn_cap);
+    // ZINC_MIRROR_CTX sizes the reserve by hand
+    try t.expectEqual(mirrorCap(8192, qwen4.mirror_align), plan(qwen4, collab_vram, null, .{ .mirror_ctx = 8192 }).attn_cap);
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try format(g, &w);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "attention mirror 5K tokens 0.10 GiB (grows to 40K)") != null);
 }
 
 test "resident layers only past cache_first slots a layer" {
@@ -474,7 +473,7 @@ test "the line names every decision" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, collab_vram, 55 * GiB, .{ .mtp = true }), &w);
     const s = w.buffered();
-    for ([_][]const u8{ "trunk int8", "attention mirror 5K", "grows to 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
+    for ([_][]const u8{ "trunk int8", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
 }
 
 /// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.
