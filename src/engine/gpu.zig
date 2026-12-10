@@ -38,19 +38,33 @@ pub var bf_tc_off = false;
 pub const skinny_max = 16;
 pub var skinny_off = false;
 
-/// ZINC_VRAM_LOG=1: sample free VRAM at the phases that can peak and print the low
-/// watermark at shutdown (what the plan's headroom is measured against on a real run).
+/// ZINC_VRAM_LOG=1: sample free VRAM at the phases that can peak and print each phase's
+/// least at shutdown with the plan's free figure (what the headroom is measured against).
 pub var vram_log = false;
-var vram_low: u64 = std.math.maxInt(u64);
+pub const VramAt = enum { trunk, cache, mirror, prefill, finish, decode };
+var vram_low = std.EnumArray(VramAt, u64).initFill(std.math.maxInt(u64));
 var vram_total: u64 = 0;
 
-/// Record free VRAM now if logging (a no-op otherwise). Call where a phase's peak can
-/// land: after the trunk copy, a cache or mirror build, a prefill chunk and a decode step.
-pub fn noteVram() void {
+/// Record free VRAM now if logging (a no-op otherwise).
+pub fn noteVram(at: VramAt) void {
     if (!vram_log) return;
     const m = B.memInfo() orelse return;
     vram_total = m.total;
-    vram_low = @min(vram_low, m.free);
+    vram_low.set(at, @min(vram_low.get(at), m.free));
+}
+
+fn printVram() void {
+    if (!vram_log) return;
+    var low: u64 = std.math.maxInt(u64);
+    std.debug.print("zn: VRAM least free (MiB of {d}):", .{vram_total >> 20});
+    var it = vram_low.iterator();
+    while (it.next()) |e| if (e.value.* != std.math.maxInt(u64)) {
+        std.debug.print(" {t} {d}", .{ e.key, e.value.* >> 20 });
+        low = @min(low, e.value.*);
+    };
+    const pl = @import("placement.zig");
+    const planned: u64 = if (pl.current) |p| (p.vram orelse 0) else 0;
+    std.debug.print("; planned on {d} free, headroom {d}; low {d}\n", .{ planned >> 20, pl.headroom >> 20, low >> 20 });
 }
 
 /// Weights copied to VRAM, and one-token matvecs over them.
@@ -175,7 +189,7 @@ pub const Gpu = struct {
         prof.init();
         handoff.Handoff.init();
         vram_log = std.c.getenv("ZINC_VRAM_LOG") != null;
-        vram_low = std.math.maxInt(u64);
+        vram_low = .initFill(std.math.maxInt(u64));
         vram_total = 0;
         group_off = std.c.getenv("ZINC_NO_GROUP") != null;
         gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
@@ -321,7 +335,7 @@ pub const Gpu = struct {
         B.destroyStream(self.stream);
         B.unloadModule(self.mod);
         if (self.mod80 != null) B.unloadModule(self.mod80);
-        if (vram_log and vram_low != std.math.maxInt(u64)) std.debug.print("zn: VRAM low watermark: {d} MiB free of {d} MiB ({d} MiB in use at the peak)\n", .{ vram_low >> 20, vram_total >> 20, (vram_total -| vram_low) >> 20 });
+        printVram();
         B.shutdown();
         self.gpa.destroy(self);
     }

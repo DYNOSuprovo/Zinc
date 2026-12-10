@@ -200,7 +200,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     }
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
-    @import("gpu.zig").noteVram();
+    @import("gpu.zig").noteVram(.prefill);
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
     // The chunk's buffers are prefill's, not decode's: they go back before the reply (decode's
     // own, smaller set is made again on its first row). int8 slots may point into them, and
@@ -366,7 +366,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             defer gpu.bf_tc = true;
             try h.f(h.ctx);
         }
-        @import("gpu.zig").noteVram();
+        @import("gpu.zig").noteVram(.prefill);
     }
     const t_fin = ttft.now();
     defer ttft.add(.finish, t_fin);
@@ -382,6 +382,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         if (ttft.on()) std.debug.print("prefill: lm_head back in VRAM in {d} ms\n", .{(ttft.now() - t0) / 1_000_000});
     }
     try d.pull(st);
+    @import("gpu.zig").noteVram(.finish);
 }
 
 /// The lm_head's bytes did not go back up: its region goes (the device step then fails as

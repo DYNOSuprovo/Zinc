@@ -244,7 +244,7 @@ pub const Dev = struct {
             xroute.pipe = v[0] != '1';
         }
         d.xc = try makeCache(gpa, gpu, model);
-        @import("gpu.zig").noteVram();
+        @import("gpu.zig").noteVram(.cache);
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
@@ -753,7 +753,7 @@ pub const Dev = struct {
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;
-        defer @import("gpu.zig").noteVram();
+        defer @import("gpu.zig").noteVram(.decode);
         const pinned_xl = d.pinned[0].host_ptr != null;
         gpu.stepBeginAt(d.bank + @intFromBool(!want_logits));
         errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
