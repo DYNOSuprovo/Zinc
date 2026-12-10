@@ -2130,6 +2130,15 @@ test "fork: two side streams are independent" {
     const t0 = Gpu.now();
     try hal.Backend.syncEvent(ev);
     const took = Gpu.now() - t0;
+    // the base does not wait for side 0's spin either
+    try addLaunch(gpu, y, x, nu);
+    const bev = hal.Backend.createEvent() orelse return error.SkipZigTest;
+    defer hal.Backend.destroyEvent(bev);
+    try hal.Backend.recordEvent(bev, gpu.stream);
+    const t1 = Gpu.now();
+    try hal.Backend.syncEvent(bev);
+    const took_base = Gpu.now() - t1;
     try gpu.join(); // waits for the spin too
     try testing.expect(took < 250 * std.time.ns_per_ms);
+    try testing.expect(took_base < 250 * std.time.ns_per_ms);
 }
