@@ -130,6 +130,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
 
     const own = st.streams;
     defer st.streams = own;

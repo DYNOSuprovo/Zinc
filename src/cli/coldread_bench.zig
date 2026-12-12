@@ -186,6 +186,7 @@ const Rig = struct {
         const n = o.tokens;
         var r: Rig = .{ .a = a, .io = io, .lay = lay, .fd = fd, .o = o, .pool = pool, .cfg = cfg, .b = undefined, .x = try a.alloc(f32, n * H), .y = try a.alloc(f32, n * H), .logits = try a.alloc([]f32, lay.layers), .masks = try a.alloc(pw.Mask, lay.layers), .guess = try a.alloc(pw.Mask, lay.layers) };
         r.b = try moe.Batch.init(a, &r.cfg, n);
+        r.b.prefill = true; // a short prefill's experts, as prefill runs them (xtier)
         for (r.x) |*v| v.* = rnd.floatNorm(f32);
         for (r.logits, r.masks) |*l, *m| {
             l.* = try a.alloc(f32, n * E);

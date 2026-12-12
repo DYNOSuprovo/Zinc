@@ -360,6 +360,11 @@ pub const Batch = struct {
     saq: []align(64) i8,
     ssum: []i32,
     ssc: []f32,
+    /// xtier: true only when the caller is a real prefill chunk (prefill.run,
+    /// prefill_dev.run, coldread_bench). Decode batches (spec rounds, defer_rows,
+    /// batch.zig multi-stream) leave it false, keeping origin/main's decode
+    /// behaviour: their uses join counts (the decay clock), not pfcounts.
+    prefill: bool = false,
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
@@ -646,6 +651,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
         b: *const Batch,
         e_lo: usize,
         ids: ?[]const u16,
+        pf: bool,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             const e = if (j.ids) |d| d[i] else j.e_lo + i;
@@ -658,6 +664,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
             var sc: [N][*]const f32 = undefined;
             var yp: [N][*]f32 = undefined;
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
+            if (slots.len > 0 and !j.pf) @import("xtier.zig").noteDecode(j.bp, @intCast(e));
             while (slots.len > 0) {
                 const nt = @min(slots.len, N);
                 for (slots[0..nt], 0..) |slot, s| {
@@ -667,12 +674,12 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
                     sc[s] = j.b.scx[t * g ..].ptr;
                     yp[s] = j.b.slot_y[slot * HH ..].ptr;
                 }
-                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt]);
+                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt], if (j.pf) .prefill else .decode);
                 slots = slots[nt..];
             }
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids, .pf = b.prefill };
     const split = ids == null and (if (st.pool) |pl| bpSplit(c, pl, bp, b, n, e_lo, e_hi) else false);
     if (!split) if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
     const out = out_ orelse return; // the caller sums slot_y
@@ -715,6 +722,7 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
         list: []const u16,
         per: usize,
         down: bool,
+        pf: bool,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             const HH = j.c.hidden_size;
@@ -726,7 +734,9 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
             const t0 = m.n_row_tiles * part / j.per;
             const t1 = m.n_row_tiles * (part + 1) / j.per;
             if (t0 == t1) return;
-            if (!j.down and part == 0) @import("xtier.zig").note(j.bp, &.{@as(u32, e)});
+            if (!j.down and part == 0) {
+                if (j.pf) @import("xtier.zig").notePrefill(j.bp, @as(u32, e)) else @import("xtier.zig").noteDecode(j.bp, @as(u32, e));
+            }
             const sub = m.tiles(t0, t1);
             const g = bpx.actGroups(HH);
             const g2 = bpx.actGroups(II);
@@ -753,7 +763,7 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
             if (nt >= bpx.gemm_min) bpx.xmat.gemm(&sub, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]) else for (0..nt) |s| bpx.xmat.gemv(&sub, ap[s], sp[s], sc[s], yp[s]);
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false, .pf = b.prefill };
     pl.run(na * per, &job, Job.work);
     const g2 = bpx.actGroups(I);
     for (list[0..na]) |e| for (b.order[b.start[e]..b.start[e + 1]]) |slot| {
