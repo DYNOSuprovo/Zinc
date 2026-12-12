@@ -639,7 +639,7 @@ const Live = struct {
         }
         try l.ids.append(l.a, id);
         l.text.clearRetainingCapacity();
-        try l.tok.appendDecodedToken(l.a, &l.text, id);
+        try l.tok.appendDecodedTokenMarked(l.a, &l.text, id);
         try l.filt.push(l.a, l.text.items, &l.safe);
         try l.dec.feed(l.safe.items, l, onEvent);
         if (l.filt.hit != null) return error.StopSequence;

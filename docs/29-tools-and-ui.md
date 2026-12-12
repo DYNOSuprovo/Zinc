@@ -262,6 +262,12 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   never a silent wait.
 - Request `stop` strings and `reasoning_format: "none"` work as on the plain path. Errors before
   the first event (bad request, context too long) are a 4xx, not a stream.
+- Tags are found by token id, as the vendor's parser does: only a generated control token
+  (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) switches
+  between thinking, answer and a call, or ends the reply. The same characters as ordinary tokens
+  (a file holding `</tool_call>`, an answer naming `<think>`) stay text, on every route. The
+  decoder reads a marked decode (`tok/ctl.zig`); stop strings match with the marks skipped, so a
+  stop string still matches a control tag as its text.
 - `/v1/chat/completions` non-stream JSON adds `"content_parts":[...]`: text that came
   with `tool_calls` is delivered as the protocol allows (delta.content in stream; in the
   JSON reply, `message.content` is the joined text and `content_parts` carries the rounds).

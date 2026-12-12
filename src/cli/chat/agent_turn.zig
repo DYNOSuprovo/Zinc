@@ -321,7 +321,7 @@ const Live = struct {
         if (e.tok.special_to_id.get("</think>") == id) l.g.thinking = false;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(l.g.a.gpa);
-        try e.tok.appendDecodedToken(l.g.a.gpa, &buf, id);
+        try e.tok.appendDecodedTokenMarked(l.g.a.gpa, &buf, id);
         try l.dec.feed(buf.items, l, onEvent);
     }
 

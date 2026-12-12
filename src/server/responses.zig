@@ -2,6 +2,7 @@
 //! output items, streamed as Responses events or returned as one response object.
 const std = @import("std");
 const stream_decoder = @import("../tok/stream_decoder.zig");
+const ctl = @import("../tok/ctl.zig");
 const tool_call = @import("tool_call.zig");
 const resp_req = @import("../tok/chat_resp.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
@@ -350,7 +351,7 @@ pub fn formatPol(alloc: std.mem.Allocator, raw: []const u8, thinking: bool, tool
 
 test "no_tools drops the call in the decoder path; single_call keeps the first" {
     const a = std.testing.allocator;
-    const raw = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"pwd\",\"arguments\":{}}</tool_call><|im_end|>";
+    const raw = ctl.marked("<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"pwd\",\"arguments\":{}}</tool_call><|im_end|>");
     const none = try formatPol(a, raw, false, null, &.{}, .{}, .{ .no_tools = true });
     defer a.free(none);
     try std.testing.expect(std.mem.indexOf(u8, none, "function_call") == null);
@@ -363,7 +364,7 @@ test "no_tools drops the call in the decoder path; single_call keeps the first" 
 
 test "a reply with thinking, text and a tool call becomes three output items" {
     const a = std.testing.allocator;
-    const raw = "let me check</think>Looking now.<tool_call>\n<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>";
+    const raw = ctl.marked("let me check</think>Looking now.<tool_call>\n<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>");
     const out = try format(a, raw, true, null, &.{}, .{ .input = 10, .output = 5 });
     defer a.free(out);
     const v = try std.json.parseFromSlice(Value, a, out, .{});

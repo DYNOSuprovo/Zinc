@@ -849,6 +849,7 @@ test {
     _ = @import("chat/convo.zig");
     _ = @import("chat/saved.zig");
     _ = @import("chat/chat_test.zig");
+    _ = @import("chat/ctl_chat_test.zig");
     _ = @import("chat/remote.zig");
     _ = @import("running.zig");
     _ = @import("hclient.zig");

@@ -1,6 +1,7 @@
 //! API-spec conformance of the OpenAI, Responses and Anthropic replies.
 const std = @import("std");
 const http = @import("http.zig");
+const ctl = @import("../tok/ctl.zig");
 const responses = @import("responses.zig");
 const pull_mtp = @import("../cli/pull_mtp.zig");
 const seccomp = @import("../tools/seccomp.zig");
@@ -17,11 +18,11 @@ fn has(s: []const u8, needle: []const u8) bool {
 
 test "OpenAI chat: created on the reply and every chunk, the role first, no bogus call from a cut one" {
     const a = testing.allocator;
-    const full = try http.formatOpenAiResponse(a, "hi<|im_end|>");
+    const full = try http.formatOpenAiResponse(a, ctl.marked("hi<|im_end|>"));
     defer a.free(full);
     try testing.expect(has(full, "\"created\":"));
 
-    const sse = try http.formatOpenAiSse(a, "hi<|im_end|>");
+    const sse = try http.formatOpenAiSse(a, ctl.marked("hi<|im_end|>"));
     defer a.free(sse);
     try testing.expect(std.mem.startsWith(u8, sse, "data: {"));
     const first = sse[6..std.mem.indexOf(u8, sse, "\n\n").?];
@@ -34,7 +35,7 @@ test "OpenAI chat: created on the reply and every chunk, the role first, no bogu
     }
 
     // the model's output ends inside a <tool_call>: finish_reason length, no call
-    const cut = "ok<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/ma";
+    const cut = ctl.marked("ok<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/ma");
     const r = try http.formatOpenAiResponse(a, cut);
     defer a.free(r);
     try testing.expect(has(r, "\"finish_reason\":\"length\"") and !has(r, "tool_calls"));
@@ -48,7 +49,7 @@ test "OpenAI chat: created on the reply and every chunk, the role first, no bogu
 
 test "a tool call in JSON form reaches its tool" {
     const a = testing.allocator;
-    const r = try http.formatOpenAiResponse(a, "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.zig\"}}\n</tool_call>");
+    const r = try http.formatOpenAiResponse(a, ctl.marked("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.zig\"}}\n</tool_call>"));
     defer a.free(r);
     try testing.expect(has(r, "\"name\":\"read_file\"") and has(r, "\"finish_reason\":\"tool_calls\""));
     try testing.expect(has(r, "{\\\"path\\\":\\\"a.zig\\\"}") and !has(r, "unknown_tool"));
@@ -56,7 +57,7 @@ test "a tool call in JSON form reaches its tool" {
 
 test "Anthropic buffered SSE carries usage in message_start and message_delta" {
     const a = testing.allocator;
-    const s = try http.formatAnthropicSse(a, "hi<|im_end|>");
+    const s = try http.formatAnthropicSse(a, ctl.marked("hi<|im_end|>"));
     defer a.free(s);
     try testing.expect(has(s, "\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}"));
     try testing.expect(has(s, "},\"usage\":{\"input_tokens\":"));
@@ -187,7 +188,7 @@ test "Responses stream: documented events in order, incomplete when cut by lengt
     var dec = stream_decoder.StreamDecoder.initWithThinking(a, true);
     defer dec.deinit();
     try em.begin();
-    try dec.feed("plan</think>said<tool_call>\n<function=f>\n</function>\n</tool_call>", &em, Em.onEvent);
+    try dec.feed(ctl.marked("plan</think>said<tool_call>\n<function=f>\n</function>\n</tool_call>"), &em, Em.onEvent);
     try dec.flush(&em, Em.onEvent);
     a.free(try em.finish(.{}));
     const n = try names(a, buf.items);

@@ -16,6 +16,7 @@ const setup_web = @import("setup_web.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
 const bpe = @import("../tok/bpe.zig");
+const ctl = @import("../tok/ctl.zig");
 const engine = @import("../engine/model.zig");
 const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -1205,18 +1206,12 @@ fn generateBuffered(fd: ?libc.fd_t, lm: *engine.Session, alloc: std.mem.Allocato
     return buffer.ids.toOwnedSlice(alloc);
 }
 
-/// `text` up to the earliest stop string (the stop string is not part of the reply).
-fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
-    var end = text.len;
-    reply_stop = null;
-    for (stop_list) |st| {
-        if (st.len == 0) continue;
-        if (std.mem.indexOf(u8, text, st)) |i| if (i < end) {
-            end = i;
-            reply_stop = st;
-        };
-    }
-    return text[0..end];
+/// `text` up to the earliest stop string (the stop string is not part of the reply);
+/// a marked decode's marks are skipped, as the live StopFilter skips them.
+fn cutAtStop(alloc: std.mem.Allocator, text: []const u8, stop_list: []const []const u8) ![]const u8 {
+    const c = try stops.cut(alloc, stop_list, text);
+    reply_stop = c.hit;
+    return text[0..c.end];
 }
 
 pub const Response = struct { status: []const u8, content_type: []const u8, body: []u8, extra: []const u8 = "" }; // extra: header lines, each ending in \r\n
@@ -1778,9 +1773,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             cached = ChatTimings.cachedOf(lm);
             logUsage(measurements, prompt.ids.len, lm);
             reply_truncated = cutShort(lm);
-            const text = try tok.decode(alloc, gen_ids);
+            const text = try tok.decodeMarked(alloc, gen_ids);
             errdefer alloc.free(text);
-            const cut = cutAtStop(text, gp.stops);
+            const cut = try cutAtStop(alloc, text, gp.stops);
             // a looping reply ends as at max_tokens (finish length); no loop note on an API turn
             if (cut.len == text.len) break :blk text;
             const result = try alloc.dupe(u8, cut);
@@ -1792,7 +1787,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             reseed(cfg, lm, gp.seed);
             const gen_ids = try generateBuffered(fd, lm, alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample, null, &.{});
             defer alloc.free(gen_ids);
-            break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
+            break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)" ++ ctl.mark ++ "<|im_end|>", .{gen_ids.len});
         };
         defer alloc.free(raw_out);
 
@@ -1914,7 +1909,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
             if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.em.alloc);
-            try self.tok.appendDecodedToken(self.em.alloc, &tmp, id);
+            try self.tok.appendDecodedTokenMarked(self.em.alloc, &tmp, id);
             try self.filt.push(self.em.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
             if (self.filt.hit != null or self.ended) return error.StopSequence;
@@ -2094,7 +2089,7 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
             if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
-            try self.tok.appendDecodedToken(self.alloc, &tmp, id);
+            try self.tok.appendDecodedTokenMarked(self.alloc, &tmp, id);
             try self.filt.push(self.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
             if (self.filt.hit != null or self.ended) return error.StopSequence;
@@ -2249,7 +2244,7 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
             if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
-            try self.tok.appendDecodedToken(self.alloc, &tmp, id);
+            try self.tok.appendDecodedTokenMarked(self.alloc, &tmp, id);
             try self.filt.push(self.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
             if (self.filt.hit != null or self.ended) return error.StopSequence;
@@ -2875,10 +2870,9 @@ pub fn isServerAlive(port: u16) bool {
 
 test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     const alloc = std.testing.allocator;
-    const raw =
-        "<think>Check main.zig</think>" ++
+    const raw = ctl.marked("<think>Check main.zig</think>" ++
         "Opening café/日本語.zig 🙂." ++
-        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>");
 
     const oai = try formatOpenAiResponse(alloc, raw);
     defer alloc.free(oai);
@@ -3055,7 +3049,7 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expectEqualStrings("403 Forbidden", cors.status);
 
     // Security: malformed tool_call JSON must safely sanitize to {}
-    const bad_tool = try formatAnthropicResponse(alloc, "<tool_call>{\"name\":\"x\",\"arguments\":{BROKEN}}</tool_call>");
+    const bad_tool = try formatAnthropicResponse(alloc, ctl.marked("<tool_call>{\"name\":\"x\",\"arguments\":{BROKEN}}</tool_call>"));
     defer alloc.free(bad_tool);
     try std.testing.expect(std.mem.indexOf(u8, bad_tool, "\"input\":{}") != null);
 
@@ -3063,7 +3057,7 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     defer alloc.free(m.body);
     try std.testing.expect(std.mem.indexOf(u8, m.body, "\"data\":[]") != null);
 
-    const oai_sse = try formatOpenAiSse(alloc, "<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    const oai_sse = try formatOpenAiSse(alloc, ctl.marked("<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>"));
     defer alloc.free(oai_sse);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "café 日本語 🙂") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"reasoning_content\":\"Plan\"") != null);
@@ -3071,7 +3065,7 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"type\":\"function\",\"function\":{\"name\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "data: [DONE]") != null);
 
-    const ant_sse = try formatAnthropicSse(alloc, "<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    const ant_sse = try formatAnthropicSse(alloc, ctl.marked("<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>"));
     defer alloc.free(ant_sse);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "café 日本語 🙂") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_start") != null);
@@ -3081,8 +3075,8 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
 
 test "tool_choice none drops the call; single-call caps at one (buffered)" {
     const alloc = std.testing.allocator;
-    const one = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>";
-    const two = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"pwd\",\"arguments\":{}}</tool_call><|im_end|>";
+    const one = ctl.marked("<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    const two = ctl.marked("<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"pwd\",\"arguments\":{}}</tool_call><|im_end|>");
     const none: grammar_req.ToolPolicy = .{ .no_tools = true };
     const single: grammar_req.ToolPolicy = .{ .single_call = true };
     defer reply_stop = null;
@@ -3127,12 +3121,12 @@ test "tool_choice none drops the call; single-call caps at one (buffered)" {
 
 test "Anthropic reply cut at a stop string: stop_sequence names it" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqualStrings("ab", cutAtStop("abENDcd", &.{ "zz", "END" }));
+    try std.testing.expectEqualStrings("ab", try cutAtStop(std.testing.allocator, "abENDcd", &.{ "zz", "END" }));
     defer reply_stop = null;
     const r = try formatAnthropicResponseWithThinking(alloc, "ab", false);
     defer alloc.free(r);
     try std.testing.expect(std.mem.indexOf(u8, r, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"END\"") != null);
-    _ = cutAtStop("abcd", &.{"END"});
+    _ = try cutAtStop(std.testing.allocator, "abcd", &.{"END"});
     const r2 = try formatAnthropicResponseWithThinking(alloc, "ab", false);
     defer alloc.free(r2);
     try std.testing.expect(std.mem.indexOf(u8, r2, "\"stop_reason\":\"end_turn\",\"stop_sequence\":null") != null);
@@ -3144,7 +3138,7 @@ test "generated Anthropic blocks round-trip: prompt2 extends prompt1 by the gene
     defer arena.deinit();
     const a = arena.allocator();
     // a streamed round: thinking block (with signature), text, tool_use
-    const sse = try formatAnthropicSseWithThinking(alloc, "\n auditing\n</think>Got it - full audit. Let me first get oriented.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>", true);
+    const sse = try formatAnthropicSseWithThinking(alloc, ctl.marked("\n auditing\n</think>Got it - full audit. Let me first get oriented.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>"), true);
     defer alloc.free(sse);
     try std.testing.expect(std.mem.indexOf(u8, sse, "\"signature\":\"\"") != null);
     // buffered SSE emits signature_delta before content_block_stop (like srv_anthropic)
@@ -3152,7 +3146,7 @@ test "generated Anthropic blocks round-trip: prompt2 extends prompt1 by the gene
     const sto = std.mem.indexOfPos(u8, sse, sd, "event: content_block_stop") orelse return error.MissingStop;
     try std.testing.expect(sd < sto);
     // the non-streamed round carries signature "zinc"; the client hands both back
-    const json = try formatAnthropicResponseWithThinking(alloc, "\n auditing\n</think>Got it - full audit. Let me first get oriented.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>", true);
+    const json = try formatAnthropicResponseWithThinking(alloc, ctl.marked("\n auditing\n</think>Got it - full audit. Let me first get oriented.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>"), true);
     defer alloc.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"signature\":\"zinc\"") != null);
     // rebuild the assistant turn as a client would (blocks as sent), render round 2
@@ -4157,6 +4151,9 @@ test {
     _ = @import("conv_http_test.zig");
     _ = @import("spec_test.zig");
     _ = @import("warm_prompt_test.zig");
+    _ = @import("ctl_test.zig");
+    _ = @import("ctl_http_test.zig");
+    _ = @import("../tok/ctl_cases.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
@@ -4177,13 +4174,13 @@ test "Prefilled thinking separates reasoning from answers in both JSON and SSE f
         const answer = try std.fmt.allocPrint(alloc, "\"{s}\":\"answer\"", .{case.answer_field});
         defer alloc.free(answer);
 
-        const output = try case.format(alloc, "private</think>answer<|im_end|>", true);
+        const output = try case.format(alloc, ctl.marked("private</think>answer<|im_end|>"), true);
         defer alloc.free(output);
         try std.testing.expect(std.mem.indexOf(u8, output, reasoning) != null);
         try std.testing.expect(std.mem.indexOf(u8, output, answer) != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "private"));
 
-        const interrupted = try case.format(alloc, "private<|im_end|>ignored</think>answer", true);
+        const interrupted = try case.format(alloc, ctl.marked("private<|im_end|>ignored</think>answer"), true);
         defer alloc.free(interrupted);
         try std.testing.expect(std.mem.indexOf(u8, interrupted, reasoning) != null);
         try std.testing.expect(std.mem.indexOf(u8, interrupted, "ignored") == null);
@@ -4299,7 +4296,7 @@ test "live OpenAI and Anthropic streams start inside prefilled thinking" {
         try std.testing.expectEqualStrings("Z", vocab[id]);
         vocab[id] = piece;
     }
-    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{ .{ "</think>", gen[1] }, .{ "<|endoftext|>", gen[3] } });
     defer tok.deinit();
 
     for ([_]struct {
@@ -4625,7 +4622,7 @@ test "streamed requests with a forced tool are constrained too" {
 
 test "every reply gets its own id; one stream shares it" {
     const alloc = std.testing.allocator;
-    const raw = "hello<|im_end|>";
+    const raw = ctl.marked("hello<|im_end|>");
     const a = try formatOpenAiSse(alloc, raw);
     defer alloc.free(a);
     const b = try formatOpenAiSse(alloc, raw);

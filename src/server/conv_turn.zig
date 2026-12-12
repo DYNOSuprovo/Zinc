@@ -251,7 +251,7 @@ const Gen = struct {
         if (g.halt()) return error.StopSequence; // a normal end: the reply so far stays
         try g.t.ids.append(g.t.a, id);
         g.buf.clearRetainingCapacity();
-        try g.t.cfg.tokenizer.?.appendDecodedToken(g.t.a, &g.buf, id);
+        try g.t.cfg.tokenizer.?.appendDecodedTokenMarked(g.t.a, &g.buf, id);
         try g.dec.feed(g.buf.items, g, onEvent);
     }
     fn onEvent(g: *Gen, ev: sd.Event) !void {
