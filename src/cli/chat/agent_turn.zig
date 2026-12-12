@@ -238,6 +238,10 @@ const Gen = struct {
         defer live.ids.deinit(g.a.gpa);
         defer live.out.deinit(g.a.gpa);
         defer live.think.deinit(g.a.gpa);
+        defer {
+            for (live.calls.items) |c| g.a.gpa.free(c);
+            live.calls.deinit(g.a.gpa);
+        }
         s.images = images;
         // harness turn: the repeat guard may end a looping reply
         const saved_guard = s.guard_repeat;
