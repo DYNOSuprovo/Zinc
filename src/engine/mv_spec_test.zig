@@ -164,7 +164,8 @@ test "the sm_61 PTX keeps nvcc's wide loads and inlining in the decode kernels" 
     }
     for ([_][]const u8{ "k_xe_mv", "k_xloop_mv" }) |k| {
         const got = try wide(@embedFile("../gpu/matvec_sm61.ptx"), k);
-        try testing.expect(got[0] >= 60 and got[1] >= 88 and got[2] == 0);
+        // v4 counts as 2x v2 (clang upgrades some v2 + scalar pairs to v4)
+        try testing.expect(got[0] >= 60 and got[0] * 2 + got[1] >= 60 * 2 + 88 and got[2] == 0);
     }
 }
 

@@ -285,7 +285,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     if (tokens.len >= 512 and @import("xadapt.zig").active == null) if (d.xc) |xc_| {
         const empty = xc_.s.fills == 0;
         const sparse = tokens.len >= 2048 and xc_.s.fills <= 32;
-        if (!xc_.region.fixed and xc_.region.mapped > 0 and xc_.s.n_pending == 0 and (empty or sparse)) {
+        const tight = tokens.len >= 2048 and @import("placement.zig").avail(gpu) < (1500 << 20);
+        if (!xc_.region.fixed and xc_.region.mapped > 0 and xc_.s.n_pending == 0 and (empty or sparse or tight)) {
             const prev = xc_.region.mapped;
             hal.Backend.syncStream(gpu.stream) catch {};
             if (xc_.region.resize(0)) |_| {
@@ -386,7 +387,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     if (total > long_from) if (d.ad) |x| x.dropMirror();
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
     const n_res = resCount(m, d);
-    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytesRes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0, n_res < m.layers.len) else 0) else 0;
+    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytesRes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0, n_res < m.layers.len, false) else 0) else 0;
     // decode's expert cache (serve) gives back what attention's K/V (with the reserve it sizes
     // its slots by), the selection's keys and the ring have yet to take: not a kept copy (D5)
     if (hal.oom_hook) |h| if (tokens.len >= 1024) {
@@ -441,7 +442,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         pp.mark(.embed);
         // (a short tail whose copy would cost more than the CPU's experts: on the CPU; resident layers still run on GPU)
         const want_stream = if (xp) |x| x.spans.len > 0 and n >= x.min_tokens and streamPays(x, c, n) else false;
-        const want_res = if (xp) |x| x.n_res > 0 and n >= 2 else false;
+        const want_res = if (xp) |x| x.n_res > 0 and n >= x.min_tokens else false;
         const on_gpu = if (xp) |x| (want_stream or want_res) and try x.beginMode(n, want_stream) else false;
         if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d} ({d} layers resident)\n", .{ done, n, if (on_gpu and want_stream and xp.?.ring != 0) xp.?.eg else 0, E, if (on_gpu) xp.?.n_res else 0 });
         var pending_inj: ?PendingInj = null;
@@ -994,11 +995,12 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
                 // attention at its least (a slot of K/V: layers take turns sending theirs up)
                 const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
                 const sel = PfSel.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, cand);
-                const xp = if (stream and (cand >= opts.?.min_tokens or n_res > 0)) streamDriverBytesRes(c, cand, lent, need_ring and cand >= opts.?.min_tokens) else 0;
+                const xp = if (stream and cand >= opts.?.min_tokens) streamDriverBytesRes(c, cand, lent, need_ring, false) else 0;
                 // (attention leaves 300 MB free; 50 MB of slack)
                 if (cand * tok + xp + kv + sel + (350 << 20) > free) continue;
                 const n = @min(cand, n_tok);
-                var ms = promptMs(d.xpf, c, n_tok, n, layers, stream);
+                const eff_layers = if (stream) layers - n_res else layers;
+                var ms = promptMs(d.xpf, c, n_tok, n, eff_layers, stream);
                 if (lend) ms += lend_ms_per_gb * @as(f64, @floatFromInt(head)) / 1e9;
                 if (ms < best_ms) {
                     best_ms = ms;
@@ -1016,17 +1018,18 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
 /// (xpf.acquire's carving: ring and work buffers there if they fit, else the ring alone):
 /// a layer of ring, its work buffers, and the 300 MB it leaves free.
 fn streamDriverBytes(c: anytype, n: usize, lent: usize) u64 {
-    return streamDriverBytesRes(c, n, lent, true);
+    return streamDriverBytesRes(c, n, lent, true, true);
 }
 
-fn streamDriverBytesRes(c: anytype, n: usize, lent: usize, with_ring: bool) u64 {
+fn streamDriverBytesRes(c: anytype, n: usize, lent: usize, with_ring: bool, with_reserve: bool) u64 {
     const H = c.hidden_size;
     const I = c.moe_inter;
     const ring = if (with_ring) c.num_experts * expertBytes(c) else 0;
     const act = n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
+    const res: u64 = if (with_reserve) (300 << 20) else 0;
     if (ring + act + 8 * 256 <= lent) return 0;
-    if (with_ring and ring <= lent) return act + (300 << 20);
-    return ring + act + (300 << 20);
+    if (with_ring and ring <= lent) return act + res;
+    return ring + act + res;
 }
 
 /// The expert streamer for chunks of up to `cap` tokens (made on first use), or null: the
@@ -1036,7 +1039,7 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts or d.xpf_off) return null;
     const o = xpf.Opts.fromEnv() orelse return null;
     const n_res = resCount(m, d);
-    if (cap < o.min_tokens and (n_res == 0 or cap < 2)) return null;
+    if (cap < o.min_tokens) return null;
     const res_opt: ?xpf.XPf.Res = if (n_res > 0) .{ .ptrs = d.xc.?.res, .stride = d.xc.?.slot_bytes, .off = d.xc.?.off } else null;
     if (d.xpf) |x| {
         // (experts attached again since: its spans are stale)
