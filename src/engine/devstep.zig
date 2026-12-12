@@ -134,6 +134,8 @@ pub const Dev = struct {
     am_part: Ptr = 0, // k_argmax stage one for one row: [argmax_split][2]
     am_ids: Ptr = 0, // k_argmax's id for one row (as f32 bits)
     k_mix_qn: ?hal.Func = null, // prefill_dev.pre's k_mix_qn (CUDA only), looked up on use
+    k_inj_rms_q: ?hal.Func = null, // prefill_dev fused inject + group_rms_q (CUDA only)
+    k_moe_inj_n: ?hal.Func = null, // prefill_dev fused add_sig + inject (CUDA only)
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
@@ -230,6 +232,8 @@ pub const Dev = struct {
         d.am_ids = 0;
         d.k_mix_qn = null;
         d.tls = null; // deinit reads it; d.* = undefined above drops the default
+        d.k_inj_rms_q = null;
+        d.k_moe_inj_n = null;
         d.xr = null;
         d.xr_off = false;
         d.ple_state = null;
@@ -761,7 +765,16 @@ pub const Dev = struct {
         if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq and !d.gdn_regs) { // chunkwise: prep, state, out
             const nch: u32 = @intCast((n + 63) / 64);
             try d.gdnScratch(nv, n);
-            if (d.kc == null) d.kc = .{ try d.gpu.func("k_gdn_prep"), try d.gpu.func("k_gdn_state"), try d.gpu.func("k_gdn_out") };
+            if (d.kc == null) {
+                const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
+                const tc = if (use_tc) blk: {
+                    const p = try d.gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
+                    const st_f = try d.gpu.func80("k_gdn_state_tc80") orelse break :blk null;
+                    const o_f = try d.gpu.func80("k_gdn_out_tc80") orelse break :blk null;
+                    break :blk [3]hal.Func{ p, st_f, o_f };
+                } else null;
+                d.kc = tc orelse .{ try d.gpu.func("k_gdn_prep"), try d.gpu.func("k_gdn_state"), try d.gpu.func("k_gdn_out") };
+            }
             const kc = d.kc.?;
             var scr = d.scr;
             var pp = [_]?*anyopaque{ &qkvp, &cdu, &kd, &aa, &bb, &aexp, &dtb, &scr, &rep, &nvu, &nn };

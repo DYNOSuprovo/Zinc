@@ -128,10 +128,16 @@ pub const Bufs = struct {
 
 /// hyper.pre for n tokens: x gets the mixed inputs, inj the inject weights if wanted.
 pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool) !void {
+    return preAdd(d, b, c, h, norm, n, with_inject, null);
+}
+
+const PendingInj = struct { y: Ptr, shy: Ptr = 0, scale: Ptr = 0 };
+
+fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool, pending: ?PendingInj) !void {
     const gpu = d.gpu;
     var H: u32 = @intCast(c.hidden_size);
     var hc: u32 = @intCast(c.hc_count);
-    var nn: u32 = @intCast(n);
+    const nn: u32 = @intCast(n);
     var streams = b.streams;
     var nrm = norm;
     var normed = b.normed;
@@ -141,12 +147,67 @@ pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, 
     if (nq) |q| {
         var xq = q.xq;
         var xs = q.xs;
+        if (pending) |pj| {
+            if (!hal.vulkan() and !hal.metal and !hal.hip) {
+                if (d.k_inj_rms_q == null) d.k_inj_rms_q = gpu.func("k_inject_rms_q") catch null;
+                if (d.k_inj_rms_q) |kf| {
+                    var py = pj.y;
+                    var pshy = pj.shy;
+                    var psc = pj.scale;
+                    var pinj = b.inj;
+                    var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+                    try gpu.launch(kf, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+                    return preAfterNorm(d, b, c, h, n, with_inject);
+                }
+            }
+            try finishPending(d, b, c, n, pj);
+        }
         var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
         try gpu.launch(d.k.rms_q, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
     } else {
+        if (pending) |pj| try finishPending(d, b, c, n, pj);
         var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
         try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
     }
+    return preAfterNorm(d, b, c, h, n, with_inject);
+}
+
+fn finishPending(d: *Dev, b: *Bufs, c: anytype, n: usize, pj: PendingInj) !void {
+    const H = c.hidden_size;
+    if (pj.shy != 0) {
+        if (!hal.vulkan() and !hal.metal and !hal.hip) {
+            if (d.k_moe_inj_n == null) d.k_moe_inj_n = d.gpu.func("k_moe_inject_n") catch null;
+            if (d.k_moe_inj_n) |kf| {
+                var st = b.streams;
+                var py = pj.y;
+                var pshy = pj.shy;
+                var psc = pj.scale;
+                var pinj = b.inj;
+                var Hu: u32 = @intCast(H);
+                var hcu: u32 = @intCast(c.hc_count);
+                var nn: u32 = @intCast(n);
+                var pa = [_]?*anyopaque{ &st, &py, &pshy, &psc, &pinj, &Hu, &hcu, &nn };
+                try d.gpu.launch(kf, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+                return;
+            }
+        }
+        var y = pj.y;
+        var shy = pj.shy;
+        var sc = pj.scale;
+        var Hu: u32 = @intCast(H);
+        var nn: u32 = @intCast(n);
+        var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
+        try d.gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+    }
+    try inject(d, b, c, n);
+}
+
+fn preAfterNorm(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, n: usize, with_inject: bool) !void {
+    const gpu = d.gpu;
+    var H: u32 = @intCast(c.hidden_size);
+    var hc: u32 = @intCast(c.hc_count);
+    var nn: u32 = @intCast(n);
+    var normed = b.normed;
     if (with_inject) try gpu.mmDevEach(&.{ h.down, h.inject.? }, n, b.normed, &.{ b.rank, b.inj }) else try gpu.mmDev(h.down, n, b.normed, b.rank);
     var rank = b.rank;
     var nr: u32 = @intCast(c.hc_lowrank * n);
@@ -333,7 +394,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
         const n = @min(tokens.len, per);
         const sel = if (st.kv_f32 or st.trace != null) null else PfSel.takeBytes(d.pfs, st, gpu, c, n_attn, total, n);
-        const kv = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16) null else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
+        const kv = if (PfAttn.force_gather or st.kv_f32 or (st.kv_codec != .bf16 and st.kv_codec != .nvfp4)) null else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
         // (the reserve whenever either makes a new copy, even one smaller than the old)
         const want = (kv orelse 0) + (sel orelse 0) + leave + (if (kv != null or sel != null) @as(u64, 300 << 20) else 0);
         const free = @import("placement.zig").avail(gpu);
@@ -343,7 +404,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const pfs = if (st.kv_f32 or st.trace != null or tokens.len + ahead < PfAttn.min_tokens) null else PfSel.take(&d.pfs, st.allocator, gpu, c, st, total, @min(tokens.len, per)) catch null;
     defer if (ahead == 0 or pfs == null) dropSel(st);
     errdefer dropSel(st);
-    const pfa = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, total, @min(tokens.len, per), leave) catch null;
+    const pfa = if (PfAttn.force_gather or st.kv_f32 or (st.kv_codec != .bf16 and st.kv_codec != .nvfp4) or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, total, @min(tokens.len, per), leave) catch null;
     // kept for the prompt's next slice, else its VRAM back to decode
     defer if (ahead == 0 or pfa == null) dropKept(st);
     errdefer dropKept(st);
@@ -366,7 +427,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var done: usize = 0;
     ttft.add(.setup, t_setup);
     ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
-    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, experts {s}, streamer {d} slots{s}, lm_head lent {d} MB ({d} ms down)\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else "CPU", if (plan.stream) "streamed" else "on the CPU (planned)", if (xp) |x| x.R else 0, if (xp) |x| (if (x.carve) " in the lm_head's VRAM" else "") else "", if (lent) |l| l.host.len >> 20 else 0, lend_ns / 1_000_000 });
+    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, experts {s}, streamer {d} slots{s}, lm_head lent {d} MB ({d} ms down)\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else if (pfg != null) "GPU (gather)" else "CPU", if (plan.stream) "streamed" else "on the CPU (planned)", if (xp) |x| x.R else 0, if (xp) |x| (if (x.carve) " in the lm_head's VRAM" else "") else "", if (lent) |l| l.host.len >> 20 else 0, lend_ns / 1_000_000 });
     while (done < tokens.len) {
         if (warming) warm.advance(done);
         const t_chunk = ttft.now();
@@ -383,12 +444,19 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const want_res = if (xp) |x| x.n_res > 0 and n >= 2 else false;
         const on_gpu = if (xp) |x| (want_stream or want_res) and try x.beginMode(n, want_stream) else false;
         if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d} ({d} layers resident)\n", .{ done, n, if (on_gpu and want_stream and xp.?.ring != 0) xp.?.eg else 0, E, if (on_gpu) xp.?.n_res else 0 });
+        var pending_inj: ?PendingInj = null;
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
+                if (pending_inj) |pj| {
+                    try finishPending(d, b, c, n, pj);
+                    pending_inj = null;
+                    pp.mark(.hyper);
+                }
                 try plePart(c, st, d, b, p, &ls.ple.?, li, &ch, chunk);
                 pp.mark(.ple);
             }
-            try pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+            try preAdd(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true, pending_inj);
+            pending_inj = null;
             if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
             pp.mark(.hyper);
             switch (layer.kind) {
@@ -438,8 +506,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     pp.mark(.attn_mm);
                 },
             }
-            try inject(d, b, c, n);
-            try pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+            try preAdd(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = b.y });
             pp.mark(.hyper);
             const mo = &layer.moe;
             try gpu.mmDevEach(&.{ mo.router, mo.sh_gate, mo.sh_up, mo.sh_scale }, n, b.x, &.{ b.logits, b.sg, b.su, b.scale });
@@ -473,14 +540,15 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                 try gpu.put(b.y, ch.ys[0 .. n * H]);
                 pp.mark(.xcpu);
             }
-            var y = b.y;
-            var shy = b.shy;
-            var sc = b.scale;
-            var Hu: u32 = @intCast(H);
-            var nn: u32 = @intCast(n);
-            var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-            try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
-            try inject(d, b, c, n);
+            if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+                pending_inj = .{ .y = b.y, .shy = b.shy, .scale = b.scale };
+            } else {
+                try finishPending(d, b, c, n, .{ .y = b.y, .shy = b.shy, .scale = b.scale });
+                pp.mark(.hyper);
+            }
+        }
+        if (pending_inj) |pj| {
+            try finishPending(d, b, c, n, pj);
             pp.mark(.hyper);
         }
         if (st.taps) |tp| try tp.fetch(gpu, n);

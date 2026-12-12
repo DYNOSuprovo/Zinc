@@ -39,7 +39,11 @@ pub const PfAttn = struct {
     ftc: hal.Func = null, // k_pf_attend_tc (cc 8.0+), K/V F16 on the device then
     ftc2: hal.Func = null, // k_pf_attend_tc2: 2-token packed MMA for dense prefix
     cvt: hal.Func = null, // k_bf16_f16
+    fnv4: hal.Func = null, // k_nv4_to_16: decode NVFP4 rows directly to FP16/BF16 on GPU
     fq: hal.Func = null, // k_pf_qprep
+    nv4: bool = false, // device K/V sourced from NVFP4 host rows (as.k4/as.v4)
+    nv4_buf: Ptr = 0, // device staging for raw NVFP4 upload chunks
+    nv4_cap: usize = 0,
     tab: Ptr = 0, // [n][rot] cos | sin, for qprep
     nrm: Ptr = 0, // q's norm weights
     rot: u32,
@@ -56,6 +60,7 @@ pub const PfAttn = struct {
     // union of its groups and its recent rows (BF16; NVFP4 hosts decoded)
     gather: bool = false,
     gk: []u16 = &.{}, // staged K rows, then V rows
+    gnv4: []u8 = &.{}, // staged raw NVFP4 K rows, then V rows
     gmap: []u32 = &.{}, // group -> its gathered index
     gsrc: []u32 = &.{}, // gathered row -> source token index
     gsel: []u32 = &.{}, // the groups renumbered
@@ -130,6 +135,7 @@ pub const PfAttn = struct {
             x.cvt = (try gpu.func80("k_bf16_f16")).?;
         };
         x.fq = try gpu.func("k_pf_qprep");
+        x.fnv4 = gpu.func("k_nv4_to_16") catch null;
         x.tab = try B.allocFor(.prefill, n * 4 * c.rotary_dim);
         x.nrm = try B.allocFor(.prefill, 4 * c.head_dim);
         x.stage = B.allocHostRing(n * 4 * x.kb) catch .{};
@@ -214,66 +220,93 @@ pub const PfAttn = struct {
         }
         gathered += 1;
         const kvd: usize = x.nkv * x.hd;
-        if (x.gk.len < 2 * rows * kvd) {
-            const was = x.gk.len * 2; // the ledger's `gather` (mem.zig)
-            x.gk = try x.gpa.realloc(x.gk, 2 * rows * kvd);
-            mem.ram.getPtr(.gather).resize(was, x.gk.len * 2);
-        }
-        const sk = x.gk[0 .. rows * kvd];
-        const sv = x.gk[rows * kvd ..][0 .. rows * kvd];
-        if (pool != null and rows >= 64) {
-            if (x.gsrc.len < rows) x.gsrc = try x.gpa.realloc(x.gsrc, rows);
-            const src = x.gsrc[0..rows];
-            var r: usize = 0;
-            for (map, 0..) |m, g| if (m != none) {
-                for (0..gsz) |i| src[r + i] = @intCast(g * gsz + i);
-                r += gsz;
-            };
-            for (tail0..p0 + n) |t| {
-                src[r] = @intCast(t);
-                r += 1;
-            }
-            const tasks = @min(rows, 4 * (pool.?.threads.len + 1));
-            const Job = struct {
-                x: *const PfAttn,
-                as: *const AttnState,
-                nv4: bool,
-                src: []const u32,
-                sk: []u16,
-                sv: []u16,
-                rows: usize,
-                tasks: usize,
-                kvd: usize,
-                fn work(ptr: *anyopaque, ti: usize) void {
-                    const j: *@This() = @ptrCast(@alignCast(ptr));
-                    const r0 = ti * j.rows / j.tasks;
-                    const r1 = (ti + 1) * j.rows / j.tasks;
-                    for (r0..r1) |ri| j.x.stageRow(j.as, j.nv4, j.src[ri], j.sk[ri * j.kvd ..][0..j.kvd], j.sv[ri * j.kvd ..][0..j.kvd]);
-                }
-            };
-            var job: Job = .{ .x = x, .as = as, .nv4 = nv4, .src = src, .sk = sk, .sv = sv, .rows = rows, .tasks = tasks, .kvd = kvd };
-            pool.?.run(tasks, &job, Job.work);
-        } else {
-            var r: usize = 0;
-            for (map, 0..) |m, g| if (m != none) {
-                for (0..gsz) |i| x.stageRow(as, nv4, g * gsz + i, sk[(r + i) * kvd ..][0..kvd], sv[(r + i) * kvd ..][0..kvd]);
-                r += gsz;
-            };
-            for (tail0..p0 + n) |t| {
-                x.stageRow(as, nv4, t, sk[r * kvd ..][0..kvd], sv[r * kvd ..][0..kvd]);
-                r += 1;
-            }
-        }
         const gpu = x.gpu;
-        try gpu.segEnd();
-        try B.upload(x.kv[0], std.mem.sliceAsBytes(sk), gpu.stream);
-        try B.upload(x.kv[1], std.mem.sliceAsBytes(sv), gpu.stream);
-        if (x.cvt != null) for (x.kv[0..2]) |d| { // F16 for the TC attend, as kvUp
-            var pd = d;
-            var cnt: u64 = rows * kvd;
-            var pa = [_]?*anyopaque{ &pd, &cnt };
-            try gpu.launch(x.cvt, .{ @intCast((cnt + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
-        };
+        if (nv4 and x.fnv4 != null) {
+            const rb = as.k4.row_bytes;
+            if (x.gnv4.len < 2 * rows * rb) {
+                const was = x.gnv4.len;
+                x.gnv4 = try x.gpa.realloc(x.gnv4, 2 * rows * rb);
+                mem.ram.getPtr(.gather).resize(was, x.gnv4.len);
+            }
+            const sk4 = x.gnv4[0 .. rows * rb];
+            const sv4 = x.gnv4[rows * rb ..][0 .. rows * rb];
+            var r: usize = 0;
+            for (map, 0..) |m, g| if (m != none) {
+                for (0..gsz) |i| {
+                    @memcpy(sk4[(r + i) * rb ..][0..rb], as.k4.row(g * gsz + i));
+                    @memcpy(sv4[(r + i) * rb ..][0..rb], as.v4.row(g * gsz + i));
+                }
+                r += gsz;
+            };
+            for (tail0..p0 + n) |t| {
+                @memcpy(sk4[r * rb ..][0..rb], as.k4.row(t));
+                @memcpy(sv4[r * rb ..][0..rb], as.v4.row(t));
+                r += 1;
+            }
+            try gpu.segEnd();
+            try x.uploadNv4Host(x.kv[0], sk4, rows, rb);
+            try x.uploadNv4Host(x.kv[1], sv4, rows, rb);
+        } else {
+            if (x.gk.len < 2 * rows * kvd) {
+                const was = x.gk.len * 2; // the ledger's `gather` (mem.zig)
+                x.gk = try x.gpa.realloc(x.gk, 2 * rows * kvd);
+                mem.ram.getPtr(.gather).resize(was, x.gk.len * 2);
+            }
+            const sk = x.gk[0 .. rows * kvd];
+            const sv = x.gk[rows * kvd ..][0 .. rows * kvd];
+            if (pool != null and rows >= 64) {
+                if (x.gsrc.len < rows) x.gsrc = try x.gpa.realloc(x.gsrc, rows);
+                const src = x.gsrc[0..rows];
+                var r: usize = 0;
+                for (map, 0..) |m, g| if (m != none) {
+                    for (0..gsz) |i| src[r + i] = @intCast(g * gsz + i);
+                    r += gsz;
+                };
+                for (tail0..p0 + n) |t| {
+                    src[r] = @intCast(t);
+                    r += 1;
+                }
+                const tasks = @min(rows, 4 * (pool.?.threads.len + 1));
+                const Job = struct {
+                    x: *const PfAttn,
+                    as: *const AttnState,
+                    nv4: bool,
+                    src: []const u32,
+                    sk: []u16,
+                    sv: []u16,
+                    rows: usize,
+                    tasks: usize,
+                    kvd: usize,
+                    fn work(ptr: *anyopaque, ti: usize) void {
+                        const j: *@This() = @ptrCast(@alignCast(ptr));
+                        const r0 = ti * j.rows / j.tasks;
+                        const r1 = (ti + 1) * j.rows / j.tasks;
+                        for (r0..r1) |ri| j.x.stageRow(j.as, j.nv4, j.src[ri], j.sk[ri * j.kvd ..][0..j.kvd], j.sv[ri * j.kvd ..][0..j.kvd]);
+                    }
+                };
+                var job: Job = .{ .x = x, .as = as, .nv4 = nv4, .src = src, .sk = sk, .sv = sv, .rows = rows, .tasks = tasks, .kvd = kvd };
+                pool.?.run(tasks, &job, Job.work);
+            } else {
+                var r: usize = 0;
+                for (map, 0..) |m, g| if (m != none) {
+                    for (0..gsz) |i| x.stageRow(as, nv4, g * gsz + i, sk[(r + i) * kvd ..][0..kvd], sv[(r + i) * kvd ..][0..kvd]);
+                    r += gsz;
+                };
+                for (tail0..p0 + n) |t| {
+                    x.stageRow(as, nv4, t, sk[r * kvd ..][0..kvd], sv[r * kvd ..][0..kvd]);
+                    r += 1;
+                }
+            }
+            try gpu.segEnd();
+            try B.upload(x.kv[0], std.mem.sliceAsBytes(sk), gpu.stream);
+            try B.upload(x.kv[1], std.mem.sliceAsBytes(sv), gpu.stream);
+            if (x.cvt != null) for (x.kv[0..2]) |d| { // F16 for the TC attend, as kvUp
+                var pd = d;
+                var cnt: u64 = rows * kvd;
+                var pa = [_]?*anyopaque{ &pd, &cnt };
+                try gpu.launch(x.cvt, .{ @intCast((cnt + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+            };
+        }
         if (x.gsel.len < n * kb) x.gsel = try x.gpa.realloc(x.gsel, n * kb);
         for (0..n) |t| for (sel[t * kb ..][0..@min((p0 + t + 1) / gsz, kb)], x.gsel[t * kb ..][0..@min((p0 + t + 1) / gsz, kb)]) |g, *d| {
             d.* = if (g < g0) map[g] else @intCast(u + g - g0);
@@ -308,11 +341,14 @@ pub const PfAttn = struct {
     pub fn deinit(x: *PfAttn) void {
         B.syncStream(x.gpu.stream) catch {};
         mem.ram.getPtr(.gather).resize(x.gk.len * 2, 0);
+        mem.ram.getPtr(.gather).resize(x.gnv4.len, 0);
         x.gpa.free(x.gk);
+        x.gpa.free(x.gnv4);
         x.gpa.free(x.gmap);
         x.gpa.free(x.gsrc);
         x.gpa.free(x.gsel);
         for (x.kv) |p| B.free(p);
+        B.free(x.nv4_buf);
         B.free(x.qd);
         B.free(x.sd);
         B.free(x.tab);
@@ -332,13 +368,12 @@ pub const PfAttn = struct {
     /// slot's copy if it is st's and holds what it needs, else a new one (or null, as init).
     /// Rows past p0, or whose last row changed (a rewind), go up again.
     pub fn take(slot: *?*PfAttn, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, layers: anytype, p0: usize, cap: usize, n: usize, leave: u64) !?*PfAttn {
-        // this path gathers BF16 rows (kvUp as.k/as.v, kept by check); coded KV
-        // (int8/NVFP4, stacked prefill) must go through the CPU core instead.
-        // st is the caller's *State (prefill_dev passes it).
         const sstate: *const State = @ptrCast(@alignCast(st));
-        if (sstate.kv_f32 or sstate.kv_codec != .bf16) return null;
+        const nv4 = sstate.kv_codec == .nvfp4;
+        if (sstate.kv_f32 or (sstate.kv_codec != .bf16 and !nv4)) return null;
+        if (nv4 and (gpu.func("k_nv4_to_16") catch null) == null) return null;
         if (slot.*) |x| {
-            if (x.serves(st, gpu, cap, n)) {
+            if (x.serves(st, nv4, gpu, cap, n)) {
                 x.check(layers, p0);
                 kept += 1;
                 return x;
@@ -347,22 +382,25 @@ pub const PfAttn = struct {
             slot.* = null;
         }
         const x = try initLeaving(gpa, gpu, c, cap, n, leave) orelse return null;
+        x.nv4 = nv4;
         x.owner = st;
         slot.* = x;
         return x;
     }
 
-    fn serves(x: *const PfAttn, st: *const anyopaque, gpu: *const Gpu, cap: usize, n: usize) bool {
-        return x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
+    fn serves(x: *const PfAttn, st: *const anyopaque, nv4: bool, gpu: *const Gpu, cap: usize, n: usize) bool {
+        return x.owner == st and x.nv4 == nv4 and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
     }
 
     /// VRAM take() has yet to get (every layer's K/V asked for): null when slot's copy
     /// serves (nothing made), else a new one less the old it frees first (0 when the old
     /// was larger: a new one is still made, its slots sized by the reserve).
     pub fn takeBytes(slot: ?*const PfAttn, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) ?u64 {
+        const sstate: *const State = @ptrCast(@alignCast(st));
+        const nv4 = sstate.kv_codec == .nvfp4;
         const new = slotBytes(c, n_attn, n_attn, cap, n);
         const x = slot orelse return new;
-        return if (x.serves(st, gpu, cap, n)) null else new -| slotBytes(c, x.slots, n_attn, x.cap, x.n_cap);
+        return if (x.serves(st, nv4, gpu, cap, n)) null else new -| slotBytes(c, x.slots, n_attn, x.cap, x.n_cap);
     }
 
     fn check(x: *PfAttn, layers: anytype, p0: usize) void {
@@ -373,10 +411,12 @@ pub const PfAttn = struct {
             const h = x.have[s];
             if (h == 0) continue;
             const as = &layers[li].attn.?;
-            const rb = as.k.row_bytes;
-            const keep = h <= p0 and h <= as.k.len and
-                std.mem.eql(u8, as.k.row(h - 1), x.last[2 * ix * rb ..][0..rb]) and
-                std.mem.eql(u8, as.v.row(h - 1), x.last[(2 * ix + 1) * rb ..][0..rb]);
+            const rk = if (x.nv4) &as.k4 else &as.k;
+            const rv = if (x.nv4) &as.v4 else &as.v;
+            const rb = rk.row_bytes;
+            const keep = h <= p0 and h <= rk.len and
+                std.mem.eql(u8, rk.row(h - 1), x.last[2 * ix * rb ..][0..rb]) and
+                std.mem.eql(u8, rv.row(h - 1), x.last[(2 * ix + 1) * rb ..][0..rb]);
             if (!keep) x.have[s] = 0;
         };
     }
@@ -412,6 +452,15 @@ pub const PfAttn = struct {
             x.have[s] = 0;
         }
         const from = @min(x.have[s], p0);
+        if (x.nv4) {
+            try x.uploadNv4Rows(x.kv[2 * s], &as.k4, from, p0 + n);
+            try x.uploadNv4Rows(x.kv[2 * s + 1], &as.v4, from, p0 + n);
+            x.have[s] = p0 + n;
+            const rb = as.k4.row_bytes;
+            @memcpy(x.last[2 * ix * rb ..][0..rb], as.k4.row(p0 + n - 1));
+            @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], as.v4.row(p0 + n - 1));
+            return;
+        }
         try up(x.gpu, x.kv[2 * s], &as.k, from, p0 + n);
         try up(x.gpu, x.kv[2 * s + 1], &as.v, from, p0 + n);
         x.have[s] = p0 + n;
@@ -424,6 +473,51 @@ pub const PfAttn = struct {
         const rb = as.k.row_bytes;
         @memcpy(x.last[2 * ix * rb ..][0..rb], as.k.row(p0 + n - 1));
         @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], as.v.row(p0 + n - 1));
+    }
+
+    fn ensureNv4Buf(x: *PfAttn, rows: usize, rb: usize) !void {
+        const cap = @min(rows, 4096);
+        if (x.nv4_cap >= cap and x.nv4_buf != 0) return;
+        B.free(x.nv4_buf);
+        x.nv4_buf = try B.allocFor(.prefill, cap * rb);
+        x.nv4_cap = cap;
+    }
+
+    fn decodeNv4Chunk(x: *PfAttn, dst: Ptr, n_tok: usize) !void {
+        var ps = x.nv4_buf;
+        var pd = dst;
+        var nrows: u64 = @as(u64, n_tok) * x.nkv;
+        var hd = x.hd;
+        var to_f16: u32 = @intFromBool(x.cvt != null);
+        var pa = [_]?*anyopaque{ &ps, &pd, &nrows, &hd, &to_f16 };
+        const threads: u64 = nrows * (x.hd / 2);
+        try x.gpu.launch(x.fnv4, .{ @intCast((threads + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+    }
+
+    fn uploadNv4Rows(x: *PfAttn, dst_base: Ptr, r: *const Rows, from: usize, to: usize) !void {
+        if (from >= to) return;
+        try x.ensureNv4Buf(to - from, r.row_bytes);
+        const row16 = @as(usize, x.nkv) * x.hd * 2;
+        var t0 = from;
+        while (t0 < to) {
+            const end = @min(to, t0 + x.nv4_cap);
+            try upBase(x.gpu, x.nv4_buf, r, t0, end);
+            try x.decodeNv4Chunk(dst_base + t0 * row16, end - t0);
+            t0 = end;
+        }
+    }
+
+    fn uploadNv4Host(x: *PfAttn, dst_base: Ptr, src: []const u8, rows: usize, rb: usize) !void {
+        if (rows == 0) return;
+        try x.ensureNv4Buf(rows, rb);
+        const row16 = @as(usize, x.nkv) * x.hd * 2;
+        var t0: usize = 0;
+        while (t0 < rows) {
+            const cnt = @min(rows - t0, x.nv4_cap);
+            try B.upload(x.nv4_buf, src[t0 * rb ..][0 .. cnt * rb], x.gpu.stream);
+            try x.decodeNv4Chunk(dst_base + t0 * row16, cnt);
+            t0 += cnt;
+        }
     }
 
     /// The chunk's n queries and gates made on the GPU from the projection qg (device,
@@ -517,6 +611,17 @@ fn up(gpu: *Gpu, d: Ptr, r: *const Rows, from: usize, to: usize) !void {
         const end = @min(to, ((t >> r.shift) + 1) << r.shift);
         const first = r.row(t);
         try B.upload(d + t * r.row_bytes, first.ptr[0 .. (end - t) * r.row_bytes], gpu.stream);
+        t = end;
+    }
+}
+
+/// Rows [from, to) of r to the device staging buffer d starting at offset 0.
+fn upBase(gpu: *Gpu, d: Ptr, r: *const Rows, from: usize, to: usize) !void {
+    var t = from;
+    while (t < to) {
+        const end = @min(to, ((t >> r.shift) + 1) << r.shift);
+        const first = r.row(t);
+        try B.upload(d + (t - from) * r.row_bytes, first.ptr[0 .. (end - t) * r.row_bytes], gpu.stream);
         t = end;
     }
 }

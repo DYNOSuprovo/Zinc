@@ -1403,6 +1403,39 @@ extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, c
     normQ(g, w + o, out, xq, xs, o, group, inv);
 }
 
+// Multi-token prefill fused inject (+ optional MoE scaled shared add) + group RMSNorm + int8 quant.
+// grid = (hc * n, 1, 1), block = (1024, 1, 1); inj holds activated 2*sigmoid(raw/hc).
+extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams, const float *y, const float *shy, const float *scale,
+                                                                  const float *inj, const float *w, float *out, signed char *xq,
+                                                                  float *xs, unsigned group, float eps, unsigned hc) {
+    unsigned b = blockIdx.x, t = b / hc, s = b % hc;
+    size_t o = (size_t)b * group;
+    float *g = streams + o;
+    const float *yt = y + (size_t)t * group;
+    const float *shyt = shy ? shy + (size_t)t * group : nullptr;
+    float f = inj[b], sg = shyt ? sigm(scale[t]) : 0.f, ss = 0.f;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) {
+        float v = g[i] + f * (shyt ? yt[i] + sg * shyt[i] : yt[i]);
+        g[i] = v;
+        ss += v * v;
+    }
+    float inv = rsqrtf(blockSum(ss) / group + eps);
+    normQ(g, w + (size_t)s * group, out, xq, xs, o, group, inv);
+}
+
+// Multi-token fused MoE scaled shared add + stream inject (reads y and shy once across all hc streams).
+// grid = ((H * n + 255) / 256, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void k_moe_inject_n(float *streams, const float *y, const float *shy, const float *scale,
+                                          const float *inj, unsigned H, unsigned hc, unsigned n) {
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H * n) return;
+    unsigned t = idx / H, j = idx - t * H;
+    float val = y[idx] + sigm(scale[t]) * shy[idx];
+    float *st = streams + (size_t)t * hc * H + j;
+    const float *in = inj + (size_t)t * hc;
+    for (unsigned s = 0; s < hc; s++) st[(size_t)s * H] += in[s] * val;
+}
+
 // Write a, b (values base+lane, base+32+lane of x) and their int8 copy with a scale per 64.
 __device__ __forceinline__ void put64q(float *out, signed char *xq, float *xs, unsigned base, unsigned lane, float a, float b) {
     out[base + lane] = a;
@@ -3101,6 +3134,32 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_key8(const float *src, 
 // The NVFP4 encoder alone (tests): n_rows rows of n values.
 extern "C" __global__ void __launch_bounds__(128) k_nv4_rows(const float *src, unsigned char *dst, unsigned n) {
     ad_nv4_row(src + (size_t)blockIdx.x * n, n, dst + (size_t)blockIdx.x * (n / 2 + n / 16 + 4));
+}
+
+// Decode n_rows NVFP4 head rows (hd values each, rowBytes = hd/2 + hd/16 + 4) directly to FP16 or BF16.
+extern "C" __global__ void __launch_bounds__(256) k_nv4_to_16(const unsigned char *src, unsigned short *dst,
+                                                              unsigned long long n_rows, unsigned hd, unsigned to_f16) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned half_hd = hd >> 1;
+    if (idx >= n_rows * half_hd) return;
+    unsigned long long r = idx / half_hd;
+    unsigned j = (unsigned)(idx - r * half_hd);
+    unsigned rb = half_hd + (hd >> 4) + 4;
+    const unsigned char *row = src + r * rb;
+    const unsigned char *gp = row + half_hd + (hd >> 4);
+    unsigned gu = (unsigned)gp[0] | ((unsigned)gp[1] << 8) | ((unsigned)gp[2] << 16) | ((unsigned)gp[3] << 24);
+    float sc = ad_e4m3f(row[half_hd + (j >> 3)]) * __uint_as_float(gu);
+    unsigned b = row[j];
+    float v0 = ad_e2m1f(b & 0xFu) * sc;
+    float v1 = ad_e2m1f(b >> 4) * sc;
+    unsigned short *o = dst + r * hd + j * 2;
+    if (to_f16) {
+        unsigned short h0 = __half_as_ushort(__float2half_rn(v0));
+        unsigned short h1 = __half_as_ushort(__float2half_rn(v1));
+        *(unsigned *)o = (unsigned)h0 | ((unsigned)h1 << 16);
+    } else {
+        *(unsigned *)o = (unsigned)ad_bf16(v0) | ((unsigned)ad_bf16(v1) << 16);
+    }
 }
 
 // The int8 encoder alone (tests): n_rows rows of n values.

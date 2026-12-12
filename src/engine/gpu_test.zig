@@ -788,7 +788,19 @@ const GdnIn = struct {
         var p_prep = [_]?*anyopaque{ &pq, &cdu, &kd, &pa, &pb, &pe, &pd, &scr, &rep, &nvu, &nn };
         var p_state = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &scr, &po, &rep, &nvu, &nn };
         var p_out = [_]?*anyopaque{ &pq, &cdu, &kd, &pz, &pw, &scr, &po, &rep, &nvu, &eps, &gsl, &nn };
-        const f = [_]hal.Func{ try gpu.func("k_gdn_head_n128"), try gpu.func("k_gdn_prep"), try gpu.func("k_gdn_state"), try gpu.func("k_gdn_out") };
+        const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
+        const kc = if (use_tc) blk: {
+            const p = try gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
+            const st_f = try gpu.func80("k_gdn_state_tc80") orelse break :blk null;
+            const o_f = try gpu.func80("k_gdn_out_tc80") orelse break :blk null;
+            break :blk [3]hal.Func{ p, st_f, o_f };
+        } else null;
+        const f = [_]hal.Func{
+            try gpu.func("k_gdn_head_n128"),
+            if (kc) |k| k[0] else try gpu.func("k_gdn_prep"),
+            if (kc) |k| k[1] else try gpu.func("k_gdn_state"),
+            if (kc) |k| k[2] else try gpu.func("k_gdn_out"),
+        };
         const nvg: u32 = @intCast(g.nv);
         const ncg: u32 = @intCast(nch);
         var t0: u64 = 0;

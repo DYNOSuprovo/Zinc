@@ -146,7 +146,7 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
     for ([_]bool{ false, true }) |nv4| {
         try testing.expect(try x.gatherAttend(&as, nv4, p0, n, q, sel, out));
         // the ledger: the staged rows are `gather`'s while x holds them
-        try testing.expectEqual(g0 + std.mem.sliceAsBytes(x.gk).len, gather.get());
+        try testing.expectEqual(g0 + std.mem.sliceAsBytes(x.gk).len + x.gnv4.len, gather.get());
         try gpu.get(got, out);
         var worst: f32 = 0;
         for (0..n) |t| {
@@ -237,7 +237,7 @@ test "gathered K/V (no room for the context's, or NVFP4 rows) matches the CPU pr
         cpu.kv_codec = codec;
         const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
         defer gpa.free(want);
-        PfAttn.force_gather = codec == .bf16; // NVFP4 has no whole-context copy anyway
+        PfAttn.force_gather = true; // test gather path explicitly for both bf16 and nvfp4
         const before = PfAttn.gathered;
         var st = try mz.State.init(gpa, &model);
         defer st.deinit();
@@ -262,6 +262,50 @@ test "gathered K/V (no room for the context's, or NVFP4 rows) matches the CPU pr
         std.debug.print("gathered NVFP4 prefill vs CPU: mean logit error {d:.4} of mean {d:.3}\n", .{ d / @as(f64, @floatFromInt(want.len)), m / @as(f64, @floatFromInt(want.len)) });
         try testing.expect(d < 0.01 * m);
     }
+    try testing.expect(!gpu.failed);
+}
+
+test "whole-context NVFP4 prefill attention on GPU matches CPU prefill (tiny model)" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 3000);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(6);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    cpu.kv_codec = .nvfp4;
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    const before_calls = PfAttn.calls;
+    const before_gather = PfAttn.gathered;
+    var st = try mz.State.init(gpa, &model);
+    defer st.deinit();
+    st.kv_codec = .nvfp4;
+    st.gpu = gpu;
+    st.trunk = dev;
+    st.prefill_chunk = 1024;
+    const got = (try model.prefill(&st, toks, true, null)).?;
+    try testing.expect(PfAttn.calls > before_calls);
+    try testing.expectEqual(before_gather, PfAttn.gathered);
+    var d: f64 = 0;
+    var m: f64 = 0;
+    for (want, got) |x, y| {
+        d += @abs(x - y);
+        m += @abs(x);
+    }
+    try testing.expect(d < 0.01 * m);
     try testing.expect(!gpu.failed);
 }
 
