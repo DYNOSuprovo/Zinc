@@ -1,6 +1,7 @@
 const std = @import("std");
 const ascii = @import("ascii.zig");
 const pretok = @import("pretok.zig");
+const ctl = @import("ctl.zig");
 
 /// Exact GPT-2 / Qwen2-4 byte-to-Unicode table (256 bytes -> UTF-8 strings).
 /// Maps space (0x20) -> 'Ġ' (U+0120), newline (0x0A) -> 'Ċ' (U+010A), etc.
@@ -60,6 +61,14 @@ pub const Tokenizer = struct {
     byte_level_unicode: bool = false,
     ignore_merges: bool = false,
     allocator: std.mem.Allocator,
+
+    /// Whether `id` is one of ctl.tags as an added token: what a marked decode marks.
+    /// By content, as appendDecodedToken tells added tokens.
+    pub fn isCtl(self: *const Tokenizer, id: u32) bool {
+        const raw = self.tokenBytes(id);
+        for (ctl.tags) |t| if (std.mem.eql(u8, raw, t)) return self.special_to_id.contains(raw);
+        return false;
+    }
 
     pub fn init(alloc: std.mem.Allocator, vocab: []const []const u8, merge_pairs: []const [3]u32, specials: []const struct { []const u8, u32 }) !Tokenizer {
         const id_to_bytes = try alloc.alloc([]u8, vocab.len);
@@ -141,6 +150,23 @@ pub const Tokenizer = struct {
                 try out.appendSlice(alloc, raw[i .. i + seq_len]);
             }
             i += seq_len;
+        }
+    }
+
+    /// appendDecodedToken for the stream decoder: a control token's text comes after
+    /// ctl.mark, and an ordinary token's 0xFF byte (which could start a forged mark) becomes
+    /// U+FFFD, what the decoder makes of it anyway.
+    pub fn appendDecodedTokenMarked(self: *const Tokenizer, alloc: std.mem.Allocator, out: *std.ArrayList(u8), id: u32) !void {
+        if (self.isCtl(id)) {
+            try out.appendSlice(alloc, ctl.mark);
+            return self.appendDecodedToken(alloc, out, id);
+        }
+        const start = out.items.len;
+        try self.appendDecodedToken(alloc, out, id);
+        var i = start;
+        while (std.mem.indexOfScalarPos(u8, out.items, i, 0xff)) |at| {
+            try out.replaceRange(alloc, at, 1, "\u{fffd}");
+            i = at + "\u{fffd}".len;
         }
     }
 
@@ -416,6 +442,14 @@ pub const Tokenizer = struct {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(alloc);
         for (ids) |id| try self.appendDecodedToken(alloc, &buf, id);
+        return buf.toOwnedSlice(alloc);
+    }
+
+    /// The marked decode of `ids` (appendDecodedTokenMarked), for the stream decoder.
+    pub fn decodeMarked(self: *const Tokenizer, alloc: std.mem.Allocator, ids: []const u32) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(alloc);
+        for (ids) |id| try self.appendDecodedTokenMarked(alloc, &buf, id);
         return buf.toOwnedSlice(alloc);
     }
 

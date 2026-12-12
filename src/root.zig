@@ -51,6 +51,7 @@ pub const pyjson = @import("tok/pyjson.zig");
 pub const ascii = @import("tok/ascii.zig");
 pub const pretok = @import("tok/pretok.zig");
 pub const stream_decoder = @import("tok/stream_decoder.zig");
+pub const tok_ctl = @import("tok/ctl.zig");
 pub const sampler = @import("tok/sampler.zig");
 pub const grammar = @import("tok/grammar.zig");
 pub const grammar_constraint = @import("tok/grammar_constraint.zig");
