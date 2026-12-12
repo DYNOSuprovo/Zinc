@@ -385,9 +385,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d} ({d} layers resident)\n", .{ done, n, if (on_gpu and want_stream and xp.?.ring != 0) xp.?.eg else 0, E, if (on_gpu) xp.?.n_res else 0 });
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
-                try gpu.get(ch.streams[0 .. n * H4], b.streams);
-                try plePart(c, st, d, b, p, &ls.ple.?, &ch, chunk);
-                try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+                try plePart(c, st, d, b, p, &ls.ple.?, li, &ch, chunk);
                 pp.mark(.ple);
             }
             try pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
@@ -527,22 +525,73 @@ fn restoreFailed(gpu: anytype, m: *const Model) void {
     std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
 }
 
-/// prefill.plePart with its two projections on the device (the tensor cores for bf16): x
-/// takes the embeddings, normed and y the keys and values (all free until pre).
-fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, ch: *prefill.Chunk, chunk: []const u32) !void {
+/// prefill.plePart on the GPU: streams stay in VRAM (no 434 MB/chunk PCIe roundtrip);
+/// only the gathered embeddings and the tiny conv ring cross PCIe. Falls back to CPU if needed.
+fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, li: usize, ch: *prefill.Chunk, chunk: []const u32) !void {
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
     const E = c.ple_embed_dim;
     const n = chunk.len;
-    if (E > H or d.gpu.find(p.key) == null or d.gpu.find(p.value) == null) return prefill.plePart(c, st, p, ps, ch, chunk);
+    const gpu = d.gpu;
+    if (E > H or gpu.find(p.key) == null or gpu.find(p.value) == null) {
+        try gpu.get(ch.streams[0 .. n * H4], b.streams);
+        prefill.plePart(c, st, p, ps, ch, chunk);
+        try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+        return;
+    }
     const t0 = @import("gpu.zig").Gpu.now();
     defer st.prof.ple += @import("gpu.zig").Gpu.now() - t0;
     @import("ple.zig").gatherChunk(c, st, p, ps, chunk, ch.emb[0 .. n * E]);
-    try d.gpu.put(b.x, ch.emb[0 .. n * E]);
-    try d.gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
-    try d.gpu.get(ch.pkey[0 .. n * H4], b.normed);
-    try d.gpu.get(ch.pval[0 .. n * H], b.y);
+    try gpu.put(b.x, ch.emb[0 .. n * E]);
+    try gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
+    if (!hal.metal and !hal.vulkan() and !hal.hip) {
+        if (d.pleLayer(c, p, ps, li)) |pd| {
+            const k_norms = gpu.func("k_ple_norms_n") catch null;
+            const k_conv = gpu.func("k_ple_conv_n") catch null;
+            if (k_norms != null and k_conv != null) {
+                try gpu.put(pd.ring, ps.ring);
+                var p_st = b.streams;
+                var p_key = b.normed;
+                var p_val = b.y;
+                var p_k1p = pd.key1p;
+                var p_q1p = pd.query1p;
+                var p_c1p = pd.conv1p;
+                var p_cin = b.gate; // aliased to qkv (H4 floats/tok), free before GDN/attn
+                var Hu: u32 = @intCast(H);
+                var hcu: u32 = @intCast(c.hc_count);
+                var eps: f32 = c.rms_norm_eps;
+                var pn = [_]?*anyopaque{ &p_st, &p_key, &p_val, &p_k1p, &p_q1p, &p_c1p, &p_cin, &Hu, &hcu, &eps };
+                try gpu.launch(k_norms.?, .{ @intCast(n), hcu, 1 }, .{ 256, 1, 1 }, 0, &pn);
+
+                var p_cw = pd.convw;
+                var p_ring = pd.ring;
+                var next0: u32 = @intCast(ps.next);
+                var frames: u32 = @intCast(pd.frames);
+                var H4u: u32 = @intCast(H4);
+                var Ku: u32 = @intCast(p.kernel);
+                var dil: u32 = @intCast(p.dilation);
+                var nu: u32 = @intCast(n);
+                var pc = [_]?*anyopaque{ &p_st, &p_key, &p_cin, &p_cw, &p_ring, &next0, &frames, &H4u, &Ku, &dil, &nu };
+                try gpu.launch(k_conv.?, grid(n * H4), .{ 256, 1, 1 }, 0, &pc);
+
+                // bring back only the last min(n, frames) cin rows to advance host ring
+                const take = @min(n, pd.frames);
+                const start_t = n - take;
+                try gpu.get(ch.gate[0 .. take * H4], b.gate + start_t * H4 * 4);
+                for (0..take) |i| {
+                    const slot = (ps.next + start_t + i) % pd.frames;
+                    @memcpy(ps.ring[slot * H4 ..][0..H4], ch.gate[i * H4 ..][0..H4]);
+                }
+                ps.next = (ps.next + n) % pd.frames;
+                return;
+            }
+        } else |_| {}
+    }
+    try gpu.get(ch.streams[0 .. n * H4], b.streams);
+    try gpu.get(ch.pkey[0 .. n * H4], b.normed);
+    try gpu.get(ch.pval[0 .. n * H], b.y);
     @import("ple.zig").coreChunk(c, p, ps, st.pool, ch.streams[0 .. n * H4], ch.pkey[0 .. n * H4], ch.pval[0 .. n * H], n, ch.gate[0 .. n * H4]);
+    try gpu.put(b.streams, ch.streams[0 .. n * H4]);
 }
 
 /// The chunk's embedding rows into each token's hc streams. The table's rows fault in from

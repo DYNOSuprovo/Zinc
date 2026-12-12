@@ -525,7 +525,7 @@ pub const Dev = struct {
     }
 
     /// Layer li's PLE buffers, made once (weights up, ring zeroed: the copy in on sync-in).
-    fn pleLayer(d: *Dev, c: anytype, p: anytype, ps: anytype, li: usize) !PleDev {
+    pub fn pleLayer(d: *Dev, c: anytype, p: anytype, ps: anytype, li: usize) !PleDev {
         if (d.pledev[li]) |pd| return pd;
         try d.gpu.segEnd(); // allocations sync the stream: not inside a graph capture
         try d.owned.ensureUnusedCapacity(d.gpa, 8); // (the appends below cannot fail)

@@ -422,3 +422,268 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc(const float *q,
         }
 }
 
+// Full m16n8k16 MMA: rows 0-7 = token t0, rows 8-15 = token t1
+__device__ __forceinline__ void mma16816_full(float *d, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Two-token packed prefill attention for dense prefix (p0 + n <= kb * gsz):
+// block (token pair p, KV head g) computes tokens t0 = 2p (rows 0-7) and t1 = 2p+1 (rows 8-15)
+// sharing the exact same K/V tiles, SMEM, MMA instructions, and accumulator registers.
+extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2(const float *q, const float *gate,
+    const unsigned short *K, const unsigned short *V, float *out, unsigned p0, unsigned n,
+    unsigned nh, unsigned nkv, unsigned hd, float scale, unsigned toff) {
+    __shared__ __align__(16) unsigned char sk[2][PA_K * 512], sv[2][PA_K * 512];
+    __shared__ float ss[4][32][9];
+    unsigned t0 = blockIdx.x * 2, t1 = t0 + 1;
+    bool has1 = t1 < n;
+    unsigned g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    unsigned r = lane >> 2, c = lane & 3, kvd = nkv * 256;
+    unsigned nvis0 = p0 + t0 + 1, nvis1 = has1 ? (p0 + t1 + 1) : nvis0;
+    unsigned tiles = (nvis1 + PA_K - 1) / PA_K;
+    const float *qr0 = q + ((size_t)t0 * nh + g * 8 + r) * 256 + 64 * w;
+    const float *qr1 = q + ((size_t)(has1 ? t1 : t0) * nh + g * 8 + r) * 256 + 64 * w;
+    float qs = scale * 1.4426950408889634f;
+    unsigned fq0[4][2], fq1[4][2];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        fq0[k][0] = h2(qr0[16 * k + 2 * c] * qs, qr0[16 * k + 2 * c + 1] * qs);
+        fq0[k][1] = h2(qr0[16 * k + 8 + 2 * c] * qs, qr0[16 * k + 9 + 2 * c] * qs);
+        fq1[k][0] = has1 ? h2(qr1[16 * k + 2 * c] * qs, qr1[16 * k + 2 * c + 1] * qs) : 0u;
+        fq1[k][1] = has1 ? h2(qr1[16 * k + 8 + 2 * c] * qs, qr1[16 * k + 9 + 2 * c] * qs) : 0u;
+    }
+    auto load = [&](unsigned tile, int s) {
+#pragma unroll
+        for (int i = 0; i < PA_K * 32 / 128; i++) {
+            unsigned e = tid + 128 * i, kr = e >> 5, ch = e & 31, j = tile * PA_K + kr;
+            bool ok = j < nvis1;
+            unsigned row = ok ? (j + toff) : 0;
+            size_t o = (size_t)row * kvd + g * 256 + ch * 8;
+            cpa16(sk[s] + paOff(kr, ch), K + o, ok);
+            cpa16(sv[s] + paOff(kr, ch), V + o, ok);
+        }
+    };
+    float o[8][4], m0 = -INFINITY, l0 = 0.f, m1 = -INFINITY, l1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    load(0, 0);
+    cpaCommit();
+    unsigned kk = (lane & 7) + 8 * (lane >> 4), kc = (lane >> 3) & 1;
+    unsigned vk = (lane & 7) + 8 * ((lane >> 3) & 1), vc = lane >> 4;
+    for (unsigned i = 0; i < tiles; i++) {
+        int s = i & 1;
+        if (i + 1 < tiles) load(i + 1, s ^ 1);
+        cpaCommit();
+        cpaWait<1>();
+        __syncthreads();
+        float sp[2][4] = {};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            unsigned b[4];
+            ldsm4(b, sk[s] + paOff(kk, 8 * w + 2 * k + kc));
+            mma16816_full(sp[0], fq0[k][0], fq1[k][0], fq0[k][1], fq1[k][1], b[0], b[1]);
+            mma16816_full(sp[1], fq0[k][0], fq1[k][0], fq0[k][1], fq1[k][1], b[2], b[3]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; e++) ss[w][lane][e] = sp[0][e], ss[w][lane][4 + e] = sp[1][e];
+        __syncthreads();
+        float sc0[4], sc1[4], p0v[4], p1v[4], ps0 = 0.f, ps1 = 0.f;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            int x0 = (e >> 1) * 4 + (e & 1);
+            int x1 = x0 + 2;
+            unsigned kidx = i * PA_K + 8 * (e >> 1) + 2 * c + (e & 1);
+            float v0 = ss[0][lane][x0] + ss[1][lane][x0] + ss[2][lane][x0] + ss[3][lane][x0];
+            float v1 = ss[0][lane][x1] + ss[1][lane][x1] + ss[2][lane][x1] + ss[3][lane][x1];
+            sc0[e] = kidx < nvis0 ? v0 : -INFINITY;
+            sc1[e] = kidx < nvis1 ? v1 : -INFINITY;
+        }
+        float mt0 = fmaxf(fmaxf(sc0[0], sc0[1]), fmaxf(sc0[2], sc0[3]));
+        mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 1));
+        mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 2));
+        float mn0 = fmaxf(m0, mt0), cr0 = exp2f(m0 - mn0);
+#pragma unroll
+        for (int e = 0; e < 4; e++) ps0 += p0v[e] = exp2f(sc0[e] - mn0);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        l0 = l0 * cr0 + ps0;
+        m0 = mn0;
+
+        float mt1 = fmaxf(fmaxf(sc1[0], sc1[1]), fmaxf(sc1[2], sc1[3]));
+        mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 1));
+        mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 2));
+        float mn1 = fmaxf(m1, mt1), cr1 = exp2f(m1 - mn1);
+#pragma unroll
+        for (int e = 0; e < 4; e++) ps1 += p1v[e] = exp2f(sc1[e] - mn1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l1 = l1 * cr1 + ps1;
+        m1 = mn1;
+
+        unsigned pa0 = h2(p0v[0], p0v[1]), pa2 = h2(p0v[2], p0v[3]);
+        unsigned pa1 = h2(p1v[0], p1v[1]), pa3 = h2(p1v[2], p1v[3]);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            unsigned b[4];
+            ldsm4t(b, sv[s] + paOff(vk, 8 * w + j + vc));
+            o[j][0] *= cr0; o[j][1] *= cr0; o[j][2] *= cr1; o[j][3] *= cr1;
+            o[j + 1][0] *= cr0; o[j + 1][1] *= cr0; o[j + 1][2] *= cr1; o[j + 1][3] *= cr1;
+            mma16816_full(o[j], pa0, pa1, pa2, pa3, b[0], b[1]);
+            mma16816_full(o[j + 1], pa0, pa1, pa2, pa3, b[2], b[3]);
+        }
+        __syncthreads();
+    }
+    size_t ob0 = ((size_t)t0 * nh + g * 8 + r) * 256 + 64 * w + 2 * c;
+    size_t ob1 = ((size_t)t1 * nh + g * 8 + r) * 256 + 64 * w + 2 * c;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            size_t i0 = ob0 + 8 * j + e;
+            out[i0] = o[j][e] / l0 * (1.f / (1.f + expf(-gate[i0])));
+            if (has1) {
+                size_t i1 = ob1 + 8 * j + e;
+                out[i1] = o[j][2 + e] / l1 * (1.f / (1.f + expf(-gate[i1])));
+            }
+        }
+}
+
+// ---- prefill routed experts on sm_80+ int8 mma m16n8k32 + cp.async double buffering ----
+
+#define XP80_TN 32
+#define XP80_S 144
+
+template <int S> __device__ __forceinline__ unsigned nib4_80(unsigned b, int h) {
+    return (((b >> (4 * h)) & 0xFu) * (0x00204081u << S)) & (0x01010101u << S);
+}
+
+template <bool BP3, bool STRIDED>
+__device__ __forceinline__ void xpTile80(const unsigned char *w, const unsigned short *sc, const uint4 *work,
+                                         const signed char *xq, const float *xs, const unsigned *order, unsigned k,
+                                         float *out, unsigned rows, unsigned cols, size_t slot_stride) {
+    const unsigned TB = BP3 ? 384 : 512;
+    __shared__ __align__(16) unsigned char raw[2][8 * 512];
+    __shared__ __align__(16) signed char sW[64 * XP80_S];
+    __shared__ __align__(16) signed char sX[2][XP80_TN * XP80_S];
+    __shared__ unsigned sws[2][64]; // f16 scale as u16 in low bits (via cp.async or load)
+    __shared__ float sxs[2][2 * XP80_TN];
+    __shared__ unsigned srow[XP80_TN];
+    uint4 it = work[blockIdx.y];
+    unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    unsigned ng = cols / 128, rt0 = blockIdx.x * 8;
+    const unsigned char *m = w + (size_t)it.x * (STRIDED ? slot_stride : (size_t)(rows / 8) * ng * TB);
+    const unsigned short *ms = STRIDED
+        ? (const unsigned short *)((const unsigned char *)sc + (size_t)it.x * slot_stride)
+        : sc + (size_t)it.x * rows * ng;
+    if (tid < XP80_TN) srow[tid] = tid < it.z ? (order ? order[it.y + tid] / k : it.y + tid) : 0xffffffffu;
+    __syncthreads();
+    auto load = [&](unsigned g, int s) {
+        if (tid < 8 * TB / 16) {
+            const unsigned char *src = m + ((size_t)(rt0 + tid / (TB / 16)) * ng + g) * TB + (tid % (TB / 16)) * 16;
+            cpa16(raw[s] + tid * 16, src, true);
+        }
+        unsigned t = tid >> 3;
+        bool ok = srow[t] != 0xffffffffu;
+        const signed char *xsrc = ok ? (xq + (size_t)srow[t] * cols + g * 128 + (tid & 7) * 16) : xq;
+        cpa16(sX[s] + t * XP80_S + (tid & 7) * 16, xsrc, ok);
+        if (tid < 64) {
+            sws[s][tid] = ms[((size_t)(rt0 + (tid >> 3)) * ng + g) * 8 + (tid & 7)];
+        } else if (tid < 64 + 2 * XP80_TN) {
+            unsigned j = tid - 64;
+            bool okx = srow[j >> 1] != 0xffffffffu;
+            cpa4(&sxs[s][j], okx ? (xs + (size_t)srow[j >> 1] * (cols / 64) + g * 2 + (j & 1)) : xs, okx);
+        }
+    };
+    float acc[2][4];
+#pragma unroll
+    for (int j = 0; j < 2; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+    load(0, 0);
+    cpaCommit();
+    unsigned wr = (wp & 3) * 16, wt = (wp >> 2) * 16;
+    unsigned la = ((lane & 7) + 8 * ((lane >> 3) & 1)) * XP80_S + 16 * (lane >> 4);
+    unsigned lb = ((lane & 7) + 8 * (lane >> 4)) * XP80_S + 16 * ((lane >> 3) & 1);
+    for (unsigned g = 0; g < ng; g++) {
+        int s = g & 1;
+        if (g + 1 < ng) load(g + 1, s ^ 1);
+        cpaCommit();
+        cpaWait<1>();
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = tid; i < 64 * 16; i += 256) {
+            unsigned r = i >> 4, sc_i = i & 15, rt = r >> 3, rr = r & 7, lo, hi;
+            if (BP3) {
+                const unsigned char *p = raw[s] + rt * 384 + sc_i * 24 + (rr >> 2) * 12 + (rr & 3);
+                unsigned b0 = p[0], b1 = p[4], b2 = p[8];
+                lo = ((nib4_80<1>(b0, 0) | nib4_80<2>(b1, 0) | nib4_80<3>(b2, 0)) + 0x79797979u) ^ 0x80808080u;
+                hi = ((nib4_80<1>(b0, 1) | nib4_80<2>(b1, 1) | nib4_80<3>(b2, 1)) + 0x79797979u) ^ 0x80808080u;
+            } else {
+                unsigned v = *(const unsigned *)(raw[s] + rt * 512 + sc_i * 32 + rr * 4);
+                unsigned a = v & 0x0F0F0F0Fu, b = (v >> 4) & 0x0F0F0F0Fu;
+                lo = ((__byte_perm(a, b, 0x5140) << 1) + 0x71717171u) ^ 0x80808080u;
+                hi = ((__byte_perm(a, b, 0x7362) << 1) + 0x71717171u) ^ 0x80808080u;
+            }
+            *(uint2 *)(sW + r * XP80_S + sc_i * 8) = make_uint2(lo, hi);
+        }
+        __syncthreads();
+        float ws0 = 0.5f * __half2float(__ushort_as_half((unsigned short)sws[s][wr + (lane >> 2)]));
+        float ws1 = 0.5f * __half2float(__ushort_as_half((unsigned short)sws[s][wr + 8 + (lane >> 2)]));
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            int ci[2][4] = {};
+#pragma unroll
+            for (int kk = 0; kk < 2; kk++) {
+                unsigned fa[4], fb[4];
+                ldsm4(fa, sW + wr * XP80_S + h * 64 + kk * 32 + la);
+                ldsm4(fb, sX[s] + wt * XP80_S + h * 64 + kk * 32 + lb);
+                mma16832(ci[0], fa, fb[0], fb[1]);
+                mma16832(ci[1], fa, fb[2], fb[3]);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float x0 = sxs[s][(wt + 8 * j + 2 * (lane & 3)) * 2 + h];
+                float x1 = sxs[s][(wt + 8 * j + 2 * (lane & 3) + 1) * 2 + h];
+                acc[j][0] += i2f(ci[j][0]) * ws0 * x0;
+                acc[j][1] += i2f(ci[j][1]) * ws0 * x1;
+                acc[j][2] += i2f(ci[j][2]) * ws1 * x0;
+                acc[j][3] += i2f(ci[j][3]) * ws1 * x1;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            unsigned t = wt + 8 * j + 2 * (lane & 3) + (e & 1);
+            unsigned row = blockIdx.x * 64 + wr + (lane >> 2) + 8 * (e >> 1);
+            if (t < it.z) out[(size_t)(it.y + t) * rows + row] = acc[j][e];
+        }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_tc80(const unsigned char *w, const unsigned short *sc, const uint4 *work,
+                                                                const signed char *xq, const float *xs, const unsigned *order,
+                                                                unsigned k, float *out, unsigned rows, unsigned cols) {
+    xpTile80<true, false>(w, sc, work, xq, xs, order, k, out, rows, cols, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_tc80(const unsigned char *w, const unsigned short *sc, const uint4 *work,
+                                                                const signed char *xq, const float *xs, float *out,
+                                                                unsigned rows, unsigned cols) {
+    xpTile80<false, false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_res_tc80(const unsigned char *w, const unsigned short *sc, const uint4 *work,
+                                                                    const signed char *xq, const float *xs, const unsigned *order,
+                                                                    unsigned k, float *out, unsigned rows, unsigned cols,
+                                                                    unsigned long long slot_stride) {
+    xpTile80<true, true>(w, sc, work, xq, xs, order, k, out, rows, cols, (size_t)slot_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_res_tc80(const unsigned char *w, const unsigned short *sc, const uint4 *work,
+                                                                    const signed char *xq, const float *xs, float *out,
+                                                                    unsigned rows, unsigned cols, unsigned long long slot_stride) {
+    xpTile80<false, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols, (size_t)slot_stride);
+}
+

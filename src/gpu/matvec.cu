@@ -3603,3 +3603,99 @@ extern "C" __global__ void __launch_bounds__(1024) k_ple_core(float *streams, fl
         ring[(size_t)pos * H4 + ch] = scratch[ch];
     }
 }
+
+// Batched PLE norms + gated value + conv-in norm for n tokens (prefill_dev.zig).
+// Grid (n, hc), block 256: keeps H <= 2048 values in registers (8 floats/thread).
+extern "C" __global__ void __launch_bounds__(256) k_ple_norms_n(const float *streams, float *key, const float *value,
+                                                                const float *key1p, const float *query1p, const float *conv1p,
+                                                                float *cin, unsigned H, unsigned hc, float eps) {
+    const unsigned t = blockIdx.x, s = blockIdx.y;
+    const size_t H4 = (size_t)H * hc;
+    const size_t base = (size_t)t * H4 + (size_t)s * H;
+    const size_t woff = (size_t)s * H;
+    const size_t voff = (size_t)t * H;
+    if (H <= 2048) {
+        float kv[8], qv[8];
+        float ssk = 0.f, ssq = 0.f;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) {
+            unsigned i = threadIdx.x + 256 * e;
+            float k = i < H ? key[base + i] : 0.f;
+            float q = i < H ? streams[base + i] : 0.f;
+            kv[e] = k;
+            qv[e] = q;
+            ssk += k * k;
+            ssq += q * q;
+        }
+        float inv_k = 1.f / sqrtf(blockSum(ssk) / (float)H + eps);
+        float inv_q = 1.f / sqrtf(blockSum(ssq) / (float)H + eps);
+        float d = 0.f;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) {
+            unsigned i = threadIdx.x + 256 * e;
+            if (i < H) d += (kv[e] * inv_k * key1p[woff + i]) * (qv[e] * inv_q * query1p[woff + i]);
+        }
+        float gate = blockSum(d) * (1.f / sqrtf((float)H));
+        float mag = sqrtf(fmaxf(fabsf(gate), 1e-6f));
+        gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+        float sg = 1.f / (1.f + expf(-gate));
+        float ssv = 0.f;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) {
+            unsigned i = threadIdx.x + 256 * e;
+            float v = i < H ? sg * value[voff + i] : 0.f;
+            kv[e] = v;
+            if (i < H) key[base + i] = v;
+            ssv += v * v;
+        }
+        float inv_c = 1.f / sqrtf(blockSum(ssv) / (float)H + eps);
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) {
+            unsigned i = threadIdx.x + 256 * e;
+            if (i < H) cin[base + i] = kv[e] * inv_c * conv1p[woff + i];
+        }
+        return;
+    }
+    float ssk = 0.f, ssq = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        float k = key[base + i], q = streams[base + i];
+        ssk += k * k;
+        ssq += q * q;
+    }
+    float inv_k = 1.f / sqrtf(blockSum(ssk) / (float)H + eps);
+    float inv_q = 1.f / sqrtf(blockSum(ssq) / (float)H + eps);
+    float d = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x)
+        d += (key[base + i] * inv_k * key1p[woff + i]) * (streams[base + i] * inv_q * query1p[woff + i]);
+    float gate = blockSum(d) * (1.f / sqrtf((float)H));
+    float mag = sqrtf(fmaxf(fabsf(gate), 1e-6f));
+    gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+    float sg = 1.f / (1.f + expf(-gate));
+    float ssv = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        float v = sg * value[voff + i];
+        key[base + i] = v;
+        ssv += v * v;
+    }
+    float inv_c = 1.f / sqrtf(blockSum(ssv) / (float)H + eps);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) cin[base + i] = key[base + i] * inv_c * conv1p[woff + i];
+}
+
+// Batched PLE causal depthwise conv + residual add into streams for n tokens.
+extern "C" __global__ void __launch_bounds__(256) k_ple_conv_n(float *streams, const float *key, const float *cin,
+                                                               const float *convw, const float *ring, unsigned next0,
+                                                               unsigned frames, unsigned H4, unsigned K, unsigned dil, unsigned n) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n * H4) return;
+    const unsigned t = (unsigned)(idx / H4);
+    const unsigned ch = (unsigned)(idx % H4);
+    float acc = convw[(size_t)ch * K + K - 1] * cin[idx];
+    for (unsigned k = 0; k + 1 < K; k++) {
+        const unsigned age = (K - 1 - k) * dil;
+        const float v = age <= t
+            ? cin[(size_t)(t - age) * H4 + ch]
+            : ring[(size_t)(((next0 + t) % frames + frames - age) % frames) * H4 + ch];
+        acc += convw[(size_t)ch * K + k] * v;
+    }
+    streams[idx] += key[idx] + acc * (1.f / (1.f + expf(-acc)));
+}

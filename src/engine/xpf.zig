@@ -324,8 +324,13 @@ pub const XPf = struct {
             x.res_stride = res.?.stride;
             x.res_off = res.?.off;
             const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
-            x.k_res[0] = try gpu.func(if (use_tc) "k_xpf_gu_res_tc" else "k_xpf_gu_res");
-            x.k_res[1] = try gpu.func(if (use_tc) "k_xpf_dn_res_tc" else "k_xpf_dn_res");
+            if (use_tc) {
+                x.k_res[0] = (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
+                x.k_res[1] = (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
+            } else {
+                x.k_res[0] = try gpu.func("k_xpf_gu_res");
+                x.k_res[1] = try gpu.func("k_xpf_dn_res");
+            }
         }
         if (n == 0) {
             x.min_r = 0;
@@ -382,8 +387,8 @@ pub const XPf = struct {
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
         if (gpu.hasTc() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
-            x.k_[2] = try gpu.func("k_xpf_gu_tc");
-            x.k_[5] = try gpu.func("k_xpf_dn_tc");
+            x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
+            x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
         }
         const need_ring = n > 0 and want_ring;
         var ok = try x.acquireMode(need_ring);

@@ -37,6 +37,7 @@ pub const PfAttn = struct {
     sd: Ptr = 0, // [n][kb] groups
     f: hal.Func = null,
     ftc: hal.Func = null, // k_pf_attend_tc (cc 8.0+), K/V F16 on the device then
+    ftc2: hal.Func = null, // k_pf_attend_tc2: 2-token packed MMA for dense prefix
     cvt: hal.Func = null, // k_bf16_f16
     fq: hal.Func = null, // k_pf_qprep
     tab: Ptr = 0, // [n][rot] cos | sin, for qprep
@@ -124,6 +125,7 @@ pub const PfAttn = struct {
         x.f = try gpu.func("k_pf_attend");
         if (rep == 8 and c.head_dim == 256 and tcOn()) if (try gpu.func80("k_pf_attend_tc")) |f| {
             x.ftc = f;
+            x.ftc2 = (try gpu.func80("k_pf_attend_tc2")) orelse null;
             x.cvt = (try gpu.func80("k_bf16_f16")).?;
         };
         x.fq = try gpu.func("k_pf_qprep");
@@ -452,6 +454,11 @@ pub const PfAttn = struct {
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.hd)));
         var toff = toff_;
         var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
+        if (x.ftc2) |f2| if (toff_ == 0 and n >= 2 and p0 + n <= @as(usize, x.kb) * x.gsz) {
+            var nu: u32 = @intCast(n);
+            var p2 = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &po, &first, &nu, &nh, &nkv, &hd, &scale, &toff };
+            return x.gpu.launch(f2, .{ @intCast((n + 1) / 2), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p2);
+        };
         if (x.ftc) |f| return x.gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
         try x.gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
     }
