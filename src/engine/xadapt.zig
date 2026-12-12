@@ -430,6 +430,18 @@ pub fn xpfGrant(min: u64, want: u64) u64 {
     return avail;
 }
 
+/// mtp_x.room: the MTP head's experts want `bytes` free past keep; the cache gives back the
+/// rest at once when it holds that much (all or none: part of the room loads nothing). On
+/// the step thread (oomHook; Mtp.roundDone runs there). True: the room is free now.
+pub fn mtpGrant(bytes: u64) bool {
+    const a = active orelse return false;
+    const keep = a.ctl.cfg.headroom;
+    const avail = (if (B.memInfo()) |m| m.free else 0) -| keep;
+    if (avail >= bytes) return true;
+    if (a.held.load(.monotonic) < bytes - avail or !oomHook(bytes - avail)) return false;
+    return (if (B.memInfo()) |m| m.free else 0) -| keep >= bytes;
+}
+
 /// VRAM left free for the desktop and other programs (the owner's one margin a pool):
 /// the operator's (placement.keepSet: --vram-keep, ZINC_VRAM_KEEP_MB, config), else
 /// 0.25 GiB on a card with no display, 0.5 GiB with one or when it cannot be told.

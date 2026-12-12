@@ -314,3 +314,66 @@ test "shared card: the MTP head's experts wait for the keep on the GPU" {
     try t.expect(!mtp_x.room(gpu, need)); // the keep's room is not the head's
     try t.expectEqual(need, placement.mtp_want.load(.monotonic)); // asked the cache instead
 }
+
+extern "c" fn zinc_cuda_buf_alloc(bytes: usize) u64;
+extern "c" fn zinc_cuda_buf_free(p: u64) void;
+
+test "shared card: the MTP head's experts get their room from the cache when it holds enough" {
+    if (!clean()) return error.SkipZigTest;
+    const gpa = t.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const kit = @import("../testkit.zig");
+    if (hal.vulkan() or hal.metal or hal.hip or hal.Backend.vmmGranularity() == 0) return kit.skip("CUDA's driver allocator and virtual memory", .{});
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    xcache.slot_stride = 8 << 20; // 40 MiB a slot a layer (5 layers), up to 8 slots
+    xcache.slab_bytes = 2 << 20;
+    defer xcache.slot_stride = null;
+    defer xcache.slab_bytes = 64 << 20;
+    const x = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
+    defer x.deinit();
+    const Lin = struct {
+        var per: u64 = 0;
+        fn f(_: placement.Sizes, b: u64, _: placement.Want) placement.Split {
+            return .{ .slots = @intCast(@min(8, b / per)) };
+        }
+    };
+    Lin.per = x.layers * x.stride;
+    xadapt.policy = Lin.f;
+    defer xadapt.policy = placement.split;
+    const saved_plan = placement.current;
+    defer placement.current = saved_plan;
+    placement.current = null;
+    const keep = 256 * MiB;
+    const a = try xadapt.Adapt.create(gpa, x, m, 0, .{ .headroom = keep });
+    defer a.destroy();
+    a.max_layers = 0;
+    a.setBudget(8 * Lin.per);
+    while (a.work(true)) {}
+    try t.expectEqual(@as(usize, 8), x.quota);
+    xadapt.active = a;
+    defer xadapt.active = null;
+    a.step_tid.store(std.Thread.getCurrentId(), .monotonic); // roundDone runs on the step thread
+    defer placement.mtp_want.store(0, .monotonic);
+    const mtp_x = @import("mtp_x.zig");
+    // the card full but for keep + the head less 100 MiB: the cache (320 MiB) has that
+    const need = 96 * MiB;
+    const f0 = gpu.freeVram();
+    if (f0 < 1024 * MiB) return kit.skip("needs 1 GiB of free VRAM", .{});
+    const filler = zinc_cuda_buf_alloc(f0 - (keep + need - 100 * MiB));
+    if (filler == 0) return error.SkipZigTest;
+    defer zinc_cuda_buf_free(filler);
+    try t.expect(mtp_x.room(gpu, need));
+    try t.expect(x.quota < 8 and gpu.freeVram() >= keep + need);
+    try t.expectEqual(@as(u64, 0), placement.mtp_want.load(.monotonic));
+    // more than the cache could give: it keeps its slots, the head waits
+    const q = x.quota;
+    const big = gpu.freeVram() + x.heldBytes();
+    try t.expect(!mtp_x.room(gpu, big));
+    try t.expectEqual(q, x.quota);
+    try t.expectEqual(big, placement.mtp_want.load(.monotonic));
+}

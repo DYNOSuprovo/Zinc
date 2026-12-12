@@ -417,7 +417,8 @@ pub var ram_slack: u64 = 0;
 pub var experts_file: u64 = 0;
 /// The MTP head's (or DFlash2 drafter's) VRAM until it is uploaded (the cache must leave it room).
 pub var mtp_pending: u64 = 0;
-/// VRAM the MTP head waits for to take its experts back (xadapt's reserve: the cache shrinks).
+/// VRAM the MTP head waits for to take its experts back (xadapt's plans: the cache does not
+/// grow into it; mtp_x.room has it give back what it can cover at once).
 pub var mtp_want: std.atomic.Value(u64) = .init(0);
 
 /// "12G", "512M", "4096" (MiB) to bytes.

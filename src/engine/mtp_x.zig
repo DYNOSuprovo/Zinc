@@ -137,12 +137,14 @@ pub const Hold = struct {
     }
 };
 
-/// Free VRAM covers `need` beside what the rest of zn has asked to keep (the operator's
-/// keep when set: the cache leaves it, its band and `need`); else ask the governor for it
-/// (placement.mtp_want: the expert cache shrinks) and wait.
+/// Free VRAM covers `need` (and a head still to upload) past the margin zn keeps: with
+/// serve's expert cache, the controller's keep, the cache giving back now the rest when it
+/// holds that much (xadapt.mtpGrant); else the operator's keep or half placement's headroom.
+/// Short: placement.mtp_want keeps the cache from growing into it, and the head waits.
 pub fn room(gpu: *Gpu, need: u64) bool {
-    const keep = placement.keepSet() orelse placement.headroom / 2;
-    const ok = gpu.freeVram() >= need + keep + placement.mtp_pending;
+    const want = need + placement.mtp_pending;
+    const xadapt = @import("xadapt.zig");
+    const ok = if (xadapt.active != null) xadapt.mtpGrant(want) else gpu.freeVram() >= want + (placement.keepSet() orelse placement.headroom / 2);
     placement.mtp_want.store(if (ok) 0 else need, .monotonic);
     return ok;
 }

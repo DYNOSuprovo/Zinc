@@ -246,7 +246,8 @@ pub const Mtp = struct {
         return if (self.dev) |d| d.xc != null else false;
     }
 
-    /// The experts into VRAM if there is room (else asked for: the cache shrinks); between steps.
+    /// The experts into VRAM if there is room, the expert cache giving it back when it holds
+    /// enough (else asked for: the cache does not grow into it); between steps.
     pub fn takeExperts(self: *Mtp) void {
         const d = self.dev orelse return;
         const bp = self.bp orelse return;

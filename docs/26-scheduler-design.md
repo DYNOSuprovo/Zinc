@@ -576,6 +576,7 @@ The expert cache and the resident expert layers follow free VRAM while serve run
 | OOM | `hal.oom_hook` -> `xadapt.oomHook` | A refused `Backend.alloc` on the step thread, outside a capture: budget less the size + 64 MB, applied at once, one retry. Other threads: no retry |
 | Prefill ring | `xpf.planner` -> `xadapt.xpfGrant` | Free less keep; if short of the ring's least, the cache gives the rest back first |
 | Prefill chunks | `prefill_dev.run` -> `hal.oom_hook` | Before the first chunk: what the chunk buffers, attention's K/V (with its 300 MB reserve) and the ring have yet to take, past free; what is held (buffers, a kept slice's K/V) is not asked for again |
+| MTP head's experts | `mtp_x.room` -> `xadapt.mtpGrant` | Free less keep; short: the cache gives the rest back at once when it holds that much (step thread), else `mtp_want` (a plan) keeps it from growing into the room and the head waits |
 | Reporting | `/health` `memory.vram_adapt`, `/zinc/stats` `engine.vram_plan` | budget, held, free, outside, others, plans, grant, keep, cache MB, slab MB, slots a layer, resident layers, layer being filled, grows, shrinks, OOM retries, last/max shrink ms, MB freed |
 
 `zn bench vram` (3070 Ti, desktop running): `cuMemGetInfo` 18 us; 1 GB of slabs grows in ~5 ms
