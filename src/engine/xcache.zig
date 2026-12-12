@@ -100,6 +100,7 @@ pub const XCache = struct {
     fdone: hal.Event = null, // recorded after the last queued fills on fstream
     fmain: hal.Event = null, // a token's main-stream tail, for the next fills to wait on
     fills_waited: bool = false, // the main stream has waited on fdone since the last flush (tests read it)
+    fill_pool: ?*@import("pool.zig").Pool = null, // worker pool for parallel fill staging
     k: [7]hal.Func,
     kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
@@ -433,13 +434,37 @@ pub const XCache = struct {
     /// Decide the token's fills and stage them now (while the GPU runs the lm_head);
     /// flushFills uploads.
     pub fn prepFills(x: *XCache) !void {
+        return x.prepFillsPool(x.fill_pool);
+    }
+
+    /// Stage queued expert fills across the CPU thread pool when multiple fills are pending.
+    pub fn prepFillsPool(x: *XCache, pool: ?*@import("pool.zig").Pool) !void {
         x.s.endToken();
         const s = &x.s;
+        if (x.n_staged >= s.n_pending) return;
         // sent names the fill stream since D3: host work, so sync it (a stream wait would still queue behind this token's main-stream launches)
-        if (x.n_staged < s.n_pending and x.sent != null) try hal.Backend.syncEvent(x.sent);
-        for (s.pending[x.n_staged..s.n_pending], x.n_staged..) |p, i| {
-            const bp = x.lbp[p.li];
-            x.stage(&bp.gu[p.e], &bp.dn[p.e], x.buf(i));
+        if (x.sent != null) try hal.Backend.syncEvent(x.sent);
+        const start = x.n_staged;
+        const count = s.n_pending - start;
+        if (pool != null and count >= 2) {
+            const Job = struct {
+                x: *const XCache,
+                start: usize,
+                fn work(ptr: *anyopaque, ti: usize) void {
+                    const j: *@This() = @ptrCast(@alignCast(ptr));
+                    const i = j.start + ti;
+                    const p = j.x.s.pending[i];
+                    const bp = j.x.lbp[p.li];
+                    j.x.stage(&bp.gu[p.e], &bp.dn[p.e], j.x.rowbuf[i * j.x.slot_bytes ..][0..j.x.slot_bytes]);
+                }
+            };
+            var job: Job = .{ .x = x, .start = start };
+            pool.?.run(count, &job, Job.work);
+        } else {
+            for (s.pending[start..s.n_pending], start..) |p, i| {
+                const bp = x.lbp[p.li];
+                x.stage(&bp.gu[p.e], &bp.dn[p.e], x.buf(i));
+            }
         }
         x.n_staged = s.n_pending;
     }

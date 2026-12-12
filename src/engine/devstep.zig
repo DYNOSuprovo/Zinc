@@ -1046,7 +1046,10 @@ pub const Dev = struct {
     fn fill(d: *Dev, st: *State) !void {
         const t0 = Gpu.now();
         defer st.step_prof.fill += Gpu.now() - t0;
-        if (d.xc) |x| try x.flushFills();
+        if (d.xc) |x| {
+            x.fill_pool = st.pool;
+            try x.flushFills();
+        }
     }
 
     /// One decode step; same result as Model.stepWithOutput.
@@ -1326,7 +1329,7 @@ pub const Dev = struct {
             defer gpu.waiting = false;
             try gpu.segEnd();
             const t0 = Gpu.now();
-            try x.prepFills();
+            try x.prepFillsPool(st.pool);
             st.step_prof.fill += Gpu.now() - t0;
         };
         if (ga) |a| try a.send();
