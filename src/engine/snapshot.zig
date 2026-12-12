@@ -112,6 +112,35 @@ pub const Snapshot = struct {
         }
     }
 
+    /// A second snapshot of the same state: copies copied, KV pages forked (refcounts
+    /// up). The caller owns it and must deinit it; the source may be freed right after.
+    pub fn clone(self: *const Snapshot, gpa: std.mem.Allocator) !Snapshot {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const layers = try a.alloc(LayerSnap, self.layers.len);
+        for (layers) |*l| l.* = .{};
+        // the KV rows live outside the arena (gpa): release their pages on error,
+        // before the arena (and layers) goes
+        errdefer for (layers) |*l| if (l.kv) |*kv| for (kv) |*r| r.deinit(gpa);
+        for (layers, self.layers) |*l, *sl| {
+            l.* = .{ .tail_n = sl.tail_n, .ple_next = sl.ple_next };
+            if (sl.gdn_s.len > 0) l.gdn_s = try a.dupe(f32, sl.gdn_s);
+            if (sl.gdn_hist.len > 0) l.gdn_hist = try a.dupe(f32, sl.gdn_hist);
+            if (sl.tail.len > 0) l.tail = try a.dupe(f32, sl.tail);
+            if (sl.ple_hist.len > 0) l.ple_hist = try a.dupe(u32, sl.ple_hist);
+            if (sl.ple_ring.len > 0) l.ple_ring = try a.dupe(f32, sl.ple_ring);
+            if (sl.kv) |kv| {
+                l.kv = @splat(.init(0));
+                for (&l.kv.?, &kv) |*r, *src| {
+                    try r.reserve(gpa, src.pages.items.len);
+                    r.assign(src);
+                }
+            }
+        }
+        return .{ .arena = arena, .gpa = gpa, .pos = self.pos, .spans_len = self.spans_len, .codec = self.codec, .kv_f32 = self.kv_f32, .layers = layers, .copy_bytes = self.copy_bytes, .gdn = self.gdn };
+    }
+
     /// Put `st` back where it was at `save`: its KV and index key tables become forks of
     /// the saved ones (pages past the saved length dropped, shared ones kept).
     pub fn restore(self: *const Snapshot, st: *State) !void {

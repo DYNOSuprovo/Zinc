@@ -5,8 +5,26 @@
 //! saved prefix, so an older file still resumes; conv_store files idle, evicted and
 //! stopped conversations whole. While a save is in flight its fork holds that state's KV
 //! pages and a copy of its recurrent state (outside the slots' budget).
+//!
+//! `offerSpill` is the conv_store twin for prefix-cache evictions: it clones the entry's
+//! snapshot (KV forked, copies copied) on the caller's thread and queues it for the same
+//! helper, bounded at 16 pending: past that the spill is dropped (a later hit re-writes
+//! it). `stop` drains the queue (a save overruns a stop only for as long as its tmpfile
+//! write checks shutdown), so crash safety is the same tmp+rename as a synchronous save.
 const std = @import("std");
 const disk_cache = @import("disk_cache.zig");
+const conv_store = @import("conv_store.zig");
+
+/// Where a finished spill's figures go (prefix_cache.zig's Cost, on the helper thread):
+/// the last finished spill's bytes and wall time, for the cache to fold in at leisure.
+pub const CostSink = struct {
+    bytes: std.atomic.Value(u64) = .init(0),
+    ns: std.atomic.Value(u64) = .init(0),
+    pub fn note(s: *CostSink, bytes: u64, ns: u64) void {
+        s.bytes.store(bytes, .release);
+        s.ns.store(ns, .release);
+    }
+};
 const Snapshot = @import("snapshot.zig").Snapshot;
 const State = @import("state.zig").State;
 
@@ -22,6 +40,16 @@ pub const Saver = struct {
     job: ?Job = null,
     busy: bool = false,
     stopped: bool = false,
+    // under mutex: offerSpill appends, the helper drains FIFO; pending counts both
+    // queued and in-flight spills (bounded at spill_max)
+    spills: std.ArrayList(Spill) = .empty,
+    pending: usize = 0,
+    /// Most spills queued at once (a queued one holds a forked snapshot).
+    spill_max: usize = 16,
+    /// The spill store the helper writes to (set by the scheduler/serve).
+    store: ?*conv_store.Store = null,
+    /// Called after a finished spill, on the helper, with its bytes and wall time.
+    on_spill: ?SpillHook = null,
     last_ns: std.atomic.Value(u64) = .init(0), // when the last save was taken
     saves: std.atomic.Value(u64) = .init(0),
     skipped: std.atomic.Value(u64) = .init(0),
@@ -29,6 +57,9 @@ pub const Saver = struct {
     fork_ns: std.atomic.Value(u64) = .init(0), // the last fork, on offer's thread
 
     const Job = struct { snap: Snapshot, tokens: []u32, dir: []u8, variant: u64 };
+    const Spill = struct { snap: Snapshot, tokens: []u32, bytes: u64 };
+
+    pub const SpillHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque, u64, u64) void };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) Saver {
         return .{ .gpa = gpa, .io = io };
@@ -70,6 +101,54 @@ pub const Saver = struct {
         return .{ .snap = snap, .tokens = t, .dir = try s.gpa.dupe(u8, dir), .variant = variant };
     }
 
+    /// Queue a prefix-cache eviction's spill for the helper: `snap` is cloned (KV pages
+    /// forked, recurrent state copied) on this thread, never written here. false when
+    /// the queue is full or stopped (the caller drops the spill and frees its entry).
+    /// `bytes` is the entry's size in bytes (Cost learns from finished spills).
+    pub fn offerSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64) bool {
+        s.mutex.lockUncancelable(s.io);
+        const ok = !s.stopped and s.pending < s.spill_max;
+        s.mutex.unlock(s.io);
+        if (!ok) return false;
+        var job = s.cloneSpill(snap, tokens, bytes) catch return false;
+        s.mutex.lockUncancelable(s.io);
+        if (s.stopped or s.pending >= s.spill_max) {
+            s.mutex.unlock(s.io);
+            s.freeSpill(&job);
+            return false;
+        }
+        s.spills.append(s.gpa, job) catch {
+            s.mutex.unlock(s.io);
+            s.freeSpill(&job);
+            return false;
+        };
+        s.pending += 1;
+        if (s.thread == null) s.thread = std.Thread.spawn(.{}, run, .{s}) catch null;
+        if (s.thread == null) {
+            s.pending -= 1;
+            _ = s.spills.orderedRemove(s.spills.items.len - 1);
+            s.mutex.unlock(s.io);
+            s.freeSpill(&job);
+            return false;
+        }
+        s.cond.signal(s.io);
+        s.mutex.unlock(s.io);
+        return true;
+    }
+
+    fn cloneSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64) !Spill {
+        var c = try snap.clone(s.gpa);
+        errdefer c.deinit();
+        const t = try s.gpa.dupe(u32, tokens);
+        errdefer s.gpa.free(t);
+        return .{ .snap = c, .tokens = t, .bytes = bytes };
+    }
+
+    fn freeSpill(s: *Saver, j: *Spill) void {
+        j.snap.deinit();
+        s.gpa.free(j.tokens);
+    }
+
     fn free(s: *Saver, j: *Job) void {
         j.snap.deinit();
         s.gpa.free(j.tokens);
@@ -91,17 +170,48 @@ pub const Saver = struct {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         while (true) {
-            while (s.job == null and !s.stopped) s.cond.waitUncancelable(s.io, &s.mutex);
-            var j = s.job orelse return;
-            s.job = null;
-            s.mutex.unlock(s.io);
-            if (disk_cache.write(s.io, s.gpa, j.dir, &j.snap, j.tokens, j.variant)) |_| {
-                _ = s.saves.fetchAdd(1, .monotonic);
-            } else |_| _ = s.failed.fetchAdd(1, .monotonic);
-            s.free(&j);
-            s.mutex.lockUncancelable(s.io);
-            s.busy = false;
-            s.cond.broadcast(s.io);
+            while (s.job == null and s.spills.items.len == 0 and !s.stopped) s.cond.waitUncancelable(s.io, &s.mutex);
+            if (s.job) |j0| {
+                s.job = null;
+                var j = j0;
+                s.mutex.unlock(s.io);
+                if (disk_cache.write(s.io, s.gpa, j.dir, &j.snap, j.tokens, j.variant)) |_| {
+                    _ = s.saves.fetchAdd(1, .monotonic);
+                } else |_| _ = s.failed.fetchAdd(1, .monotonic);
+                s.free(&j);
+                s.mutex.lockUncancelable(s.io);
+                s.busy = false;
+                s.cond.broadcast(s.io);
+                continue;
+            }
+            if (s.spills.items.len > 0) {
+                var sp = s.spills.orderedRemove(0);
+                s.mutex.unlock(s.io);
+                const t0 = now(s.io);
+                var ok = false;
+                if (s.store) |st| {
+                    const before = st.saves.load(.acquire);
+                    st.saveKeep(&sp.snap, sp.tokens) catch {};
+                    // saveKeep touches (not counts) a file already there: count that too
+                    ok = st.saves.load(.acquire) > before or blk: {
+                        var b: [64]u8 = undefined;
+                        const path = std.fmt.allocPrint(s.gpa, "{s}/{s}", .{ st.dir, conv_store.nameOf(&b, .{ .hash = conv_store.keyHash(st.seed(sp.snap.codec), sp.tokens), .n = sp.tokens.len }) }) catch break :blk false;
+                        defer s.gpa.free(path);
+                        _ = std.Io.Dir.cwd().statFile(s.io, path, .{}) catch break :blk false;
+                        break :blk true;
+                    };
+                }
+                if (ok) {
+                    _ = s.saves.fetchAdd(1, .monotonic);
+                    if (s.on_spill) |h| h.f(h.ctx, sp.bytes, now(s.io) -% t0);
+                } else _ = s.failed.fetchAdd(1, .monotonic);
+                s.freeSpill(&sp);
+                s.mutex.lockUncancelable(s.io);
+                s.pending -= 1;
+                s.cond.broadcast(s.io);
+                continue;
+            }
+            if (s.stopped) return;
         }
     }
 
@@ -109,7 +219,21 @@ pub const Saver = struct {
     pub fn wait(s: *Saver) void {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        while (s.busy) s.cond.waitUncancelable(s.io, &s.mutex);
+        while (s.busy or s.pending > 0) s.cond.waitUncancelable(s.io, &s.mutex);
+    }
+
+    /// Free the queue's backing store (after stop; any spill left is freed unfetched).
+    pub fn deinit(s: *Saver) void {
+        for (s.spills.items) |*sp| s.freeSpill(sp);
+        s.spills.deinit(s.gpa);
+    }
+
+    /// True once a stop has closed the queue (spills then offer false and the caller
+    /// saves synchronously; see prefix_cache.zig's spillOut).
+    pub fn isStopped(s: *Saver) bool {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        return s.stopped;
     }
 
     /// Refuse new saves, let the one in flight end (a stop cuts it short: disk_cache

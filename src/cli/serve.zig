@@ -596,7 +596,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
     // the warmed system prompt to disk, after the conversations (saving one that extends it
-    // would supersede the file): a restart reads it back instead of prefilling
+    // would supersede the file): a restart reads it back instead of prefilling. The
+    // scheduler was stopped above, so its saver's queue is drained and closed: this
+    // spill runs synchronously (or the serial cache's helper is never started).
     if (sched) |s| s.cache.spillPinned() else prefixes.spillPinned();
     _ = libc.unlink(pid_file); // ours: only reached after a successful bind
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec

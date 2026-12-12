@@ -11,6 +11,7 @@ const Snapshot = @import("snapshot.zig").Snapshot;
 const Image = @import("session.zig").Image;
 const conv_store = @import("conv_store.zig");
 const mem = @import("../mem/mem.zig");
+const Saver = @import("disk_saver.zig").Saver;
 
 pub const Entry = struct {
     tokens: []u32,
@@ -111,7 +112,15 @@ pub const Cache = struct {
     evictions: u64 = 0,
     rejected: u64 = 0, // states larger than the whole budget
     /// Evicted entries worth reading back go to a file here (engine/conv_store.zig).
+    /// The write runs on `saver`'s helper when set (scheduler/serve); otherwise it is
+    /// synchronous on the caller's thread (tests, ZINC_SERIAL).
     spill: ?*conv_store.Store = null,
+    /// Off-thread spill writer (engine/disk_saver.zig): spillOut only forks the entry
+    /// there; null in tests and ZINC_SERIAL (synchronous, as before).
+    saver: ?*Saver = null,
+    /// Cost figures learned from finished spills, off-thread (a finished spill notes
+    /// its bytes and time here on the helper thread).
+    spill_cost: @import("disk_saver.zig").CostSink = .{},
     cost: Cost = .{},
     spilled: u64 = 0,
     reuse_hits: [3]u64 = @splat(0), // by Source
@@ -323,6 +332,18 @@ pub const Cache = struct {
     fn spillOut(c: *Cache, e: *Entry) void {
         const s = c.spill orelse return;
         if (!c.cost.reloadWins(e.len, e.bytes)) return;
+        if (c.saver) |sv| {
+            // off the caller's thread: clone the snapshot (KV forked, copies copied)
+            // and queue it; the helper writes. A full queue drops the spill (the entry
+            // still goes; a later hit re-writes it). A stopped saver refuses: that is
+            // serve's stop, where no helper runs any more and the pinned spill must
+            // still land, so fall through to the synchronous write below.
+            if (!sv.isStopped()) {
+                const queued = sv.offerSpill(&e.snap, e.tokens, e.bytes);
+                if (queued) c.spilled += 1;
+                return;
+            }
+        }
         const t0 = std.Io.Timestamp.now(s.io, .awake).nanoseconds;
         s.saveKeep(&e.snap, e.tokens) catch return;
         const dt: u64 = @intCast(@max(1, std.Io.Timestamp.now(s.io, .awake).nanoseconds - t0));

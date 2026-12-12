@@ -41,6 +41,10 @@ pub const Store = struct {
     saves: std.atomic.Value(u64) = .init(0),
     loads: std.atomic.Value(u64) = .init(0),
 
+    /// Tests: called after each finished save, on the thread that wrote it, with the
+    /// file's bytes and the save's wall time (like disk_cache.on_save).
+    pub var on_save: ?*const fn (bytes: u64, ns: u64) void = null;
+
     /// The directory is made uncompressed (chattr +m) so restores read at disk speed.
     pub fn init(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, variant: u64, budget: u64) Store {
         std.Io.Dir.cwd().createDirPath(io, dir) catch {};
@@ -55,7 +59,7 @@ pub const Store = struct {
         return s;
     }
 
-    fn seed(self: *const Store, codec: KvCodec) u64 {
+    pub fn seed(self: *const Store, codec: KvCodec) u64 {
         return self.variant ^ (@as(u64, @backingInt(codec)) +% 0x9E37_79B9_7F4A_7C15);
     }
 
@@ -105,6 +109,7 @@ pub const Store = struct {
     }
 
     fn saveWith(self: *Store, snap: *const Snapshot, tokens: []const u32, prune_shorter: bool) !void {
+        const t0 = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         const e: Entry = .{ .hash = keyHash(self.seed(snap.codec), tokens), .n = tokens.len };
         var buf: [64]u8 = undefined;
         const final = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, nameOf(&buf, e) });
@@ -119,12 +124,13 @@ pub const Store = struct {
         const cwd = std.Io.Dir.cwd();
         shutdown.temp(tmp); // a forced exit deletes it too
         defer shutdown.temp(null);
-        _ = conv_file.save(self.io, self.gpa, tmp, snap, tokens, self.variant) catch |err| {
+        const size = conv_file.save(self.io, self.gpa, tmp, snap, tokens, self.variant) catch |err| {
             cwd.deleteFile(self.io, tmp) catch {};
             return err;
         };
         try cwd.rename(tmp, cwd, final, self.io);
         _ = self.saves.fetchAdd(1, .monotonic);
+        if (on_save) |f| f(size, @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).nanoseconds - t0)));
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
         defer self.lock.unlock();
         if (self.auto) self.budget = autoBudget(freeBytes(self.dir)); // a filling disk lowers it

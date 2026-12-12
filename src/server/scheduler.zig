@@ -115,6 +115,14 @@ pub const Scheduler = struct {
         s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .saver = .init(gpa, io), .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io, .beat = &s.beat } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
         s.cache.spill = slots.settings.conv; // evicted prefixes worth reading back go to disk
+        s.cache.saver = &s.saver; // their writes run on the saver's helper, never here
+        s.saver.store = slots.settings.conv; // the helper's spill store
+        s.saver.on_spill = .{ .ctx = &s.cache.spill_cost, .f = struct {
+            fn f(ctx: *anyopaque, bytes: u64, ns: u64) void {
+                const c: *@import("../engine/disk_saver.zig").CostSink = @ptrCast(@alignCast(ctx));
+                c.note(bytes, ns);
+            }
+        }.f };
         if (opts.prefix_every) |ev| s.cache.every = ev;
         s.busy_at = now(io);
         return s;
@@ -124,6 +132,7 @@ pub const Scheduler = struct {
         s.stop();
         if (s.warm_ids) |w| s.gpa.free(w);
         if (s.bd) |*b| b.deinit();
+        s.saver.deinit();
         s.cache.deinit();
         s.sc.deinit();
         s.gpa.free(s.logits);
@@ -145,7 +154,7 @@ pub const Scheduler = struct {
             t.join();
             s.thread = null;
         }
-        s.saver.stop(); // a save in flight ends (a stop cuts it short), its thread joins
+        s.saver.stop(); // queued spills drain, a save in flight ends, its thread joins
     }
 
     /// For front sessions (Session.front).
@@ -300,6 +309,10 @@ pub const Scheduler = struct {
             if (s.active.items.len == 0 and !shutdown.requested() and now(s.io) -% s.swept > std.time.ns_per_s) {
                 s.slots.saveIdle(s.opts.conv_idle_ns);
                 s.swept = now(s.io);
+                // fold in a finished spill's disk figure (noted on the helper)
+                if (s.cache.spill_cost.ns.load(.acquire) > 0) {
+                    s.cache.cost.noteDisk(s.cache.spill_cost.bytes.load(.acquire), s.cache.spill_cost.ns.swap(0, .acq_rel));
+                }
                 // idle release: the shared prefixes go to disk too, when there is room there
                 if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) {
                     const b = s.cache.budget;
@@ -1259,6 +1272,7 @@ test {
     _ = @import("stop_sched_test.zig");
     _ = @import("guard_sched_test.zig");
     _ = @import("disk_sched_test.zig");
+    _ = @import("spill_sched_test.zig");
     _ = @import("draft_test.zig");
     _ = @import("vram_own_test.zig");
     _ = @import("gen_limit_test.zig");
