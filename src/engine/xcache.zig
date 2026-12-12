@@ -90,6 +90,10 @@ pub const XCache = struct {
     pin: hal.HostRing = .{},
     n_staged: usize = 0, // pending fills copied into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
+    fstream: hal.Stream = null, // fills upload here (D3): they overlap the next token's compute
+    fdone: hal.Event = null, // recorded after the last queued fills on fstream
+    fmain: hal.Event = null, // a token's main-stream tail, for the next fills to wait on
+    fills_waited: bool = false, // the main stream has waited on fdone since the last flush (tests read it)
     k: [7]hal.Func,
     kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
@@ -197,6 +201,7 @@ pub const XCache = struct {
     pub fn deinit(x: *XCache) void {
         if (x.rot) |r| r.deinit(x.gpa);
         hal.Backend.syncStream(x.gpu.stream) catch {};
+        if (x.fstream != null) hal.Backend.syncStream(x.fstream) catch {}; // fills write the pool: done before it goes
         x.region.deinit();
         x.gpa.free(x.mixbuf);
         x.gpa.free(x.phys);
@@ -206,8 +211,11 @@ pub const XCache = struct {
         x.s.deinit(x.gpa);
         x.gpa.free(x.lbp);
         if (x.sent != null) hal.Backend.destroyEvent(x.sent);
+        if (x.fdone != null) hal.Backend.destroyEvent(x.fdone);
+        if (x.fmain != null) hal.Backend.destroyEvent(x.fmain);
+        if (x.fstream != null) hal.Backend.destroyStream(x.fstream);
         if (x.pin.host_ptr != null) {
-            hal.Backend.syncStream(x.gpu.stream) catch {}; // (an upload may still read it)
+            hal.Backend.syncStream(x.gpu.stream) catch {}; // (the main stream may still read the pool; fstream synced above, before its destroy)
             hal.Backend.freeHostRing(&x.pin);
         } else x.gpa.free(x.rowbuf);
         x.gpa.destroy(x);
@@ -273,6 +281,7 @@ pub const XCache = struct {
 
     /// setQuota with each layer's own quota (xshares); `quota` is the nominal one a layer.
     pub fn setQuotas(x: *XCache, q: []const usize, quota: usize) !void {
+        try x.fillsReady(); // the copy loop reads and writes pool slots fills may still hold (D3)
         var total: usize = 0;
         for (q) |v| total += @min(v, x.experts);
         const r = &x.region;
@@ -346,6 +355,7 @@ pub const XCache = struct {
     pub fn beginToken(x: *XCache) void {
         x.s.beginToken();
         x.n_staged = 0;
+        x.fills_waited = false; // every token waits once, filled or not: its graph segments stay put
     }
 
     /// After a miss: the expert may be admitted (xslots), filled after the step.
@@ -365,6 +375,7 @@ pub const XCache = struct {
     pub fn prepFills(x: *XCache) !void {
         x.s.endToken();
         const s = &x.s;
+        // sent names the fill stream since D3: host work, so sync it (a stream wait would still queue behind this token's main-stream launches)
         if (x.n_staged < s.n_pending and x.sent != null) try hal.Backend.syncEvent(x.sent);
         for (s.pending[x.n_staged..s.n_pending], x.n_staged..) |p, i| {
             const bp = x.lbp[p.li];
@@ -377,18 +388,51 @@ pub const XCache = struct {
         return x.rowbuf[i * x.slot_bytes ..][0..x.slot_bytes];
     }
 
-    /// After the step (outside any graph segment): upload the queued experts and only then
-    /// let lookups find them.
+    /// After the step (outside any graph segment): upload the queued experts on the fill
+    /// stream and only then let lookups find them. The uploads run ahead of the next token
+    /// (D3); the first kernel that reads the pool waits on fdone in hitKernels. A fill is
+    /// only ever queued by flushFills, so fdone names exactly the slots lookups can hit.
+    /// Every pool reader waits on it first: hitKernels (pool_ == pool), runEntries (ent
+    /// may name pool slots), and setQuotas' copies below. Resident reads never do.
     pub fn flushFills(x: *XCache) !void {
         defer if (x.after_step) |h| h.f(h.ctx); // last: after the fills' uploads are queued
         defer x.rebalance();
         defer x.n_staged = 0;
         try x.prepFills();
         if (x.s.n_pending == 0) return;
+        // The copy stream waits on the main stream's tail first: a slot being overwritten
+        // may still be read by the step's last kernels (and rowbuf reused, below, is
+        // covered by prepFills' syncEvent on sent). The tail event is recorded here, so
+        // this wait drains nothing already queued behind it: uploads only.
+        if (x.fstream == null) {
+            x.fstream = hal.Backend.createStream() orelse return error.NoGpu;
+            x.fdone = hal.Backend.createEvent();
+            x.fmain = hal.Backend.createEvent();
+        }
+        if (x.fdone == null or x.fmain == null) return error.NoGpu;
+        try x.gpu.segEnd(); // fmain must name the step's last launches, not sit inside a live segment
+        try hal.Backend.recordEvent(x.fmain, x.gpu.stream);
+        try hal.Backend.waitEvent(x.fstream, x.fmain);
         if (x.sent == null) x.sent = hal.Backend.createEvent();
-        defer hal.Backend.recordEvent(x.sent, x.gpu.stream) catch {};
-        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + x.phys[p.slot] * x.stride, x.buf(i), x.gpu.stream);
+        // sent now names the copy stream: prepFills syncs it before rowbuf is rewritten.
+        defer hal.Backend.recordEvent(x.sent, x.fstream) catch {};
+        defer hal.Backend.recordEvent(x.fdone, x.fstream) catch {};
+        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + x.phys[p.slot] * x.stride, x.buf(i), x.fstream);
         x.s.land();
+        x.fills_waited = false;
+    }
+
+    /// The main stream waits for the queued fills before a kernel reads the pool. The open
+    /// segment ends first (put() does the same): a recorded graph has no node for the wait,
+    /// so the wait goes on the stream between segments and later launches start a new one.
+    /// The segment ends once a token whether or not anything was filled (beginToken): a cut
+    /// only after fills moved every later segment's number, and the step's graphs were
+    /// re-recorded each time a token with fills followed one without.
+    fn fillsReady(x: *XCache) !void {
+        if (x.fills_waited) return;
+        try x.gpu.segEnd();
+        if (x.fdone != null) try hal.Backend.waitEvent(x.gpu.stream, x.fdone);
+        x.fills_waited = true;
     }
 
     /// Every o.rebal tokens: the layers' quotas follow their counts (xshares), same total.
@@ -601,6 +645,7 @@ pub const XCache = struct {
     /// a miss's mapped file bytes; cnt[0] = k, w the weights, all in route order): gate_up,
     /// act, down into yk, summed into y in route order as runRouted's.
     pub fn runEntries(x: *XCache, ent: Ptr, cnt: Ptr, w: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        try x.fillsReady(); // ent may name pool slots a fill is writing (D3)
         if (x.kl == null) x.kl = try x.gpu.func("k_xloop_mv");
         const I = x.inter;
         const H = x.hidden;
@@ -644,6 +689,7 @@ pub const XCache = struct {
 
     /// gate_up, act, down of the hits in table into yk_.
     fn hitKernels(x: *XCache, pool_: Ptr, stride: usize, table: Ptr, xq: Ptr, xs: Ptr, yk_: Ptr) !void {
+        if (pool_ == x.pool) try x.fillsReady(); // the pool is what the fills write (D3)
         const I = x.inter;
         const H = x.hidden;
         var pool = pool_;
