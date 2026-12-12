@@ -872,16 +872,28 @@ pub const ReqGenParams = struct {
     single_call: bool = false, // parallel_tool_calls:false / disable_parallel_tool_use:true
 };
 
-/// Chat completions options this server cannot honor: n above 1, max_tokens of 0 or less
-/// (-1 is llama.cpp's "no limit").
+/// Chat options this server cannot honor: n above 1, max_tokens of 0 or less
+/// (-1 is llama.cpp's "no limit"), and non-number temperature / top_p.
 fn paramError(root: ?std.json.ObjectMap) ?anyerror {
     const obj = root orelse return null;
-    if (obj.get("n")) |n| if (n == .integer and n.integer != 1) return error.UnsupportedN;
-    for ([_][]const u8{ "max_tokens", "max_completion_tokens" }) |k| {
-        if (obj.get(k)) |v| if (v == .integer and (v.integer < -1 or v.integer == 0)) return error.InvalidMaxTokens;
+    if (obj.get("n")) |n| if (n != .null and !(n == .integer and n.integer == 1)) return error.UnsupportedN;
+    for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens" }) |k| {
+        if (obj.get(k)) |v| if (v != .null) {
+            if (v != .integer or !(v.integer == -1 or v.integer >= 1)) return error.InvalidMaxTokens;
+        };
+    }
+    for ([_][]const u8{ "temperature", "top_p" }) |k| {
+        if (obj.get(k)) |v| if (v != .null and v != .integer and v != .float) {
+            sampling_top_p = std.mem.eql(u8, k, "top_p");
+            return error.InvalidSampling;
+        };
     }
     return null;
 }
+
+/// Which field the last InvalidSampling named (set by paramError, read by ChatFailure on
+/// the same request thread).
+threadlocal var sampling_top_p: bool = false;
 
 /// Sampling for one request by turn mode (turn_mode.zig): harness turns fill
 /// unset fields from generation_config over the Qwen mode defaults; API turns
@@ -1443,6 +1455,7 @@ const ChatFailure = struct {
             error.InvalidReasoningEffort => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "invalid reasoning_effort"),
             error.ConflictingThinkingSettings => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "conflicting thinking settings"),
             error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported content: images must be base64 data (no remote URLs); no audio or files"),
+            error.PreviousResponseUnsupported => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "previous_response_id is not supported: Zinc keeps no response state; send the whole conversation in input"),
             error.NoVision => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "this server was started without the vision encoder"),
             error.InvalidImage, error.BadImage => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image could not be decoded (PNG or JPEG, base64)"),
             error.ImageTooLarge => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image is too large (at most 8192 pixels a side, 16.7 million in all)"),
@@ -1469,6 +1482,11 @@ const ChatFailure = struct {
             error.UnsupportedN => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "n above 1 is not supported: one choice per request"),
             error.InvalidMaxTokens => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_tokens must be a positive integer"),
             error.TooManyStops => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "at most 8 stop strings"),
+            // a plain invalid_request_error: not initRt, whose body says context_length_exceeded
+            error.InvalidSampling => if (sampling_top_p)
+                init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "top_p must be a number")
+            else
+                init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "temperature must be a number"),
             error.ShuttingDown => shuttingDown(api),
             // waited past the queue timeout for KV room other requests held (kv_share.zig)
             error.MemoryBusy => if (api == .anthropic)
@@ -1709,7 +1727,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer tools_arena.deinit();
         startChunks();
         noteForeignModel(req_root);
-        if (api == .openai) if (paramError(req_root)) |e| return e;
+        if (paramError(req_root)) |e| return e;
         if (cfg.tokenizer == null or !hasModel(cfg)) {
             if (req_root) |root| _ = try chat.thinkingControls(api, root);
         }
@@ -2744,7 +2762,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return sendHttp(fd, f.status, "application/json", f.body);
         },
     };
-    if (api == .openai) if (paramError(objectOf(doc))) |e| return reportChatFailure(fd, .openai, e, false, null);
+    if (api) |a| if (paramError(objectOf(doc))) |e| return reportChatFailure(fd, a, e, false, null);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wantsTurn(cfg, turn)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wantsWith(t_arena.allocator(), cfg, turn, doc, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and

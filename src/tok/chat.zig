@@ -426,12 +426,12 @@ test "thinking controls accept null, duplicate settings and native efforts" {
     defer arena.deinit();
     const a = arena.allocator();
     const cases = [_]struct { api: Api, body: []const u8, effort: Effort }{
-        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null}", .effort = .high },
-        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null}}", .effort = .low },
-        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .effort = .xhigh },
-        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"}}", .effort = .off },
-        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"}}", .effort = .xhigh },
-        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .effort = .low },
+        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .high },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .low },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .xhigh },
+        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .off },
+        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .xhigh },
+        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"},\"input\":\"hi\"}", .effort = .low },
     };
     for (cases) |case| {
         const prompt = try encode(a, case.api, case.body, .{});

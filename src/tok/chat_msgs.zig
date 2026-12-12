@@ -22,7 +22,7 @@ pub const Msg = struct {
     call_id: ?[]const u8 = null,
 };
 
-pub const Error = error{ InvalidRequest, UnsupportedContent, UnsupportedRole, InvalidToolArguments, OutOfMemory };
+pub const Error = error{ InvalidRequest, UnsupportedContent, UnsupportedRole, InvalidToolArguments, PreviousResponseUnsupported, OutOfMemory };
 
 fn str(o: Obj, key: []const u8) ?[]const u8 {
     const v = o.get(key) orelse return null;
@@ -214,7 +214,9 @@ fn array(o: Obj, key: []const u8) []const Value {
 }
 
 pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
-    for (array(root, "messages")) |mv| {
+    const messages = root.get("messages") orelse return Error.InvalidRequest;
+    if (messages != .array or messages.array.items.len == 0) return Error.InvalidRequest;
+    for (messages.array.items) |mv| {
         if (mv != .object) return Error.InvalidRequest;
         const m = mv.object;
         const role_s = str(m, "role") orelse return Error.InvalidRequest;
@@ -248,6 +250,8 @@ fn dropBilling(a: std.mem.Allocator, s: Value) Error!Value {
 }
 
 pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
+    const messages = root.get("messages") orelse return Error.InvalidRequest;
+    if (messages != .array or messages.array.items.len == 0) return Error.InvalidRequest;
     if (root.get("system")) |s0| {
         const s = try dropBilling(a, s0);
         const empty = switch (s) {
@@ -257,7 +261,7 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         };
         if (!empty) try out.append(a, .{ .role = .system, .parts = try textParts(a, s) });
     }
-    for (array(root, "messages")) |mv| {
+    for (messages.array.items) |mv| {
         if (mv != .object) return Error.InvalidRequest;
         const m = mv.object;
         const role = std.meta.stringToEnum(Role, str(m, "role") orelse return Error.InvalidRequest) orelse return Error.UnsupportedRole;
