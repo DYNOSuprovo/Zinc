@@ -92,14 +92,15 @@ test "pull: fresh shards are hashed once (streaming), not again by verify; prese
     const r2 = try pull.run(testing.io, testing.allocator, &o);
     try testing.expectEqual(r2.shards, r2.rehashed);
     try testing.expectEqual(r2.shards, n_rehash.load(.acquire));
-    // tamper a present shard in place (same size): the re-hash must still reject it
+    // tamper a present shard in place (same size): pull refetches just that shard and repairs it (B8)
     const fin = try e.shardPath("dl", 2);
     const io = testing.io;
     const a = e.f.arena.allocator();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fin, a, .unlimited);
     bytes[0] ^= 0xff;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fin, .data = bytes });
-    try testing.expectError(error.HashMismatch, pull.run(io, testing.allocator, &o));
+    _ = try pull.run(io, testing.allocator, &o);
+    try loads(&e, "dl");
 }
 
 test "pull: a shard cut mid-body resumes with Range on the next run" {
@@ -172,6 +173,108 @@ test "pull: a damaged shard is refused and not kept; a damaged part starts over"
     e.srv.corrupt = null;
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.part", .{fin}), .data = "garbage" });
     _ = try pull.run(testing.io, testing.allocator, &o);
+    try loads(&e, "dl");
+}
+
+test "pull: a damaged final shard is refetched and repaired" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    const p = try mf.parse(testing.allocator, e.raw);
+    defer p.deinit();
+    const victim = p.value.shards[2];
+    // pre-seed dest/shards/<sha> at its final name: right size, wrong content
+    const good = try std.Io.Dir.cwd().readFileAlloc(io, e.f.path(try std.fmt.allocPrint(a, "pkg/shards/{s}", .{victim.sha256})), a, .unlimited);
+    try testing.expectEqual(victim.bytes, good.len);
+    const bad = try a.dupe(u8, good);
+    bad[0] ^= 0xff;
+    const dl = try std.fmt.allocPrint(a, "{s}/shards", .{e.f.path("dl")});
+    try std.Io.Dir.cwd().createDirPath(io, dl);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dl, victim.sha256 }), .data = bad });
+    const o = try e.opts("dl");
+    _ = try pull.run(io, testing.allocator, &o); // succeeds by refetching the one damaged shard
+    const fin = try std.Io.Dir.cwd().readFileAlloc(io, e.f.path(try std.fmt.allocPrint(a, "dl/shards/{s}", .{victim.sha256})), a, .unlimited);
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fin, &d, .{});
+    var hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{x}", .{d}) catch unreachable;
+    try testing.expectEqualStrings(victim.sha256, &hex);
+    try loads(&e, "dl");
+}
+
+test "pull: a stalled connection fails in bounded time and resumes" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    var o = try e.opts("dl");
+    o.jobs = 1;
+    o.retries = 2;
+    o.fetch.stall_s = 1;
+    e.srv.stall_once.store(1, .release);
+    const io = testing.io;
+    const t0 = std.Io.Clock.awake.now(io);
+    _ = try pull.run(io, testing.allocator, &o);
+    const elapsed_ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+    // the whole pull, not just the stall: unpatched it waits out a 60 s timeout, so 20 s
+    // proves the cut while leaving room for a loaded machine (5 s failed 1 run in 8 under load)
+    try testing.expect(elapsed_ms < 20_000);
+    try loads(&e, "dl");
+}
+
+test "pull: a slow but moving shard is not cut by the stall watch" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    const p = try mf.parse(testing.allocator, e.raw);
+    defer p.deinit();
+    var big = p.value.shards[0];
+    for (p.value.shards) |s| if (s.bytes > big.bytes) {
+        big = s;
+    };
+    // the biggest shard trickles at 2 KiB per 100 ms (20 KiB/s): a whole-shard read takes
+    // over 1.5 s, past stall_s = 1, while each 2 KiB read lands in 0.1 s
+    try testing.expect(big.bytes >= 32 << 10);
+    e.srv.slow = big.sha256;
+    e.srv.slow_piece = 2 << 10;
+    var o = try e.opts("dl");
+    o.jobs = 1;
+    o.retries = 1;
+    o.fetch.stall_s = 1;
+    o.fetch.read_chunk = 2 << 10;
+    _ = try pull.run(testing.io, testing.allocator, &o);
+    try loads(&e, "dl");
+}
+
+test "pull: a damaged final shard of a variant is refetched from the shared shards/" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    // mirror/q8/manifest.json(+sig), shards at the root (docs/23: variants share shards/)
+    try cwd.createDirPath(io, e.f.path("mirror/q8"));
+    try cwd.rename(e.f.path("pkg/shards"), cwd, e.f.path("mirror/shards"), io);
+    for ([_][]const u8{ "manifest.json", sign.sig_name }) |n| try cwd.rename(e.f.path(try std.fmt.allocPrint(a, "pkg/{s}", .{n})), cwd, e.f.path(try std.fmt.allocPrint(a, "mirror/q8/{s}", .{n})), io);
+    try cwd.writeFile(io, .{ .sub_path = e.f.path("mirror/variants.json"), .data =
+        \\{"variants":[{"name":"q8","path":"q8","min_ram_gib":1}]}
+    });
+    const p = try mf.parse(testing.allocator, e.raw);
+    defer p.deinit();
+    const victim = p.value.shards[2];
+    const good = try cwd.readFileAlloc(io, e.f.path(try std.fmt.allocPrint(a, "mirror/shards/{s}", .{victim.sha256})), a, .unlimited);
+    const bad = try a.dupe(u8, good);
+    bad[0] ^= 0xff;
+    try cwd.createDirPath(io, e.f.path("dl/shards"));
+    try cwd.writeFile(io, .{ .sub_path = e.f.path(try std.fmt.allocPrint(a, "dl/shards/{s}", .{victim.sha256})), .data = bad });
+    const o: pull.Options = .{ .dest = e.f.path("dl"), .source = .{ .dir = e.f.path("mirror") }, .keys = &e.keys, .ram_gib = 30, .free = 1 << 40 };
+    _ = try pull.run(io, testing.allocator, &o);
     try loads(&e, "dl");
 }
 

@@ -368,7 +368,34 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     // while streaming above are size-checked only, already-present ones re-hashed
     if (sig) |s| try atomicWrite(io, a, o.dest, sign.sig_name, s) else cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/" ++ sign.sig_name, .{o.dest})) catch {};
     try atomicWrite(io, a, o.dest, "manifest.json", raw);
-    const rep = try zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash }, o.log);
+    var damaged: ?u32 = null;
+    const rep = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged }, o.log) catch |e| {
+        // a final shard kept from an earlier run is damaged (bit-rot/edit): refetch that one shard and re-verify once
+        if (e != error.HashMismatch or damaged == null) return e;
+        const di = damaged.?;
+        const s = m.shards[di];
+        const fin = try std.fmt.allocPrint(a, "{s}/shards/{s}", .{ o.dest, s.sha256 });
+        cwd.deleteFile(io, fin) catch {};
+        fresh[di] = false;
+        const buf = try a.alloc(u8, 1 << 20);
+        // variants share the root shards/ (docs/23), as the job above fetched them
+        var j2: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = &.{}, .fresh = fresh, .shard_prefix = job.shard_prefix };
+        shard(&j2, a, cp, s, di, buf) catch |e2| {
+            // the damaged copy is gone, so a rerun fetches it like any missing shard
+            diag.set("shard {s} was damaged and could not be refetched ({s}); run it again to resume", .{ s.sha256, @errorName(e2) });
+            return e2;
+        };
+        r.fetched += s.bytes;
+        var damaged2: ?u32 = null;
+        const rep2 = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged2 }, o.log) catch |e2| {
+            // name the shard that failed this time (another may be damaged too)
+            const which = if (damaged2) |d2| m.shards[d2].sha256 else s.sha256;
+            diag.set("shard {s} is damaged; delete {s}/shards/{s} and pull again", .{ which, o.dest, which });
+            return e2;
+        };
+        r.rehashed = rep2.rehashed;
+        return r;
+    };
     r.rehashed = rep.rehashed;
     return r;
 }

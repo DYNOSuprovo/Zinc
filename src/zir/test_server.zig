@@ -18,6 +18,13 @@ pub const Server = struct {
     /// Requests that asked for a range from a nonzero offset.
     ranged: std.atomic.Value(u32) = .init(0),
     requests: std.atomic.Value(u32) = .init(0),
+    /// Fault: send headers + first 10 body bytes to a shard, then hold (no more data) until peer closes.
+    stall_once: std.atomic.Value(u32) = .init(0),
+    /// Fault: replies for paths containing `slow` trickle out `slow_piece` bytes every
+    /// `slow_ms` (slow but moving), every time.
+    slow: ?[]const u8 = null,
+    slow_piece: usize = 4096,
+    slow_ms: u64 = 100,
 
     pub fn start(s: *Server) !void {
         s.sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
@@ -98,6 +105,14 @@ pub const Server = struct {
             std.fmt.bufPrint(&hb, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{data.len}) catch return;
         write(fd, h);
         var body = data[from..];
+        if (std.mem.indexOf(u8, target, "/shards/") != null and s.stall_once.load(.acquire) > 0) {
+            _ = s.stall_once.fetchSub(1, .acq_rel);
+            write(fd, body[0..@min(body.len, 10)]);
+            // hold open, sending nothing, until the peer goes away (recv returns <=0)
+            var junk: [64]u8 = undefined;
+            while (std.c.recv(fd, junk[0..].ptr, junk.len, 0) > 0) {}
+            return;
+        }
         if (std.mem.indexOf(u8, target, "/shards/") != null and body.len > s.cut_at) {
             var c = s.cuts.load(.acquire);
             while (c > 0) : (c = s.cuts.load(.acquire)) {
@@ -107,7 +122,28 @@ pub const Server = struct {
                 }
             }
         }
+        if (s.slow) |sl| if (std.mem.indexOf(u8, target, sl) != null) {
+            while (body.len > 0) {
+                const k = @min(body.len, s.slow_piece);
+                if (!sendAll(fd, body[0..k])) return;
+                body = body[k..];
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(s.slow_ms * std.time.ns_per_ms) };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            return;
+        };
         write(fd, body);
+    }
+
+    fn sendAll(fd: std.c.fd_t, data: []const u8) bool {
+        var off: usize = 0;
+        while (off < data.len) {
+            const flags: u32 = if (@import("builtin").os.tag == .linux) std.c.MSG.NOSIGNAL else 0;
+            const w = std.c.send(fd, data[off..].ptr, data.len - off, flags);
+            if (w <= 0) return false;
+            off += @intCast(w);
+        }
+        return true;
     }
 
     fn write(fd: std.c.fd_t, data: []const u8) void {
