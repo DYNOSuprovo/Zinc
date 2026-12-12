@@ -11,7 +11,6 @@ const fixture = @import("../tok/grammar_fixture.zig");
 const tools = @import("../tools/tools.zig");
 const conv_tools = @import("conv_tools.zig");
 const conv_ids = @import("conv_ids.zig");
-const testkit = @import("../testkit.zig");
 
 const Web = struct {
     fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, args: std.json.ObjectMap) anyerror!tools.tool.Result {
@@ -115,9 +114,9 @@ test "conversation turns with tools: a reply that left a call open is reused nex
     // (loop.beforeCalls), but the session processed the call: its state is no prefix of the
     // next prompt. On a titled conversation (no title, so no prime after it) the next turn
     // reused only the last step's prompt and prefilled the reply again (conv_turn primes it
-    // back now). The tiny model's path follows the prompt: this one has no clock in it (the
-    // system prompt off, so no runtime block), and with these instructions the last reply
-    // leaves a call open. Another machine's floats may take another path: then it skips.
+    // back now). The ending is forced: thinking is over its budget at once (the bridge and
+    // </think> go in, think_budget), then the required call, whose tag the grammar forces as
+    // the control token, and a long forced argument keeps it open past max_tokens.
     const gpa = testing.allocator;
     try http.ignoreSigpipe(null);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -135,29 +134,46 @@ test "conversation turns with tools: a reply that left a call open is reused nex
     session.max_context = 8192;
     var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .max_steps = 2 };
     defer rt.reg.deinit();
-    try rt.reg.add(.{ .name = "web_search", .description = "Search the web", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"zebra\"]}},\"required\":[\"query\"]}", .verb = "Searching", .subject = "query", .untrusted = true, .call = Web.call });
+    const long = comptime blk: {
+        var b: [7 * 80]u8 = undefined;
+        for (0..80) |i| @memcpy(b[i * 7 ..][0..7], "zebras ");
+        const out = b;
+        break :blk &out;
+    };
+    try rt.reg.add(.{ .name = "web_search", .description = "Search the web", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"" ++ long ++ "\"]}},\"required\":[\"query\"]}", .verb = "Searching", .subject = "query", .untrusted = true, .call = Web.call });
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    // no clock in the prompt (the system prompt off: no runtime block), so every run is the same
     try tmp.dir.createDirPath(testing.io, ".zinc");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zinc/settings.json", .data = "{\"prompt\":{\"enabled\":false}}" });
     var store: cs.Store = .{ .io = testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
     const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .read_timeout_ms = 5000, .conv_store = &store, .home = home, .tools = &rt };
     const id = try store.create(a, "t"); // titled: no title job, no prime after it
     const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{id});
-    try testing.expect(std.mem.endsWith(u8, try post(a, cfg, path, "{\"content\":\"hi\",\"settings\":{\"instructions\":\"Be kind.\",\"thinking\":\"off\",\"seed\":3,\"temperature\":0,\"tool_choice\":\"required\"}}"), "data: [DONE]\n\n"));
+    // max_tokens at most twice (bridge + 2) leaves thinking no token (think_budget.thinkLimit);
+    // the bridge and </think> take bridge + 1, and the call has 40 of its hundreds of tokens,
+    // which the session takes in but for the last run (constrained.run feeds runs of 16)
+    const bridge = (try tok.encode(a, @import("../engine/think_budget.zig").bridge_text)).len;
+    try testing.expect(bridge >= 40); // so bridge + 41 is at most twice (bridge + 2)
+    const body = try std.fmt.allocPrint(a, "{{\"content\":\"hi\",\"settings\":{{\"thinking\":\"low\",\"seed\":3,\"temperature\":0,\"tool_choice\":\"required\",\"max_tokens\":{d}}}}}", .{bridge + 41});
+    try testing.expect(std.mem.endsWith(u8, try post(a, cfg, path, body), "data: [DONE]\n\n"));
     var c = try store.load(gpa, id);
     defer c.deinit();
     const reply = c.msgs.items[1].object;
     const s1 = reply.get("stats").?.object;
-    const all1 = s1.get("cache_n").?.integer + s1.get("prompt_n").?.integer + s1.get("predicted_n").?.integer;
+    const ids1 = conv_ids.decode(a, cs.str(reply, "ids") orelse "") orelse &.{};
+    // the forced ending: cut inside the call, which never ran, and more generated than kept
+    try testing.expect(s1.get("truncated").?.bool);
+    try testing.expect(reply.get("tools") == null);
+    try testing.expect(s1.get("predicted_n").?.integer > ids1.len);
+    try testing.expect(std.mem.indexOfScalar(u32, ids1, tok.special_to_id.get("<tool_call>").?) == null);
     const kept = try keptEnd(a, session.history.items, reply);
-    if (all1 <= kept) return testkit.skip("the tiny model's last reply left no call open on this machine", .{});
-    _ = try post(a, cfg, path, "{\"content\":\"more\",\"settings\":{\"instructions\":\"Be kind.\",\"thinking\":\"off\",\"max_tokens\":4,\"tool_choice\":\"none\"}}");
+    _ = try post(a, cfg, path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"low\",\"max_tokens\":4,\"tool_choice\":\"none\"}}");
     var c2 = try store.load(gpa, id);
     defer c2.deinit();
     const s2 = c2.msgs.items[3].object.get("stats").?.object;
-    // the reply is reused too, up to the open call (before: only the last step's prompt)
+    // the reply is reused too, up to the open call (before: only the step's prompt)
     try testing.expect(s2.get("cache_n").?.integer >= kept);
 }
 
