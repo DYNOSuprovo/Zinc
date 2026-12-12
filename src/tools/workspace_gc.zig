@@ -1,6 +1,7 @@
 //! Retention for stateless /v1 run_code workspaces (`workspaces/chat-<hex>`, one per request
 //! without "zinc_conversation"): older than `max_age_s` go, then the oldest until the rest
-//! fit `cap_bytes`. A workspace named by a stored conversation is never touched.
+//! fit `cap_bytes`, never one written to in the last `recent_s` (a live remote chat's: owner
+//! 12-12). A workspace named by a stored conversation is never touched.
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const sf = @import("sandbox_files.zig");
@@ -8,6 +9,7 @@ const shutdown = @import("../sys/shutdown.zig");
 
 pub const max_age_s: i64 = 7 * 24 * 3600;
 pub const cap_bytes: u64 = 10 << 30;
+pub const recent_s: i64 = 24 * 3600;
 pub const prefix = "chat-";
 pub const remote_prefix = "chatremote-";
 
@@ -47,7 +49,8 @@ pub fn sweep(gpa: std.mem.Allocator, io: std.Io, data: []const u8, referenced: [
     var st: Stats = .{};
     for (list.items) |w| {
         const old = now_s - w.newest_s > age_s;
-        if (!old and total <= cap) {
+        const recent = now_s - w.newest_s < recent_s; // the cap never takes one in use
+        if (!old and (total <= cap or recent)) {
             st.kept += 1;
             continue;
         }
@@ -146,8 +149,11 @@ test "sweep: old and over-cap stateless workspaces go, referenced and others sta
     }
     const keep = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 1 << 20);
     try std.testing.expectEqual(@as(usize, 0), keep.removed);
-    const cut = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 10);
-    try std.testing.expectEqual(@as(usize, 1), cut.removed); // 20 bytes over a 10-byte cap: one goes
+    // written to in the last day: the cap leaves them, even 20 bytes over a 10-byte cap
+    const fresh = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 10);
+    try std.testing.expectEqual(@as(usize, 0), fresh.removed);
+    const cut = try sweep(std.testing.allocator, io, data, refs, nowS(io) + recent_s + 3600, max_age_s, 10);
+    try std.testing.expectEqual(@as(usize, 1), cut.removed); // a day on: 20 bytes over a 10-byte cap, one goes
 }
 
 test "B7: stale chatremote- workspaces are swept, referenced and fresh ones stay" {
