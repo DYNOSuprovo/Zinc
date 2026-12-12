@@ -11,6 +11,7 @@ const fixture = @import("../tok/grammar_fixture.zig");
 const tools = @import("../tools/tools.zig");
 const conv_tools = @import("conv_tools.zig");
 const conv_ids = @import("conv_ids.zig");
+const testkit = @import("../testkit.zig");
 
 const Web = struct {
     fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, args: std.json.ObjectMap) anyerror!tools.tool.Result {
@@ -107,6 +108,57 @@ test "conversation turns with tools: the step is stored and sent again next turn
     var d = try store.load(gpa, id);
     defer d.deinit();
     try testing.expectEqual(@as(usize, 6), d.msgs.items.len);
+}
+
+test "conversation turns with tools: a reply that left a call open is reused next turn too" {
+    // A turn whose last reply opened a call and was cut there keeps ids up to the call
+    // (loop.beforeCalls), but the session processed the call: its state is no prefix of the
+    // next prompt. On a titled conversation (no title, so no prime after it) the next turn
+    // reused only the last step's prompt and prefilled the reply again (conv_turn primes it
+    // back now). The tiny model's path follows the prompt: this one has no clock in it (the
+    // system prompt off, so no runtime block), and with these instructions the last reply
+    // leaves a call open. Another machine's floats may take another path: then it skips.
+    const gpa = testing.allocator;
+    try http.ignoreSigpipe(null);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tok = try fixture.tokenizer(gpa);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 8192;
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .max_steps = 2 };
+    defer rt.reg.deinit();
+    try rt.reg.add(.{ .name = "web_search", .description = "Search the web", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"enum\":[\"zebra\"]}},\"required\":[\"query\"]}", .verb = "Searching", .subject = "query", .untrusted = true, .call = Web.call });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(testing.io, ".zinc");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zinc/settings.json", .data = "{\"prompt\":{\"enabled\":false}}" });
+    var store: cs.Store = .{ .io = testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .read_timeout_ms = 5000, .conv_store = &store, .home = home, .tools = &rt };
+    const id = try store.create(a, "t"); // titled: no title job, no prime after it
+    const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{id});
+    try testing.expect(std.mem.endsWith(u8, try post(a, cfg, path, "{\"content\":\"hi\",\"settings\":{\"instructions\":\"Be kind.\",\"thinking\":\"off\",\"seed\":3,\"temperature\":0,\"tool_choice\":\"required\"}}"), "data: [DONE]\n\n"));
+    var c = try store.load(gpa, id);
+    defer c.deinit();
+    const reply = c.msgs.items[1].object;
+    const s1 = reply.get("stats").?.object;
+    const all1 = s1.get("cache_n").?.integer + s1.get("prompt_n").?.integer + s1.get("predicted_n").?.integer;
+    const kept = try keptEnd(a, session.history.items, reply);
+    if (all1 <= kept) return testkit.skip("the tiny model's last reply left no call open on this machine", .{});
+    _ = try post(a, cfg, path, "{\"content\":\"more\",\"settings\":{\"instructions\":\"Be kind.\",\"thinking\":\"off\",\"max_tokens\":4,\"tool_choice\":\"none\"}}");
+    var c2 = try store.load(gpa, id);
+    defer c2.deinit();
+    const s2 = c2.msgs.items[3].object.get("stats").?.object;
+    // the reply is reused too, up to the open call (before: only the last step's prompt)
+    try testing.expect(s2.get("cache_n").?.integer >= kept);
 }
 
 const Calc = struct {

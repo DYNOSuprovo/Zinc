@@ -153,6 +153,9 @@ pub const Turn = struct {
     ids: std.ArrayList(u32) = .empty,
     after_end_think: bool = false,
     ids_steps: bool = false,
+    /// The session processed more than `ids` keep (a call the last reply left open): the
+    /// next prompt does not extend its state until the stored history is primed back.
+    kv_ahead: bool = false,
     /// Through zn's tool loop (conv_tools.zig) when serve has tools and they are on.
     use_tools: bool = false,
     attachments: []const []const u8 = &.{},
@@ -656,6 +659,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     // an automatic title after the first exchange, while the model is still ours
     var users: usize = 0;
     for (conv.msgs.items) |x| users += @intFromBool(std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user"));
+    var primed = false;
     if (conv.title.len == 0 and users == 1 and failed == null and !t.stats.stopped) {
         const title = makeTitle(a, cfg, vw2, s, id) catch fallbackTitle(conv.msgs.items);
         if (title.len > 0) {
@@ -663,6 +667,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
             sink.zinc(a, .{ .type = "title", .title = title });
         }
         primePrefix(a, cfg, vw2, s, id) catch {};
+        primed = true;
     }
     sink.write("data: [DONE]\n\n");
     // the client has its reply: the rest is idle work (a summary ahead of the trigger, the swap and
@@ -677,6 +682,13 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         cenv.stop = null;
         // idle priming and summaries give way to the next request via this hook
         cenv.abort = cr.user_abort;
+        // the stored reply ends before what the session processed (a call it left open):
+        // without this the next turn reuses only up to its last step's prompt and prefills
+        // the reply again; the stored history goes back in now, between turns
+        if (t.kv_ahead and !primed) {
+            cr.markIdle();
+            cr.primeWithAbort(a, cfg, vw2, s, id, cenv.abort) catch {};
+        }
         _ = cr.idle(a, &cenv, &conv);
     }
 }

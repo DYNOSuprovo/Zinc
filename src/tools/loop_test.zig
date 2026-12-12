@@ -568,6 +568,7 @@ test "B5: a tool call on the last step is not dropped silently (finish length, n
     try testing.expectEqual(@as(usize, 1), o.steps[1].round);
     try testing.expectEqual(@as(usize, 2), script.prompts.items.len); // nothing generated after
     // the stored ids answer both calls, then the note (they extend the session's tokens)
+    try testing.expect(!o.kv_ahead);
     try testing.expectEqualStrings(call_rf ++ tool_turn ++ call_rf ++ "<|im_end|>\n<|im_start|>tool\nNot run: the step limit was reached before this call ran.\n<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]", try tok.decode(a, o.ids[prompt.len..]));
 }
 
@@ -585,14 +586,16 @@ test "a turn that ends with no reply to its calls: the ids hold their results, n
     try setup(&reg);
     const tenv: tool.Env = .{};
     const half = "<tool_call>\n<function=read_file>\n<parameter=path>\n";
-    const cases = [_]struct { reply: []const u8, thinking: bool, steps: usize, want: []const u8, open: bool = false }{
+    // ahead: the ids leave out what the session processed (the open call), so the
+    // conversation primes the stored history back before the next turn (conv_turn)
+    const cases = [_]struct { reply: []const u8, thinking: bool, steps: usize, want: []const u8, open: bool = false, ahead: bool = false }{
         // cut (a time cap, max_tokens) after a complete call: it ran; an empty answer follows
         .{ .reply = call_rf, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn },
         .{ .reply = call_rf, .thinking = true, .steps = 1, .want = call_rf ++ "<|im_end|>\n<|im_start|>tool\npage for a\n<|im_end|>\n<|im_start|>assistant\n<think></think>" },
         // cut inside a call: what was written of it never ran, so the ids end before it
-        .{ .reply = "Let me look." ++ half, .thinking = false, .steps = 0, .want = "Let me look." },
+        .{ .reply = "Let me look." ++ half, .thinking = false, .steps = 0, .want = "Let me look.", .ahead = true },
         // a call ran, the next was cut mid-way: the first keeps its result, the second goes
-        .{ .reply = call_rf ++ half, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn },
+        .{ .reply = call_rf ++ half, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn, .ahead = true },
         // cut in its thinking: the ids close it, as the stored reasoning renders
         .{ .reply = "Hmm, let me", .thinking = true, .steps = 0, .want = "Hmm, let me</think>", .open = true },
     };
@@ -607,6 +610,7 @@ test "a turn that ends with no reply to its calls: the ids hold their results, n
         try testing.expectEqual(@as(usize, 1), script.prompts.items.len); // nothing generated after
         try testing.expectEqualStrings(c.want, try tok.decode(a, o.ids[prompt.len..]));
         try testing.expectEqual(c.steps > 0, o.ids_steps); // a stored reply splices them as "steps"
+        try testing.expectEqual(c.ahead, o.kv_ahead);
     }
 }
 

@@ -41,6 +41,7 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
         try t.ids.appendSlice(a, o.ids[o.gens[0].prompt..]);
         t.after_end_think = !o.thinking;
         t.ids_steps = o.ids_steps;
+        t.kv_ahead = o.kv_ahead;
     }
     var s: ct.Stats = .{ .stopped = o.stopped, .truncated = o.truncated and !o.stopped };
     for (o.gens, 0..) |g, i| {

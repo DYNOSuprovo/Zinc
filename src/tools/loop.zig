@@ -250,6 +250,9 @@ pub const Outcome = struct {
     context_full: bool = false,
     /// `ids` past the first prompt hold tool turns (a stored reply's ids_span "steps").
     ids_steps: bool = false,
+    /// `ids` leave out tokens the session processed (a call the last reply left open, or one
+    /// the generator dropped): its state is no prefix of the next prompt (conv_turn primes).
+    kv_ahead: bool = false,
     /// The user stopped the turn (Sink.stopped): what ran is kept, the rest cancelled.
     stopped: bool = false,
     /// The next source number ([n]), counted over the turn.
@@ -446,7 +449,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             // the turn ends on this reply with no call to run: one it left open (a cut) or that
             // the generator dropped (a stop string, a server stop) is not in its ids, which end
             // before it, so no call is replayed without a result
-            o.ids = try std.mem.concat(a, u32, &.{ ids, r.ids[0..beforeCalls(env.tok, r)] });
+            const keep = beforeCalls(env.tok, r);
+            o.ids = try std.mem.concat(a, u32, &.{ ids, r.ids[0..keep] });
+            o.kv_ahead = keep < r.ids.len;
             // cut in its thinking (a stop, a cap, max_tokens): closed, so the ids are what the
             // stored reasoning renders as
             if (r.reasoning >= r.ids.len) o.ids = try closeThink(a, env.tok, turn.thinking, o.ids);
@@ -613,7 +618,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
             const tail = try env.tok.encodeSegments(a, segs.items);
             o.ids_steps = true;
-            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..beforeOpenCall(env.tok, r)], tail }));
+            const keep = beforeOpenCall(env.tok, r);
+            o.kv_ahead = keep < r.ids.len;
+            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail }));
             // through the tee: content, this round's part (what a stored conversation keeps) and out
             try sink.send(.{ .content = repeat_guard.doom_note });
             o.ids = try std.mem.concat(a, u32, &.{ o.ids, try env.tok.encode(a, repeat_guard.doom_note) });
@@ -633,7 +640,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         if (o.stopped or r.truncated or cut == .limit) {
             // the calls ran (or did not: a stop, the step limit) and nothing answers them: the
             // ids get their tool turns and an empty answer; a call the cut left open is not in them
-            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..beforeOpenCall(env.tok, r)], tail }));
+            const keep = beforeOpenCall(env.tok, r);
+            o.kv_ahead = keep < r.ids.len;
+            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail }));
             if (cut == .limit) {
                 o.truncated = true;
                 // through the tee: content, this round's part (what a stored conversation keeps) and out

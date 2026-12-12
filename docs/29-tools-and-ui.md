@@ -371,7 +371,8 @@ files when stale. Code: `src/server/conv_*.zig`.
   limit), and nothing more is generated. A turn cut by a time cap, the step limit or a full
   context ends the same way: its `ids` answer every call they hold (an empty answer follows
   the last results; a call cut mid-way is not in them, one the step limit left is, with a "Not
-  run" result, then the note). The reply is stored as `streaming:true` at the start, after each
+  run" result, then the note). The session processed the cut call, so after such a turn the
+  stored history is primed back while idle; else the next turn would prefill the reply again. The reply is stored as `streaming:true` at the start, after each
   step, and while text comes every 2 s per step held (2 s before any; the store only appends
   and each record holds every step), with the steps so far and `tainted` (a crash or restart
   mid-turn keeps them), then replaced.
