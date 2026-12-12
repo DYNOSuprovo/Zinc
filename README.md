@@ -6,6 +6,7 @@
 [![CUDA](https://img.shields.io/badge/CUDA-76B900?logo=nvidia&logoColor=white)](docs/)
 [![Contributions welcome, DCO](https://img.shields.io/badge/contributions-welcome%2C%20DCO-brightgreen)](CONTRIBUTING.md)
 [![AI contributions welcome](https://img.shields.io/badge/AI%20contributions-welcome-brightgreen)](CONTRIBUTING.md)
+![Made by queer people](assets/badges/made-by-queer-people.svg)
 
 Qwen4-35B-A3B, a 35-billion-parameter model, running on a gaming PC with an 8 GB graphics card. One binary, `zn`, written in Zig, C and CUDA.
 
