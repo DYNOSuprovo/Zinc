@@ -247,6 +247,13 @@ pub fn zincTestGlobal(i: usize) ?Global {
             hOptU(&h, placement.want.xcache_max);
             break :blk .{ .name = "placement.want (vram knobs)", .hash = h.final() };
         },
+        28 => blk: {
+            // only the test-injected probe: a real measurement is process state the
+            // cost model keeps for good (measured once at startup), never a leak
+            const xr = @import("engine/xpf.zig");
+            hBool(&h, xr.copy_probe != null);
+            break :blk .{ .name = "xpf.copy_probe", .hash = h.final() };
+        },
         else => null,
     };
 }

@@ -127,6 +127,49 @@ test "init refuses experts past max_experts" {
     try testing.expect((try xpf.XPf.init(std.testing.allocator, gpu, null, &.{}, 1025, H, I, K, 80, .{})) == null);
 }
 
+test "init times the pinned copy once: the measured rate lands in the cost model" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = try rig(arena.allocator(), prng.random());
+    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .mb = 64 })).?;
+    defer x.deinit();
+    const rate = xpf.measured_copy_gbs orelse return error.SkipZigTest;
+    try testing.expect(rate >= 26 / @as(f64, 16) and rate <= 104); // the sanity band around 26 GB/s
+    try testing.expectApproxEqAbs(rate, x.cost.copy_gbs, 1e-9);
+}
+
+test "an injected copy rate drives the cost model" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(12);
+    const r = try rig(arena.allocator(), prng.random());
+    const slow6 = struct {
+        fn probe() ?f64 {
+            return 6.5;
+        }
+    }.probe;
+    const was = xpf.measured_copy_gbs;
+    defer if (was) |w| {
+        xpf.measured_copy_gbs = w;
+    } else {
+        xpf.measured_copy_gbs = null;
+    };
+    xpf.copy_probe = slow6;
+    defer xpf.copy_probe = null;
+    xpf.measured_copy_gbs = null; // (an earlier test in this process may have measured)
+    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .mb = 64 })).?;
+    defer x.deinit();
+    try testing.expectEqual(@as(f64, 6.5), xpf.measured_copy_gbs.?);
+    try testing.expectEqual(@as(f64, 6.5), x.cost.copy_gbs);
+}
+
 test "streamed experts match the CPU's, plain and rotated, pinned and staged, with a CPU share" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
@@ -370,6 +413,11 @@ test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a qua
     x.noteCpu(0, &b, 2 * 128 * 40e-3); // the model: 128 experts read-bound at 40 us
     x.settle();
     try testing.expectApproxEqAbs(@as(f64, 1.5), x.cpu_k, 1e-9);
+    // a CPU measured 40x the model's time (a slow AVX2 box): the factor must follow
+    // it well past the old 4x clamp, or the split keeps experts on that CPU too long
+    x.cpu_t = .{ 4000, 100 };
+    x.settle();
+    try testing.expectApproxEqAbs(@as(f64, 20.75), x.cpu_k, 1e-9);
     x.eg = 0;
     x.cpu_k = 2;
     try testing.expect(x.autoEg(512) > 160);

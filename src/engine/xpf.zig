@@ -28,6 +28,60 @@ const TN = 32; // slots a work item (matvec.cu XP_TN)
 pub const max_ring = 64;
 const rot_max = 2048; // matvec.cu ROT_MAX
 
+/// The host-to-device copy rate measured once at the first streamer init (a few ms of
+/// pinned copies, cached for the process; null: not measured yet or measurement
+/// refused, the modelled default stands). Tests read it to see the measurement ran.
+pub var measured_copy_gbs: ?f64 = null;
+var copy_lock: std.atomic.Mutex = .unlocked;
+
+fn measuredCopyGbs() ?f64 {
+    while (!copy_lock.tryLock()) std.atomic.spinLoopHint();
+    defer copy_lock.unlock();
+    if (measured_copy_gbs) |r| return r;
+    measured_copy_gbs = saneRate();
+    return measured_copy_gbs;
+}
+
+/// Tests: probe the copy rate (set before the first init; unset in production). The
+/// runner resets leaked globals between tests, so a test's probe never sticks.
+pub var copy_probe: ?*const fn () ?f64 = null;
+
+fn saneRate() ?f64 {
+    const probe = (if (copy_probe) |p| p() else measureCopy() catch null) orelse return null;
+    if (!(probe > 0)) return null;
+    return xcost.saneCopyRate(probe);
+}
+
+/// One timed pinned copy each way up (a scratch piece: the ring's own slots are not
+/// granted yet at init): warm-up first, best of three timed copies at ~26 GB/s the
+/// model's piece would take, GB/s of the fastest. A few ms, once per process.
+fn measureCopy() !f64 {
+    const bytes: usize = 32 << 20;
+    var ring = try B.allocHostRing(bytes);
+    defer B.freeHostRing(&ring);
+    const host: [*]u8 = @ptrCast(ring.host_ptr.?);
+    @memset(host[0..bytes], 0x5a);
+    const dst = try B.allocFor(.prefill, bytes);
+    defer B.free(dst);
+    const s = B.createStream() orelse return error.NoGpu;
+    defer B.destroyStream(s);
+    const a = B.createTimedEvent() orelse return error.GpuEventFailed;
+    defer B.destroyEvent(a);
+    const b = B.createTimedEvent() orelse return error.GpuEventFailed;
+    defer B.destroyEvent(b);
+    try B.upload(dst, host[0..bytes], s); // warm-up: first copies run slow
+    try B.syncStream(s);
+    var best: f64 = 0;
+    for (0..3) |_| {
+        try B.recordEvent(a, s);
+        try B.upload(dst, host[0..bytes], s);
+        try B.recordEvent(b, s);
+        try B.syncStream(s);
+        best = @max(best, xcost.copyRate(bytes, B.elapsedMs(a, b), 0));
+    }
+    return best;
+}
+
 /// Hook for the VRAM placement planner: bytes granted (refused if below `min`). Unset:
 /// free VRAM less `reserve`.
 pub var planner: ?*const fn (min: u64, want: u64) u64 = null;
@@ -36,6 +90,18 @@ const reserve: u64 = 300 << 20;
 /// the ring, and the work buffers if they fit, from it. Released before the lender's back.
 pub var lent: ?struct { dev: Ptr, bytes: usize } = null;
 const carve_align = 256;
+
+/// `copy_gbs` measured once at startup (measuredCopyGbs); an env `ZINC_XPF_COST` rate
+/// is explicit intent and wins, a refused measurement keeps the modelled default, so
+/// a machine whose link measures at the old constant splits exactly as before.
+fn measuredCost() xcost.Cost {
+    var c = xcost.Cost.fromEnv();
+    const modelled = (xcost.Cost{}).copy_gbs;
+    if (c.copy_gbs == modelled) {
+        if (measuredCopyGbs()) |r| c.copy_gbs = r;
+    }
+    return c;
+}
 
 pub const Opts = struct {
     min_tokens: usize = 256, // ZINC_XPF_MIN (zn bench experts --prefill-gpu)
@@ -236,7 +302,7 @@ pub const XPf = struct {
         if (o.skip) for (&x.ev_l) |*e| {
             e.* = B.createTimedEvent() orelse return error.GpuEventFailed;
         };
-        x.cost = xcost.Cost.fromEnv();
+        x.cost = measuredCost();
         x.adapt = o.adapt;
         x.order = o.order;
         @memset(x.pshare, 1 / @as(f32, @floatFromInt(E)));
@@ -580,11 +646,11 @@ pub const XPf = struct {
     }
 
     /// Between chunks: cpu_k half way to the last chunk's measured over modelled CPU time,
-    /// so the split follows this machine and its load, not one layer's noise.
+    /// so the split follows this machine and its load, not one layer's noise. No ceiling
+    /// (xpf_cost.nextCpuK): a slow CPU's factor is respected, not clamped to 4x.
     pub fn settle(x: *XPf) void {
         defer x.cpu_t = .{ 0, 0 };
-        if (x.cpu_t[1] < 1) return; // too little to judge
-        x.cpu_k = 0.5 * x.cpu_k + 0.5 * std.math.clamp(x.cpu_t[0] / x.cpu_t[1], 0.25, 4);
+        x.cpu_k = xcost.nextCpuK(x.cpu_k, x.cpu_t[0], x.cpu_t[1]);
     }
 
     fn shape(x: *const XPf) xcost.Shape {

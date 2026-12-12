@@ -2,6 +2,8 @@
 //! autoEg): the copy stream needs copy(eg); the main line needs the trunk, then the GPU's
 //! expert kernels beside the CPU's share. Layer = max(copy, trunk + max(gpu, cpu)).
 //! Rates at 8 of 256 2048x512 experts (3070 Ti, 9700X at 8 threads; docs/33), scaled.
+//! `copy_gbs` instead is measured at startup (xpf.zig `measuredCopyGbs`, one short
+//! pinned copy); the default here is only what it falls back to.
 const std = @import("std");
 const xhot = @import("xhot.zig");
 
@@ -28,6 +30,35 @@ pub const Cost = struct {
         return c;
     }
 };
+
+/// GB/s of a pinned host-to-device copy of `bytes` timed at `ms` (stream events or wall
+/// clock), the rate the copy term uses; a rate the modelled copy could not sustain (a
+/// clock's tick, a launch-only time) or a non-positive one keeps `fallback`: measured
+/// rates only ever widen the gap from it by the sanity band.
+pub fn copyRate(bytes: usize, ms: f64, fallback: f64) f64 {
+    if (!(ms > 0) or bytes == 0) return fallback;
+    const r = @as(f64, @floatFromInt(bytes)) / (ms * 1e6); // bytes / ms -> GB/s
+    return if (r > 0 and r <= 256) r else fallback;
+}
+
+/// The copy rate a measured one may replace `fallback` with, by its own plausibility
+/// band around it (a PCIe 3.0 x8 link is ~4x under the modelled 26; a tick or a failed
+/// queue is not a rate at all). The default machine measures near the fallback, so its
+/// split is unchanged.
+pub fn saneCopyRate(measured: f64) f64 {
+    const fallback: f64 = 26;
+    if (!(measured > 0)) return fallback;
+    return std.math.clamp(measured, fallback / 16, fallback * 4);
+}
+
+/// The CPU factor the next split uses, from this chunk's measured share `ms` over the
+/// modelled `model_ms` on cpu_k's base. Unbounded above (a CPU 40-60x the modelled
+/// slot, audit 1211-cpu F3, must be expressible or the split strands experts on it);
+/// the floor keeps a fast CPU from zeroing the CPU terms. Half-way per settle.
+pub fn nextCpuK(k: f64, ms: f64, model_ms: f64) f64 {
+    if (!(model_ms >= 1)) return k;
+    return 0.5 * k + 0.5 * @max(ms / model_ms, 0.05);
+}
 
 /// A layer's shape: experts, top-k, and the scale of a slot (k*H*I) and an expert's bytes
 /// against the reference (8 x 2048 x 512, 1.36 MB).
@@ -251,6 +282,32 @@ test "uniform routing at the real shape: half at 256, 3/8 at 512, 1/4 at 1024, n
     try std.testing.expect(layerBest(.{}, s, &m, &rank, 1024, 192, 32, .auto).hot);
     try std.testing.expectEqual(@as(usize, 8), runsOf(&id, 256, 32));
     try std.testing.expect(runsOf(&rank, 192, 32) > 8);
+}
+
+test "measured copy and CPU rates: injected rates drive the split, defaults untouched at 26 GB/s" {
+    // the conversion: bytes and ms in, GB/s out; at the old constant it reproduces it
+    try std.testing.expectApproxEqAbs(@as(f64, 26), copyRate(26_000_000, 1, 26), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 6.5), copyRate(6_500_000, 1, 26), 1e-9);
+    try std.testing.expectEqual(@as(f64, 26), copyRate(26_000_000, 0, 26)); // no time: fallback
+    try std.testing.expectEqual(@as(f64, 26), copyRate(0, 1, 26)); // no bytes: fallback
+    // the sanity band: PCIe 3.0 x8 (~6.5) passes, junk falls back or clamps to the band
+    try std.testing.expectEqual(@as(f64, 6.5), saneCopyRate(6.5));
+    try std.testing.expectEqual(@as(f64, 26), saneCopyRate(0));
+    try std.testing.expectEqual(@as(f64, 104), saneCopyRate(1e9));
+    // a slower link really does double the copy-bound layer (all experts streamed)
+    const s = Shape.of(256, 8, 2048, 512, 1359872);
+    var m: [256]f32 = @splat(1.0 / 256.0);
+    const fast = layerMs(.{}, s, &m, 256, 256, 8);
+    const slow = layerMs(.{ .copy_gbs = 13 }, s, &m, 256, 256, 8);
+    try std.testing.expect(slow > 1.9 * fast);
+    // a CPU measured 40x the model's slot: nextCpuK follows it past the old 4x clamp,
+    // and at that rate the split keeps every expert on the GPU
+    try std.testing.expectApproxEqAbs(@as(f64, 20.75), nextCpuK(1.5, 4000, 100), 1e-9);
+    try std.testing.expectEqual(@as(f64, 1.5), nextCpuK(1.5, 4000, 0)); // too little modelled: no move
+    var id: [256]u16 = undefined;
+    for (&id, 0..) |*v, e| v.* = @intCast(e);
+    try std.testing.expectEqual(@as(usize, 160), pick(.{}, s, &m, &id, 512, 32, .auto));
+    try std.testing.expectEqual(@as(usize, 256), pick(.{ .slot_us = 84, .read_us = 1600 }, s, &m, &id, 512, 32, .auto));
 }
 
 test "skip: early pieces cover the trunk; the late copies pay where experts go unrouted" {
