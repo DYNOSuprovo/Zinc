@@ -198,7 +198,7 @@ template <unsigned C, unsigned T, unsigned RW, class O, bool ONE = false> __devi
         const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
         const __half *sc = (const __half *)(r + C);
 #pragma unroll
-        for (unsigned k = 0; k < N; k++) v[q][k] = ((const int4 *)r)[t + k * T];
+        for (unsigned k = 0; k < N; k++) v[q][k] = ldcs4(((const int4 *)r) + t + k * T);
 #pragma unroll
         for (unsigned k = 0; k < N; k++) s[q][k] = __half2float(sc[(t + k * T) / 4]);
     }
@@ -291,7 +291,7 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
         const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
         const __half *sc = (const __half *)(r + C);
 #pragma unroll
-        for (unsigned k = 0; k < N; k++) v[q][k] = ((const int4 *)r)[t + k * T];
+        for (unsigned k = 0; k < N; k++) v[q][k] = ldcs4(((const int4 *)r) + t + k * T);
 #pragma unroll
         for (unsigned k = 0; k < N; k++) {
             s[q][k] = __half2float(sc[((t + k * T) << 4) >> 5]);

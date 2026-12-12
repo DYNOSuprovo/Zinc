@@ -477,8 +477,8 @@ pub const Gpu = struct {
         if (t == 0) return null;
         const key: ktune.Key = .{ .kind = .mv, .fmt = @tagName(fmt), .rows = @intCast(rows_n), .cols = @intCast(cols_n) };
         if (self.kt_done.contains(key)) return null;
-        self.kt_done.put(self.gpa, key, {}) catch return null;
         if (self.kt_loaded) if (ktune.File.find(self.kt_file, key)) |e| {
+            self.kt_done.put(self.gpa, key, {}) catch {};
             const rw: u16 = @intCast(@max(1, @min(4, e.choice)));
             return if (std.mem.indexOfScalar(u16, spec.rwChoices(fmt, cols_n, t), rw) != null) rw else null;
         };
@@ -488,6 +488,7 @@ pub const Gpu = struct {
         // Inside an open graph segment: defer too; tuning syncs the stream, and a
         // sync during capture invalidates it (900/901), failing the whole step.
         if (x == 0 or self.mode != .direct) return null;
+        self.kt_done.put(self.gpa, key, {}) catch return null;
         return self.ktTuneMv(w, fmt, rows_n, cols_n, t, x);
     }
 
@@ -507,16 +508,12 @@ pub const Gpu = struct {
             const g = s.gpu;
             const rw: u16 = @intCast(choice);
             const t = spec.default(s.fmt, s.rows, s.cols);
-            const name: [:0]u8 = blk: {
-                var b: [64]u8 = undefined;
-                const nm = if (rw > 1)
-                    try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(s.fmt), s.cols, t, rw })
-                else
-                    try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}", .{ @tagName(s.fmt), s.cols, t });
-                b[nm.len] = 0;
-                break :blk b[0..nm.len :0];
-            };
-            const f = try g.func(name.ptr);
+            var b: [64]u8 = undefined;
+            const nm = if (rw > 1)
+                try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(s.fmt), s.cols, t, rw })
+            else
+                try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}", .{ @tagName(s.fmt), s.cols, t });
+            const f = try g.funcOwned(nm);
             const sh = spec.shape(s.rows, t, rw);
             var pw = s.w_dev;
             var py = s.y;
@@ -564,6 +561,10 @@ pub const Gpu = struct {
         if (now() >= self.kt_deadline) return null;
         const rws = spec.rwChoices(fmt, cols_n, t);
         if (rws.len < 2) return null;
+        // suspend graph capture before quantX/get so trials never open a capture and sync inside it
+        const graphs = self.graphs_on;
+        self.graphs_on = false;
+        defer self.graphs_on = graphs;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -588,9 +589,6 @@ pub const Gpu = struct {
         self.get(st.ref, st.y) catch return null;
         var choices: [3]i64 = @splat(1);
         for (rws, 0..) |rw, i| choices[i] = rw;
-        const graphs = self.graphs_on;
-        self.graphs_on = false;
-        defer self.graphs_on = graphs;
         const r = ktune.tune(choices[0..rws.len], self.kt_deadline -| now(), ktune.monoNow, &st, KtMv.run, &st, KtMv.vfy, &st);
         if (r.timed == 0 and r.dropped == 0) return null;
         const win: u16 = @intCast(@max(1, @min(4, r.choice)));
@@ -688,6 +686,9 @@ pub const Gpu = struct {
         if (self.mode != .direct) return heuristic; // tuning syncs: never inside a segment
         if (now() >= self.kt_deadline) return heuristic;
         if (self.k_gemm80 == null) self.k_gemm80 = .{ (self.func80("mm_q8q8_tc80") catch return heuristic).?, (self.func80("mm_q8q8_tc80s") catch return heuristic).? };
+        const graphs = self.graphs_on;
+        self.graphs_on = false;
+        defer self.graphs_on = graphs;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -698,9 +699,6 @@ pub const Gpu = struct {
         KtGemm.impl(&st, heuristic) catch return heuristic;
         B.syncStream(self.stream) catch return heuristic;
         self.get(st.ref, st.py) catch return heuristic;
-        const graphs = self.graphs_on;
-        self.graphs_on = false;
-        defer self.graphs_on = graphs;
         const r = ktune.tune(&.{ 0, 1 }, self.kt_deadline -| now(), ktune.monoNow, &st, KtGemm.run, &st, KtGemm.vfy, &st);
         const win: u1 = @intCast(@as(u8, @intCast(@min(1, @max(0, r.choice)))));
         self.ktNote(.{ .kind = "gemm", .fmt = "q8q8", .rows = @intCast(rows_n), .cols = @intCast(cols_n), .n = @intCast(n), .choice = win, .ns_per = r.ns_per });
@@ -1264,6 +1262,14 @@ pub const Gpu = struct {
 
     // ---- device-resident work (devstep.zig): inputs and outputs stay in VRAM ----
 
+    fn funcOwned(self: *Gpu, name: []const u8) !hal.Func {
+        const owned = try self.gpa.dupeZ(u8, name);
+        errdefer self.gpa.free(owned);
+        const f = try self.func(owned.ptr);
+        try self.spec.names.append(self.gpa, owned);
+        return f;
+    }
+
     pub fn func(self: *Gpu, name: [*:0]const u8) !hal.Func {
         const f = B.getFunc(self.mod, name) catch |e| {
             // ZINC_METAL=1 tests: a kernel not ported to MSL yet (docs/32 §3) skips, as no GPU does
@@ -1801,8 +1807,8 @@ pub const Gpu = struct {
         const slot = &self.k_skinny[@backingInt(f)][@intFromBool(warp)];
         if (slot.* == null) {
             var buf: [16]u8 = undefined;
-            const name = try std.fmt.bufPrintSentinel(&buf, "{s}_{s}", .{ if (warp) "mmw" else "mmb", @tagName(f) }, 0);
-            slot.* = try self.func(name.ptr);
+            const name = try std.fmt.bufPrint(&buf, "{s}_{s}", .{ if (warp) "mmw" else "mmb", @tagName(f) });
+            slot.* = try self.funcOwned(name);
         }
         return slot.*.?;
     }
@@ -1881,7 +1887,7 @@ pub const Gpu = struct {
                 if (rw > 1) {
                     var b: [64]u8 = undefined;
                     const nm = try std.fmt.bufPrint(&b, "mvs_q8q8_{d}_{d}_r{d}", .{ cols_n, spec.default(.q8q8, rows_n, cols_n), rw });
-                    const f = try self.func(b[0..nm.len :0].ptr);
+                    const f = try self.funcOwned(nm);
                     const sh = spec.shape(rows_n, spec.default(.q8q8, rows_n, cols_n), rw);
                     return self.launch(f, sh.grid, sh.block, 0, params[0..5]);
                 }
@@ -2039,7 +2045,7 @@ pub const Gpu = struct {
                         vec16(pw, px);
                         var b: [64]u8 = undefined;
                         const nm = try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(fmt2), cols_n, t, rw });
-                        const kf = try self.func(b[0..nm.len :0].ptr);
+                        const kf = try self.funcOwned(nm);
                         const sh = spec.shape(rows_n, t, rw);
                         return self.launch(kf, sh.grid, sh.block, 0, params[0..4]);
                     }
@@ -2448,7 +2454,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels, k_mix_qn and k_route_t (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_q6_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_ple_core_p" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_q6_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {

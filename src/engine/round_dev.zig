@@ -175,7 +175,8 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 if (ga) |g| {
                     for (0..segs.len) |si| {
                         if (si > 0) try g.restartTail(li);
-                        for (v.seg_off[si]..v.seg_off[si] + v.seg_len[si]) |t| try g.layerAt(li, t, v.proj + t * pw * 4, b.o + t * q_dim * 4);
+                        const t0 = v.seg_off[si];
+                        try g.layerRange(li, t0, v.seg_len[si], v.proj + t0 * pw * 4, b.o + t0 * q_dim * 4);
                     }
                 } else try cpuAttn(gpu, c, st, a, &ls.attn.?, li, v, p0, n, pw, b.o);
                 try gpu.mmDev(a.o, n, b.o, b.y);

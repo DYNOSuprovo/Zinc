@@ -2932,6 +2932,81 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend8_gqa(const float
     ad_attend_gqa<false, true, 4>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb);
 }
 
+// ---- batched speculative-round attention (n chain tokens in 5 launches instead of 5n) ----
+
+template <bool NV4, bool F8, bool I8>
+__device__ void ad_prep_n_impl(float *proj, float *q, void *K, void *V, void *groups, float *tail, unsigned *stage,
+    const unsigned *metas, const float *norms, unsigned nh, unsigned nkv, unsigned hd, unsigned rot, unsigned ih,
+    unsigned D, unsigned gsz, float eps, unsigned rb, unsigned n, unsigned pw, unsigned mw, unsigned sw) {
+    unsigned b = blockIdx.x, t = blockIdx.y;
+    if (b < nh + nkv + ih) {
+        ad_prep<NV4, F8, I8>(proj + (size_t)t * pw, q + (size_t)t * nh * hd, K, V, groups, tail, stage + (size_t)t * sw,
+            metas + (size_t)t * mw, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+        return;
+    }
+    if (t != 0) return; // sequential tail accumulation across the segment's n tokens
+    for (unsigned tt = 0; tt < n; tt++) {
+        ad_prep<NV4, F8, I8>(proj + (size_t)tt * pw, q + (size_t)tt * nh * hd, K, V, groups, tail,
+            stage + (size_t)tt * sw, metas + (size_t)tt * mw, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_attn_prep_n(float *proj, float *q, void *K, void *V, void *groups,
+    float *tail, unsigned *stage, const unsigned *metas, const float *norms, unsigned nh, unsigned nkv, unsigned hd,
+    unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps, unsigned rb, unsigned flags, unsigned n,
+    unsigned pw, unsigned mw, unsigned sw) {
+    if (flags & 4) {
+        if (flags & 2) ad_prep_n_impl<false, true, true>(proj, q, K, V, groups, tail, stage, metas, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, n, pw, mw, sw);
+        else ad_prep_n_impl<false, false, true>(proj, q, K, V, groups, tail, stage, metas, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, n, pw, mw, sw);
+    } else if (flags == 1) ad_prep_n_impl<true, false, false>(proj, q, K, V, groups, tail, stage, metas, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, n, pw, mw, sw);
+    else if (flags == 2) ad_prep_n_impl<false, true, false>(proj, q, K, V, groups, tail, stage, metas, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, n, pw, mw, sw);
+    else if (flags == 3) ad_prep_n_impl<true, true, false>(proj, q, K, V, groups, tail, stage, metas, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, n, pw, mw, sw);
+    else ad_prep_n_impl<false, false, false>(proj, q, K, V, groups, tail, stage, metas, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, n, pw, mw, sw);
+}
+
+extern "C" __global__ void k_attn_score_n(const void *groups, const float *proj, const unsigned *metas, float *scores,
+    unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d, unsigned pw, unsigned iq_off, unsigned mw,
+    unsigned sc_stride, unsigned f8) {
+    unsigned t = blockIdx.y;
+    const float *iq = proj + (size_t)t * pw + iq_off;
+    const unsigned *meta = metas + (size_t)t * mw;
+    float *sc = scores + (size_t)t * sc_stride;
+    if (f8) ad_score<true>(groups, iq, meta, sc, ih, D, gsz, kb, inv_sqrt_d);
+    else ad_score<false>(groups, iq, meta, sc, ih, D, gsz, kb, inv_sqrt_d);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topk_n(const float *scores, const unsigned *metas,
+    unsigned *sel, unsigned gsz, unsigned kb, unsigned mw, unsigned sc_stride) {
+    unsigned t = blockIdx.x;
+    const unsigned *meta = metas + (size_t)t * mw;
+    ad_topk(scores + (size_t)t * sc_stride, meta[0] / gsz, sel + (size_t)t * kb, kb);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend_gqa_n(const float *q, const unsigned short *K,
+    const unsigned short *V, const unsigned *sel, const unsigned *metas, float *part, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale, unsigned mw) {
+    unsigned t = blockIdx.z;
+    ad_attend_gqa<false, false, 2>(q + (size_t)t * nh * hd, K, V, sel + (size_t)t * kb, metas + (size_t)t * mw,
+        part + (size_t)t * nh * gridDim.y * (hd + 2), nh, nkv, hd, gsz, kb, chunk, scale, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend4_gqa_n(const float *q, const unsigned char *K,
+    const unsigned char *V, const unsigned *sel, const unsigned *metas, float *part, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale, unsigned rb, unsigned mw) {
+    unsigned t = blockIdx.z;
+    ad_attend_gqa<true, false, 4>(q + (size_t)t * nh * hd, K, V, sel + (size_t)t * kb, metas + (size_t)t * mw,
+        part + (size_t)t * nh * gridDim.y * (hd + 2), nh, nkv, hd, gsz, kb, chunk, scale, rb);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend8_gqa_n(const float *q, const unsigned char *K,
+    const unsigned char *V, const unsigned *sel, const unsigned *metas, float *part, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale, unsigned rb, unsigned mw) {
+    unsigned t = blockIdx.z;
+    ad_attend_gqa<false, true, 4>(q + (size_t)t * nh * hd, K, V, sel + (size_t)t * kb, metas + (size_t)t * mw,
+        part + (size_t)t * nh * gridDim.y * (hd + 2), nh, nkv, hd, gsz, kb, chunk, scale, rb);
+}
+
 // Merge each head's splits and gate: out = (sum of weighted V / sum of weights) * sigmoid(gate).
 __device__ __forceinline__ float ad_combine_max(const float *p, unsigned splits, unsigned hd) {
     float M = -INFINITY;
@@ -2960,6 +3035,16 @@ extern "C" __global__ void k_attn_combine(const float *part, const float *proj, 
     float M = ad_combine_max(p, splits, hd);
     for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
         out[h * hd + i] = ad_combine_value(p, g[i], splits, hd, i, M);
+}
+
+extern "C" __global__ void k_attn_combine_n(const float *part, const float *proj, float *out, unsigned splits,
+    unsigned nh, unsigned hd, unsigned pw) {
+    unsigned h = blockIdx.x, t = blockIdx.y;
+    const float *p = part + ((size_t)t * nh + h) * splits * (hd + 2);
+    const float *g = proj + (size_t)t * pw + h * 2 * hd + hd;
+    float M = ad_combine_max(p, splits, hd);
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
+        out[((size_t)t * nh + h) * hd + i] = ad_combine_value(p, g[i], splits, hd, i, M);
 }
 
 // Keep one thread per output for the split merge, then quantize 64 values per warp.
