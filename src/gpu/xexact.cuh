@@ -58,8 +58,10 @@ extern "C" __global__ void k_xe_quant(const float *x, signed char *xq, float *xs
 // shared memory and lane r folds row r's in order into acc[t & 1], as the CPU's acc[h].
 #define XE_RW 4
 
-// code bytes of 4 columns from a nibble of one bit plane
+// code bytes of 4 columns from a nibble of one bit plane (shifted variants save shifts)
 __device__ __forceinline__ unsigned xeSpread(unsigned p) { return (p * 0x00204081u) & 0x01010101u; }
+__device__ __forceinline__ unsigned xeSpread1(unsigned p) { return (p * 0x00408102u) & 0x02020202u; }
+__device__ __forceinline__ unsigned xeSpread2(unsigned p) { return (p * 0x00810204u) & 0x04040404u; }
 
 template <int F, int P>
 __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigned short *scales, const signed char *a8,
@@ -70,7 +72,7 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
     bool act = p < XE_RW; // (P > 4: lanes past the half's rows idle, reading row 0)
     unsigned pr = act ? p : 0;
     unsigned ng = cols / 128, nt = cols / 64, rt = row0 / 8, hr = (row0 / 4) & 1;
-    float acc0 = 0.f, acc1 = 0.f;
+    float acc = 0.f;
     for (unsigned t0 = 0; t0 < nt; t0 += L) {
         unsigned t = t0 + s, g = t / 2, h = t % 2;
         bool tv = act && t < nt; // (cols / 64 not a power of two)
@@ -101,13 +103,13 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
             if constexpr (F == 4) {
                 const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
                 if constexpr (P == 1) {
-                    uint4 v = *(const uint4 *)w;
+                    uint4 v = __ldcs((const uint4 *)w);
                     W[j][0] = v.x, W[j][1] = v.y, W[j][2] = v.z, W[j][3] = v.w;
                 } else
 #pragma unroll
-                    for (unsigned k = 0; k < R; k++) W[j][k] = w[pr + k * P];
+                    for (unsigned k = 0; k < R; k++) W[j][k] = __ldcs(w + pr + k * P);
             } else if constexpr (F == 2) {
-                uint2 v = *(const uint2 *)(tp + 16 * j + 8 * hr);
+                uint2 v = __ldcs((const uint2 *)(tp + 16 * j + 8 * hr));
                 W[j][0] = v.x, W[j][1] = v.y;
             } else { // BP3: 12 bytes at 24 j + 12 hr (8-byte aligned either side)
                 const unsigned char *b = tp + 24 * j + 12 * hr;
@@ -120,11 +122,11 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
                 else W[j][0] = v1.y, W[j][1] = v2.x, W[j][2] = v2.y;
 #else
                 if (hr == 0) {
-                    uint2 v = *(const uint2 *)b;
-                    W[j][0] = v.x, W[j][1] = v.y, W[j][2] = *(const unsigned *)(b + 8);
+                    uint2 v = __ldcs((const uint2 *)b);
+                    W[j][0] = v.x, W[j][1] = v.y, W[j][2] = __ldcs((const unsigned *)(b + 8));
                 } else {
-                    uint2 v = *(const uint2 *)(b + 4);
-                    W[j][0] = *(const unsigned *)b, W[j][1] = v.x, W[j][2] = v.y;
+                    uint2 v = __ldcs((const uint2 *)(b + 4));
+                    W[j][0] = __ldcs((const unsigned *)b), W[j][1] = v.x, W[j][2] = v.y;
                 }
 #endif
             }
@@ -144,12 +146,12 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
                         lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu; // even, odd columns
                     } else {
                         unsigned b0 = W[j][0] >> sh, b1 = W[j][1] >> sh;
-                        lo = xeSpread(b0 & 15) | xeSpread(b1 & 15) << 1;
-                        hi = xeSpread((b0 >> 4) & 15) | xeSpread((b1 >> 4) & 15) << 1;
+                        lo = xeSpread(b0 & 15) | xeSpread1(b1 & 15);
+                        hi = xeSpread((b0 >> 4) & 15) | xeSpread1((b1 >> 4) & 15);
                         if constexpr (F == 3) {
                             unsigned b2 = W[j][2] >> sh;
-                            lo |= xeSpread(b2 & 15) << 2;
-                            hi |= xeSpread((b2 >> 4) & 15) << 2;
+                            lo |= xeSpread2(b2 & 15);
+                            hi |= xeSpread2((b2 >> 4) & 15);
                         }
                     }
                     d = __dp4a((int)lo, (int)A[2 * j], d);
@@ -161,14 +163,15 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
             if (act) T[r * 33 + s] = term;
         }
         __syncwarp();
-        if (lane < XE_RW)
-            for (unsigned j = 0; j < min(L, nt - t0); j += 2) {
-                acc0 = __fadd_rn(acc0, T[lane * 33 + j]);
-                acc1 = __fadd_rn(acc1, T[lane * 33 + j + 1]);
-            }
+        // lanes 0..3 sum even terms (acc0), lanes 4..7 sum odd terms (acc1) in exact order
+        if (lane < 2 * XE_RW) {
+            unsigned r = lane & (XE_RW - 1), j0 = lane >> 2, lim = min(L, nt - t0);
+            for (unsigned j = j0; j < lim; j += 2) acc = __fadd_rn(acc, T[r * 33 + j]);
+        }
         __syncwarp();
     }
-    if (lane < XE_RW && row0 + lane < rows) out[row0 + lane] = __fadd_rn(acc0, acc1);
+    float acc1 = __shfl_down_sync(0xffffffffu, acc, XE_RW);
+    if (lane < XE_RW && row0 + lane < rows) out[row0 + lane] = __fadd_rn(acc, acc1);
 }
 
 template <int F>
@@ -238,7 +241,29 @@ extern "C" __global__ void k_xe_act(const float *gu, const unsigned *count, sign
 
 // s <- H s (rot.fwht), then int8 per 64 with the scales times 1/sqrt(n) (bpx.quantRot)
 __device__ void xeRotQuant(float *s, unsigned n, signed char *q, float *qs) {
-    for (unsigned h = 1; h < n; h <<= 1) {
+    unsigned h0 = 1;
+    if (n >= 64 && (blockDim.x & 31) == 0) {
+        __syncthreads();
+        unsigned lane = threadIdx.x & 31;
+        // stages h = 1..32 stay inside one warp (64 values = 2 per lane), exact IEEE order
+        for (unsigned g = threadIdx.x >> 5; g < n / 64; g += blockDim.x >> 5) {
+            unsigned base = g * 64 + 2 * lane;
+            float a = s[base], b = s[base + 1];
+            float v0 = __fadd_rn(a, b), v1 = __fsub_rn(a, b);
+#pragma unroll
+            for (unsigned mask = 1; mask < 32; mask <<= 1) {
+                float o0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+                float o1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+                bool hi = (lane & mask) != 0;
+                v0 = hi ? __fsub_rn(o0, v0) : __fadd_rn(v0, o0);
+                v1 = hi ? __fsub_rn(o1, v1) : __fadd_rn(v1, o1);
+            }
+            s[base] = v0;
+            s[base + 1] = v1;
+        }
+        h0 = 64;
+    }
+    for (unsigned h = h0; h < n; h <<= 1) {
         __syncthreads();
         for (unsigned j = threadIdx.x; j < n / 2; j += blockDim.x) {
             unsigned i = (j / h) * 2 * h + (j % h);

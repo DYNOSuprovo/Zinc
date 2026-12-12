@@ -144,6 +144,7 @@ pub const Dev = struct {
     ple_state: ?*State = null, // the state whose PLE rings live in pledev (host rings stale)
     ple_steps: u64 = 0, // PLE layers launched on the GPU (tests check the path ran)
     k_ple: ?hal.Func = null,
+    k_ple_p: ?hal.Func = null, // device-pointer pos variant so CUDA graphs stay unbroken
     ple_off: bool = false, // refused once: not asked again
 
     /// The GPU failed (sticky fault or a failed step): leave the device path for good.
@@ -551,7 +552,7 @@ pub const Dev = struct {
         const alloc = A.f;
         const up = A.up;
         const pd: PleDev = .{
-            .emb = try alloc(d, &made, &nmade, c.ple_embed_dim),
+            .emb = try alloc(d, &made, &nmade, c.ple_embed_dim + 1), // +1 word for ring pos
             .kv = try alloc(d, &made, &nmade, H4 + H),
             .key1p = try up(d, &made, &nmade, p.key1p),
             .query1p = try up(d, &made, &nmade, p.query1p),
@@ -572,7 +573,7 @@ pub const Dev = struct {
     /// it are copies (Handoff.map does nothing): still correct, just not by kernel.
     fn pleHost(d: *Dev, c: anytype) !void {
         if (d.host_ple.len != 0) return;
-        d.host_ple = try hostBuf(d.gpa, &d.pinned[2], @max(1, d.pledev.len * c.ple_embed_dim));
+        d.host_ple = try hostBuf(d.gpa, &d.pinned[2], @max(1, d.pledev.len * (c.ple_embed_dim + 1)));
         d.gpu.hand.map(d.pinned[2]);
     }
 
@@ -583,10 +584,13 @@ pub const Dev = struct {
         const gpu = d.gpu;
         if (d.ple_off or hal.metal or hal.hip) return false; // (no k_ple_core on Metal/HIP)
         if (gpu.find(p.key) == null or gpu.find(p.value) == null) return false;
-        if (d.k_ple == null) d.k_ple = gpu.func("k_ple_core") catch {
-            d.ple_off = true;
-            return false;
-        };
+        if (d.k_ple == null) {
+            d.k_ple = gpu.func("k_ple_core") catch {
+                d.ple_off = true;
+                return false;
+            };
+            d.k_ple_p = gpu.func("k_ple_core_p") catch null;
+        }
         const fresh = d.pledev[li] == null;
         const pd = d.pleLayer(c, p, ps, li) catch {
             d.ple_off = true;
@@ -608,18 +612,15 @@ pub const Dev = struct {
         var H: u32 = @intCast(c.hidden_size);
         const H4 = c.hidden_size * c.hc_count;
         const E = c.ple_embed_dim;
-        const hp = d.host_ple[li * E ..][0..E];
+        const hp = d.host_ple[li * (E + 1) ..][0 .. E + 1];
         // the gather on the host, into this layer's page-locked ring: the put is a kernel in
         // the segment (no copy call, no segment end), as host_y's puts are
-        ple.gather(c, st, p, ps, token, hp);
-        @memcpy(st.ple_emb[0..E], hp);
+        ple.gather(c, st, p, ps, token, hp[0..E]);
+        @memcpy(st.ple_emb[0..E], hp[0..E]);
+        var pos: u32 = @intCast(ps.next);
+        hp[E] = @bitCast(pos);
         try gpu.put(pd.emb, hp);
         try gpu.mvDevMany(&.{ p.key, p.value }, pd.emb, pd.kv);
-        // the ring position changes every token: launch outside graph capture/replay
-        try gpu.segEnd();
-        const graphs = gpu.graphs_on;
-        gpu.graphs_on = false;
-        defer gpu.graphs_on = graphs;
         var streams = d.streams;
         var key = pd.kv;
         var value = off(pd.kv, H4);
@@ -629,14 +630,24 @@ pub const Dev = struct {
         var convw = pd.convw;
         var scratch = pd.scratch;
         var ring = pd.ring;
-        var pos: u32 = @intCast(ps.next);
         var frames: u32 = @intCast(pd.frames);
         var hc: u32 = @intCast(c.hc_count);
         var K: u32 = @intCast(p.kernel);
         var dil: u32 = @intCast(p.dilation);
         var eps: f32 = c.rms_norm_eps;
-        var pa = [_]?*anyopaque{ &streams, &key, &value, &key1p, &query1p, &conv1p, &convw, &scratch, &ring, &pos, &frames, &H, &hc, &K, &dil, &eps };
-        try gpu.launch(d.k_ple.?, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
+        if (d.k_ple_p) |kp| {
+            var pos_ptr = off(pd.emb, E);
+            var pa = [_]?*anyopaque{ &streams, &key, &value, &key1p, &query1p, &conv1p, &convw, &scratch, &ring, &pos_ptr, &frames, &H, &hc, &K, &dil, &eps };
+            try gpu.launch(kp, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
+        } else {
+            // fallback without k_ple_core_p: ring position changes every token
+            try gpu.segEnd();
+            const graphs = gpu.graphs_on;
+            gpu.graphs_on = false;
+            defer gpu.graphs_on = graphs;
+            var pa = [_]?*anyopaque{ &streams, &key, &value, &key1p, &query1p, &conv1p, &convw, &scratch, &ring, &pos, &frames, &H, &hc, &K, &dil, &eps };
+            try gpu.launch(d.k_ple.?, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
+        }
         ps.next = (ps.next + 1) % pd.frames;
         d.ple_steps += 1;
         return true;

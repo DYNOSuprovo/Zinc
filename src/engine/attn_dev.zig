@@ -151,6 +151,8 @@ pub const AttnDev = struct {
     long_held: usize = 0, // VRAM taken past long_from (0: none)
     // looked up lazily (null: the kernels above): score2, score2_8, topl, topf
     g2: [4]hal.Func = @splat(null),
+    // FlashDecoding-GQA attend (null: per-head f[3/7/9]): bf16, nvfp4, int8
+    gqa: [3]hal.Func = @splat(null),
     cs: Ptr = 0, // the two-level top-k's candidates: scores, then indices
     kst: Ptr = 0, // a page of f32 keys on the way to FP8
     stale: bool = true,
@@ -186,6 +188,9 @@ pub const AttnDev = struct {
         for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8", "k_attn_attend8" }) |*f, n| f.* = gpu.func(n) catch |e| if (!i8_ok and std.mem.eql(u8, std.mem.span(n), "k_attn_attend8")) null else return e;
         a.combine_q = try gpu.func("k_attn_combine_q");
         for (&a.g2, [_][*:0]const u8{ "k_attn_score2", "k_attn_score2_8", "k_attn_topl", "k_attn_topf" }) |*f, n| f.* = gpu.func(n) catch null;
+        if (i8_ok) {
+            for (&a.gqa, [_][*:0]const u8{ "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa" }) |*f, n| f.* = gpu.func(n) catch null;
+        }
         a.meta = try gpu.allocFor(.mirror, 4 + 2 * m.rot);
         a.sel = try gpu.allocFor(.mirror, m.kb);
         a.q = try gpu.allocFor(.mirror, m.nh * m.hd);
@@ -628,8 +633,15 @@ pub const AttnDev = struct {
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.hd)));
         var rb: u32 = @intCast(if (a.i8) m.rbI8() else m.rb());
         var p1 = [_]?*anyopaque{ &q, &kk, &vv, &se, &me, &pa, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &scale, &rb };
-        const grid = [3]u32{ @intCast(m.nh), @intCast(a.splits), 1 };
-        try a.gpu.launch(a.f[if (a.i8) 9 else if (a.nv4) 7 else 3], grid, .{ 128, 1, 1 }, 0, if (a.nv4 or a.i8) &p1 else p1[0..13]);
+        const rep = if (m.nkv != 0 and m.nh % m.nkv == 0) m.nh / m.nkv else 0;
+        const qh: usize = if (a.nv4 or a.i8) 4 else 2;
+        const gqa_f = if (rep >= qh and rep % qh == 0 and m.hd <= 256 and m.hd % 32 == 0) a.gqa[if (a.i8) 2 else if (a.nv4) 1 else 0] else null;
+        if (gqa_f) |gf| {
+            try a.gpu.launch(gf, .{ @intCast(m.nh / qh), @intCast(a.splits), 1 }, .{ 128, 1, 1 }, 0, if (a.nv4 or a.i8) &p1 else p1[0..13]);
+        } else {
+            const grid = [3]u32{ @intCast(m.nh), @intCast(a.splits), 1 };
+            try a.gpu.launch(a.f[if (a.i8) 9 else if (a.nv4) 7 else 3], grid, .{ 128, 1, 1 }, 0, if (a.nv4 or a.i8) &p1 else p1[0..13]);
+        }
         var pr = proj;
         var o = out;
         var sp: u32 = @intCast(a.splits);

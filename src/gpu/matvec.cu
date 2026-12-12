@@ -2222,10 +2222,11 @@ __device__ unsigned ad_e4m3(float x) {
 }
 
 __device__ __forceinline__ float ad_e4m3f(unsigned b) {
-    unsigned e = (b >> 3) & 15, m = b & 7;
-    if (e == 15 && m == 7) return __int_as_float(0x7fc00000);
-    float v = e == 0 ? (float)m * 0x1p-9f : (float)(8 + m) * __uint_as_float((e + 117) << 23);
-    return (b & 0x80) ? -v : v;
+    unsigned e = (b >> 3) & 15u, m = b & 7u;
+    unsigned u = e == 0u ? __float_as_uint((float)m * 0x1p-9f)
+               : (e == 15u && m == 7u) ? 0x7fc00000u
+               : (((e + 120u) << 23) | (m << 20));
+    return __uint_as_float(u | ((b & 0x80u) << 24));
 }
 
 __device__ __forceinline__ unsigned ad_e2m1(float x) {
@@ -2409,13 +2410,29 @@ __device__ void ad_score(const void *groups, const float *iq, const unsigned *me
     if (ng <= kb || g0 >= ng) return;
     unsigned rows = min(64u, ng - g0);
     for (unsigned j = threadIdx.x; j < ih * D; j += blockDim.x) sq[j] = iq[j];
-    for (unsigned j = threadIdx.x; j < rows * D; j += blockDim.x) {
-        float v;
-        if (F8) {
-            const unsigned char *r = (const unsigned char *)groups + (size_t)(g0 + j / D) * (D + 4);
-            v = __fmul_rn(ad_e4m3f(r[j % D]), *(const float *)(r + D));
-        } else v = ((const float *)groups)[(size_t)g0 * D + j];
-        sk[j / D * (D + 1) + j % D] = v;
+    if (F8) {
+        if ((D & 3u) == 0u) {
+            unsigned d4 = D >> 2;
+            for (unsigned j = threadIdx.x; j < rows * d4; j += blockDim.x) {
+                unsigned g = j / d4, c = (j % d4) << 2;
+                const unsigned char *r = (const unsigned char *)groups + (size_t)(g0 + g) * (D + 4);
+                unsigned w = *(const unsigned *)(r + c);
+                float sc = *(const float *)(r + D);
+                float *dst = sk + g * (D + 1) + c;
+                dst[0] = __fmul_rn(ad_e4m3f(w & 255u), sc);
+                dst[1] = __fmul_rn(ad_e4m3f((w >> 8) & 255u), sc);
+                dst[2] = __fmul_rn(ad_e4m3f((w >> 16) & 255u), sc);
+                dst[3] = __fmul_rn(ad_e4m3f((w >> 24) & 255u), sc);
+            }
+        } else {
+            for (unsigned j = threadIdx.x; j < rows * D; j += blockDim.x) {
+                const unsigned char *r = (const unsigned char *)groups + (size_t)(g0 + j / D) * (D + 4);
+                sk[j / D * (D + 1) + j % D] = __fmul_rn(ad_e4m3f(r[j % D]), *(const float *)(r + D));
+            }
+        }
+    } else {
+        for (unsigned j = threadIdx.x; j < rows * D; j += blockDim.x)
+            sk[j / D * (D + 1) + j % D] = ((const float *)groups)[(size_t)g0 * D + j];
     }
     __syncthreads();
     unsigned gl = threadIdx.x & 63, h = threadIdx.x >> 6;
@@ -2583,7 +2600,7 @@ __device__ void ad_score2(const void *groups, const float *iq, unsigned ng, floa
                     unsigned w = *(const unsigned *)(row + d);
                     float sc = *(const float *)(row + D);
 #pragma unroll
-                    for (int e = 0; e < 4; e++) v[e] = __fmul_rn(ad_e4m3f((w >> 8 * e) & 255), sc);
+                    for (int e = 0; e < 4; e++) v[e] = __fmul_rn(ad_e4m3f((w >> 8 * e) & 255u), sc);
                 } else {
                     float4 x = *(const float4 *)((const float *)groups + (size_t)g * D + d);
                     v[0] = x.x, v[1] = x.y, v[2] = x.z, v[3] = x.w;
@@ -2753,6 +2770,166 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, 
     const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
     unsigned kb, unsigned chunk, float scale) {
     ad_attend<false>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, 0);
+}
+
+// Register-only GQA FlashDecoding: block of 4 warps (128 threads) computes QH query heads
+// sharing one KV head (grid.x = nh / QH, grid.y = splits). Zero SMEM/barriers in the token
+// loop; K and V are loaded and dequantized once per QH heads (QH=2 for BF16, QH=4 for NVFP4/I8).
+template <bool NV4, bool I8, unsigned QH>
+__device__ ZI void ad_attend_gqa(const float *q, const void *K, const void *V, const unsigned *sel, const unsigned *meta,
+    float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale,
+    unsigned rb) {
+    __shared__ float sm[QH][4], sl[QH][4], sacc[4][256];
+    unsigned h0 = blockIdx.x * QH, s = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    unsigned kvh = h0 / (nh / nkv);
+    unsigned n_tok = meta[0], ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
+    unsigned nvis = nsg + n_tok - ts, kvd = nkv * hd, E = hd / 32;
+    unsigned j0 = s * chunk, j1 = min(nvis, (s + 1) * chunk);
+    if (j0 >= j1) {
+        if (lane == 0 && w < QH) {
+            float *o = part + ((size_t)(h0 + w) * gridDim.y + s) * (hd + 2);
+            o[0] = -INFINITY;
+            o[1] = 0.f;
+        }
+        return;
+    }
+    size_t col = (size_t)kvh * hd + lane * E;
+    float qr[QH][8], acc[QH][8], m[QH], l[QH];
+#pragma unroll
+    for (unsigned qh = 0; qh < QH; qh++) {
+        m[qh] = -INFINITY;
+        l[qh] = 0.f;
+        if (E == 8u) {
+            const float *qp = q + (h0 + qh) * 256u + lane * 8u;
+            float4 a0 = *(const float4 *)qp, a1 = *(const float4 *)(qp + 4);
+            qr[qh][0] = a0.x, qr[qh][1] = a0.y, qr[qh][2] = a0.z, qr[qh][3] = a0.w;
+            qr[qh][4] = a1.x, qr[qh][5] = a1.y, qr[qh][6] = a1.z, qr[qh][7] = a1.w;
+        } else {
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) qr[qh][e] = e < E ? q[(h0 + qh) * hd + lane * E + e] : 0.f;
+        }
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) acc[qh][e] = 0.f;
+    }
+    for (unsigned j = j0 + w; j < j1; j += 4u) {
+        unsigned t = j < nsg ? sel[j / gsz] * gsz + j % gsz : ts + j - nsg;
+        float kv[8], gk = 1.f, gv = 1.f;
+        if (NV4) {
+            size_t ro = ((size_t)t * nkv + kvh) * rb;
+            gk = ad_nv4_lane((const unsigned char *)K + ro, hd, lane, E, rb % 4 == 0, kv);
+        } else if (I8) {
+            size_t ro = ((size_t)t * nkv + kvh) * rb;
+            gk = ad_i8_lane((const unsigned char *)K + ro, hd, lane, E, kv);
+        } else if (E == 8u) {
+            uint4 a = *(const uint4 *)((const unsigned short *)K + (size_t)t * kvd + col);
+            unsigned ka[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                kv[2 * e] = __uint_as_float(ka[e] << 16);
+                kv[2 * e + 1] = __uint_as_float(ka[e] & 0xffff0000u);
+            }
+        } else {
+            const unsigned short *kr = (const unsigned short *)K + (size_t)t * kvd + col;
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) kv[e] = e < E ? ad_f32(kr[e]) : 0.f;
+        }
+        float c[QH], p[QH];
+#pragma unroll
+        for (unsigned qh = 0; qh < QH; qh++) {
+            float d = 0.f;
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) d += qr[qh][e] * kv[e];
+            for (unsigned off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+            if (NV4 || I8) d *= gk;
+            d *= scale;
+            float mn = fmaxf(m[qh], d);
+            c[qh] = m[qh] == -INFINITY ? 0.f : expf(m[qh] - mn);
+            p[qh] = expf(d - mn);
+            l[qh] = l[qh] * c[qh] + p[qh];
+            m[qh] = mn;
+        }
+        if (NV4) {
+            size_t ro = ((size_t)t * nkv + kvh) * rb;
+            gv = ad_nv4_lane((const unsigned char *)V + ro, hd, lane, E, rb % 4 == 0, kv);
+        } else if (I8) {
+            size_t ro = ((size_t)t * nkv + kvh) * rb;
+            gv = ad_i8_lane((const unsigned char *)V + ro, hd, lane, E, kv);
+        } else if (E == 8u) {
+            uint4 b = *(const uint4 *)((const unsigned short *)V + (size_t)t * kvd + col);
+            unsigned va[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                kv[2 * e] = __uint_as_float(va[e] << 16);
+                kv[2 * e + 1] = __uint_as_float(va[e] & 0xffff0000u);
+            }
+        } else {
+            const unsigned short *vr = (const unsigned short *)V + (size_t)t * kvd + col;
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) kv[e] = e < E ? ad_f32(vr[e]) : 0.f;
+        }
+#pragma unroll
+        for (unsigned qh = 0; qh < QH; qh++) {
+            float pv = (NV4 || I8) ? p[qh] * gv : p[qh];
+            float cq = c[qh];
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) acc[qh][e] = acc[qh][e] * cq + pv * kv[e];
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (unsigned qh = 0; qh < QH; qh++) {
+            sm[qh][w] = m[qh];
+            sl[qh][w] = l[qh];
+        }
+    }
+#pragma unroll
+    for (unsigned qh = 0; qh < QH; qh++) {
+        __syncthreads();
+        if (E == 8u) {
+            *(float4 *)(sacc[w] + lane * 8u) = make_float4(acc[qh][0], acc[qh][1], acc[qh][2], acc[qh][3]);
+            *(float4 *)(sacc[w] + lane * 8u + 4) = make_float4(acc[qh][4], acc[qh][5], acc[qh][6], acc[qh][7]);
+        } else {
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++)
+                if (e < E) sacc[w][lane * E + e] = acc[qh][e];
+        }
+        __syncthreads();
+        float M = fmaxf(fmaxf(sm[qh][0], sm[qh][1]), fmaxf(sm[qh][2], sm[qh][3]));
+        float *o = part + ((size_t)(h0 + qh) * gridDim.y + s) * (hd + 2);
+        for (unsigned i = threadIdx.x; i < hd; i += 128u) {
+            float a = 0.f;
+#pragma unroll
+            for (unsigned k = 0; k < 4; k++)
+                if (sl[qh][k] > 0.f) a += sacc[k][i] * expf(sm[qh][k] - M);
+            o[2 + i] = a;
+        }
+        if (threadIdx.x == 0) {
+            float L = 0.f;
+#pragma unroll
+            for (unsigned k = 0; k < 4; k++)
+                if (sl[qh][k] > 0.f) L += sl[qh][k] * expf(sm[qh][k] - M);
+            o[0] = M;
+            o[1] = L;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend_gqa(const float *q, const unsigned short *K,
+    const unsigned short *V, const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale) {
+    ad_attend_gqa<false, false, 2>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend4_gqa(const float *q, const unsigned char *K,
+    const unsigned char *V, const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale, unsigned rb) {
+    ad_attend_gqa<true, false, 4>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend8_gqa(const float *q, const unsigned char *K,
+    const unsigned char *V, const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale, unsigned rb) {
+    ad_attend_gqa<false, true, 4>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb);
 }
 
 // Merge each head's splits and gate: out = (sum of weighted V / sum of weights) * sigmoid(gate).
@@ -3563,10 +3740,57 @@ extern "C" __global__ void __launch_bounds__(256) k_df_topk(const float *x, unsi
 // pos: the ring frame this token writes (the caller's position before the token). frames: ring
 // length in frames. H: hidden size. hc: streams. K: conv taps. dil: conv dilation. eps: rms eps.
 // The ring position is not advanced here; the caller does that.
-extern "C" __global__ void __launch_bounds__(1024) k_ple_core(float *streams, float *key, const float *value, const float *key1p, const float *query1p, const float *conv1p, const float *convw, float *scratch, float *ring, unsigned pos, unsigned frames, unsigned H, unsigned hc, unsigned K, unsigned dil, float eps) {
+__device__ __forceinline__ void ple_core_impl(float *streams, float *key, const float *value, const float *key1p, const float *query1p, const float *conv1p, const float *convw, float *scratch, float *ring, unsigned pos, unsigned frames, unsigned H, unsigned hc, unsigned K, unsigned dil, float eps) {
     const unsigned s = blockIdx.x;
     const unsigned base = s * H;
     const unsigned H4 = H * hc;
+    if (H <= 2048 && blockDim.x == 1024) {
+        const unsigned i0 = threadIdx.x, i1 = threadIdx.x + 1024;
+        const float k0 = i0 < H ? key[base + i0] : 0.f;
+        const float k1 = i1 < H ? key[base + i1] : 0.f;
+        const float q0 = i0 < H ? streams[base + i0] : 0.f;
+        const float q1 = i1 < H ? streams[base + i1] : 0.f;
+        const float inv_k = 1.0f / sqrtf(blockSum(k0 * k0 + k1 * k1) / (float)H + eps);
+        const float inv_q = 1.0f / sqrtf(blockSum(q0 * q0 + q1 * q1) / (float)H + eps);
+        const float kn0 = i0 < H ? k0 * inv_k * key1p[base + i0] : 0.f;
+        const float kn1 = i1 < H ? k1 * inv_k * key1p[base + i1] : 0.f;
+        const float qn0 = i0 < H ? q0 * inv_q * query1p[base + i0] : 0.f;
+        const float qn1 = i1 < H ? q1 * inv_q * query1p[base + i1] : 0.f;
+        float gate = blockSum(kn0 * qn0 + kn1 * qn1) * (1.0f / sqrtf((float)H));
+        const float mag = sqrtf(fmaxf(fabsf(gate), 1e-6f));
+        gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+        const float sg = 1.0f / (1.0f + expf(-gate));
+        const float gv0 = i0 < H ? sg * value[i0] : 0.f;
+        const float gv1 = i1 < H ? sg * value[i1] : 0.f;
+        const float inv_c = 1.0f / sqrtf(blockSum(gv0 * gv0 + gv1 * gv1) / (float)H + eps);
+        if (i0 < H) {
+            const unsigned ch = base + i0;
+            const float c0 = gv0 * inv_c * conv1p[ch];
+            float acc = convw[ch * K + K - 1] * c0;
+            for (unsigned k = 0; k + 1 < K; k++) {
+                const unsigned age = (K - 1 - k) * dil;
+                const unsigned slot = (pos + frames - age) % frames;
+                acc += convw[ch * K + k] * ring[(size_t)slot * H4 + ch];
+            }
+            const float sil = acc * (1.0f / (1.0f + expf(-acc)));
+            streams[ch] = q0 + gv0 + sil;
+            ring[(size_t)pos * H4 + ch] = c0;
+        }
+        if (i1 < H) {
+            const unsigned ch = base + i1;
+            const float c1 = gv1 * inv_c * conv1p[ch];
+            float acc = convw[ch * K + K - 1] * c1;
+            for (unsigned k = 0; k + 1 < K; k++) {
+                const unsigned age = (K - 1 - k) * dil;
+                const unsigned slot = (pos + frames - age) % frames;
+                acc += convw[ch * K + k] * ring[(size_t)slot * H4 + ch];
+            }
+            const float sil = acc * (1.0f / (1.0f + expf(-acc)));
+            streams[ch] = q1 + gv1 + sil;
+            ring[(size_t)pos * H4 + ch] = c1;
+        }
+        return;
+    }
     float ss = 0.f;
     for (unsigned i = threadIdx.x; i < H; i += blockDim.x) ss += key[base + i] * key[base + i];
     float inv = 1.0f / sqrtf(blockSum(ss) / (float)H + eps);
@@ -3602,6 +3826,15 @@ extern "C" __global__ void __launch_bounds__(1024) k_ple_core(float *streams, fl
         streams[ch] += key[ch] + sil;
         ring[(size_t)pos * H4 + ch] = scratch[ch];
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_ple_core(float *streams, float *key, const float *value, const float *key1p, const float *query1p, const float *conv1p, const float *convw, float *scratch, float *ring, unsigned pos, unsigned frames, unsigned H, unsigned hc, unsigned K, unsigned dil, float eps) {
+    ple_core_impl(streams, key, value, key1p, query1p, conv1p, convw, scratch, ring, pos, frames, H, hc, K, dil, eps);
+}
+
+// Same as k_ple_core, reading ring position from device memory so CUDA graphs stay unbroken.
+extern "C" __global__ void __launch_bounds__(1024) k_ple_core_p(float *streams, float *key, const float *value, const float *key1p, const float *query1p, const float *conv1p, const float *convw, float *scratch, float *ring, const unsigned *pos_ptr, unsigned frames, unsigned H, unsigned hc, unsigned K, unsigned dil, float eps) {
+    ple_core_impl(streams, key, value, key1p, query1p, conv1p, convw, scratch, ring, pos_ptr[0], frames, H, hc, K, dil, eps);
 }
 
 // Batched PLE norms + gated value + conv-in norm for n tokens (prefill_dev.zig).
