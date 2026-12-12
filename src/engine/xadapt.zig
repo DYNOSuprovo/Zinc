@@ -73,6 +73,7 @@ pub const Adapt = struct {
     plans: std.atomic.Value(u64) = .init(0),
     seeded: bool = false, // the grant (ctl.want) is set from the ledger at the first poll
     cache_max: u64 = none, // the operator's cap on the experts' VRAM (placement.cacheMax)
+    mtp_failed: u64 = none, // held when mtpGrant's shrink last fell short (not asked again)
 
     pub fn create(gpa: std.mem.Allocator, x: *XCache, model: *const Model, nres: usize, cfg: vram.Config) !*Adapt {
         const a = try gpa.create(Adapt);
@@ -270,6 +271,15 @@ pub const Adapt = struct {
         a.budget.store(none, .release);
     }
 
+    /// What a shrink could give back: the slots unless pinned (ZINC_XCACHE_MB, a fixed
+    /// region), the resident layers unless pinned (ZINC_XRES_LAYERS), a layer being filled.
+    fn movable(a: *const Adapt) u64 {
+        const x = a.x;
+        const slots = x.region.bytes();
+        const res = x.heldBytes() -| slots;
+        return (if (a.w.xcache_mb != null or x.region.fixed) 0 else slots) + (if (a.w.xres_layers != null) 0 else res) + a.stageBytes();
+    }
+
     fn stageBytes(a: *const Adapt) u64 {
         return if (a.stage != null) a.x.experts * a.x.slot_bytes else 0;
     }
@@ -431,15 +441,19 @@ pub fn xpfGrant(min: u64, want: u64) u64 {
 }
 
 /// mtp_x.room: the MTP head's experts want `bytes` free past keep; the cache gives back the
-/// rest at once when it holds that much (all or none: part of the room loads nothing). On
-/// the step thread (oomHook; Mtp.roundDone runs there). True: the room is free now.
+/// rest at once when it could (all or none: part of the room loads nothing), not again
+/// while it holds what it held when that failed. On the step thread (oomHook; Mtp.roundDone
+/// runs there, after the round: scheduler.zig loop, decode.zig accept). True: room now.
 pub fn mtpGrant(bytes: u64) bool {
     const a = active orelse return false;
     const keep = a.ctl.cfg.headroom;
     const avail = (if (B.memInfo()) |m| m.free else 0) -| keep;
     if (avail >= bytes) return true;
-    if (a.held.load(.monotonic) < bytes - avail or !oomHook(bytes - avail)) return false;
-    return (if (B.memInfo()) |m| m.free else 0) -| keep >= bytes;
+    const h = a.held.load(.monotonic);
+    if (a.movable() < bytes - avail or h == a.mtp_failed) return false;
+    if (oomHook(bytes - avail) and (if (B.memInfo()) |m| m.free else 0) -| keep >= bytes) return true;
+    a.mtp_failed = a.held.load(.monotonic);
+    return false;
 }
 
 /// VRAM left free for the desktop and other programs (the owner's one margin a pool):

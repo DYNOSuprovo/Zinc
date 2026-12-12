@@ -376,4 +376,12 @@ test "shared card: the MTP head's experts get their room from the cache when it 
     try t.expect(!mtp_x.room(gpu, big));
     try t.expectEqual(q, x.quota);
     try t.expectEqual(big, placement.mtp_want.load(.monotonic));
+    // slots pinned (ZINC_XCACHE_MB), no resident layers: nothing could move, so no shrink
+    // is asked for (no OOM retry counted, the calm kept), round after round
+    a.w.xcache_mb = 64;
+    a.refused.store(false, .monotonic);
+    const oom0 = a.st.oom;
+    const short = (gpu.freeVram() -| keep) + 50 * MiB;
+    for (0..3) |_| try t.expect(!mtp_x.room(gpu, short));
+    try t.expect(a.st.oom == oom0 and !a.refused.load(.monotonic) and x.quota == q);
 }

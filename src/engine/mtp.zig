@@ -251,7 +251,9 @@ pub const Mtp = struct {
     pub fn takeExperts(self: *Mtp) void {
         const d = self.dev orelse return;
         const bp = self.bp orelse return;
-        if (d.xc != null or !mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
+        // (rows a device step cannot hold never ask the cache for room)
+        if (d.xc != null or !d.gpu.act8 or !@import("bpx.zig").cacheable(bp)) return;
+        if (!mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
         mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch return;
         self.decoder.layers[0].moe.bp = bp; // (the device step's resident path needs it)
     }
