@@ -1,6 +1,7 @@
 //! `zn pull [REPO|URL]` of a ZIR package (docs/23 stage 3). `zn pull --run` (the raw
 //! checkpoint) and `zn pull --mtp` stay as they were.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const zir = @import("../zir/zir.zig");
 const config = @import("../config.zig");
 const diag = @import("../engine/diag.zig");
@@ -81,7 +82,7 @@ pub fn wanted(args: []const []const u8) bool {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     var repo: []const u8 = official_repo;
     var rev: []const u8 = "main";
     var from: ?[]const u8 = null;

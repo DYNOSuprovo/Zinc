@@ -89,7 +89,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     if (mac) try @import("doctor_mac.zig").machine(&r) else {
         try cpu(io, a, &r, &pf);
         try memory(&r, &pf);
-        try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
+        const meminfo = readAll(io, a, "/proc/meminfo", 1 << 16) orelse "";
+        try @import("doctor_resid.zig").check(&r, meminfo, userName(), if (meminfo.len == 0) pf.ram_avail << 10 else null);
         try out.flush();
         const cu = cu_p.wait(dg.deadlineFrom(t0), watch.limitS());
         // Vulkan after CUDA's context is gone, as before: neither sees the other's VRAM
@@ -132,26 +133,49 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
         const k = @import("../cpu/kern.zig").active();
         return r.line(if (k.isa == .scalar or k.isa == .neon) .warn else .ok, "kernels", "expert kernels: {s}", .{@tagName(k.isa)});
     }
-    const missing = chk.missingFeatures(&buf, builtin.cpu.features, info);
-    if (missing.len > 0) {
-        try r.line(.block, "build", "this zn assumes CPU features this CPU lacks: {s}", .{missing});
+    const v = cpuVerdict(&buf, info, pf.flags, builtin.cpu.features);
+    if (v.missing.len > 0) {
+        try r.line(.block, "build", "this zn assumes CPU features this CPU lacks: {s}", .{v.missing});
         try r.fix("it may stop with an illegal instruction; build from source (install.sh does) or use the x86_64_v3 release", .{});
     }
-    var have = true;
-    for (chk.kernel_flags) |f| have = have and chk.hasFlag(info, f);
     const x = std.Target.x86;
     const built = comptime x.featureSetHas(builtin.cpu.features, .avx512vnni) and x.featureSetHas(builtin.cpu.features, .gfni) and x.featureSetHas(builtin.cpu.features, .avx512bw);
-    if (have and built) {
+    if (v.noInfo) try r.line(.info, "build", "other build features not checked: no /proc/cpuinfo", .{});
+    if (v.have and built) {
         try r.line(.ok, "kernels", "AVX-512 with VNNI and GFNI: the expert kernels run at full speed", .{});
-    } else if (have) {
+    } else if (v.have) {
         try r.line(.warn, "kernels", "the CPU has AVX-512 VNNI and GFNI but this build does not use them", .{});
         try r.fix("rebuild: zig build -Dcpu=native --release=fast, or install the avx512 release", .{});
-    } else if (chk.hasFlag(info, "avx2") and chk.hasFlag(info, "f16c")) {
+    } else if (!v.noInfo and chk.hasFlag(info, "avx2") and chk.hasFlag(info, "f16c")) {
         try r.line(.info, "kernels", "AVX2 + F16C (no AVX-512): the AVX2 expert kernels are the default here; expect them slower than AVX-512, and DRAM-bound decode closer than the gap suggests", .{});
         try r.fix("ZINC_ISA=avx2 forces these kernels on any x86-64 v3 CPU (already the default on this one)", .{});
     } else {
         try r.line(.warn, "kernels", "no AVX2 + F16C: the experts run on the scalar kernels, much slower", .{});
     }
+}
+
+pub const CpuVerdict = struct { missing: []const u8, have: bool, noInfo: bool };
+
+/// The build verdict from cpuinfo text, or (empty text: Windows) from the
+/// cpuid flags preflight probed: only the features the flags cover can block.
+pub fn cpuVerdict(buf: []u8, info: []const u8, flags: preflight.CpuFlags, built: std.Target.Cpu.Feature.Set) CpuVerdict {
+    if (info.len == 0) {
+        const cov = [_]struct { std.Target.x86.Feature, []const u8, bool }{
+            .{ .avx512f, "avx512f", flags.has_avx512f },
+            .{ .avx512bw, "avx512bw", flags.has_avx512bw },
+            .{ .avx512vnni, "avx512_vnni", flags.has_avx512vnni },
+            .{ .avx512vbmi2, "avx512_vbmi2", flags.has_avx512vbmi2 },
+            .{ .avx512bf16, "avx512_bf16", flags.has_avx512bf16 },
+            .{ .gfni, "gfni", flags.has_gfni },
+            .{ .f16c, "f16c", flags.has_f16c },
+        };
+        var w: std.Io.Writer = .fixed(buf);
+        for (cov) |c| if (std.Target.x86.featureSetHas(built, c[0]) and !c[2]) w.print("{s} ", .{c[1]}) catch break;
+        return .{ .missing = std.mem.trimEnd(u8, w.buffered(), " "), .have = flags.has_avx512f and flags.has_avx512bw and flags.has_avx512vnni and flags.has_gfni and flags.has_f16c, .noInfo = true };
+    }
+    var have = true;
+    for (chk.kernel_flags) |f| have = have and chk.hasFlag(info, f);
+    return .{ .missing = chk.missingFeatures(buf, built, info), .have = have, .noInfo = false };
 }
 
 fn memory(r: *Report, pf: *const preflight.Result) !void {
@@ -395,7 +419,7 @@ fn portLevel(who: []const u8, ours: bool) chk.Level {
 }
 
 fn portCheck(io: std.Io, a: std.mem.Allocator, r: *Report) !void {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const port = @import("running.zig").servePort(io, a, home);
     const fr = @import("friendly.zig");
     if (fr.portOwner(a, port)) |who| {
@@ -450,6 +474,7 @@ test {
     _ = chk;
     _ = fsinfo;
     _ = dg;
+    _ = @import("doctor_resid.zig");
 }
 
 test "a GPU driver that never answers: a FAIL line with the fix, no nvidia-smi" {
@@ -475,6 +500,27 @@ test "a GPU driver that never answers: a FAIL line with the fix, no nvidia-smi" 
 test "item 5: another program on the port is not ok" {
     try std.testing.expectEqual(chk.Level.warn, portLevel("pid 1 (python3)", false));
     try std.testing.expectEqual(chk.Level.ok, portLevel("pid 1 (zn)", true));
+}
+
+test "doctor: no /proc/cpuinfo uses cpuid flags for the block check and kernels" {
+    const x = std.Target.x86;
+    const set = x.featureSet(&.{ .avx512f, .avx512bw, .avx512vnni, .avx512vbmi2, .avx512bf16, .gfni, .f16c });
+    const all = preflight.CpuFlags{ .has_avx512f = true, .has_avx512bw = true, .has_avx512vnni = true, .has_avx512vbmi2 = true, .has_avx512bf16 = true, .has_gfni = true, .has_f16c = true };
+    var buf: [256]u8 = undefined;
+    const ok = cpuVerdict(&buf, "", all, set);
+    try std.testing.expectEqualStrings("", ok.missing);
+    try std.testing.expect(ok.have);
+    try std.testing.expect(ok.noInfo);
+    var nof = all;
+    nof.has_avx512f = false;
+    var buf2: [256]u8 = undefined;
+    const bad = cpuVerdict(&buf2, "", nof, set);
+    try std.testing.expect(std.mem.indexOf(u8, bad.missing, "avx512f") != null);
+    var buf3: [256]u8 = undefined;
+    const v = cpuVerdict(&buf3, "flags : avx2 f16c\n", all, set);
+    try std.testing.expect(!v.noInfo);
+    try std.testing.expect(std.mem.indexOf(u8, v.missing, "avx512f") != null);
+    try std.testing.expect(!v.have);
 }
 
 test "audit-ram: a 16 GB box (MemTotal ~15.5 GiB) is not blocked" {

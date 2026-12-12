@@ -201,7 +201,10 @@ pub fn stop(io: std.Io, a: std.mem.Allocator, t: running.Target, wait_s: u32, ou
         return 1;
     }
     _ = running.pidState(io, a, t); // the file is stale now: remove it
-    try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
+    if (@import("builtin").os.tag == .windows)
+        try out.print(" stopped in {d:.1}s (Windows: ended without the graceful save; unsaved conversations are lost)\n", .{@as(f64, @floatFromInt(ms)) / 1000})
+    else
+        try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
     try out.flush();
     return 0;
 }

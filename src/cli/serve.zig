@@ -567,7 +567,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .compact = .{ .at = compact_at orelse @import("../server/compact.zig").defaultAt(fit), .provisional = compact_at == null },
         .gen_limit = genLimit(io, arena, home, gen_timeout_s, gen_idle_s),
         .home = home,
-        .restart = restart,
+        .restart = if (@import("../sys/os.zig").windows) null else restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
         .machine = @import("../server/runtime_info.zig").machine(arena, io, if (gpu != null) gpuFacts(arena) else null) catch "",
     };

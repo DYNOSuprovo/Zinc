@@ -2330,7 +2330,7 @@ test "ktune: deinit after tuning with no cache file (cold HOME) is clean" {
     var home0: [std.Io.Dir.max_path_bytes]u8 = undefined;
     @memcpy(home0[0..home.len], home);
     home0[home.len] = 0;
-    const prev = std.c.getenv("HOME");
+    const prev = libc.getenv("HOME");
     const prev_dup: ?[]u8 = if (prev) |p| blk: {
         const src = std.mem.span(p);
         const s = try testing.allocator.alloc(u8, src.len + 1);

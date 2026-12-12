@@ -1,6 +1,7 @@
 //! The startup plan (placement.zig's rules over this model and machine) and `zn plan`, which
 //! prints it for the real model's sizes without loading anything.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const attn_dev = @import("../engine/attn_dev.zig");
 const xcache = @import("../engine/xcache.zig");
@@ -182,7 +183,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             knobs.keep = vram_knobs.parse(v) orelse return usage(out);
         } else if (std.mem.eql(u8, a, "--expert-cache-max")) knobs.cache_max = vram_knobs.parse(v) orelse return usage(out) else return badFlag(out, a);
     }
-    const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
+    const home = if (libc.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
     const k = vram_knobs.resolve(knobs, @import("wizard.zig").loadDeviceConfig(io, home));
     w.keep = k.keep;
     w.xcache_max = k.cache_max;

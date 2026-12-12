@@ -7,6 +7,7 @@
 //! in RAM (the syscalls' cost). Uniform random routing (the worst case for reads).
 //!   [--layers 6] [--tokens 14] [--runs 5] [--threads 4] [--gap-us 300] [--file P] [--compressed]
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const bpx = engine.bpx;
 const moe = @import("../engine/moe.zig");
@@ -107,7 +108,7 @@ fn usage(out: *std.Io.Writer) !u8 {
 
 fn scratch(a: std.mem.Allocator) []const u8 {
     if (std.c.getenv("ZINC_SCRATCH")) |s| return std.mem.span(s);
-    return std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")}) catch ".";
+    return std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(libc.getenv("HOME") orelse "/tmp")}) catch ".";
 }
 
 fn mb(b: usize) f64 {
