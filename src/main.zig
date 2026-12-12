@@ -312,6 +312,7 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "coldread")) return zinc.coldread_bench.run(io, init.gpa, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "rss")) return zinc.rss_check.runBenchRss(io, init.gpa, rest[1..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) {
             if (try zinc.cli_io.badBenchNoArgs("mtp", args[3..], stdout)) |c| return c;
             return zinc.mtp_bench.run(io, init.gpa, stdout);

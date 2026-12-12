@@ -511,6 +511,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (g.thread != null) sessions.hook = g.hook();
     // the scheduler after the hook: its thread may take a slot the moment it runs
     if (sched) |s| try s.start();
+    try @import("rss_check.zig").serveLine(out); // planned vs measured RSS (--ram)
     // the tools switch and mode for ZInC's clients come from /zinc/settings (settings.json)
     @import("../server/settings_api.zig").loadTools(io, home);
     @import("../tools/settings.zig").source = @import("../server/settings_api.zig").toolSettings;

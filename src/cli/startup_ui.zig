@@ -120,6 +120,7 @@ pub const Filter = struct {
         if (std.mem.startsWith(u8, line, serve)) return f.serveLine(line[serve.len..]);
         const body = line[loader.len..];
         const gpu_line = std.mem.indexOf(u8, body, " matrices, ") != null and std.mem.indexOf(u8, body, " in VRAM") != null;
+        if (std.mem.startsWith(u8, body, "RSS vs plan")) return f.put("{s}\n", .{line}); // planned vs measured, always shown
         if (isWarning(body) and !gpu_line) return f.warn(body);
         f.stage(body);
     }
