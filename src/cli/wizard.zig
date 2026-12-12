@@ -251,10 +251,16 @@ pub fn parseChoice(raw: []const u8, n_gpus: usize) ?SavedConfig {
 pub fn badSetupArg(cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !?u8 {
     var u: [128]u8 = undefined;
     const usage = try std.fmt.bufPrint(&u, "usage: zn {s} [--yes] [--list] [--web [--port N]]\n", .{cmd});
+    var web = false;
+    for (args) |a| if (std.mem.eql(u8, a, "--web")) {
+        web = true;
+    };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--port")) {
+            if (!web or i + 1 >= args.len or std.fmt.parseInt(u16, args[i + 1], 10) catch null == null)
+                return @as(?u8, try @import("cli_io.zig").badFlag(out, cmd, a, usage));
             i += 1;
             continue;
         }
@@ -487,4 +493,9 @@ test "setup/wizard/devices: an unknown flag names the flag, shows usage, exits n
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expect(try badSetupArg("setup", &.{ "--yes", "--web", "--port", "9090" }, &out.writer) == null);
+    // --port without --web is a usage error
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const c2 = try badSetupArg("setup", &.{ "--port", "9000" }, &out2.writer);
+    try testing.expectEqual(@as(usize, @backingInt(@import("../config.zig").ExitCode.usage)), c2.?);
 }

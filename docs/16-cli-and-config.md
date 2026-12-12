@@ -249,7 +249,7 @@ Two keys worth calling out. **`fast_math = false` by default** because the gate 
 |---|---|---|
 | 0 | Success | — |
 | 1 | Usage error | Fix the command line |
-| 2 | **Refused: resources** | Free memory, pick a lower tier, or accept the printed reservation |
+| 2 | **Refused: resources** (also: a failed download) | Free memory, pick a lower tier, or accept the printed reservation |
 | 3 | Gate failed | Pack is usable-but-unproven; escalate with `--qat force` |
 | 4 | Pack invalid | Checksum, magic, or version mismatch; re-run `pack` |
 | 5 | Device mismatch | Profile is for another machine; run `recert` |

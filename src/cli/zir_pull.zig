@@ -131,6 +131,15 @@ fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
     return @import("cli_io.zig").badFlag(out, "pull", flag, usage);
 }
 
+test "zir_pull: --help prints usage and returns 0" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, std.testing.allocator, arena.allocator(), &.{"--help"}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn pull ") != null);
+}
+
 test "pull arguments: package or raw checkpoint" {
     try std.testing.expect(wanted(&.{"owner/name"}));
     try std.testing.expect(wanted(&.{ "--from", "/mnt/mirror" }));

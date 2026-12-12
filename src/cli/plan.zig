@@ -175,9 +175,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, a, "--kv")) {
-            w.kv = if (std.mem.eql(u8, v, "int8")) .int8 else if (std.mem.eql(u8, v, "nvfp4")) .nvfp4 else if (std.mem.eql(u8, v, "bf16")) .bf16 else return usage(out);
-        } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
-            w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
+            w.kv = if (std.mem.eql(u8, v, "int8")) .int8 else if (std.mem.eql(u8, v, "nvfp4")) .nvfp4 else if (std.mem.eql(u8, v, "bf16")) .bf16 else return badFlag(out, a);
+        } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return badFlag(out, a) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return badFlag(out, a) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return badFlag(out, a) else if (std.mem.eql(u8, a, "--ctx")) {
+            w.ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a);
             ctx_set = true;
         } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a) else if (std.mem.eql(u8, a, "--vram-keep")) {
             knobs.keep = vram_knobs.parse(v) orelse return usage(out);
@@ -193,17 +193,22 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB] [--ram N | --lite]\n");
     try out.flush();
-    return 2;
+    return @backingInt(@import("../config.zig").ExitCode.usage);
 }
 
 fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
+        try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--ram N | --lite]\n");
+        try out.flush();
+        return @backingInt(@import("../config.zig").ExitCode.ok);
+    }
     // the flag name is user text: never let it into a telemetry ring
     try @import("telemetry.zig").unmirroredPrint(out, "zn plan: unknown flag '{s}'\n", .{flag});
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB] [--ram N | --lite]\n");
     try out.flush();
-    return 2;
+    return @backingInt(@import("../config.zig").ExitCode.usage);
 }
 
 test "the tiny model's sizes follow the allocators" {
@@ -223,18 +228,29 @@ test "the tiny model's sizes follow the allocators" {
     try std.testing.expectEqual(@as(usize, c.num_experts), z.experts);
 }
 
+test "plan: --help returns 0 and a bad --kv names the flag" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, std.testing.allocator, &.{"--help"}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn plan ") != null);
+    var out2: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out2.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, &.{ "--kv", "x" }, &out2.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "zn plan: unknown flag '--kv'") != null);
+}
+
 test "plan arguments" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
-    try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
 }
 
 test "plan: an unknown flag names the flag, shows usage, exits nonzero" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
-    try std.testing.expectEqual(@as(u8, 2), code);
+    try std.testing.expectEqual(@as(u8, 1), code);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn plan: unknown flag '--bogus'\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn plan ") != null);
 }
