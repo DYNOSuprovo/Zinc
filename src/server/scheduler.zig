@@ -60,6 +60,7 @@ pub const Scheduler = struct {
     logits: []f32, // a batched round's [rows][vocab]
     rows: []f32, // and final streams
     seats: std.atomic.Value(usize) = .init(0),
+    real_active: std.atomic.Value(u32) = .init(0), // non-spec, non-parked active tickets (/zinc/stats)
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
     park_hook: ?ParkHook = null, // tests: parkGrows pauses after slot_released is set, before it frees rd/slot
@@ -343,21 +344,26 @@ pub const Scheduler = struct {
         }
         var pre: ?*Ticket = null;
         var decoding: usize = 0;
+        var real: u32 = 0;
         for (s.active.items) |t| {
             if (t.parkedGrow()) continue; // slot released for the tool run (item 6)
+            if (!t.spec) real += 1;
             if (t.fed < t.prompt.len or (t.grow_mode and t.growPending())) {
                 if (pre == null) pre = t;
             } else if ((!t.grow_mode or t.ended) and !t.mem_paused) decoding += 1;
         }
+        s.real_active.store(real, .monotonic);
         const t0 = now(s.io);
         if (pre != null and (decoding == 0 or s.owed <= 0)) {
             s.prefillChunk(pre.?, decoding == 0);
+            s.refreshRealActive();
             if (decoding > 0) s.owed += @intCast(now(s.io) - t0);
             return true;
         }
         if (decoding == 0) return false;
         decode.tick(s);
         _ = s.beat.fetchAdd(1, .monotonic);
+        s.refreshRealActive();
         s.owed = @max(0, s.owed - @as(i64, @intCast(now(s.io) - t0)));
         return true;
     }
@@ -365,6 +371,15 @@ pub const Scheduler = struct {
     fn realActive(s: *Scheduler) bool {
         for (s.active.items) |t| if (!t.spec) return true;
         return false;
+    }
+
+    /// Publishes the non-spec, non-parked active count for /zinc/stats.
+    fn refreshRealActive(s: *Scheduler) void {
+        var n: u32 = 0;
+        for (s.active.items) |t| if (!t.spec and !t.parkedGrow()) {
+            n += 1;
+        };
+        s.real_active.store(n, .monotonic);
     }
 
     /// End every draft now (its state stays consistent, what it prefilled kept).

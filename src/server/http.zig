@@ -1276,7 +1276,7 @@ fn engineStats(cfg: ServerConfig) zstats.Engine {
     if (cfg.slots) |sl| {
         while (!sl.lock.tryLock()) std.atomic.spinLoopHint();
         defer sl.lock.unlock();
-        e.generating = sl.active != null;
+        e.generating = if (cfg.scheduler) |s| s.real_active.load(.monotonic) > 0 else sl.active != null;
         var newest: u64 = 0;
         for (sl.stats) |st| if (st.live and st.used >= newest) {
             newest = st.used;
