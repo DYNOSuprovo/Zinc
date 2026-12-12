@@ -53,10 +53,12 @@ pub const Sizes = struct {
     trunk: [3]u64, // VRAM by Tier
     mirror_tok: u64, // attention mirror bytes a token, all attention layers
     mirror_tok_i8: u64 = 0, // the same in int8 KV (0: sizes as bf16)
+    mirror_tok_nv4: u64 = 0, // the same in nvfp4 KV (0: sizes as bf16)
     mirror_align: usize = 8, // the mirror's capacity rounds up to this many tokens
     mtp_dense: u64, // the MTP head's int8 matrices
     mtp_tok: u64, // its one-layer mirror a token
     mtp_tok_i8: u64 = 0, // the same in int8 KV (0: the head's mirror stays bf16)
+    mtp_tok_nv4: u64 = 0, // the same in nvfp4 KV (0: the head's mirror stays bf16)
     mtp_experts: u64 = 0, // its routed experts as one resident layer (mtp_x.zig)
     slot: u64, // an expert in the VRAM cache
     layers: usize,
@@ -83,10 +85,12 @@ pub const qwen4: Sizes = .{
     .trunk = .{ 2263 * MiB, 3543 * MiB, 4413 * MiB },
     .mirror_tok = 10 * (2048 + 128),
     .mirror_tok_i8 = 10 * (1152 + 128),
+    .mirror_tok_nv4 = 10 * (640 + 128),
     .mirror_align = 32,
     .mtp_dense = 70 * MiB + 66 * MiB, // + the 32K draft vocabulary's lm_head rows
     .mtp_tok = 2048 + 128,
     .mtp_tok_i8 = 1152 + 128,
+    .mtp_tok_nv4 = 640 + 128,
     .mtp_experts = 256 * 1_622_016,
     .slot = 1_359_872,
     .layers = 40,
@@ -218,7 +222,11 @@ fn vram(p: *Plan, z: Sizes, free_vram: u64, w: Want) void {
     // the mirror for the first 16K tokens comes before the trunk's upgrade (CPU attention
     // at 8K measured 37 tok/s against 50 on the GPU), the rest of the context after it.
     // The mirror is sized in the session's KV codec (--kv int8: fewer bytes a token).
-    const mtok: u64 = if (w.kv == .int8 and z.mirror_tok_i8 > 0) z.mirror_tok_i8 else z.mirror_tok;
+    const mtok: u64 = switch (w.kv) {
+        .int8 => if (z.mirror_tok_i8 > 0) z.mirror_tok_i8 else z.mirror_tok,
+        .nvfp4 => if (z.mirror_tok_nv4 > 0) z.mirror_tok_nv4 else z.mirror_tok,
+        .bf16 => z.mirror_tok,
+    };
     const mirror = w.gpu_attn and mtok > 0;
     const ctx = @min(w.ctx, working);
     const first: u64 = if (mirror) mirrorCap(@min(ctx, mirror_first), z.mirror_align) * mtok else 0;
@@ -237,7 +245,11 @@ fn vram(p: *Plan, z: Sizes, free_vram: u64, w: Want) void {
     var left = v -| (p.trunk_bytes + headroom);
     // the MTP head's matrices and mirror before the main mirror, even short of 16K tokens:
     // drafting on the host measured 9.12 ms a draft on 8 GB (half a plain step)
-    const mtp_tok: u64 = if (w.kv == .int8 and z.mtp_tok_i8 > 0) z.mtp_tok_i8 else z.mtp_tok;
+    const mtp_tok: u64 = switch (w.kv) {
+        .int8 => if (z.mtp_tok_i8 > 0) z.mtp_tok_i8 else z.mtp_tok,
+        .nvfp4 => if (z.mtp_tok_nv4 > 0) z.mtp_tok_nv4 else z.mtp_tok,
+        .bf16 => z.mtp_tok,
+    };
     const mtp_m: u64 = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * mtp_tok;
     if (w.mtp and mtp_m <= left) {
         p.mtp_bytes = mtp_m;
@@ -636,6 +648,11 @@ test "int8 kv mirror: the freed VRAM goes to xcache slots" {
     // need (gen): only what the run can reach is reserved, as before
     const e = plan(qwen4, owner_vram, null, .{ .need = 4096 });
     try t.expect(e.xcache_mb == 1280 and e.xcache_slots > a.xcache_slots);
+    // nvfp4 kv mirror frees even more VRAM for expert cache slots
+    const f = plan(qwen4, owner_vram, null, .{ .kv = .nvfp4 });
+    try t.expect(f.attn_cap == a.attn_cap and f.attn_full);
+    try t.expect(f.attn_bytes < b.attn_bytes);
+    try t.expect(f.xcache_slots > b.xcache_slots);
 }
 
 test "the line names every decision" {

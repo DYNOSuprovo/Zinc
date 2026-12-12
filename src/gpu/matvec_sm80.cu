@@ -299,6 +299,27 @@ extern "C" __global__ void __launch_bounds__(256) mm_bf16_tc80s(const unsigned s
 // BF16 to F16 in place (pf_attn's device K/V for k_pf_attend_tc), saturated
 extern "C" __global__ void k_bf16_f16(unsigned short *p, unsigned long long n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    if ((((size_t)p & 15) == 0) && (n >= 8)) {
+        uint4 *q = (uint4 *)p;
+        size_t n4 = n >> 3;
+        for (size_t j = i; j < n4; j += stride) {
+            uint4 v = q[j];
+            auto cvt2 = [](unsigned u) -> unsigned {
+                float a = fminf(fmaxf(__uint_as_float(u << 16), -65504.f), 65504.f);
+                float b = fminf(fmaxf(__uint_as_float(u & 0xffff0000u), -65504.f), 65504.f);
+                __half2 h = __floats2half2_rn(a, b);
+                return *(unsigned *)&h;
+            };
+            q[j] = make_uint4(cvt2(v.x), cvt2(v.y), cvt2(v.z), cvt2(v.w));
+        }
+        size_t tail = n4 << 3;
+        if (tail + i < n) {
+            size_t k = tail + i;
+            p[k] = __half_as_ushort(__float2half_rn(fminf(fmaxf(__uint_as_float((unsigned)p[k] << 16), -65504.f), 65504.f)));
+        }
+        return;
+    }
     if (i < n) p[i] = __half_as_ushort(__float2half_rn(fminf(fmaxf(__uint_as_float((unsigned)p[i] << 16), -65504.f), 65504.f)));
 }
 

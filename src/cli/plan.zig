@@ -25,10 +25,12 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .trunk = .{ int8, tier(z, prec.roomy_exact, prec.default_fine), tier(z, "all", "") },
         .mirror_tok = if (m.ok()) n_attn * m.tokBytes() else 0,
         .mirror_tok_i8 = if (m.ok() and c.head_dim % @import("../kv/int8kv.zig").blk == 0) n_attn * (2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz) else 0,
+        .mirror_tok_nv4 = if (m.ok() and c.head_dim % @import("../kv/nvfp4.zig").blk == 0) n_attn * (2 * m.nkv * @import("../kv/nvfp4.zig").rowBytes(m.hd) + 4 * m.D / m.gsz) else 0,
         .mirror_align = 8 * m.gsz,
         .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size + draftRows(c),
         .mtp_tok = m.tokBytes(),
         .mtp_tok_i8 = if (c.head_dim % @import("../kv/int8kv.zig").blk == 0) 2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
+        .mtp_tok_nv4 = if (c.head_dim % @import("../kv/nvfp4.zig").blk == 0) 2 * m.nkv * @import("../kv/nvfp4.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
         // only bitplane experts can be cached or resident
         .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, @import("../engine/bpx.zig").widest(model)) else 0,
         .layers = model.layers.len,

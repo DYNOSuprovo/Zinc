@@ -425,7 +425,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                             try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
                         } else try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
                     } else if (gsel) { // the GPU's groups; gathered K/V on the GPU, else the CPU
-                        var gb: GatherBy = .{ .s = pfs.?, .x = pfg, .out = b.o, .nv4 = st.kv_codec == .nvfp4 };
+                        var gb: GatherBy = .{ .s = pfs.?, .x = pfg, .out = b.o, .nv4 = st.kv_codec == .nvfp4, .pool = st.pool };
                         if (!try attn.chunkBy(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim], &gb))
                             try gpu.put(b.o, ch.o[0 .. n * q_dim]);
                     } else {
@@ -671,13 +671,14 @@ const GatherBy = struct {
     x: ?*PfAttn,
     out: Ptr,
     nv4: bool,
+    pool: ?*@import("pool.zig").Pool = null,
     pub fn chunkSel(g: *GatherBy, li: usize, groups: anytype, p0: usize, n: usize, iq: []const f32, sel: []u32) !void {
         return g.s.chunkSel(li, groups, p0, n, iq, sel);
     }
     pub fn attend(g: *GatherBy, li: usize, as: *const attn.AttnState, p0: usize, n: usize, q: []const f32, sel: []const u32) !bool {
         _ = li;
         const x = g.x orelse return false;
-        return x.gatherAttend(as, g.nv4, p0, n, q, sel, g.out);
+        return x.gatherAttendPool(g.pool, as, g.nv4, p0, n, q, sel, g.out);
     }
 };
 

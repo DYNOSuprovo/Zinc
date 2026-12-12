@@ -57,6 +57,7 @@ pub const PfAttn = struct {
     gather: bool = false,
     gk: []u16 = &.{}, // staged K rows, then V rows
     gmap: []u32 = &.{}, // group -> its gathered index
+    gsrc: []u32 = &.{}, // gathered row -> source token index
     gsel: []u32 = &.{}, // the groups renumbered
 
     /// Chunk-layers attended here (tests check the path ran).
@@ -186,6 +187,10 @@ pub const PfAttn = struct {
     /// and the chunk's recent rows, gathered from as; q holds the queries then the gates.
     /// false: the union does not fit (the caller attends).
     pub fn gatherAttend(x: *PfAttn, as: *const AttnState, nv4: bool, p0: usize, n: usize, q: []const f32, sel: []const u32, out: Ptr) !bool {
+        return x.gatherAttendPool(null, as, nv4, p0, n, q, sel, out);
+    }
+
+    pub fn gatherAttendPool(x: *PfAttn, pool: ?*@import("pool.zig").Pool, as: *const AttnState, nv4: bool, p0: usize, n: usize, q: []const f32, sel: []const u32, out: Ptr) !bool {
         const gsz: usize = x.gsz;
         const kb: usize = x.kb;
         const g0 = p0 / gsz; // groups before the chunk's recent rows
@@ -216,14 +221,48 @@ pub const PfAttn = struct {
         }
         const sk = x.gk[0 .. rows * kvd];
         const sv = x.gk[rows * kvd ..][0 .. rows * kvd];
-        var r: usize = 0;
-        for (map, 0..) |m, g| if (m != none) {
-            for (0..gsz) |i| x.stageRow(as, nv4, g * gsz + i, sk[(r + i) * kvd ..][0..kvd], sv[(r + i) * kvd ..][0..kvd]);
-            r += gsz;
-        };
-        for (tail0..p0 + n) |t| {
-            x.stageRow(as, nv4, t, sk[r * kvd ..][0..kvd], sv[r * kvd ..][0..kvd]);
-            r += 1;
+        if (pool != null and rows >= 64) {
+            if (x.gsrc.len < rows) x.gsrc = try x.gpa.realloc(x.gsrc, rows);
+            const src = x.gsrc[0..rows];
+            var r: usize = 0;
+            for (map, 0..) |m, g| if (m != none) {
+                for (0..gsz) |i| src[r + i] = @intCast(g * gsz + i);
+                r += gsz;
+            };
+            for (tail0..p0 + n) |t| {
+                src[r] = @intCast(t);
+                r += 1;
+            }
+            const tasks = @min(rows, 4 * (pool.?.threads.len + 1));
+            const Job = struct {
+                x: *const PfAttn,
+                as: *const AttnState,
+                nv4: bool,
+                src: []const u32,
+                sk: []u16,
+                sv: []u16,
+                rows: usize,
+                tasks: usize,
+                kvd: usize,
+                fn work(ptr: *anyopaque, ti: usize) void {
+                    const j: *@This() = @ptrCast(@alignCast(ptr));
+                    const r0 = ti * j.rows / j.tasks;
+                    const r1 = (ti + 1) * j.rows / j.tasks;
+                    for (r0..r1) |ri| j.x.stageRow(j.as, j.nv4, j.src[ri], j.sk[ri * j.kvd ..][0..j.kvd], j.sv[ri * j.kvd ..][0..j.kvd]);
+                }
+            };
+            var job: Job = .{ .x = x, .as = as, .nv4 = nv4, .src = src, .sk = sk, .sv = sv, .rows = rows, .tasks = tasks, .kvd = kvd };
+            pool.?.run(tasks, &job, Job.work);
+        } else {
+            var r: usize = 0;
+            for (map, 0..) |m, g| if (m != none) {
+                for (0..gsz) |i| x.stageRow(as, nv4, g * gsz + i, sk[(r + i) * kvd ..][0..kvd], sv[(r + i) * kvd ..][0..kvd]);
+                r += gsz;
+            };
+            for (tail0..p0 + n) |t| {
+                x.stageRow(as, nv4, t, sk[r * kvd ..][0..kvd], sv[r * kvd ..][0..kvd]);
+                r += 1;
+            }
         }
         const gpu = x.gpu;
         try gpu.segEnd();
@@ -271,6 +310,7 @@ pub const PfAttn = struct {
         mem.ram.getPtr(.gather).resize(x.gk.len * 2, 0);
         x.gpa.free(x.gk);
         x.gpa.free(x.gmap);
+        x.gpa.free(x.gsrc);
         x.gpa.free(x.gsel);
         for (x.kv) |p| B.free(p);
         B.free(x.qd);

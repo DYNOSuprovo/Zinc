@@ -323,17 +323,227 @@ pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p
     const kv_dim = c.num_kv_heads * c.head_dim;
     const id = (c.idx_heads + 1) * c.idx_head_dim;
     const r2 = c.rotary_dim / 2;
-    for (0..n) |t| {
-        st.pos = p0 + t;
-        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-        if (tab) |tb| {
-            @memcpy(tb[t * 2 * r2 ..][0..r2], st.cos[0..r2]);
-            @memcpy(tb[t * 2 * r2 + r2 ..][0..r2], st.sin[0..r2]);
+    const pl = st.pool;
+    if (n < 16 or pl == null or r2 > 256 or c.idx_head_dim > 256) {
+        for (0..n) |t| {
+            st.pos = p0 + t;
+            st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+            if (tab) |tb| {
+                @memcpy(tb[t * 2 * r2 ..][0..r2], st.cos[0..r2]);
+                @memcpy(tb[t * 2 * r2 + r2 ..][0..r2], st.sin[0..r2]);
+            }
+            const qt = if (tab == null) q[t * q_dim ..][0..q_dim] else q[0..0];
+            const gt = if (tab == null) q[(n + t) * q_dim ..][0..q_dim] else q[0..0];
+            try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], qt, gt);
         }
-        const qt = if (tab == null) q[t * q_dim ..][0..q_dim] else q[0..0];
-        const gt = if (tab == null) q[(n + t) * q_dim ..][0..q_dim] else q[0..0];
-        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], qt, gt);
+        return;
     }
+
+    const alloc = st.allocator;
+    const hd = c.head_dim;
+    const gsz = c.idx_group;
+    const D = c.idx_head_dim;
+    const ih = c.idx_heads;
+    if (!st.kv_f32 and st.kv_codec == .nvfp4 and hd % nvfp4.blk != 0) return error.UnsupportedHeadDim;
+    if (!st.kv_f32 and st.kv_codec == .int8 and hd % int8kv.blk != 0) return error.UnsupportedHeadDim;
+
+    // claim all n KV rows upfront so workers write disjoint slots with no page allocation
+    for (0..n) |t| {
+        if (st.kv_f32) {
+            _ = try as.kf.put(alloc, as.kf.len);
+            _ = try as.vf.put(alloc, as.vf.len);
+        } else if (st.kv_codec == .nvfp4) {
+            _ = try as.k4.put(alloc, p0 + t);
+            _ = try as.v4.put(alloc, p0 + t);
+        } else if (st.kv_codec == .int8) {
+            _ = try as.k8.put(alloc, p0 + t);
+            _ = try as.v8.put(alloc, p0 + t);
+        } else {
+            _ = try as.k.put(alloc, as.k.len);
+            _ = try as.v.put(alloc, as.v.len);
+        }
+    }
+    const kv_base: usize = if (st.kv_f32) as.kf.len - n else if (st.kv_codec == .nvfp4 or st.kv_codec == .int8) p0 else as.k.len - n;
+
+    // parallel per-token norm, rope, KV encode, and indexer query prep
+    const n_tasks = @min(n, 4 * (pl.?.threads.len + 1));
+    const TokJob = struct {
+        c: *const Config,
+        st: *const State,
+        a: *const Attn,
+        as: *AttnState,
+        p0: usize,
+        kv_base: usize,
+        n: usize,
+        tasks: usize,
+        qg: []f32,
+        kk: []f32,
+        vv: []const f32,
+        iq: []f32,
+        q: []f32,
+        tab: ?[]f32,
+        fn work(ptr: *anyopaque, ti: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(ptr));
+            const t0 = ti * j.n / j.tasks;
+            const t1 = (ti + 1) * j.n / j.tasks;
+            const nh = j.c.num_heads;
+            const nkv = j.c.num_kv_heads;
+            const hd_ = j.c.head_dim;
+            const qd = nh * hd_;
+            const kvd = nkv * hd_;
+            const rot = j.c.rotary_dim;
+            const r2_ = rot / 2;
+            const eps = j.c.rms_norm_eps;
+            const ih_ = j.c.idx_heads;
+            const D_ = j.c.idx_head_dim;
+            const id_ = (ih_ + 1) * D_;
+            var cos_b: [256]f32 = undefined;
+            var sin_b: [256]f32 = undefined;
+            const cos = cos_b[0..r2_];
+            const sin = sin_b[0..r2_];
+            for (t0..t1) |t| {
+                j.st.ropeAt(j.st.pos3(j.p0 + t), cos, sin);
+                if (j.tab) |tb| {
+                    @memcpy(tb[t * 2 * r2_ ..][0..r2_], cos);
+                    @memcpy(tb[t * 2 * r2_ + r2_ ..][0..r2_], sin);
+                } else {
+                    const qt = j.q[t * qd ..][0..qd];
+                    const gt = j.q[(j.n + t) * qd ..][0..qd];
+                    const qgt = j.qg[t * 2 * qd ..][0 .. 2 * qd];
+                    for (0..nh) |h| {
+                        const qh = qt[h * hd_ ..][0..hd_];
+                        @memcpy(qh, qgt[h * 2 * hd_ ..][0..hd_]);
+                        @memcpy(gt[h * hd_ ..][0..hd_], qgt[h * 2 * hd_ + hd_ ..][0..hd_]);
+                        rmsNorm(qh, j.a.q_norm1p, eps);
+                        rotate(qh[0..rot], cos, sin);
+                    }
+                }
+                const kkt = j.kk[t * kvd ..][0..kvd];
+                const vvt = j.vv[t * kvd ..][0..kvd];
+                for (0..nkv) |h| {
+                    const kh = kkt[h * hd_ ..][0..hd_];
+                    rmsNorm(kh, j.a.k_norm1p, eps);
+                    rotate(kh[0..rot], cos, sin);
+                }
+                const row_i = j.kv_base + t;
+                if (j.st.kv_f32) {
+                    @memcpy(@as([]f32, @alignCast(std.mem.bytesAsSlice(f32, j.as.kf.rowMut(row_i)))), kkt);
+                    @memcpy(@as([]f32, @alignCast(std.mem.bytesAsSlice(f32, j.as.vf.rowMut(row_i)))), vvt);
+                } else if (j.st.kv_codec == .nvfp4) {
+                    const rb = nvfp4.rowBytes(hd_);
+                    const ko = j.as.k4.rowMut(row_i);
+                    const vo = j.as.v4.rowMut(row_i);
+                    for (0..nkv) |h| {
+                        nvfp4.encodeRow(kkt[h * hd_ ..][0..hd_], ko[h * rb ..][0..rb]);
+                        nvfp4.encodeRow(vvt[h * hd_ ..][0..hd_], vo[h * rb ..][0..rb]);
+                    }
+                } else if (j.st.kv_codec == .int8) {
+                    const rb = int8kv.rowBytes(hd_);
+                    const ko = j.as.k8.rowMut(row_i);
+                    const vo = j.as.v8.rowMut(row_i);
+                    for (0..nkv) |h| {
+                        int8kv.encodeRow(kkt[h * hd_ ..][0..hd_], ko[h * rb ..][0..rb]);
+                        int8kv.encodeRow(vvt[h * hd_ ..][0..hd_], vo[h * rb ..][0..rb]);
+                    }
+                } else {
+                    const ko: []u16 = @alignCast(std.mem.bytesAsSlice(u16, j.as.k.rowMut(row_i)));
+                    const vo: []u16 = @alignCast(std.mem.bytesAsSlice(u16, j.as.v.rowMut(row_i)));
+                    for (ko, kkt) |*d, x| d.* = f32ToBf16(x);
+                    for (vo, vvt) |*d, x| d.* = f32ToBf16(x);
+                }
+                const iqt = j.iq[t * id_ ..][0..id_];
+                for (0..ih_) |h| {
+                    const qh = iqt[h * D_ ..][0..D_];
+                    rmsNorm(qh, j.a.idx_q1p, eps);
+                    rotate(qh[0..rot], cos, sin);
+                }
+            }
+        }
+    };
+    var tjob: TokJob = .{ .c = c, .st = st, .a = a, .as = as, .p0 = p0, .kv_base = kv_base, .n = n, .tasks = n_tasks, .qg = qg, .kk = kk, .vv = vv, .iq = iq, .q = q, .tab = tab };
+    pl.?.run(n_tasks, &tjob, TokJob.work);
+
+    // group keys: finish any partial head group, then close full groups in parallel, then trailing tail
+    var t_cur: usize = 0;
+    if (as.tail_n > 0) {
+        const take = @min(n, gsz - as.tail_n);
+        for (0..take) |dt| {
+            for (as.tail, iq[dt * id + ih * D ..][0..D]) |*dst, kv| dst.* += kv;
+            as.tail_n += 1;
+        }
+        t_cur = take;
+        if (as.tail_n == gsz) {
+            const inv_g = 1.0 / @as(f32, @floatFromInt(gsz));
+            for (as.tail) |*v| v.* *= inv_g;
+            rmsNorm(as.tail, a.idx_k1p, c.rms_norm_eps);
+            st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
+            rotate(as.tail[0..c.rotary_dim], st.cos2, st.sin2);
+            @memcpy(try rowOf(f32, &as.groups, alloc), as.tail);
+            @memset(as.tail, 0.0);
+            as.tail_n = 0;
+        }
+    }
+    const n_full = (n - t_cur) / gsz;
+    if (n_full > 0) {
+        const g_base = as.groups.len;
+        for (0..n_full) |_| _ = try as.groups.put(alloc, as.groups.len);
+        const g_tasks = @min(n_full, 4 * (pl.?.threads.len + 1));
+        const GrpJob = struct {
+            c: *const Config,
+            st: *const State,
+            a: *const Attn,
+            as: *AttnState,
+            p0: usize,
+            t_cur: usize,
+            g_base: usize,
+            n_full: usize,
+            tasks: usize,
+            iq: []const f32,
+            fn work(ptr: *anyopaque, ti: usize) void {
+                const j: *@This() = @ptrCast(@alignCast(ptr));
+                const g0 = ti * j.n_full / j.tasks;
+                const g1 = (ti + 1) * j.n_full / j.tasks;
+                const gsz_ = j.c.idx_group;
+                const D_ = j.c.idx_head_dim;
+                const ih_ = j.c.idx_heads;
+                const id_ = (ih_ + 1) * D_;
+                const rot = j.c.rotary_dim;
+                const r2_ = rot / 2;
+                const inv_g = 1.0 / @as(f32, @floatFromInt(gsz_));
+                var acc_b: [256]f32 = undefined;
+                var cos_b: [256]f32 = undefined;
+                var sin_b: [256]f32 = undefined;
+                const acc = acc_b[0..D_];
+                const cos = cos_b[0..r2_];
+                const sin = sin_b[0..r2_];
+                for (g0..g1) |g| {
+                    const tok0 = j.t_cur + g * gsz_;
+                    @memset(acc, 0.0);
+                    for (0..gsz_) |dt| {
+                        for (acc, j.iq[(tok0 + dt) * id_ + ih_ * D_ ..][0..D_]) |*dst, kv| dst.* += kv;
+                    }
+                    for (acc) |*v| v.* *= inv_g;
+                    rmsNorm(acc, j.a.idx_k1p, j.c.rms_norm_eps);
+                    j.st.ropeAt(j.st.pos3(j.p0 + tok0), cos, sin);
+                    rotate(acc[0..rot], cos, sin);
+                    const dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, j.as.groups.rowMut(j.g_base + g)));
+                    @memcpy(dst, acc);
+                }
+            }
+        };
+        var gjob: GrpJob = .{ .c = c, .st = st, .a = a, .as = as, .p0 = p0, .t_cur = t_cur, .g_base = g_base, .n_full = n_full, .tasks = g_tasks, .iq = iq };
+        pl.?.run(g_tasks, &gjob, GrpJob.work);
+        t_cur += n_full * gsz;
+    }
+    if (t_cur < n) {
+        if (as.tail_n == 0) as.tail_pos3 = st.pos3(p0 + t_cur);
+        for (t_cur..n) |t| {
+            for (as.tail, iq[t * id + ih * D ..][0..D]) |*dst, kv| dst.* += kv;
+            as.tail_n += 1;
+        }
+    }
+    st.pos = p0 + n - 1;
+    st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
 }
 
 /// The groups of tokens [from, from + cnt) of a prepared chunk of n (chunkPrep).
