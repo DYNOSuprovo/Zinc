@@ -44,8 +44,12 @@ pub fn rowsBatched() bool {
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};
     if (libc.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
-    if (o.policy == .lru2) o.fills = 2;
-    if (libc.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills);
+    if (o.policy == .lru2) o.fills = 2 else o.empty_fills = 32;
+    if (libc.getenv("ZINC_XCACHE_FILLS")) |v| {
+        o.fills = @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills);
+        o.empty_fills = o.fills;
+    }
+    if (libc.getenv("ZINC_XCACHE_EMPTY_FILLS")) |v| o.empty_fills = @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.empty_fills);
     if (libc.getenv("ZINC_XCACHE_HALF")) |v| { // inf ok (no decay); 0/-1/NaN would NaN the counts
         const h = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         if (h > 0) o.half = h;
@@ -206,7 +210,7 @@ pub const XCache = struct {
             x.putbuf = try gpa.alloc(f32, putn - (mix_head + max_hits * hidden));
         }
         if (!gpu.hand.mapped(x.mixbuf)) gpu.hand.map(x.putr); // a full maps set: puts stay copies
-        const nb = @max(1, x.s.o.fills) * slot_bytes;
+        const nb = @max(1, @max(x.s.o.fills, x.s.o.empty_fills)) * slot_bytes;
         x.rowbuf = if (hal.Backend.allocHostRing(nb)) |r| blk: {
             x.pin = r;
             break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];

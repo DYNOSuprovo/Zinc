@@ -17,6 +17,7 @@ const busy: i32 = -2; // owner: being filled; slot_of: chosen, not landed
 pub const Opts = struct {
     policy: Policy = .lfu,
     fills: usize = 3, // admissions a token (3 staged behind the lm_head)
+    empty_fills: usize = 0, // extra admissions a token into empty slots (fast cold-cache warmup)
     half: f32 = 64, // lfu: tokens for a count to halve
     weighted: bool = false, // lfu: a use counts its router weight (lookupW), not 1
     res_layers: usize = 0, // xcache: the first layers are resident (no slots)
@@ -210,11 +211,16 @@ pub const Slots = struct {
     }
 
     /// lfu: admit the token's best candidates (each must beat its layer's weakest slot).
+    /// When empty_fills > fills, empty slots (vsc < 0) may admit up to empty_fills per token
+    /// while evictions (vsc >= 0) stay capped at fills.
     pub fn endToken(s: *Slots) void {
         if (s.o.policy != .lfu or s.n_cand == 0 or s.token % @max(1, s.o.every) != 0) return;
         @memset(s.vok, false);
-        while (s.fills_left > 0) {
+        const cap_empty = @min(max_fills, @max(s.o.fills, s.o.empty_fills));
+        var empty_left: usize = cap_empty -| s.n_pending;
+        while (s.fills_left > 0 or empty_left > 0) {
             var best: ?usize = null;
+            var best_empty = false;
             var gain: f32 = s.o.margin;
             for (s.cand[0..s.n_cand], 0..) |i, ci| {
                 if (s.slot_of[i] != -1) continue; // cached, or picked already
@@ -224,15 +230,25 @@ pub const Slots = struct {
                     s.vic[li], s.vsc[li] = s.weakest(li);
                     s.vok[li] = true;
                 }
+                const is_empty = s.vsc[li] < 0;
+                if (!is_empty and s.fills_left == 0) continue;
+                if (is_empty and empty_left == 0) continue;
                 const g = s.score(i) - s.vsc[li];
                 if (g > gain) {
                     best = ci;
+                    best_empty = is_empty;
                     gain = g;
                 }
             }
             const i = s.cand[best orelse break];
             const li = i / s.experts;
-            s.fills_left -= 1;
+            if (best_empty) {
+                empty_left -= 1;
+                if (s.fills_left > 0) s.fills_left -= 1;
+            } else {
+                s.fills_left -= 1;
+                if (empty_left > 0) empty_left -= 1;
+            }
             _ = s.take(li, i % s.experts, s.vic[li]);
             s.slot_of[i] = busy; // not a candidate again until it lands
             s.vok[li] = false;

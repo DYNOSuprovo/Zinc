@@ -583,15 +583,14 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
 }
 
 /// Row ranges per expert in decode (ZINC_EXPERT_PARTS overrides).
-/// Pools of 5+ threads: 2 (zn bench experts, 8 threads: 2 beat 1 and 4). Pools of <= 4:
-/// from this layer's nc CPU experts (0-8 with the VRAM cache), min(4, ceil(8 / nc)): 1 at 8,
-/// 2 at 4-7, 3 at 3, 4 at 1-2. One task an expert left 1-3 experts on 1-3 of 4 cores and made
-/// 5 cost about what 8 cost (CPU audit 12-11, F2). No pool, no workers or no experts: 1.
+/// Spreads nc CPU misses across all pool threads (capped at 8 parts for 5+ threads,
+/// 4 for <= 4 threads) so 1-4 misses do not leave most cores idle.
 fn defaultParts(pool: ?*@import("pool.zig").Pool, nc: usize) usize {
     const p = pool orelse return 1;
     if (p.threads.len == 0 or nc == 0) return 1;
-    if (p.threads.len + 1 >= 5) return 2;
-    return @min(4, (8 + nc - 1) / nc);
+    const nt = p.threads.len + 1;
+    if (nt <= 4) return @min(4, (8 + nc - 1) / nc);
+    return @max(2, @min(8, (nt + nc - 1) / nc));
 }
 
 test "audit-parts: decode parts follow this call's pool and expert count" {
@@ -602,10 +601,12 @@ test "audit-parts: decode parts follow this call's pool and expert count" {
     defer g4.destroy();
     const g8 = try P.create(std.testing.allocator, std.testing.io, 8);
     defer g8.destroy();
-    // 4 threads: nc 0..8 -> parts
-    for ([_]usize{ 1, 4, 4, 3, 2, 2, 2, 2, 1 }, 0..) |want, nc| {
-        try std.testing.expectEqual(want, defaultParts(g4, nc));
-        try std.testing.expectEqual(@as(usize, if (nc == 0) 1 else 2), defaultParts(g8, nc));
+    // 4 threads and 8 threads: nc 0..8 -> parts
+    const w4 = [_]usize{ 1, 4, 4, 3, 2, 2, 2, 2, 1 };
+    const w8 = [_]usize{ 1, 8, 4, 3, 2, 2, 2, 2, 2 };
+    for (w4, w8, 0..) |e4, e8, nc| {
+        try std.testing.expectEqual(e4, defaultParts(g4, nc));
+        try std.testing.expectEqual(e8, defaultParts(g8, nc));
         try std.testing.expectEqual(@as(usize, 1), defaultParts(g1, nc));
         try std.testing.expectEqual(@as(usize, 1), defaultParts(null, nc));
     }

@@ -170,6 +170,14 @@ quarry_gemv_bp3_zen5_asm:
 
     .align 16
 .Ltile4_g:
+    prefetcht0   384(%r8)
+    prefetcht0   384(%r9)
+    prefetcht0   384(%r10)
+    prefetcht0   384(%r11)
+    prefetcht0   576(%r8)
+    prefetcht0   576(%r9)
+    prefetcht0   576(%r10)
+    prefetcht0   576(%r11)
     vpxord  %zmm20, %zmm20, %zmm20
     vpxord  %zmm21, %zmm21, %zmm21
     vpxord  %zmm22, %zmm22, %zmm22
