@@ -84,6 +84,34 @@ test "web_search, fetch_url, read_file, search_files" {
     try testing.expectError(error.BadPath, call(&reg, &env, a, "read_file", "{\"name\":\"../../x\"}"));
 }
 
+test "read_file: edited attachment reads back edited; forged .zinc-attached is ignored" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+
+    const apy = try store.save(a, "a.py", "old\n");
+    _ = try store.attachBlock(a, null, "b1", apy.id);
+    try store.writeWorkspace(a, "b1", "a.py", "new\n");
+    const r = try call(&reg, &env, a, "read_file", "{\"name\":\"a.py\"}");
+    try testing.expect(std.mem.indexOf(u8, r.text, "new") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "old") == null);
+
+    const foreign = try store.save(a, "secret.txt", "foreign secret\n");
+    try store.writeWorkspace(a, "b1", ".zinc-attached", try std.fmt.allocPrint(a, "{s}\n", .{foreign.id}));
+    try testing.expectError(error.FileNotFound, call(&reg, &env, a, "read_file", "{\"name\":\"secret.txt\"}"));
+    try store.writeWorkspace(a, "b1", "secret.txt", "only workspace\n");
+    const r2 = try call(&reg, &env, a, "read_file", "{\"name\":\"secret.txt\"}");
+    try testing.expect(std.mem.indexOf(u8, r2.text, "only workspace") != null);
+    try testing.expect(std.mem.indexOf(u8, r2.text, "foreign secret") == null);
+}
+
 test "description schema: the four tools have it, web_search does not" {
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();

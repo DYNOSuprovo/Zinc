@@ -34,9 +34,18 @@ fn need(args: Obj, key: []const u8) ![]const u8 {
     return std.mem.trim(u8, v, " \t\r\n");
 }
 
-/// An attached document's extracted text by name, else the workspace file.
+/// Attached text for `f`: the edited workspace copy when it differs from the upload,
+/// else the stored extraction (keeps the cached PDF/DOCX text).
+fn attachedText(c: *Ctx, store: *files.Store, f: files.Info) ![]const u8 {
+    const raw = store.readWorkspace(c.arena, c.conversation, f.name, 64 << 20) catch return store.text(c.arena, f.id);
+    const orig = try store.read(c.arena, f.id);
+    if (std.mem.eql(u8, raw, orig)) return store.text(c.arena, f.id);
+    return extract.text(c.arena, c.env.io, f.name, raw, null);
+}
+
+/// An attached document's text by name (edited copy wins), else the workspace file.
 fn fileText(c: *Ctx, store: *files.Store, name: []const u8) ![]const u8 {
-    for (try store.attached(c.arena, c.conversation)) |f| if (std.mem.eql(u8, f.name, name)) return store.text(c.arena, f.id);
+    for (try store.attached(c.arena, c.conversation)) |f| if (std.mem.eql(u8, f.name, name)) return attachedText(c, store, f);
     const raw = try store.readWorkspace(c.arena, c.conversation, name, 64 << 20);
     return extract.text(c.arena, c.env.io, name, raw, null);
 }
@@ -67,7 +76,7 @@ fn searchFiles(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const store = c.env.store orelse return error.NoFileStore;
     const q = try need(args, "query");
     var list: std.ArrayList(bm25.Chunk) = .empty;
-    for (try store.attached(a, c.conversation)) |f| try bm25.chunks(a, f.name, try store.text(a, f.id), 1500, &list);
+    for (try store.attached(a, c.conversation)) |f| try bm25.chunks(a, f.name, try attachedText(c, store, f), 1500, &list);
     const top = try bm25.search(a, list.items, q, 5);
     if (top.len == 0) return .{ .text = "No passages match.", .summary = "No matches" };
     var out: std.ArrayList(u8) = .empty;

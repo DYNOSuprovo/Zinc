@@ -8,8 +8,6 @@ pub const Kind = extract.Kind;
 
 pub const Info = struct { id: []const u8, name: []const u8, kind: Kind, bytes: usize, tokens: usize };
 
-const attached_list = ".zinc-attached";
-
 pub const Store = struct {
     root: []const u8,
     io: std.Io,
@@ -99,13 +97,28 @@ pub const Store = struct {
         try f.writeStreamingAll(s.io, data);
     }
 
-    /// The documents attached to the conversation so far.
+    fn attachedPath(s: *const Store, a: std.mem.Allocator, conv: []const u8) ![]const u8 {
+        try checkConv(conv);
+        return s.path(a, &.{ "attached", conv });
+    }
+
+    /// The documents attached to the conversation so far. The list lives at
+    /// <root>/attached/<conv>, outside the workspace, so guest code cannot forge ids
+    /// into it (an old workspace .zinc-attached is ignored: it may be forged).
     pub fn attached(s: *const Store, a: std.mem.Allocator, conv: []const u8) ![]Info {
-        const raw = s.readWorkspace(a, conv, attached_list, 1 << 20) catch return &.{};
+        const p = try s.attachedPath(a, conv);
+        const raw = cwd().readFileAlloc(s.io, p, a, .limited(1 << 20)) catch return &.{};
         var out: std.ArrayList(Info) = .empty;
         var it = std.mem.tokenizeScalar(u8, raw, '\n');
         while (it.next()) |id| try out.append(a, s.info(a, id) catch continue);
         return out.items;
+    }
+
+    fn addAttached(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8) !void {
+        const p = try s.attachedPath(a, conv);
+        try cwd().createDirPath(s.io, try s.path(a, &.{"attached"}));
+        const list = cwd().readFileAlloc(s.io, p, a, .limited(1 << 20)) catch "";
+        if (std.mem.indexOf(u8, list, id) == null) try cwd().writeFile(s.io, .{ .sub_path = p, .data = try std.fmt.allocPrint(a, "{s}{s}\n", .{ list, id }) });
     }
 
     /// Put file `id` into the conversation (workspace copy, archives unpacked) and return
@@ -130,8 +143,7 @@ pub const Store = struct {
             },
             .document, .code => {
                 try s.writeWorkspace(a, conv, f.name, data);
-                const list = s.readWorkspace(a, conv, attached_list, 1 << 20) catch "";
-                if (std.mem.indexOf(u8, list, id) == null) try s.writeWorkspace(a, conv, attached_list, try std.fmt.allocPrint(a, "{s}{s}\n", .{ list, id }));
+                try s.addAttached(a, conv, id);
                 if (f.tokens > s.max_doc_tokens) return std.fmt.allocPrint(a, "\n\n[Attached file {s}: about {d} tokens, too large to include whole. Use search_files to find passages and read_file to read parts.]", .{ f.name, f.tokens });
                 return std.fmt.allocPrint(a, "\n\n[Attached file {s}]\n{s}", .{ f.name, try s.text(a, id) });
             },
