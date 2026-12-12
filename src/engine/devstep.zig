@@ -331,7 +331,7 @@ pub const Dev = struct {
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
             gpu.spec.model = m;
-        } else if (!@import("gpu_prec.zig").trunk_q6 and c.numLayers() != 1) {
+        } else if (!@import("gpu_prec.zig").trunk_q6 and !@import("gpu_prec.zig").trunk_q4 and c.numLayers() != 1) {
             // a second device step on this GPU (the MTP head: one layer, no descriptor's pattern)
             // keeps the main model's, or its rounds and steps would fall back to the generic matvecs
             gpu.spec.model = null;

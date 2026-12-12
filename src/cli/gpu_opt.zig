@@ -50,13 +50,14 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     var gpu_live = true; // the auto fallback below frees it itself: an error after that must not again
     errdefer if (gpu_live) gpu.deinit();
     engine.startup.mark("cuda");
-    // ZINC_TRUNK_Q6=1: q6 trunk matrices, before the plan sizes them; the device step sets spec.model only
-    // after the upload, and q6 matvecs need it from the first multiply
-    engine.gpu_prec.trunk_q6 = engine.Gpu.trunkQ6Usable();
-    if (engine.gpu_prec.trunk_q6) {
+    // ZINC_TRUNK_Q4=1 / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
+    engine.gpu_prec.trunk_q4 = engine.Gpu.trunkQ4Usable();
+    engine.gpu_prec.trunk_q6 = !engine.gpu_prec.trunk_q4 and engine.Gpu.trunkQ6Usable();
+    if (engine.gpu_prec.trunk_q4 or engine.gpu_prec.trunk_q6) {
         gpu.spec.model = engine.descr.match(&model.cfg);
         if (gpu.spec.model == null) {
-            std.debug.print("zn: ZINC_TRUNK_Q6=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{});
+            std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
+            engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
         }
     }
@@ -74,11 +75,12 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     engine.startup.mark("plan");
     gpu.cache = openCache(gpa, model);
     if (test_before_upload) |hook| hook();
-    const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6 }) catch |e| {
+    const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6, .q4 = engine.gpu_prec.trunk_q4 }) catch |e| {
         closeCache(gpu, out);
         if (spec.mode == .auto) {
             // auto asked for the GPU only opportunistically: turn the failed upload into the
             // CPU run, undoing what setup set for the GPU (the errdefer below stays for .on)
+            engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
             engine.gpu_prec.auto_exact = engine.gpu_prec.default_exact;
             gpu.deinit();
@@ -105,10 +107,11 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     try out.print("zn: {s}: {d} matrices, {d:.2} GiB in VRAM{s}", .{ name, s.matrices, @as(f64, @floatFromInt(s.bytes)) / gib, if (s.q8) " as int8" else "" });
     if (s.q8) try out.print(" ({d:.2} GiB int8 per {d}, {d:.2} GiB float)", .{ @as(f64, @floatFromInt(s.fine_bytes)) / gib, @as(u32, 1) << @intCast(engine.gpu_prec.fineGl()), @as(f64, @floatFromInt(s.raw_bytes)) / gib });
     if (s.q6_bytes > 0) try out.print(" ({d:.2} GiB of the int8 as q6)", .{@as(f64, @floatFromInt(s.q6_bytes)) / gib});
+    if (s.q4_bytes > 0) try out.print(" ({d:.2} GiB of the int8 as q4)", .{@as(f64, @floatFromInt(s.q4_bytes)) / gib});
     if (s.skipped_bytes > 0) try out.print(", {d:.2} GiB did not fit and stays on the CPU", .{@as(f64, @floatFromInt(s.skipped_bytes)) / gib});
     try out.writeAll("\n");
     if (s.skipped_bytes > 0) {
-        pending = .of(s, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6 });
+        pending = .of(s, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6, .q4 = engine.gpu_prec.trunk_q4 });
         pending_gpu = gpu;
         pending_model = model;
         pending_out = out;

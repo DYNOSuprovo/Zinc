@@ -425,3 +425,83 @@ test "q6: a decoder with no descriptor (MTP's) keeps the trunk's kernel table" {
     // the tiny model matches no descriptor: q6's trunk table stays (q6 picks need it)
     try testing.expectEqual(&descr.qwen4_35b_a3b, gpu.spec.model);
 }
+
+test "q4 weights: n = 1, skinny, unpack, and upload roles match int8 of the same codes" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    try setup(gpu);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x94a7_4001);
+    const rnd = prng.random();
+
+    // Verify k_q4_unpack, mvs_q4q8 (RW=1, RW=2), mms_q4q8, and mmPacked against uploadQ8 of the
+    // exact same quantized 4-bit codes & f16 scales on key model widths.
+    for ([_][2]usize{ .{ 128, 512 }, .{ 1024, 2048 }, .{ 64, 4096 } }) |sh| {
+        const rows = sh[0];
+        const cols = sh[1];
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = @import("../pack/safetensors.zig").f32ToBf16(rnd.floatNorm(f32));
+        const m4: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+
+        // Reference q8r64 bytes built by unpacking quantRowQ4G on CPU
+        const rb4 = gz.q4gRowBytes(cols, 64);
+        const rb8 = q8RowBytes(cols);
+        const q4_buf = try a.alloc(u8, rows * rb4);
+        const q8_ref = try a.alloc(u8, rows * rb8);
+        @memset(q8_ref, 0);
+        const frow = try a.alloc(f32, cols);
+        for (0..rows) |r| {
+            m4.row(r, frow);
+            gz.quantRowQ4G(frow, q4_buf[r * rb4 ..][0..rb4], 64);
+            const src = q4_buf[r * rb4 ..][0..rb4];
+            const dst = q8_ref[r * rb8 ..][0..rb8];
+            var j: usize = 0;
+            while (j < cols) : (j += 8) {
+                for (0..4) |k| {
+                    const byte = src[j / 2 + k];
+                    dst[j + k] = @bitCast(@as(i8, @intCast(@as(i32, byte & 15) - 8)));
+                    dst[j + k + 4] = @bitCast(@as(i8, @intCast(@as(i32, byte >> 4) - 8)));
+                }
+            }
+            @memcpy(dst[cols .. cols + 2 * (cols / 64)], src[cols / 2 .. cols / 2 + 2 * (cols / 64)]);
+        }
+        const m8: Mat = .{ .enc = .q8r64, .rows = rows, .cols = cols, .data = q8_ref };
+
+        try gpu.uploadQ4(m4);
+        try gpu.uploadQ8(m8);
+        defer gpu.drop(m4);
+        defer gpu.drop(m8);
+        try testing.expect(gpu.residentQ4(m4));
+
+        // n = 1 (RW=1 and RW=2), skinny n = 4, and GEMM n = 20
+        for ([_]usize{ 1, 4, 20 }) |n| {
+            const xh = try a.alloc(f32, n * cols);
+            for (xh) |*v| v.* = rnd.floatNorm(f32);
+            const dx = try gpu.allocF32(n * cols);
+            defer gpu.freeDev(dx);
+            const dy4 = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy4);
+            const dy8 = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy8);
+            try gpu.put(dx, xh);
+            const got4 = try a.alloc(f32, n * rows);
+            const got8 = try a.alloc(f32, n * rows);
+            if (n == 1) {
+                try gpu.quantX(dx, cols);
+                try gpu.mvDev(m4, dx, dy4);
+                try gpu.mvDev(m8, dx, dy8);
+            } else {
+                try gpu.mmDev(m4, n, dx, dy4);
+                try gpu.mmDev(m8, n, dx, dy8);
+            }
+            try gpu.get(got4, dy4);
+            try gpu.get(got8, dy8);
+            for (got4, got8) |x4, x8| {
+                const diff = @abs(x4 - x8);
+                try testing.expect(diff <= 1e-4 * @max(1.0, @abs(x8)));
+            }
+        }
+    }
+}

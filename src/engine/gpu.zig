@@ -176,14 +176,15 @@ pub const Gpu = struct {
     q6y: hal.DevPtr = 0, // scratch: a row chunk's outputs, [n][chunk], before k_rows_scatter
     q6y_cap: usize = 0,
     k_q6: ?[2]hal.Func = null, // k_q6_unpack, k_rows_scatter
+    k_q4_unpack: ?hal.Func = null,
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
-    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true, group_rows: u32 = 0, q6: bool = false };
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true, group_rows: u32 = 0, q6: bool = false, q4: bool = false };
     /// fact: int8 weights read with float activations (never the dp4a kernels).
-    /// q6: q6g rows (q6gRowBytes), only the q6 kernels and unpackQ6 read them; q8 and gl 6 are
+    /// q6/q4: q6g/q4g rows, only the q6/q4 kernels and unpack read them; q8 and gl 6 are
     /// set too, so nothing treats them as float rows.
-    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false, group_rows: u32 = 0, q6: bool = false };
+    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false, group_rows: u32 = 0, q6: bool = false, q4: bool = false };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     /// Most kernel params a graph segment records (k_xloop_route has 22 with the route bias).
@@ -471,7 +472,7 @@ pub const Gpu = struct {
     /// (today's choice). Runs at most once per (fmt, rows, cols) per process.
     pub fn ktMvPick(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr) ?u16 {
         if (self.kt_off or hal.vulkan() or hal.metal or hal.hip) return null;
-        const sf: ?spec.Fmt = if (w.q6) null else if (w.q8) (if (w.gl == 6 and !w.fact) .q8q8 else if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        const sf: ?spec.Fmt = if (w.q6 or w.q4) null else if (w.q8) (if (w.gl == 6 and !w.fact) .q8q8 else if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         const fmt = sf orelse return null;
         const t = spec.default(fmt, rows_n, cols_n);
         if (t == 0) return null;
@@ -532,7 +533,7 @@ pub const Gpu = struct {
                     g.launches += 1;
                     try B.launch(f, sh.grid, sh.block, 0, g.stream, p[0..4]);
                 },
-                .q6q8 => unreachable,
+                .q6q8, .q4q8 => unreachable,
             }
         }
         fn run(ctx: *anyopaque, choice: i64) anyerror!void {
@@ -620,7 +621,7 @@ pub const Gpu = struct {
                 const np: usize = if (fmt == .q8g) 6 else 5;
                 try B.launch(f, if (rows_n >= warp_rows_min) .{ (rows + 7) / 8, 1, 1 } else .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, p5[0..np]);
             },
-            .q6q8 => unreachable,
+            .q6q8, .q4q8 => unreachable,
         }
         try B.syncStream(self.stream);
     }
@@ -1031,6 +1032,55 @@ pub const Gpu = struct {
         return true;
     }
 
+    /// Copy `m` to VRAM as q4g rows (4-bit biased codes, f16 scale per 64: quantRowQ4G).
+    pub fn uploadQ4(self: *Gpu, m: Mat) !void {
+        if (self.find(m) != null) return;
+        if (!q8Ok(m)) return self.uploadRaw(m);
+        return self.uploadQ4Many(&.{m});
+    }
+
+    /// uploadQ8Many for q4g rows.
+    pub fn uploadQ4Many(self: *Gpu, ms: []const Mat) !void {
+        const cols = ms[0].cols;
+        for (ms) |m| if (m.cols != cols or !q8Ok(m) or self.find(m) != null) return error.CannotGroup;
+        const rb = q4gRowBytes(cols, 64);
+        var rows: usize = 0;
+        for (ms) |m| rows += m.rows;
+        var hold: ?[]u8 = null;
+        defer if (hold) |b| self.gpa.free(b);
+        const buf = try tcache.q4Rows(self.gpa, self.cache, ms, rb, &hold);
+        std.debug.assert(buf.len == rows * rb);
+        try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
+        const dev = try B.allocFor(self.weights, buf.len);
+        errdefer B.free(dev);
+        try B.upload(dev, buf, self.stream);
+        try B.syncStream(self.stream);
+        var off: usize = 0;
+        for (ms, 0..) |m, i| {
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .q4 = true, .gl = 6, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0, .group_rows = @intCast(rows) }) catch unreachable;
+            off += m.rows;
+        }
+        self.resident_bytes += buf.len;
+    }
+
+    /// ZINC_TRUNK_Q4=1, and every path a q4 weight takes has its kernels (same gate as Q6).
+    pub fn trunkQ4Usable() bool {
+        const on = std.c.getenv("ZINC_TRUNK_Q4") orelse return false;
+        if (!std.mem.eql(u8, std.mem.span(on), "1")) return false;
+        const why: ?[]const u8 = blk: {
+            if (hal.vulkan() or hal.metal or hal.hip) break :blk "only the CUDA backend has q4 kernels";
+            if (envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
+            if (envIs("ZINC_GPU_ACT8", "0")) break :blk "it needs int8 activations (ZINC_GPU_ACT8=0)";
+            if (std.c.getenv("ZINC_NO_DEVSTEP") != null) break :blk "it needs the device step (ZINC_NO_DEVSTEP)";
+            break :blk null;
+        };
+        if (why) |w| {
+            std.debug.print("zn: ZINC_TRUNK_Q4=1 ignored: {s}\n", .{w});
+            return false;
+        }
+        return true;
+    }
+
     /// Float matrices of one encoding and width back to back in one buffer (as uploadQ8Many).
     pub fn uploadMany(self: *Gpu, ms: []const Mat) !void {
         for (ms) |m| if (m.enc != ms[0].enc or m.enc == .q8r64 or m.cols != ms[0].cols or self.find(m) != null) return error.CannotGroup;
@@ -1062,8 +1112,8 @@ pub const Gpu = struct {
         var rows: usize = 0;
         for (ms) |m| {
             const h = self.findHit(m) orelse break;
-            if (h.dev != next or h.q8 != first.q8 or h.q6 != first.q6 or h.gl != first.gl or h.fact != first.fact or m.enc != ms[0].enc or m.cols != ms[0].cols) break;
-            next += m.rows * (if (h.q6) q6gRowBytes(m.cols, 64) else if (h.q8) q8gRowBytes(m.cols, h.gl) else m.rowBytes());
+            if (h.dev != next or h.q8 != first.q8 or h.q6 != first.q6 or h.q4 != first.q4 or h.gl != first.gl or h.fact != first.fact or m.enc != ms[0].enc or m.cols != ms[0].cols) break;
+            next += m.rows * (if (h.q4) q4gRowBytes(m.cols, 64) else if (h.q6) q6gRowBytes(m.cols, 64) else if (h.q8) q8gRowBytes(m.cols, h.gl) else m.rowBytes());
             n += 1;
             rows += m.rows;
             if (group_off) break;
@@ -1109,6 +1159,11 @@ pub const Gpu = struct {
         return if (self.findHit(m)) |hit| hit.q6 else false;
     }
 
+    /// Whether m's device copy is q4g rows (residentQ8 is true for it too).
+    pub fn residentQ4(self: *const Gpu, m: Mat) bool {
+        return if (self.findHit(m)) |hit| hit.q4 else false;
+    }
+
     fn findHit(self: *const Gpu, m: Mat) ?Hit {
         const p = @intFromPtr(m.data.ptr);
         var lo: usize = 0;
@@ -1123,7 +1178,7 @@ pub const Gpu = struct {
         if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false, .group_rows = r.group_rows };
         // a row view: whole rows of the matrix, mapped by row index
         if ((p - r.host) % r.host_row != 0 or m.data.len % r.host_row != 0) return null;
-        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact, .group_rows = r.group_rows, .q6 = r.q6 };
+        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact, .group_rows = r.group_rows, .q6 = r.q6, .q4 = r.q4 };
     }
     /// y = m x on the GPU when `m` is resident. False: the caller computes it.
     pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
@@ -1189,7 +1244,7 @@ pub const Gpu = struct {
 
         var off: usize = 0;
         for (ws, ms, ys) |w, m, y| {
-            if (w.q6) {
+            if (w.q6 or w.q4) {
                 // q6 rows have no float-activation kernels: run the device step's dispatch (the
                 // int8 kernels on a quantized x, or the skinny ones) on the uploaded x. Direct
                 // launches: the download below reads the outputs this same turn.
@@ -1263,7 +1318,7 @@ pub const Gpu = struct {
     // ---- device-resident work (devstep.zig): inputs and outputs stay in VRAM ----
 
     fn funcOwned(self: *Gpu, name: []const u8) !hal.Func {
-        const owned = try self.gpa.dupeZ(u8, name);
+        const owned = try self.gpa.dupeSentinel(u8, name, 0);
         errdefer self.gpa.free(owned);
         const f = try self.func(owned.ptr);
         try self.spec.names.append(self.gpa, owned);
@@ -1542,36 +1597,36 @@ pub const Gpu = struct {
     }
 
     fn mmHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
-        if (w.q6) return self.mmQ6(w, enc, rows_n, cols_n, n, x, y);
+        if (w.q6 or w.q4) return self.mmPacked(w, enc, rows_n, cols_n, n, x, y);
         return self.mmI8(w, enc, rows_n, rows_n, cols_n, n, x, y);
     }
 
-    /// Y = a q6 weight X: a few rows of X go to mms_q6q8 (as skinny); more are the int8 weight's
-    /// multiply on an int8 copy of the rows (k_q6_unpack into q6w: the same codes, scales and
-    /// layout as uploadQ8's), in row chunks when q6w would pass q6_chunk_cap. The kernel
-    /// choices go by the whole matrix's rows, so a chunk runs what the whole would.
-    fn mmQ6(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
+    /// Y = a q6 or q4 weight X: skinny rows go to mms_q6q8/q4q8; larger n unpacks to int8
+    /// (k_q6_unpack / k_q4_unpack into q6w) and runs the int8 Tensor Core GEMMs.
+    fn mmPacked(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (n <= skinny_max and !skinny_off and !hal.metal) {
             const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == cols_n and self.bq_of[2] == n;
             self.bq_keep = false;
             return self.skinny(w, enc, rows_n, cols_n, n, x, y, keep);
         }
-        const rb6 = q6gRowBytes(cols_n, 64);
+        const rbp = if (w.q4) q4gRowBytes(cols_n, 64) else q6gRowBytes(cols_n, 64);
         const rb8 = @import("mat.zig").q8RowBytes(cols_n);
         var chunk = rows_n;
         if (rows_n * rb8 > q6_chunk_cap) chunk = @min(rows_n, @max(1024, q6_chunk_cap / rb8 / 1024 * 1024));
         if (chunk < rows_n) chunk = @min(chunk, @max(1024, q6_chunk_cap / 4 / n / 1024 * 1024)); // (q6y: [n][chunk] floats)
         if (self.k_q6 == null) self.k_q6 = .{ try self.func("k_q6_unpack"), try self.func("k_rows_scatter") };
+        if (w.q4 and self.k_q4_unpack == null) self.k_q4_unpack = try self.func("k_q4_unpack");
+        const unpack_f = if (w.q4) self.k_q4_unpack.? else self.k_q6.?[0];
         var r0: usize = 0;
         while (r0 < rows_n) : (r0 += chunk) {
             const cr = @min(chunk, rows_n - r0);
             try self.ensureQ6(cr * rb8, if (cr < rows_n) n * cr * 4 else 0);
-            var ps = w.dev + r0 * rb6;
+            var ps = w.dev + r0 * rbp;
             var pd = self.q6w;
             var rows: u32 = @intCast(cr);
             var cols: u32 = @intCast(cols_n);
             var pu = [_]?*anyopaque{ &ps, &pd, &rows, &cols };
-            try self.launch(self.k_q6.?[0], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &pu);
+            try self.launch(unpack_f, .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &pu);
             const wi: Hit = .{ .dev = self.q6w, .q8 = true, .gl = 6, .group_rows = w.group_rows };
             if (cr == rows_n) return self.mmI8(wi, enc, rows_n, rows_n, cols_n, n, x, y);
             try self.mmI8(wi, enc, cr, rows_n, cols_n, n, x, self.q6y);
@@ -1614,7 +1669,7 @@ pub const Gpu = struct {
     /// mmHit's int8 and float weights. dec_rows: the rows the kernel choices go by (m.rows
     /// but for a chunk of a q6 matrix: its whole).
     fn mmI8(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, dec_rows: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
-        std.debug.assert(!w.q6);
+        std.debug.assert(!w.q6 and !w.q4);
         const m = struct { rows: usize, cols: usize }{ .rows = rows_n, .cols = cols_n };
         var pw = w.dev;
         var px = x;
@@ -1740,7 +1795,7 @@ pub const Gpu = struct {
         var o = out;
         const key = @max(rows_n, w.group_rows); // the step's shape
         const q8q8 = w.q8 and !w.fact and self.act8 and cols_n % 64 == 0;
-        const sf: ?spec.Fmt = if (q8q8) .q8q8 else if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        const sf: ?spec.Fmt = if (q8q8) (if (w.q4) .q4q8 else if (w.q6) .q6q8 else .q8q8) else if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         const fmt = sf orelse return false;
         const k = (try self.specMulti(fmt, key, cols_n)) orelse return false;
         if (prof.on) prof.shape(rows_n, cols_n);
@@ -1770,16 +1825,17 @@ pub const Gpu = struct {
         const key = @max(rows_n, w.group_rows); // the step's shape
         const warp = key >= warp_rows_min;
         const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
-        if (w.q6) { // mms_q6q8 at the T mms_q8q8 would take
+        if (w.q6 or w.q4) { // mms_q6q8/q4q8 at the T mms_q8q8 would take
             if (!self.act8 or cols_n % 64 != 0) return error.Q6NeedsAct8;
-            const k = (try self.specMulti(.q6q8, key, cols_n)) orelse return error.Q6NoKernel;
+            const fmt: spec.Fmt = if (w.q4) .q4q8 else .q6q8;
+            const k = (try self.specMulti(fmt, key, cols_n)) orelse return error.Q6NoKernel;
             try self.quantRows(x, cols_n, n, keep);
             var pq = self.bq;
             var ps = self.bs;
             if (prof.on) prof.shape(rows_n, cols_n);
             // one matrix: every group member is y0 (Group.at's e0 = rows sends every row there)
             var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &py, &py, &py, &rows, &rows, &rows, &rows, &nn };
-            const sh = spec.shapeMulti(.q6q8, rows_n, cols_n, k.t);
+            const sh = spec.shapeMulti(fmt, rows_n, cols_n, k.t);
             return self.launch(k.f, sh.grid, sh.block, 0, &p);
         }
         if (prof.on) prof.shape(rows_n, cols_n);
@@ -1932,7 +1988,7 @@ pub const Gpu = struct {
     pub fn hcUpMix(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
         if (hal.metal or hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
         const w = self.findHit(up) orelse return false;
-        if (!w.q8 or w.q6 or w.fact or w.gl != 6) return false;
+        if (!w.q8 or w.q6 or w.q4 or w.fact or w.gl != 6) return false;
         const H = up.rows / 4;
         const pk = (try self.specFor(.q8q8, up.rows, 256)) orelse return false;
         if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
@@ -1966,7 +2022,7 @@ pub const Gpu = struct {
     pub fn mvSiluDown(self: *Gpu, down: Mat, g: hal.DevPtr, u: hal.DevPtr, y: hal.DevPtr) !bool {
         if (hal.metal or hal.vulkan() or self.siluq_off or !self.act8 or down.cols != 512) return false;
         const w = self.findHit(down) orelse return false;
-        if (!w.q8 or w.q6 or w.fact or w.gl != 6) return false;
+        if (!w.q8 or w.q6 or w.q4 or w.fact or w.gl != 6) return false;
         const pk = (try self.specFor(.q8q8, down.rows, 512)) orelse return false;
         if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
         if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512_r2") catch {
@@ -1984,11 +2040,11 @@ pub const Gpu = struct {
         return true;
     }
 
-    /// y = a q6 weight x, one row of x: mvs_q6q8 on the int8 copy of x (the slot, else bq) the int8
-    /// matvec would read. No float-activation q6 kernel exists, so those cases are errors.
-    fn mvQ6(self: *Gpu, w: Hit, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
+    /// y = a q6 or q4 weight x, one row of x: mvs_q6q8/q4q8 on the int8 copy of x.
+    fn mvPacked(self: *Gpu, w: Hit, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (!self.act8 or cols_n % 64 != 0) return error.Q6NeedsAct8;
-        const k = (try self.specFor(.q6q8, rows_n, cols_n)) orelse return error.Q6NoKernel;
+        const fmt: spec.Fmt = if (w.q4) .q4q8 else .q6q8;
+        const k = (try self.specFor(fmt, rows_n, cols_n)) orelse return error.Q6NoKernel;
         var pq: hal.DevPtr = undefined;
         var ps: hal.DevPtr = undefined;
         if (self.xslot(x, cols_n)) |sl| {
@@ -2014,7 +2070,7 @@ pub const Gpu = struct {
     }
 
     fn mvHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
-        if (w.q6) return self.mvQ6(w, rows_n, cols_n, x, y);
+        if (w.q6 or w.q4) return self.mvPacked(w, rows_n, cols_n, x, y);
         if (w.q8 and !w.fact and w.gl == 6 and self.act8) if (self.xslot(x, cols_n)) |sl| {
             return self.launchQ8(w.dev, sl.xq, sl.xs, y, rows_n, cols_n);
         };
@@ -2061,7 +2117,7 @@ pub const Gpu = struct {
 
     /// Float-activation kernels (warp, block, batch) for a resident matrix.
     fn funcs(self: *const Gpu, w: Hit, enc: Mat.Enc) [3]hal.Func {
-        std.debug.assert(!w.q6); // int8 kernels on q6 rows would read garbage
+        std.debug.assert(!w.q6 and !w.q4); // int8 kernels on q6/q4 rows would read garbage
         if (w.q8) return if (w.gl == 6) self.q8 else self.q8g;
         const e = @backingInt(enc);
         return .{ self.warp[e], self.block[e], self.batch[e] };
@@ -2137,6 +2193,44 @@ pub fn quantRowQ8G(w: []const f32, out: []u8, gs: usize) void {
         }
         std.mem.writeInt(u16, out[cols + 2 * g ..][0..2], @bitCast(sc), .little);
     }
+}
+
+/// Q4G row layout: symmetric 4-bit codes in -7..7 stored biased by +8 (u = c + 8 in 1..15).
+/// Eight codes pack into 4 bytes (low nibbles = c0..c3, high nibbles = c4..c7) for zero-shuffle
+/// SWAR sign-extension on GPU. Followed by cols/gs f16 scales and zero padding to 16 bytes.
+pub fn q4gRowBytes(cols: usize, gs: usize) usize {
+    return std.mem.alignForward(usize, cols / 2 + 2 * (cols / gs), 16);
+}
+
+/// quantRowQ6G for 4-bit symmetric weights (-7..7, scale = max |w| / 7, q4gRowBytes layout).
+pub fn quantRowQ4G(w: []const f32, out: []u8, gs: usize) void {
+    const cols = w.len;
+    std.debug.assert(cols % gs == 0 and gs % 8 == 0);
+    const rb = q4gRowBytes(cols, gs);
+    std.debug.assert(out.len >= rb);
+    const scales_at = cols / 2;
+    var g: usize = 0;
+    while (g * gs < cols) : (g += 1) {
+        const ws = w[g * gs ..][0..gs];
+        var amax: f32 = 0;
+        for (ws) |v| amax = @max(amax, @abs(v));
+        const sc: f16 = @floatCast(amax / 7.0);
+        const scf: f32 = sc;
+        const inv: f32 = if (scf > 0) 1.0 / scf else 0;
+        var j: usize = 0;
+        while (j < gs) : (j += 8) {
+            const off = (g * gs + j) / 2;
+            for (0..4) |k| {
+                const q0: i32 = @intFromFloat(std.math.clamp(@round(ws[j + k] * inv), -7.0, 7.0));
+                const q1: i32 = @intFromFloat(std.math.clamp(@round(ws[j + k + 4] * inv), -7.0, 7.0));
+                const n0: u8 = @intCast(q0 + 8);
+                const n1: u8 = @intCast(q1 + 8);
+                out[off + k] = n0 | (n1 << 4);
+            }
+        }
+        std.mem.writeInt(u16, out[scales_at + 2 * g ..][0..2], @bitCast(sc), .little);
+    }
+    @memset(out[scales_at + 2 * (cols / gs) .. rb], 0);
 }
 
 /// Q6G row layout (CPU reference; not used by upload or the kernels yet).
@@ -2454,7 +2548,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels, k_mix_qn and k_route_t (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_q6_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {

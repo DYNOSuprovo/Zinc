@@ -25,7 +25,7 @@ test "every descriptor shape has its kernels in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| {
             inline for (comptime d.shapes()) |s| {
-                for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| {
+                for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8, .q4q8 }) |f| {
                     for (spec.choices(f, s.cols)) |t| {
                         inline for ([_][]const u8{ "mvs", "mms" }) |kind| {
                             var buf: [64]u8 = undefined;
@@ -42,7 +42,7 @@ test "every descriptor shape has its kernels in both PTX builds" {
 test "every (width, T, RW) matvec is in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
-            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| for (spec.rwChoices(f, w, t)) |rw| {
+            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8, .q4q8 }) |f| for (spec.choices(f, w)) |t| for (spec.rwChoices(f, w, t)) |rw| {
                 var buf: [64]u8 = undefined;
                 const name = if (rw > 1)
                     try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}_r{d}(", .{ @tagName(f), w, t, rw })
@@ -177,7 +177,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
         .q8q8 => try gpu.uploadQ8(m),
         .q8g => try gpu.uploadQ8G(m, 5, true),
         .bf16 => try gpu.upload(m),
-        .q6q8 => unreachable, // (q6_dispatch_test)
+        .q6q8, .q4q8 => unreachable, // (q6_dispatch_test)
     }
     const xh = try a.alloc(f32, cols);
     for (xh) |*v| v.* = rnd.floatNorm(f32);

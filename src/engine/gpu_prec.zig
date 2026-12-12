@@ -81,8 +81,9 @@ pub fn classOf(model: *const Model, m: Mat) ?Class {
     return null;
 }
 
-/// ZINC_TRUNK_Q6=1 and usable (Gpu.trunkQ6Usable): set once by gpu_opt.setup, before the plan.
+/// ZINC_TRUNK_Q6=1 / ZINC_TRUNK_Q4=1 and usable: set once by gpu_opt.setup, before the plan.
 pub var trunk_q6 = false;
+pub var trunk_q4 = false;
 
 /// Whether `m`, were it stored as int8 per 64, goes up as q6 (Gpu.uploadQ6Many) instead: its
 /// model has the specialized kernels (so every one-row matvec on it has an mvs_q6q8 kernel for
@@ -91,6 +92,14 @@ pub fn q6Role(model: *const Model, m: Mat) bool {
     if (!Gpu.q8Ok(m)) return false;
     if (!q6_test_any and (mv_spec.choices(.q6q8, m.cols).len == 0 or descr.match(&model.cfg) == null)) return false;
     return !q6Excluded(model, m);
+}
+
+/// Whether `m`, were it stored as int8 per 64, goes up as 4-bit q4g64 (Gpu.uploadQ4Many) instead.
+/// Excludes precision-sensitive hyper-connections, GDN gates, routers, and fused int8 matrices.
+pub fn q4Role(model: *const Model, m: Mat) bool {
+    if (!Gpu.q8Ok(m)) return false;
+    if (!q6_test_any and (mv_spec.choices(.q4q8, m.cols).len == 0 or descr.match(&model.cfg) == null)) return false;
+    return !q4Excluded(model, m);
 }
 
 /// Tests: the tiny model has no descriptor and no model widths; q6Role skips those two checks.
@@ -107,8 +116,15 @@ pub fn q6Excluded(model: *const Model, m: Mat) bool {
     return false;
 }
 
-/// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6, `q8` is its q6 size
-/// where it goes up as q6 (offload.kindOf), so the plan sees the VRAM that frees.
+/// Matrices excluded from 4-bit trunk: all q6 exclusions plus precision-sensitive hyper and gdn_ab.
+pub fn q4Excluded(model: *const Model, m: Mat) bool {
+    if (q6Excluded(model, m)) return true;
+    const c = classOf(model, m) orelse return true;
+    return c == .hyper_down or c == .hyper_inj or c == .gdn_ab;
+}
+
+/// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6/q4, `q8` is its packed
+/// size where it goes up packed (offload.kindOf), so the plan sees the VRAM that frees.
 pub const Sizes = struct { q8: u64 = 0, fine: u64 = 0, bf16: u64 = 0 };
 
 pub fn sizes(m: Mat) Sizes {
@@ -116,8 +132,19 @@ pub fn sizes(m: Mat) Sizes {
 }
 
 pub fn sizesFor(m: Mat, q6: bool) Sizes {
+    return sizesForPack(m, if (q6) .q6 else .q8);
+}
+
+pub const Pack = enum { q8, q6, q4 };
+
+pub fn sizesForPack(m: Mat, pack: Pack) Sizes {
     if (!Gpu.q8Ok(m)) return .{ .q8 = m.data.len, .fine = m.data.len, .bf16 = m.data.len };
-    return .{ .q8 = m.rows * (if (q6) gpu_mod.q6gRowBytes(m.cols, 64) else Gpu.q8RowBytes(m.cols)), .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
+    const rb = switch (pack) {
+        .q8 => Gpu.q8RowBytes(m.cols),
+        .q6 => gpu_mod.q6gRowBytes(m.cols, 64),
+        .q4 => gpu_mod.q4gRowBytes(m.cols, 64),
+    };
+    return .{ .q8 = m.rows * rb, .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
 }
 
 test "class lists: names, groups and none" {
