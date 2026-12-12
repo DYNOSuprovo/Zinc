@@ -157,6 +157,11 @@ pub fn keepBytes() u64 {
     return keepSet() orelse 0;
 }
 
+/// Free VRAM past keepBytes, used by prefill and decode planners alike.
+pub fn avail(gpu: *const @import("gpu.zig").Gpu) u64 {
+    return gpu.freeVram() -| keepBytes();
+}
+
 /// Most VRAM the routed experts may hold, the cache's slots and resident layers together
 /// (--expert-cache-max, ZINC_XCACHE_MAX_MB, config's expert_cache_max_mib), null: no cap.
 pub fn cacheMax() ?u64 {

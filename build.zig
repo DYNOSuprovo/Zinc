@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{
         .preferred_optimize_mode = .ReleaseFast,
     });
+    const strip = b.option(bool, "strip", "Strip debug symbols and skip debug compression for faster local builds") orelse false;
 
     const oracle_flags: []const []const u8 = &.{
         "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
@@ -19,6 +20,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     // the commit, for `zn bench model` records; "unknown" outside a git checkout
@@ -81,12 +83,13 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .imports = &.{.{ .name = "zinc", .module = lib }},
         }),
     });
     // ELF: zlib-compress the debug sections (51 of 89 MB uncompressed); stack traces keep file:line
-    if (target.result.os.tag == .linux) exe.compress_debug_sections = .zlib;
+    if (target.result.os.tag == .linux and !strip) exe.compress_debug_sections = .zlib;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

@@ -420,7 +420,7 @@ pub const XPf = struct {
             const lb = if (lent) |l| l.bytes else 0;
             x.carve = lb >= x.act + 8 * carve_align;
             if (!x.carve) {
-                const got: u64 = if (planner) |p| p(x.act, x.act) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+                const got: u64 = if (planner) |p| p(x.act, x.act) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
                 if (got < x.act) {
                     diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ x.act >> 20, got >> 20 });
                     return false;
@@ -442,7 +442,7 @@ pub const XPf = struct {
         if (x.carve) {
             x.R = if (beside >= x.min_r) beside else alone;
             const drv = x.driverBytes();
-            const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
             if (got < drv) {
                 diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ drv >> 20, got >> 20 });
                 x.carve = false;
@@ -451,7 +451,7 @@ pub const XPf = struct {
         } else {
             const min = x.act + x.min_r * x.slot_bytes;
             const want = x.act + x.want_r * x.slot_bytes;
-            const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
             if (got < min) {
                 diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
                 return false;

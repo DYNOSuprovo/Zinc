@@ -273,7 +273,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // is held (buffers, a mirror, a kept slice's K/V) is not asked for again (D5).
     {
         const need = fitBytes(d, b, c, @min(tokens.len, per));
-        const free = gpu.freeVram();
+        const free = @import("placement.zig").avail(gpu);
         if (need > free) {
             if (hal.oom_hook) |h| _ = h(@intCast(need - free));
             if (d.ad) |a| a.dropMirror();
@@ -336,7 +336,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const kv = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16) null else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
         // (the reserve whenever either makes a new copy, even one smaller than the old)
         const want = (kv orelse 0) + (sel orelse 0) + leave + (if (kv != null or sel != null) @as(u64, 300 << 20) else 0);
-        const free = gpu.freeVram();
+        const free = @import("placement.zig").avail(gpu);
         if (want > free) _ = h(want - free);
     };
     // the selection first: index keys are 1/16 of K/V's bytes and take the most CPU time
@@ -906,7 +906,7 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     const held_sel = if (d.pfs) |x| PfSel.bytes(c, n_attn, x.cap, x.n_cap) else 0;
     // (with decode's expert cache: what it gives back on a refusal, hal.oom_hook)
     const cache = if (hal.oom_hook != null) if (@import("xadapt.zig").active) |a| a.x.heldBytes() else 0 else 0;
-    const free = d.gpu.freeVram() + d.pf.cap * buf + held + held_sel + cache;
+    const free = @import("placement.zig").avail(d.gpu) + d.pf.cap * buf + held + held_sel + cache;
     const layers = m.layers.len;
     const n_res = resCount(m, d);
     const need_ring = n_res < layers;

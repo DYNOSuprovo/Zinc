@@ -95,6 +95,10 @@ pub const Gpu = struct {
     mod: hal.Module,
     mod80: hal.Module = null, // ptx80, on cc >= 8.0 beside the sm_75 kernels
     src: [:0]const u8 = ptx, // the module's PTX (ptxParams)
+    src80: [:0]const u8 = ptx80,
+    src_owned: bool = false,
+    src80_owned: bool = false,
+    mma_ok: bool = false,
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
     batch: [3]hal.Func, // n tokens at once
@@ -206,18 +210,23 @@ pub const Gpu = struct {
         errdefer B.shutdown();
         const free0 = if (B.memInfo()) |m| m.free else 0;
         var src = ptx;
-        const mod = loadMod(&src) orelse {
+        var src_owned = false;
+        var mma_ok = false;
+        const mod = loadMod(gpa, &src, &src_owned, &mma_ok) orelse {
+            if (src_owned) gpa.free(src);
             diag.set("the driver rejected the kernels (needs compute 6.1+ and a CUDA 10.1+ driver)", .{});
             return error.NoGpu;
         };
+        errdefer if (src_owned) gpa.free(src);
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        self.* = .{ .gpa = gpa, .mod = mod, .src = src, .src_owned = src_owned, .mma_ok = mma_ok, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
         self.mod80 = load80(self);
         if (B.memInfo()) |m| mem.kernels.store(free0 -| m.free, .monotonic); // (the ledger's row)
         self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
         errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
+        errdefer if (self.src80_owned) gpa.free(self.src80);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
         inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
             comptime std.debug.assert(@backingInt(enc) == i);
@@ -235,9 +244,19 @@ pub const Gpu = struct {
         return self;
     }
 
+    fn readPtxOverride(gpa: std.mem.Allocator, name: []const u8) ?[:0]u8 {
+        const dir_z = libc.getenv("ZINC_PTX_DIR") orelse return null;
+        const dir = std.mem.span(dir_z);
+        if (dir.len == 0) return null;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return std.Io.Dir.cwd().readFileAllocOptions(io, p, gpa, .limited(64 << 20), .of(u8), 0) catch null;
+    }
+
     /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
     /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
-    fn loadMod(src: *[:0]const u8) ?hal.Module {
+    fn loadMod(gpa: std.mem.Allocator, src: *[:0]const u8, owned: *bool, mma_ok: *bool) ?hal.Module {
         if (hal.metal or hal.vulkan()) return B.loadPtx(ptx) catch null; // MSL or SPIR-V: one set
         if (comptime !hal.metal) {
             if (hal.hip) {
@@ -248,20 +267,45 @@ pub const Gpu = struct {
         const cc = if (B.info()) |d| d.cc_major * 10 + d.cc_minor else 0;
         const force = if (libc.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
         if (!force and cc >= 75) {
-            if (B.loadPtx(ptx)) |m| return m else |_| {}
+            if (readPtxOverride(gpa, "matvec.ptx")) |ov| {
+                if (B.loadPtx(ov)) |m| {
+                    src.* = ov;
+                    owned.* = true;
+                    mma_ok.* = true;
+                    return m;
+                } else |_| gpa.free(ov);
+            }
+            if (B.loadPtx(ptx)) |m| {
+                mma_ok.* = true;
+                return m;
+            } else |_| {}
             std.debug.print("zn: the driver rejected the sm_75 kernels; using the sm_61 ones\n", .{});
+        }
+        if (readPtxOverride(gpa, "matvec_sm61.ptx")) |ov| {
+            if (B.loadPtx(ov)) |m| {
+                src.* = ov;
+                owned.* = true;
+                return m;
+            } else |_| gpa.free(ov);
         }
         src.* = ptx61;
         return B.loadPtx(ptx61) catch null;
     }
 
     /// ptx80 on cc >= 8.0 beside the sm_75 kernels (not with ZINC_PTX=75 or 61), else null.
-    fn load80(self: *const Gpu) hal.Module {
+    fn load80(self: *Gpu) hal.Module {
         if (hal.metal or hal.vulkan()) return null;
         if (!self.hasMma()) return null;
         const d = B.info() orelse return null;
         if (d.cc_major < 8) return null;
         if (libc.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
+        if (readPtxOverride(self.gpa, "matvec_sm80.ptx")) |ov| {
+            if (B.loadPtx(ov)) |m| {
+                self.src80 = ov;
+                self.src80_owned = true;
+                return m;
+            } else |_| self.gpa.free(ov);
+        }
         return B.loadPtx(ptx80) catch null;
     }
 
@@ -271,7 +315,7 @@ pub const Gpu = struct {
         const f = try B.getFunc(self.mod80, name);
         prof.name(f, name);
         const g = try self.params.getOrPut(self.gpa, f);
-        if (!g.found_existing) g.value_ptr.* = ptxParams(ptx80, std.mem.span(name)) orelse {
+        if (!g.found_existing) g.value_ptr.* = ptxParams(self.src80, std.mem.span(name)) orelse {
             self.params.removeByPtr(g.key_ptr);
             return error.PtxParams;
         };
@@ -280,7 +324,7 @@ pub const Gpu = struct {
 
     /// Whether the tensor-core kernels (vision) are loaded.
     pub fn hasMma(self: *const Gpu) bool {
-        return !hal.metal and !hal.vulkan() and self.src.ptr == ptx.ptr;
+        return !hal.metal and !hal.vulkan() and self.mma_ok;
     }
 
     /// Whether mm_q8q8_tc runs: CUDA's tensor cores or Vulkan's cooperative matrices.
@@ -779,6 +823,8 @@ pub const Gpu = struct {
         B.destroyStream(self.stream);
         B.unloadModule(self.mod);
         if (self.mod80 != null) B.unloadModule(self.mod80);
+        if (self.src_owned) self.gpa.free(self.src);
+        if (self.src80_owned) self.gpa.free(self.src80);
         B.shutdown();
         self.gpa.destroy(self);
     }

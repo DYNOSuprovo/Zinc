@@ -65,7 +65,7 @@ pub const PfSel = struct {
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
         if (n_attn == 0 or c.idx_budget / c.idx_group > 1 << 16) return null;
         const need = bytes(c, n_attn, cap, n);
-        if (need + reserve > gpu.freeVram()) {
+        if (need + reserve > @import("placement.zig").avail(gpu)) {
             // the adaptive VRAM planner may give cache VRAM back (as for prefill's expert ring)
             const p = @import("xpf.zig").planner orelse return null;
             if (p(need, need) < need) return null;

@@ -95,7 +95,7 @@ pub const PfAttn = struct {
         var n_attn: usize = 0;
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
         if (n_attn == 0) return null;
-        const free = gpu.freeVram();
+        const free = @import("placement.zig").avail(gpu);
         var slots = @min(n_attn, max_slots orelse n_attn);
         while (slots > 0 and slotBytes(c, slots, n_attn, cap, n) + reserve + leave > free) slots -= 1;
         if (slots == 0) {
@@ -151,9 +151,9 @@ pub const PfAttn = struct {
         // not reserved: the adaptive planner frees cache VRAM for it first
         if (gather_vram == null) if (@import("xpf.zig").planner) |p| {
             const want = @min(rows, max_gather) * 4 * kvd0 + fixed + reserve;
-            if (gpu.freeVram() < want) _ = p(want, want);
+            if (@import("placement.zig").avail(gpu) < want) _ = p(want, want);
         };
-        const free = gpu.freeVram() -| reserve -| fixed;
+        const free = @import("placement.zig").avail(gpu) -| reserve -| fixed;
         const kb = c.idx_budget / c.idx_group;
         const room = if (gather_vram) |g| @min(free, g) else free;
         const w = @min(rows, room / (4 * kvd), max_gather);
