@@ -569,6 +569,7 @@ test {
     _ = @import("gdn_round.zig");
     _ = @import("gdn_tree_test.zig");
     _ = @import("round_x_test.zig");
+    _ = @import("pf_xcache_test.zig");
     _ = @import("chain_test.zig");
     _ = @import("spec_cost.zig");
     _ = @import("spec_route.zig");

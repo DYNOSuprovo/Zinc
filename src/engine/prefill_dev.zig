@@ -263,6 +263,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         gpu.dropBq();
         d.dropScratch();
     };
+    var xrx: @import("pf_xcache.zig").Scratch = .{}; // short chunks' cached experts (B4)
+    defer xrx.deinit(d, arena.allocator());
     const row = prefill.row;
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
@@ -413,6 +415,15 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             pp.mark(.moe_mm);
             if (on_gpu and xp.?.has(li)) {
                 try routedOnGpu(c, st, mo, xp.?, &ch, b, li, n);
+            } else if (n <= 255 and @import("pf_xcache.zig").usable(d, c, st, mo, li) and xrx.ok(d, arena.allocator(), H, @min(255, tokens.len, per))) {
+                // short chunk: the VRAM cache's hits beside the CPU's misses (B4), same bits
+                try gpu.get(ch.xs[0 .. n * H], b.x);
+                try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+                if (!st.bf16_experts) if (mo.bp) |bp| if (st.pool) |pl| @import("pf_xcache.zig").warm(&xw, pl.io, d.xc.?, li, bp, ch.mb.logits[0 .. n * E], n, c.top_k); // not what VRAM serves
+                const tm = @import("gpu.zig").Gpu.now();
+                _ = try @import("pf_xcache.zig").run(d, c, st, mo, li, n, &ch, b, &xrx.rx.?);
+                st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+                pp.mark(.xcpu);
             } else {
                 try gpu.get(ch.xs[0 .. n * H], b.x);
                 try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
