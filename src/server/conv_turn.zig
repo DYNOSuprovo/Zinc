@@ -11,6 +11,7 @@ const cs = @import("conv_store.zig");
 const sampler = @import("../tok/sampler.zig");
 const settings_api = @import("settings_api.zig");
 const sd = @import("../tok/stream_decoder.zig");
+const bpe = @import("../tok/bpe.zig");
 const engine = @import("../engine/model.zig");
 const Value = std.json.Value;
 const live = @import("conv_live.zig");
@@ -792,8 +793,7 @@ fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, 
     if (prompt.ids.len + 12 >= lm.max_context) return error.ContextTooLong;
     const ids = try lm.generate(a, prompt.ids, 12, tok.special_to_id.get("<|im_end|>"), .{ .temperature = 0 });
     demote(cfg, prompt.ids);
-    const text = try tok.decode(a, ids);
-    return clean(text) orelse fallbackTitle(msgs);
+    return clean(try tok.decode(a, afterThink(tok, ids))) orelse fallbackTitle(msgs);
 }
 
 /// The conversation so far as the session holds it, to its last <|im_end|> (no open assistant
@@ -856,11 +856,17 @@ fn demote(cfg: http.ServerConfig, title_prompt: []const u32) void {
     };
 }
 
+/// The reply after its control </think>, if any (the same text written as ordinary
+/// tokens is the title's own).
+fn afterThink(tok: *const bpe.Tokenizer, ids: []const u32) []const u32 {
+    const end = tok.special_to_id.get("</think>") orelse return ids;
+    const i = std.mem.indexOfScalar(u32, ids, end) orelse return ids;
+    return ids[i + 1 ..];
+}
+
 /// The first line, without quotes, markup or a closing period; null if nothing is left.
 fn clean(text: []const u8) ?[]const u8 {
-    var t = text;
-    if (std.mem.indexOf(u8, t, "</think>")) |e| t = t[e + 8 ..];
-    t = std.mem.trim(u8, t, " \t\r\n");
+    var t = std.mem.trim(u8, text, " \t\r\n");
     t = t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
     t = std.mem.trim(u8, t, " \t\"'*#`.");
     for (t) |ch| if (ch < 0x20) return null;
