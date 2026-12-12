@@ -2,7 +2,8 @@
 //! xpf's 256 tokens prefill ran every expert on the CPU and never consulted the cache
 //! decode had filled. Same split as a decode round (round_x.mixed): hits and resident
 //! experts on the GPU, misses on the CPU while they run, each row summed in routing
-//! order, so no bit changes. ZINC_PF_XCACHE=0: off.
+//! order, so no bit changes. Opt-in (ZINC_PF_XCACHE=1) until measured: prefill lookups also
+//! feed the decode cache's LFU counts (review-b18: 84% -> 28% printed hits, tiny model).
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
@@ -26,8 +27,8 @@ pub var override: ?bool = null;
 
 pub fn enabled() bool {
     if (override) |o| return o;
-    const v = libc.getenv("ZINC_PF_XCACHE") orelse return true;
-    return std.mem.span(v)[0] != '0';
+    const v = libc.getenv("ZINC_PF_XCACHE") orelse return false;
+    return std.mem.span(v)[0] == '1';
 }
 
 /// round_x.Scratch for chunks of up to cap rows, made on first use and freed by deinit.
