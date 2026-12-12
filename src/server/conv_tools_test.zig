@@ -10,6 +10,7 @@ const engine = @import("../engine/model.zig");
 const fixture = @import("../tok/grammar_fixture.zig");
 const tools = @import("../tools/tools.zig");
 const conv_tools = @import("conv_tools.zig");
+const conv_ids = @import("conv_ids.zig");
 
 const Web = struct {
     fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, args: std.json.ObjectMap) anyerror!tools.tool.Result {
@@ -22,6 +23,13 @@ fn post(a: std.mem.Allocator, cfg: http.ServerConfig, path: []const u8, body: []
     const r = try hf.exchange(testing.allocator, cfg, req);
     defer testing.allocator.free(r);
     return a.dupe(u8, r);
+}
+
+/// Where a stored reply's ids end in the session's tokens `h` (whole after its turn, or after
+/// a prime): how much of the history the next turn can reuse through that reply.
+fn keptEnd(a: std.mem.Allocator, h: []const u32, reply: std.json.ObjectMap) !usize {
+    const ids = conv_ids.decode(a, cs.str(reply, "ids") orelse return error.NoIds) orelse return error.NoIds;
+    return (std.mem.indexOf(u32, h, ids) orelse return error.ReplyNotInSession) + ids.len;
 }
 
 test "conversation turns with tools: the step is stored and sent again next turn" {
@@ -75,14 +83,20 @@ test "conversation turns with tools: the step is stored and sent again next turn
     try testing.expect(std.mem.indexOf(u8, first, "\"type\":\"text_round\"") != null);
     try testing.expect(std.mem.indexOf(u8, first, "\"type\":\"reasoning_round\"") != null);
 
-    // the next turn with tools reuses the last prompt + reply, tool turns included
+    // the next turn with tools reuses the last prompt + reply, tool turns included: all that
+    // turn 1 processed but a call its last reply left open, which the stored ids leave out
+    // (loop.beforeCalls: no call is replayed unanswered). Whether the tiny model opens one
+    // follows the prompt, which names the conversation's start to the minute (the runtime
+    // block), so what was left out is measured (where the stored ids end in the session)
     const s1 = reply.get("stats").?.object;
     const all1 = s1.get("cache_n").?.integer + s1.get("prompt_n").?.integer + s1.get("predicted_n").?.integer;
+    const dropped = @max(0, all1 - @as(i64, @intCast(try keptEnd(a, session.history.items, reply))));
+    try testing.expect(dropped < s1.get("predicted_n").?.integer); // only generated tokens
     _ = try post(a, cfg, path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"off\",\"tool_choice\":\"none\"}}");
     var c2 = try store.load(gpa, id);
     defer c2.deinit();
     const s2 = c2.msgs.items[3].object.get("stats").?.object;
-    try testing.expect(s2.get("cache_n").?.integer >= all1 - 1);
+    try testing.expect(s2.get("cache_n").?.integer >= all1 - 1 - dropped);
 
     // tools off for the next turn: its prompt still holds the call and its result
     _ = try post(a, cfg, path, "{\"content\":\"and?\",\"settings\":{\"thinking\":\"off\",\"tools\":false}}");
