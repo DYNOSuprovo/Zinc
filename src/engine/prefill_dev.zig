@@ -94,6 +94,14 @@ pub const Bufs = struct {
         b.cap = n;
     }
 
+    /// VRAM ensure(n) has yet to take: a whole new set past `cap` (made before the old goes).
+    pub fn growBytes(b: *const Bufs, c: anytype, n: usize) u64 {
+        if (n <= b.cap) return 0;
+        var need: u64 = 0;
+        for (allocSizes(c)) |sz| need += 4 * sz * n;
+        return need;
+    }
+
     /// Floats a token each buffer takes (0: aliased; hosts sized for their guests).
     pub fn allocSizes(c: anytype) [24]usize {
         var s = sizes(c);
@@ -224,20 +232,11 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     };
     // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
     // halved while short (another process, the desktop); none at all: the caller's host path.
-    // Plan first: mirrors and the expert cache give back what the chunk needs before it
-    // allocates (the oom_hook shrinks once here, not on a mid-chunk refusal).
+    // Plan first: mirrors and the expert cache give back what the chunk has yet to take
+    // before it allocates (the oom_hook shrinks once here, not on a mid-chunk refusal); what
+    // is held (buffers, a mirror, a kept slice's K/V) is not asked for again (D5).
     {
-        var need: u64 = 0;
-        for (Bufs.allocSizes(c)) |sz| need += 4 * sz * @min(tokens.len, per);
-        need += 2 * @min(tokens.len, per) * c.hidden_size * c.hc_count * 4;
-        need += 4 * c.num_v_heads * (2 * 128 + 1) * @min(tokens.len, per);
-        if (d.ad) |a| need += a.bytes();
-        if (d.pfa) |x| need += PfAttn.slotBytes(c, x.slots, x.slots, x.cap, x.n_cap);
-        if (d.pfs) |x| {
-            var na: usize = 0;
-            for (c.layer_kinds) |k| na += @intFromBool(k == .indexed_attention);
-            need += PfSel.bytes(c, na, x.cap, x.n_cap);
-        }
+        const need = fitBytes(d, b, c, @min(tokens.len, per));
         const free = gpu.freeVram();
         if (need > free) {
             if (hal.oom_hook) |h| _ = h(@intCast(need - free));
@@ -287,11 +286,15 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     if (total > long_from) if (d.ad) |x| x.dropMirror();
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
     const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0) else 0) else 0;
-    // decode's expert cache (serve) gives back what attention's K/V, the selection's keys and the ring want
+    // decode's expert cache (serve) gives back what attention's K/V (with the reserve it sizes
+    // its slots by), the selection's keys and the ring have yet to take: not a kept copy (D5)
     if (hal.oom_hook) |h| if (tokens.len >= 1024) {
         var n_attn: usize = 0;
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
-        const want = PfAttn.slotBytes(c, n_attn, n_attn, total, @min(tokens.len, per)) + PfSel.bytes(c, n_attn, total, @min(tokens.len, per)) + (300 << 20) + leave;
+        const n = @min(tokens.len, per);
+        const sel = if (st.kv_f32 or st.trace != null) 0 else PfSel.takeBytes(d.pfs, st, gpu, c, n_attn, total, n);
+        const kv = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16) 0 else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
+        const want = kv + sel + leave + (if (kv + sel > 0) @as(u64, 300 << 20) else 0);
         const free = gpu.freeVram();
         if (want > free) _ = h(want - free);
     };
@@ -513,6 +516,14 @@ fn embedChunk(st: *const State, table: @import("mat.zig").Mat, chunk: []const u3
     const tasks = (chunk.len + per_task - 1) / per_task;
     if (st.pool) |pl| if (st.weight_probe == null) return pl.run(tasks, &ctx, Ctx.work);
     for (0..tasks) |k| Ctx.work(&ctx, k);
+}
+
+/// VRAM fit(d, b, c, n) has yet to take: past what is held, a whole new set of the buffers,
+/// the F16 copy (its scales a sixteenth) and the GDN scratch (each made before the old goes).
+fn fitBytes(d: *const Dev, b: *const Bufs, c: anytype, n: usize) u64 {
+    const bq = 2 * n * c.hidden_size * c.hc_count;
+    const scr = Dev.scratchLen(c.num_v_heads, n);
+    return b.growBytes(c, n) + (if (bq > d.gpu.bcap) bq + bq / 16 else 0) + (if (scr > d.scr_cap) 4 * scr else 0);
 }
 
 /// The buffers for chunks of n, the GEMMs' input copy (F16 of the widest input) and the GDN

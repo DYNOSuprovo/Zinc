@@ -221,10 +221,7 @@ pub const BatchDev = struct {
     /// (stream slots, saves, buffers) is not asked for again (D5: the cache paid twice).
     pub fn growBytes(b: *const BatchDev, m: *const Model, n: usize) u64 {
         const c = &m.cfg;
-        var need: u64 = 0;
-        if (n > b.d.pf.cap) for (@import("prefill_dev.zig").Bufs.allocSizes(c)) |sz| {
-            need += 4 * sz * n;
-        };
+        var need = b.d.pf.growBytes(c, n);
         if (n <= b.cap) return need;
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;

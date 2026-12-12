@@ -296,7 +296,7 @@ pub const PfAttn = struct {
         const sstate: *const State = @ptrCast(@alignCast(st));
         if (sstate.kv_f32 or sstate.kv_codec != .bf16) return null;
         if (slot.*) |x| {
-            if (x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu) {
+            if (x.serves(st, gpu, cap, n)) {
                 x.check(layers, p0);
                 kept += 1;
                 return x;
@@ -308,6 +308,18 @@ pub const PfAttn = struct {
         x.owner = st;
         slot.* = x;
         return x;
+    }
+
+    fn serves(x: *const PfAttn, st: *const anyopaque, gpu: *const Gpu, cap: usize, n: usize) bool {
+        return x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
+    }
+
+    /// VRAM take() has yet to get (every layer's K/V asked for): none when slot's copy
+    /// serves, else a new one less the old it frees first.
+    pub fn takeBytes(slot: ?*const PfAttn, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
+        const new = slotBytes(c, n_attn, n_attn, cap, n);
+        const x = slot orelse return new;
+        return if (x.serves(st, gpu, cap, n)) 0 else new -| slotBytes(c, x.slots, n_attn, x.cap, x.n_cap);
     }
 
     fn check(x: *PfAttn, layers: anytype, p0: usize) void {

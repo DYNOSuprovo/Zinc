@@ -612,6 +612,7 @@ test {
     _ = @import("xhot.zig");
     _ = @import("xpf_cost.zig");
     _ = @import("pf_attn_test.zig");
+    _ = @import("prefill_vram_test.zig");
     _ = @import("pf_sel_test.zig");
     _ = @import("needle_test.zig");
     _ = @import("ttft_test.zig");

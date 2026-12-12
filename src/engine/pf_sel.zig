@@ -108,7 +108,7 @@ pub const PfSel = struct {
     /// slot's copy if it is st's and big enough (its keys checked), else a new one or null.
     pub fn take(slot: *?*PfSel, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, cap: usize, n: usize) !?*PfSel {
         if (slot.*) |x| {
-            if (x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu) return x;
+            if (x.serves(st, gpu, cap, n)) return x;
             x.deinit();
             slot.* = null;
         }
@@ -116,6 +116,19 @@ pub const PfSel = struct {
         x.owner = st;
         slot.* = x;
         return x;
+    }
+
+    fn serves(x: *const PfSel, st: *const anyopaque, gpu: *const Gpu, cap: usize, n: usize) bool {
+        return x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
+    }
+
+    /// VRAM take() has yet to get: none when off or slot's copy serves, else a new one
+    /// less the old it frees first.
+    pub fn takeBytes(slot: ?*const PfSel, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
+        if (!on() or n_attn == 0 or c.idx_budget / c.idx_group > 1 << 16) return 0;
+        const new = bytes(c, n_attn, cap, n);
+        const x = slot orelse return new;
+        return if (x.serves(st, gpu, cap, n)) 0 else new -| bytes(c, n_attn, x.cap, x.n_cap);
     }
 
     pub fn has(x: *const PfSel, li: usize) bool {

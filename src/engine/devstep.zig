@@ -406,7 +406,7 @@ pub const Dev = struct {
     /// The chunkwise GDN core's scratch for n tokens of nv heads (prefill makes it before its
     /// first chunk, so it never fails halfway through one).
     pub fn gdnScratch(d: *Dev, nv: usize, n: usize) !void {
-        const need = nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
+        const need = scratchLen(nv, n);
         if (need <= d.scr_cap) return;
         try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
         const p = d.gpu.allocFor(.scratch, need) catch |e| {
@@ -417,6 +417,11 @@ pub const Dev = struct {
         d.dropScratch();
         d.scr = p;
         d.scr_cap = need;
+    }
+
+    /// Floats of that scratch.
+    pub fn scratchLen(nv: usize, n: usize) usize {
+        return nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
     }
 
     /// Free that scratch (a raised prefill's: the next long chunk makes it again).
