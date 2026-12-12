@@ -1230,6 +1230,9 @@ pub const Dev = struct {
                 const xin = try expertIn(xc, m, d.xl);
                 xc.setLayer(m.bp.?);
                 try xc.runEach(hs[0..nh], xin[0], xin[1]);
+                // the hits start now, beside the CPU's experts below (a graph segment runs
+                // only when it ends); their table rode in by k_fetch, and sumMixed's puts
+                // stay inside the next segment (xc's pinned ring, audit D2)
                 try gpu.segEnd();
                 const t0 = Gpu.now();
                 const rows = moe.expertRows(c, st, m, d.host_xl[0..H], cs[0..nc]);

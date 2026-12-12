@@ -271,7 +271,8 @@ test "with ZINC_PLE_GPU unset two devices map origin/main's four handoff slots" 
     // the MTP head has a device of its own: main + MTP map 2 rings each (xl, y), as
     // origin/main did. The PLE gather's ring is a third a device only when the PLE core
     // runs on the GPU; mapped unconditionally, two devices take all 6 slots and batch_pp's
-    // two rings no longer map (ping-pong rounds silently turn off).
+    // two rings no longer map (ping-pong rounds silently turn off). A third device's
+    // expert cache (a Tiny has none) would take the 7th (handoff.zig, audit D2).
     const dev2 = try devstep.Dev.init(gpa, t.gpu, &t.model);
     defer dev2.deinit();
     for ([_]*devstep.Dev{ t.dev, dev2 }) |d| {

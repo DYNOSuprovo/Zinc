@@ -85,7 +85,9 @@ pub const XCache = struct {
     xq: Ptr, // [H] i8: x quantized as the CPU does it (quantIn)
     xs: Ptr, // [H/64] f32
     mix: Ptr, // [n | codes] u32, [w] f32 (max_hits each), [max_hits][H] f32 CPU rows: sumMixed
-    mixbuf: []f32 = &.{}, // its host copy
+    mixbuf: []f32 = &.{}, // its host copy, in `putr` when the ring took it (else gpa'd)
+    putr: hal.HostRing = .{}, // mixbuf + runEach's table, mapped: puts stay in the segment (k_fetch)
+    putbuf: []f32 = &.{}, // runEach's table [1 + max_hits]; putHits stays on the stack (looped callers rewrite it per row within a segment)
     rowbuf: []u8, // [fills a token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
     n_staged: usize = 0, // pending fills copied into rowbuf already (prepFills)
@@ -188,7 +190,22 @@ pub const XCache = struct {
         x.xq = try gpu.allocFor(.scratch, hidden / 4);
         x.xs = try gpu.allocFor(.scratch, hidden / 64);
         x.mix = try gpu.allocFor(.scratch, mix_head + max_hits * hidden);
-        x.mixbuf = try gpa.alloc(f32, mix_head + max_hits * hidden);
+        // runEach and sumMixed upload through one mapped ring, so their puts are k_fetch
+        // launches inside the segment, not pageable copies that cut it (audit D2). The
+        // real model's mixbuf is mix_head + 8*2048 floats, over handoff.max_n, so the
+        // ring puts the head and the rows separately, as the CPU's rows are ready.
+        // One use a segment: the next layer's get ends it before these are rewritten.
+        const putn = mix_head + (1 + max_hits) + max_hits * hidden;
+        if (hal.Backend.allocHostRing(putn * 4)) |r| blk: {
+            x.putr = r;
+            x.mixbuf = @as([*]f32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. mix_head + max_hits * hidden];
+            x.putbuf = @as([*]f32, @ptrCast(@alignCast(r.host_ptr.?)))[mix_head + max_hits * hidden ..][0 .. putn - (mix_head + max_hits * hidden)];
+            break :blk;
+        } else |_| {
+            x.mixbuf = try gpa.alloc(f32, mix_head + max_hits * hidden);
+            x.putbuf = try gpa.alloc(f32, putn - (mix_head + max_hits * hidden));
+        }
+        if (!gpu.hand.mapped(x.mixbuf)) gpu.hand.map(x.putr); // a full maps set: puts stay copies
         const nb = @max(1, x.s.o.fills) * slot_bytes;
         x.rowbuf = if (hal.Backend.allocHostRing(nb)) |r| blk: {
             x.pin = r;
@@ -203,7 +220,13 @@ pub const XCache = struct {
         hal.Backend.syncStream(x.gpu.stream) catch {};
         if (x.fstream != null) hal.Backend.syncStream(x.fstream) catch {}; // fills write the pool: done before it goes
         x.region.deinit();
-        x.gpa.free(x.mixbuf);
+        if (x.putr.host_ptr != null) {
+            x.gpu.hand.unmap(x.putr);
+            hal.Backend.freeHostRing(&x.putr);
+        } else {
+            x.gpa.free(x.mixbuf);
+            x.gpa.free(x.putbuf);
+        }
         x.gpa.free(x.phys);
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
         x.gpa.free(x.res);
@@ -496,10 +519,12 @@ pub const XCache = struct {
 
     /// The hits' outputs into yk, unsummed: sumMixed adds them with the CPU's.
     pub fn runEach(x: *XCache, slots: []const u32, xq: Ptr, xs: Ptr) !void {
-        var tbl: [1 + max_hits]u32 = @splat(0);
+        const pb = x.putbuf;
+        const tbl = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(pb[0 .. 1 + max_hits]));
         tbl[0] = @intCast(slots.len);
+        @memset(tbl[1..], 0);
         @memcpy(tbl[1..][0..slots.len], slots);
-        try x.gpu.put(x.table, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&tbl)));
+        try x.gpu.put(x.table, pb[0 .. 1 + max_hits]);
         return x.hitKernels(x.pool, x.stride, x.table, xq, xs, x.yk);
     }
 
@@ -514,7 +539,12 @@ pub const XCache = struct {
         @memcpy(head[1..][0..codes.len], codes);
         @memcpy(mb[1 + max_hits ..][0..w.len], w);
         @memcpy(mb[mix_head..][0..cpu.len], cpu);
-        try x.gpu.put(x.mix, mb[0 .. mix_head + cpu.len]);
+        // head and rows in two puts (the rows alone reach handoff.max_n on the real model),
+        // both at fixed sizes: k_fetch's length is a launch parameter, so rows sized by this
+        // token's misses changed the segment's graph signature (a re-record whenever the
+        // miss count moved; no misses even cut the segment). Rows past cpu.len go unread.
+        try x.gpu.put(x.mix, mb[0..mix_head]);
+        try x.gpu.put(x.mix + mix_head * 4, mb[mix_head..][0 .. max_hits * H]);
         var yk = x.yk;
         var yc = x.mix + mix_head * 4;
         var ord = x.mix;

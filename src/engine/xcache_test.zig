@@ -364,6 +364,52 @@ test "the hits and the CPU's rows sum on the GPU in routing order, as the CPU su
     }
 }
 
+test "runEach and sumMixed upload from the pinned ring, in one graph segment (audit D2)" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!@import("../gpu/hal.zig").Backend.graphsAvailable()) return error.SkipZigTest;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 0, 8, .{})).?;
+    defer x.deinit();
+    try testing.expect(x.putr.host_ptr != null); // the ring took mixbuf/table/wts
+    const yd = try gpu.allocF32(H);
+    defer gpu.freeDev(yd);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    var xv: [H]f32 = undefined;
+    for (&xv, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 13)) - 6);
+    try gpu.put(dx, &xv);
+    const q = try x.quantIn(dx);
+    var cpu: [H]f32 = undefined;
+    for (&cpu, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 7)) - 3);
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    // each pass a token, as devstep runs them: beginToken re-arms D3's once-a-token
+    // fills wait (fillsReady), which cuts a segment at the first pool reader
+    x.beginToken();
+    gpu.stepBegin();
+    try x.runEach(&.{}, q[0], q[1]);
+    try x.sumMixed(&.{xcache.XCache.miss_bit | 0}, &.{0.5}, &cpu, yd);
+    try gpu.segEnd();
+    try gpu.segEnd(); // the pageable path would have cut a segment per put: no replay yet
+    const r0 = gpu.rerecords;
+    x.beginToken();
+    gpu.stepBegin();
+    try x.runEach(&.{}, q[0], q[1]);
+    // another token's miss count (two CPU rows, the second weighted 0): same graph
+    var cpu2: [2 * H]f32 = undefined;
+    @memcpy(cpu2[0..H], &cpu);
+    @memcpy(cpu2[H..], &cpu);
+    try x.sumMixed(&.{ xcache.XCache.miss_bit | 0, xcache.XCache.miss_bit | 1 }, &.{ 0.5, 0 }, &cpu2, yd);
+    try gpu.segEnd();
+    try testing.expectEqual(r0, gpu.rerecords); // replayed, not re-recorded
+    try testing.expect(gpu.replays > 0);
+    var got: [H]f32 = undefined;
+    try gpu.get(&got, yd);
+    for (&got, &cpu) |*g, cv| g.* = g.* - 0.5 * cv;
+    for (got) |g| try testing.expectEqual(@as(f32, 0), g);
+}
+
 test "routeRows: table/wts are sized at init and never move (plain graphs keep their signatures)" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
