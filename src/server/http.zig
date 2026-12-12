@@ -3813,19 +3813,36 @@ fn socketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) 
     var fds: [2]libc.fd_t = undefined;
     try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     defer _ = libc.close(fds[1]);
+    // read while the server writes: a reply larger than the socket buffer (~208 KB) used to
+    // block serveRequest forever, since nothing read until it returned (gates hung 12-12)
+    const Drain = struct {
+        fd: libc.fd_t,
+        out: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn run(d: *@This()) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = libc.read(d.fd, &buf, buf.len);
+                if (n == 0) return;
+                if (n < 0) {
+                    d.failed = true;
+                    return;
+                }
+                d.out.appendSlice(std.heap.page_allocator, buf[0..@intCast(n)]) catch {
+                    d.failed = true;
+                    return;
+                };
+            }
+        }
+    };
+    var d: Drain = .{ .fd = fds[1] };
+    defer d.out.deinit(std.heap.page_allocator);
+    const th = try std.Thread.spawn(.{}, Drain.run, .{&d});
     serveRequest(alloc, cfg, req, fds[0]);
     _ = libc.close(fds[0]);
-
-    var response: std.ArrayList(u8) = .empty;
-    errdefer response.deinit(alloc);
-    var buf: [1024]u8 = undefined;
-    while (true) {
-        const n = libc.read(fds[1], &buf, buf.len);
-        if (n == 0) break;
-        if (n < 0) return error.SocketReadFailed;
-        try response.appendSlice(alloc, buf[0..@intCast(n)]);
-    }
-    return response.toOwnedSlice(alloc);
+    th.join();
+    if (d.failed) return error.SocketReadFailed;
+    return alloc.dupe(u8, d.out.items);
 }
 
 /// The slot the last request ran on (`active` is null again once it has finished).
