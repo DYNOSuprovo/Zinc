@@ -2,6 +2,7 @@
 //! string, and generation ends at the first match (the stop string itself is not sent).
 const std = @import("std");
 const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
+const ctl = @import("../tok/ctl.zig");
 
 pub const max_stops = 8;
 
@@ -17,24 +18,18 @@ pub const StopFilter = struct {
     }
 
     /// Feed generated text; returns what is safe to send now (valid until the next call).
+    /// Text from a marked decode matches with its control marks skipped (see `View`).
     pub fn push(f: *StopFilter, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) !void {
         out.clearRetainingCapacity();
         if (f.hit != null) return;
         try f.held.appendSlice(a, text);
-        const h = f.held.items;
+        var v = try View.of(a, f.held.items);
+        defer v.deinit(a);
+        const h = v.text;
         // the earliest complete stop string ends it
-        var cut: ?usize = null;
-        for (f.stops) |s| {
-            if (s.len == 0) continue;
-            if (std.mem.indexOf(u8, h, s)) |i| {
-                if (cut == null or i < cut.?) {
-                    cut = i;
-                    f.hit = s;
-                }
-            }
-        }
-        if (cut) |i| {
-            try out.appendSlice(a, h[0..i]);
+        if (first(f.stops, h)) |m| {
+            f.hit = m.s;
+            try out.appendSlice(a, f.held.items[0..v.at(m.i)]);
             f.held.clearRetainingCapacity();
             return;
         }
@@ -49,9 +44,11 @@ pub const StopFilter = struct {
                 }
             }
         }
-        try out.appendSlice(a, h[0 .. h.len - keep]);
-        std.mem.copyForwards(u8, f.held.items[0..keep], h[h.len - keep ..]);
-        f.held.shrinkRetainingCapacity(keep);
+        const send = if (keep == 0) f.held.items.len else v.at(h.len - keep);
+        try out.appendSlice(a, f.held.items[0..send]);
+        const rest_len = f.held.items.len - send;
+        std.mem.copyForwards(u8, f.held.items[0..rest_len], f.held.items[send..]);
+        f.held.shrinkRetainingCapacity(rest_len);
     }
 
     /// What is still held when generation ends without a match.
@@ -59,6 +56,72 @@ pub const StopFilter = struct {
         return if (f.hit != null) "" else f.held.items;
     }
 };
+
+/// Text with its control marks (ctl.mark) taken out, for matching stop strings: they are
+/// UTF-8 and a mark never is, so a control tag matches as the characters it shows, as the
+/// scheduler's Watch (plain decode) sees it.
+const View = struct {
+    text: []const u8,
+    /// pos[i]: the index in the original of text[i]; null when nothing was taken out
+    pos: ?[]usize = null,
+
+    fn of(a: std.mem.Allocator, s: []const u8) !View {
+        if (std.mem.indexOf(u8, s, ctl.mark) == null) return .{ .text = s };
+        var t: std.ArrayList(u8) = .empty;
+        defer t.deinit(a);
+        var pos: std.ArrayList(usize) = .empty;
+        defer pos.deinit(a);
+        var i: usize = 0;
+        while (i < s.len) {
+            if (std.mem.startsWith(u8, s[i..], ctl.mark)) {
+                i += ctl.mark.len;
+                continue;
+            }
+            try t.append(a, s[i]);
+            try pos.append(a, i);
+            i += 1;
+        }
+        const text = try t.toOwnedSlice(a);
+        errdefer a.free(text);
+        return .{ .text = text, .pos = try pos.toOwnedSlice(a) };
+    }
+
+    fn deinit(v: *View, a: std.mem.Allocator) void {
+        const pos = v.pos orelse return;
+        a.free(v.text);
+        a.free(pos);
+    }
+
+    /// The original's index for view index `i`: just after the byte before it, so the mark of
+    /// a tag that starts at `i` goes with the tag.
+    fn at(v: View, i: usize) usize {
+        const pos = v.pos orelse return i;
+        return if (i == 0) 0 else pos[i - 1] + 1;
+    }
+};
+
+const Hit = struct { i: usize, s: []const u8 };
+
+/// The earliest stop string in `h`: its index, and which (the first listed on a tie).
+fn first(stops: []const []const u8, h: []const u8) ?Hit {
+    var best: ?Hit = null;
+    for (stops) |s| {
+        if (s.len == 0) continue;
+        if (std.mem.indexOf(u8, h, s)) |i| if (best == null or i < best.?.i) {
+            best = .{ .i = i, .s = s };
+        };
+    }
+    return best;
+}
+
+/// Where a whole reply ends at its earliest stop string, and which matched (the buffered
+/// path's cut; marks skipped as in StopFilter).
+pub fn cut(a: std.mem.Allocator, stops: []const []const u8, text: []const u8) !struct { end: usize, hit: ?[]const u8 } {
+    var v = try View.of(a, text);
+    defer v.deinit(a);
+    const m = first(stops, v.text) orelse return .{ .end = text.len, .hit = null };
+    return .{ .end = v.at(m.i), .hit = m.s };
+}
 
 /// A stream's stop strings watched token by token, as the client's StopFilter sees them
 /// (the scheduler's own copy: it ends the stream at the match, before feeding past it).
@@ -180,4 +243,38 @@ test "stop strings are held back across chunks and cut at the first match" {
     }
     try sent.appendSlice(a, g.rest());
     try std.testing.expectEqualStrings("abc STx", sent.items);
+}
+
+test "stop strings match a control tag as its text; its mark goes with it" {
+    const a = std.testing.allocator;
+    const m = ctl.mark;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    { // a stop string equal to a tag still stops at the control token, mark and all cut
+        var f: StopFilter = .{ .stops = &.{"</think>"} };
+        defer f.deinit(a);
+        try f.push(a, "x" ++ m ++ "</think>y", &out);
+        try std.testing.expectEqualStrings("x", out.items);
+        try std.testing.expectEqualStrings("</think>", f.hit.?);
+    }
+    { // ordinary text then a control tag: one stop string across both
+        var f: StopFilter = .{ .stops = &.{"a</think>"} };
+        defer f.deinit(a);
+        try f.push(a, "za", &out);
+        try std.testing.expectEqualStrings("z", out.items);
+        try f.push(a, m ++ "</think>", &out);
+        try std.testing.expectEqualStrings("", out.items);
+        try std.testing.expect(f.hit != null);
+    }
+    { // a held control tag is released with its mark in front
+        var f: StopFilter = .{ .stops = &.{"</tool_call>\n\nUser:"} };
+        defer f.deinit(a);
+        try f.push(a, "ok" ++ m ++ "</tool_call>", &out);
+        try std.testing.expectEqualStrings("ok", out.items);
+        try f.push(a, "\n\nThen", &out);
+        try std.testing.expectEqualStrings(m ++ "</tool_call>\n\nThen", out.items);
+    }
+    const c = try cut(a, &.{"<|im_end|>"}, "ab" ++ m ++ "<|im_end|>c");
+    try std.testing.expectEqual(@as(usize, 2), c.end);
+    try std.testing.expectEqualStrings("<|im_end|>", c.hit.?);
 }
