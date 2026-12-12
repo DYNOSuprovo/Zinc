@@ -33,6 +33,28 @@ pub fn resolve(flags: Knobs, cfg: SavedConfig) Knobs {
     };
 }
 
+/// Where a knob in force came from: its flag, its variable (the shell, zn service's
+/// serve.env), config.json. A restart keeps the first two, and they win over the file.
+pub const From = enum { flag, env, file };
+
+/// What serve started with, and from where (the admin view shows it beside config.json).
+pub const Started = struct { knobs: Knobs = .{}, keep: ?From = null, cache_max: ?From = null };
+pub var started: Started = .{};
+
+/// resolve, and which of the three gave each knob.
+pub fn resolveFrom(flags: Knobs, cfg: SavedConfig) Started {
+    const env = placement.Want.fromEnv(.{});
+    return .{
+        .knobs = resolve(flags, cfg),
+        .keep = from(flags.keep, env.keep, cfg.vram_keep_mib),
+        .cache_max = from(flags.cache_max, env.xcache_max, cfg.expert_cache_max_mib),
+    };
+}
+
+fn from(flag: ?u64, env: ?u64, file: ?u64) ?From {
+    return if (flag != null) .flag else if (env != null) .env else if (file != null) .file else null;
+}
+
 fn mib(v: ?u64) ?u64 {
     return if (v) |x| x *| MiB else null;
 }
@@ -85,6 +107,8 @@ test "vram knobs: flag over environment over config.json; unset stays unset" {
     var w: std.Io.Writer = .fixed(&buf);
     try describe(.{ .keep = 3072 * MiB, .cache_max = 1024 * MiB }, &w);
     try t.expectEqualStrings("experts at most 1024 MiB of VRAM, 3072 MiB of VRAM kept free for other programs", w.buffered());
+    try t.expectEqual(Started{ .knobs = .{ .keep = 1024 * MiB, .cache_max = 0 }, .keep = .flag, .cache_max = .file }, resolveFrom(.{ .keep = parse("1G") }, cfg));
+    try t.expectEqual(From.env, resolveFrom(.{}, cfg).keep.?);
     const f = fromEnvFile("ZINC_API_KEY=x\nZINC_XCACHE_MAX_MB=\"512\"\n# ZINC_VRAM_KEEP_MB=9\n");
     try t.expectEqual(Knobs{ .cache_max = 512 * MiB }, f);
 }

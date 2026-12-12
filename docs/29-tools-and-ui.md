@@ -528,8 +528,12 @@ over the neutral base).
   (PrefixTooShort); a stop ends a warm prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
   prefilled|an error, ms}; `ZINC_WARM=0` turns it off.
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
-  `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only
-  `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null). PUT refuses
+  `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool,
+  `vram_keep` / `expert_cache_max` MiB or null (config.json's, for the next start); read-only
+  `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null),
+  `vram_running` `{vram_keep, expert_cache_max: {mib, from}}` (what serve runs with; `from` is
+  the flag, the variable, `config.json` or null). PUT refuses (409) a change of a VRAM knob
+  that serve's flag or variable set (a restart keeps both, and they win over the file). PUT refuses
   a host not of this machine, a context past 1048576, an experts path that is not an experts
   file (a regular file with a Q4ZX/Q4ZB header, as the loader checks), `mtp:on` without the head,
   and (403) a change of `host` or `tailscale` unless it comes from loopback with the key.

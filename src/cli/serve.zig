@@ -262,7 +262,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
     vram_cap = saved.vram_mib << 20;
     // a shared card: flag, else ZINC_*, else config.json (the plan below reads them)
-    const knobs = vram_knobs.resolve(knob_flags, saved);
+    vram_knobs.started = vram_knobs.resolveFrom(knob_flags, saved);
+    const knobs = vram_knobs.started.knobs;
     vram_knobs.apply(knobs);
     filt.facts.keep = knobs.keep;
     filt.facts.cache_max = knobs.cache_max;

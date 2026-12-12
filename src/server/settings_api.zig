@@ -166,6 +166,7 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             // a tailnet device, could otherwise open the next start to the LAN)
             if ((!std.mem.eql(u8, &c.host, &was.host) or c.tailscale != was.tailscale) and !(who.peer == .loopback and who.keyed))
                 return .{ .status = "403 Forbidden", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "forbidden", .message = "host and tailscale: changing where zn listens needs the API key, sent from this machine" } }, .{}) };
+            if (knobOverride(was, c)) |msg| return .{ .status = "409 Conflict", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "conflict", .message = msg } }, .{}) };
             if (try unusable(a, io, home, c)) |msg| return try bad(a, msg);
             try wizard.saveDeviceConfig(io, home, c);
         } else if (!get) return null;
@@ -194,6 +195,56 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
         return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try mcp_secrets.view(a, v, who.keyed), .{}) };
     }
     return null;
+}
+
+const vk = @import("../cli/vram_knobs.zig");
+const keep_names = [2][]const u8{ "--vram-keep", "ZINC_VRAM_KEEP_MB" };
+const cap_names = [2][]const u8{ "--expert-cache-max", "ZINC_XCACHE_MAX_MB" };
+
+fn source(f: vk.From, names: [2][]const u8) []const u8 {
+    return switch (f) {
+        .flag => names[0],
+        .env => names[1],
+        .file => "config.json",
+    };
+}
+
+/// A change of a VRAM knob (MiB) that a flag or variable set at start: the restart keeps
+/// both, and they win over config.json, so it could not take effect. Why, else null.
+fn knobOverride(was: wizard.SavedConfig, c: wizard.SavedConfig) ?[]const u8 {
+    const s = vk.started;
+    if (overrides(s.keep, was.vram_keep_mib, c.vram_keep_mib, s.knobs.keep)) |f| return switch (f) {
+        .flag => "vram_keep: serve was started with --vram-keep, which a restart keeps and which wins over config.json: change the flag",
+        else => "vram_keep: ZINC_VRAM_KEEP_MB (this environment, or zn service's ~/.zinc/serve.env) wins over config.json at a restart too: change it there",
+    };
+    if (overrides(s.cache_max, was.expert_cache_max_mib, c.expert_cache_max_mib, s.knobs.cache_max)) |f| return switch (f) {
+        .flag => "expert_cache_max: serve was started with --expert-cache-max, which a restart keeps and which wins over config.json: change the flag",
+        else => "expert_cache_max: ZINC_XCACHE_MAX_MB (this environment, or zn service's ~/.zinc/serve.env) wins over config.json at a restart too: change it there",
+    };
+    return null;
+}
+
+/// The flag or variable that would win over a change from `old` to `new` MiB (none when
+/// unchanged, or to the value in force `now`, bytes).
+fn overrides(from: ?vk.From, old: ?u64, new: ?u64, now: ?u64) ?vk.From {
+    const f = from orelse return null;
+    if (f == .file or std.meta.eql(old, new)) return null;
+    if (new != null and now != null and new.? *| (1 << 20) == now.?) return null;
+    return f;
+}
+
+/// The knobs serve runs with (MiB, null: unset) and what set each: a flag or variable wins
+/// over vram_keep / expert_cache_max (config.json's, for the next start) at a restart too.
+fn vramRunning(a: std.mem.Allocator) !Value {
+    const s = vk.started;
+    var o: std.json.ObjectMap = .empty;
+    inline for (.{ .{ "vram_keep", s.knobs.keep, s.keep, keep_names }, .{ "expert_cache_max", s.knobs.cache_max, s.cache_max, cap_names } }) |k| {
+        var e: std.json.ObjectMap = .empty;
+        try e.put(a, "mib", if (k[1]) |b| .{ .integer = @intCast(b >> 20) } else .null);
+        try e.put(a, "from", if (k[2]) |f| .{ .string = source(f, k[3]) } else .null);
+        try o.put(a, k[0], .{ .object = e });
+    }
+    return .{ .object = o };
 }
 
 /// What would keep serve from starting with `c` (a restart could not come back), or null.
@@ -264,6 +315,7 @@ fn adminView(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.Saved
     try o.put(a, "vram", .{ .integer = @intCast(c.vram_mib) });
     try o.put(a, "vram_keep", if (c.vram_keep_mib) |v| .{ .integer = @intCast(v) } else .null);
     try o.put(a, "expert_cache_max", if (c.expert_cache_max_mib) |v| .{ .integer = @intCast(v) } else .null);
+    try o.put(a, "vram_running", try vramRunning(a));
     try o.put(a, "experts", .{ .string = try a.dupe(u8, c.experts()) });
     try o.put(a, "mtp", .{ .string = @tagName(c.mtp) });
     try o.put(a, "host", .{ .string = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ c.host[0], c.host[1], c.host[2], c.host[3] }) });
@@ -356,6 +408,52 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFileAlloc(io, mcp_path, a, .limited(1 << 20)), "\"X\"") == null);
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"w\",\"url\":\"u\",\"headers\":{\"A\":1}}]}")).status);
     try std.testing.expect((try handle(a, io, home, "GET", "/zinc/other", "", null, .{})) == null);
+}
+
+test "admin: a VRAM knob a flag or variable set at start shows in force, and a PUT it would override is refused" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const T = struct {
+        fn call(al: std.mem.Allocator, h: []const u8, m: []const u8, b: []const u8) !Reply {
+            return (try handle(al, std.testing.io, h, m, "/zinc/admin", b, null, .{ .peer = .loopback, .keyed = true })).?;
+        }
+        fn has(r: Reply, s: []const u8) bool {
+            return std.mem.indexOf(u8, r.body, s) != null;
+        }
+    };
+    const was = vk.started;
+    defer vk.started = was;
+    var c = wizard.loadDeviceConfig(io, home);
+    c.vram_keep_mib = 1024;
+    try wizard.saveDeviceConfig(io, home, c);
+    // serve started with --vram-keep 3G; ZINC_XCACHE_MAX_MB=512 in its environment
+    vk.started = .{ .knobs = .{ .keep = 3 << 30, .cache_max = 512 << 20 }, .keep = .flag, .cache_max = .env };
+    const g = try T.call(a, home, "GET", "");
+    try std.testing.expect(T.has(g, "\"vram_keep\":1024")); // the file's, for the next start
+    try std.testing.expect(T.has(g, "\"vram_running\":{\"vram_keep\":{\"mib\":3072,\"from\":\"--vram-keep\"},\"expert_cache_max\":{\"mib\":512,\"from\":\"ZINC_XCACHE_MAX_MB\"}}"));
+    // the page sends every field back: unchanged knobs beside another edit are fine
+    try std.testing.expectEqualStrings("200 OK", (try T.call(a, home, "PUT", "{\"vram_keep\":1024,\"expert_cache_max\":null,\"ram\":100}")).status);
+    // a change the flag would override at the next start too: refused, the file as it was
+    for ([_][]const u8{ "{\"vram_keep\":2048}", "{\"vram_keep\":null,\"ram\":5}" }) |b| {
+        const r = try T.call(a, home, "PUT", b);
+        try std.testing.expectEqualStrings("409 Conflict", r.status);
+        try std.testing.expect(T.has(r, "--vram-keep"));
+    }
+    const kept = wizard.loadDeviceConfig(io, home);
+    try std.testing.expect(kept.vram_keep_mib.? == 1024 and kept.ram_mib == 100);
+    const r2 = try T.call(a, home, "PUT", "{\"expert_cache_max\":256}");
+    try std.testing.expectEqualStrings("409 Conflict", r2.status);
+    try std.testing.expect(T.has(r2, "ZINC_XCACHE_MAX_MB"));
+    // the value in force is no conflict; a knob set by the file alone takes any change
+    try std.testing.expectEqualStrings("200 OK", (try T.call(a, home, "PUT", "{\"vram_keep\":3072}")).status);
+    vk.started.keep = .file;
+    try std.testing.expectEqualStrings("200 OK", (try T.call(a, home, "PUT", "{\"vram_keep\":null}")).status);
+    try std.testing.expect(wizard.loadDeviceConfig(io, home).vram_keep_mib == null);
 }
 
 test "admin: context is bounded, experts must be an experts file, where zn listens needs the key from here" {
