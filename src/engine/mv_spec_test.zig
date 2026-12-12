@@ -91,9 +91,10 @@ fn mixes(a: std.mem.Allocator, ptx: []const u8) !std.StringHashMapUnmanaged(Mix)
 test "the one-block-per-SM kernels stay at half threads with two blocks an SM" {
     // D4 (audits/1211-gpu.md): 32 blocks x 1024/512 threads is 1.6 waves on 20 SMs;
     // __launch_bounds__(512, 2) / (256, 2) in matvec.cu puts them in one wave. A rebuild
-    // that loses the bounds (stale PTX) must fail here.
+    // that loses the bounds (stale PTX) must fail here. (k_gdn_head1n stays at 512: its
+    // 64 registers already fit two blocks an SM.)
     for ([_][]const u8{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
-        for ([_][2][]const u8{ .{ "k_hc_up_mix", ".maxntid 512" }, .{ "k_gdn_conv_head1n", ".maxntid 256" }, .{ "k_gdn_head1n", ".maxntid 256" } }) |e| {
+        for ([_][2][]const u8{ .{ "k_hc_up_mix", ".maxntid 512" }, .{ "k_gdn_conv_head1n", ".maxntid 256" } }) |e| {
             var buf: [64]u8 = undefined;
             const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{e[0]})) orelse return error.NoKernel;
             const seg = ptx[at..][0..@min(2000, ptx.len - at)];

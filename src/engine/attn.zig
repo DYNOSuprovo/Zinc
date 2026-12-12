@@ -509,20 +509,17 @@ pub fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []co
     };
     var ctx: Ctx = .{ .c = c, .kv = kv, .sel = sel, .n_tok = n_tok, .tail_start = tail_start, .q = q, .w_all = w_all, .n_vis = n_vis, .attn_out = attn_out, .gchunk = 0 };
     const rep = c.num_heads / c.num_kv_heads;
-    if (grouped(R, c) and !noGroup()) {
-        // Thread budget first: chunks of a KV head's heads sized so tasks reach it.
-        const gsz: usize = if (pool != null and n_tok >= 256) blk: {
-            const threads = pool.?.threads.len + 1;
-            var g: usize = rep;
-            while (g > 1 and c.num_kv_heads * ((rep + g - 1) / g) <= threads) g -= 1;
-            break :blk g;
-        } else rep;
-        ctx.gchunk = gsz;
-        const tasks = c.num_kv_heads * ((rep + gsz - 1) / gsz);
-        if (pool != null and n_tok >= 256) return pool.?.run(tasks, &ctx, Ctx.gwork);
+    if (comptime groupable(R)) if (grouped(c) and !noGroup()) {
+        // a KV head's heads in as many even chunks as the pool needs to keep every thread
+        // busy (4 threads, 2 KV heads: 2 chunks of 4; 8 threads: 4 of 2), one unpooled
+        const par = pool != null and n_tok >= 256;
+        const per = if (par) @min(rep, (pool.?.threads.len + c.num_kv_heads) / c.num_kv_heads) else 1;
+        ctx.gchunk = (rep + per - 1) / per;
+        const tasks = c.num_kv_heads * ((rep + ctx.gchunk - 1) / ctx.gchunk);
+        if (par) return pool.?.run(tasks, &ctx, Ctx.gwork);
         for (0..tasks) |i| Ctx.gwork(&ctx, i);
         return;
-    }
+    };
     // heads are independent; spread them once there is enough context to pay for it
     if (pool != null and n_tok >= 256) return pool.?.run(c.num_heads, &ctx, Ctx.work);
     for (0..c.num_heads) |h| Ctx.work(&ctx, h);
@@ -531,59 +528,35 @@ pub fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []co
 /// ZINC_ATTN_HEADS=1 (or this, true): attention head by head, not a KV head's group.
 pub var no_group: ?bool = null;
 
-/// K/V rows decoded once for a chunk of heads sharing a KV head (the grouped kernels
-/// below); ZINC_ATTN_HEADS=1 heads re-decode per head and never count. Tests read it.
+/// K/V rows decoded once for a chunk of heads sharing a KV head (attendGroup, added once
+/// a task); ZINC_ATTN_HEADS=1 and int8 go head by head and never count. Tests read it.
 pub var grouped_rows: std.atomic.Value(u64) = .init(0);
 fn noGroup() bool {
     if (no_group == null) no_group = libc.getenv("ZINC_ATTN_HEADS") != null;
     return no_group.?;
 }
 
-/// Whether attend() can share each decoded K/V row over its KV head's query heads.
-fn grouped(comptime R: type, c: *const Config) bool {
+/// The codecs whose rows attendGroup decodes once for a chunk of heads. Not int8: its dot
+/// and axpy are scalar per head (int8kv.dotRow/axpyRow), so a shared decode saves nothing.
+fn groupable(comptime R: type) bool {
+    return R == Paged(u16, .bf16) or R == Paged(u8, .nvfp4);
+}
+
+/// Whether the shape lets attend() share each decoded K/V row over its KV head's heads.
+fn grouped(c: *const Config) bool {
     const rep = c.num_heads / c.num_kv_heads;
     if (c.num_heads % c.num_kv_heads != 0 or rep == 0 or rep > 16) return false;
-    if (R == Paged(u16, .bf16)) return c.head_dim % 16 == 0 and c.head_dim <= 256;
-    if (R == Paged(u8, .nvfp4)) return c.head_dim % 16 == 0 and c.head_dim <= 256;
-    if (R == Paged(u8, .int8)) return c.head_dim % int8kv.blk == 0 and c.head_dim <= 256 and c.head_dim % 16 == 0;
-    return false;
+    return c.head_dim % 16 == 0 and c.head_dim <= 256;
 }
 
-fn decodeChunk(comptime R: type, kv: R, t: usize, g: usize, hd: usize, row: []V16) void {
-    _ = grouped_rows.fetchAdd(1, .monotonic);
-    if (!@hasDecl(R, "at")) return;
-    const b = kv.at(kv.K, t, g);
+/// Head g's K or V row at token t, decoded (unscaled for NVFP4: dotRow/axpyRow's block).
+fn decodeChunk(comptime R: type, kv: R, part: anytype, t: usize, g: usize, row: []V16) void {
+    const b = kv.at(part, t, g);
     if (R == Paged(u16, .bf16)) {
         const p: [*]const u16 = @ptrCast(@alignCast(b));
         for (row, 0..) |*r, i| r.* = widen(p[i * 16 ..][0..16]);
-    } else if (R == Paged(u8, .nvfp4)) {
-        for (row, 0..) |*r, i| r.* = nvfp4.block(b[i * 8 ..][0..8]);
-    } else {
-        for (row, 0..) |*r, i| {
-            const blk_i = b[i * 16 ..][0..16];
-            const codes: @Vector(16, i8) = @bitCast(blk_i[0..16].*);
-            const sc: f32 = @bitCast(std.mem.readInt(u32, b[hd + (i / 2) * 4 ..][0..4], .little));
-            r.* = @as(V16, codes) * @as(V16, @splat(sc));
-        }
-    }
-}
-
-fn decodeChunkV(comptime R: type, kv: R, t: usize, g: usize, hd: usize, row: []V16) void {
-    _ = grouped_rows.fetchAdd(1, .monotonic);
-    if (!@hasDecl(R, "at")) return;
-    const b = kv.at(kv.V, t, g);
-    if (R == Paged(u16, .bf16)) {
-        const p: [*]const u16 = @ptrCast(@alignCast(b));
-        for (row, 0..) |*r, i| r.* = widen(p[i * 16 ..][0..16]);
-    } else if (R == Paged(u8, .nvfp4)) {
-        for (row, 0..) |*r, i| r.* = nvfp4.block(b[i * 8 ..][0..8]);
-    } else {
-        for (row, 0..) |*r, i| {
-            const blk_i = b[i * 16 ..][0..16];
-            const codes: @Vector(16, i8) = @bitCast(blk_i[0..16].*);
-            const sc: f32 = @bitCast(std.mem.readInt(u32, b[hd + (i / 2) * 4 ..][0..4], .little));
-            r.* = @as(V16, codes) * @as(V16, @splat(sc));
-        }
+    } else for (row, 0..) |*r, i| {
+        r.* = nvfp4.block(b[i * 8 ..][0..8]);
     }
 }
 
@@ -601,23 +574,11 @@ fn attendGroup(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_to
     var n: usize = 0;
     var it = Visible{ .sel = sel, .gsz = c.idx_group, .tail_start = tail_start, .n_tok = n_tok };
     while (it.next()) |t| : (n += 1) {
-        decodeChunk(R, kv, t, g, hd, row[0..nb]);
+        decodeChunk(R, kv, kv.K, t, g, row[0..nb]);
         for (0..cnt) |r| {
             const qh = q[(h0 + r) * hd ..][0..hd];
             var s: f32 = 0;
-            if (R == Paged(u8, .int8)) {
-                for (0..hd / int8kv.blk) |bg| {
-                    // int8 block dot, scalar in block order (see dotRow):
-                    var acc2: f32 = 0;
-                    const codes = kv.at(kv.K, t, g)[bg * int8kv.blk ..][0..int8kv.blk];
-                    for (qh[bg * int8kv.blk ..][0..int8kv.blk], codes) |x, byte| {
-                        const code: i8 = @bitCast(byte);
-                        acc2 += x * @as(f32, @floatFromInt(code));
-                    }
-                    const sc: f32 = @bitCast(std.mem.readInt(u32, kv.at(kv.K, t, g)[hd + bg * 4 ..][0..4], .little));
-                    s += acc2 * sc;
-                }
-            } else if (R == Paged(u8, .nvfp4)) {
+            if (R == Paged(u8, .nvfp4)) {
                 // dotRow: acc += (q*block)*block_scale per block, *g at the end.
                 const b = kv.at(kv.K, t, g);
                 const g4 = b[nb * 8 + nb ..][0..4];
@@ -651,22 +612,11 @@ fn attendGroup(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_to
     n = 0;
     it = .{ .sel = sel, .gsz = c.idx_group, .tail_start = tail_start, .n_tok = n_tok };
     while (it.next()) |t| : (n += 1) {
-        decodeChunkV(R, kv, t, g, hd, row[0..nb]);
+        decodeChunk(R, kv, kv.V, t, g, row[0..nb]);
         for (0..cnt) |r| {
             const w = w_all[(h0 + r) * n_vis + n] * inv[r];
             const oh = attn_out[(h0 + r) * hd ..][0..hd];
-            if (R == Paged(u8, .int8)) {
-                // scalar axpy in int8kv.axpyRow's order, from the decoded row:
-                const codes = kv.at(kv.V, t, g)[0..hd];
-                for (0..hd / int8kv.blk) |bg| {
-                    const sc: f32 = @bitCast(std.mem.readInt(u32, kv.at(kv.V, t, g)[hd + bg * 4 ..][0..4], .little));
-                    const ws = w * sc;
-                    for (oh[bg * int8kv.blk ..][0..int8kv.blk], codes[bg * int8kv.blk ..][0..int8kv.blk]) |*o, byte| {
-                        const code: i8 = @bitCast(byte);
-                        o.* += ws * @as(f32, @floatFromInt(code));
-                    }
-                }
-            } else if (R == Paged(u8, .nvfp4)) {
+            if (R == Paged(u8, .nvfp4)) {
                 // axpyRow: ws = (w*g)*block_scale, y += ws*block.
                 const b4 = kv.at(kv.V, t, g);
                 const gv: f32 = @bitCast(std.mem.readInt(u32, b4[kv.hb - 4 ..][0..4], .little));
@@ -681,6 +631,7 @@ fn attendGroup(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_to
             }
         }
     }
+    _ = grouped_rows.fetchAdd(2 * n, .monotonic); // once a task: never a shared line a row
 }
 
 /// The tokens a query sees, in attendHead's order: the selected groups', then the open tail.
@@ -836,17 +787,21 @@ test "attend: pooled decode groups by KV head (bf16/int8/nvfp4), bits unchanged"
             }
         };
         const kv = Paged(cfg.T, cfg.codec).of(&kp, &vp, 2, 256);
-        no_group = true;
-        grouped_rows.store(0, .monotonic);
-        attend(Paged(cfg.T, cfg.codec), kv, &c, pool, &sel, n_tok, tail, &q, &w, n_vis, &want);
-        try std.testing.expectEqual(@as(u64, 0), grouped_rows.load(.monotonic));
-        no_group = false;
-        grouped_rows.store(0, .monotonic);
-        attend(Paged(cfg.T, cfg.codec), kv, &c, pool, &sel, n_tok, tail, &q, &w, n_vis, &got);
-        try std.testing.expectEqualSlices(f32, &want, &got);
-        // 4 threads: chunks of 3 of a KV head's 8 query heads, 2 KV heads = 6 tasks,
-        // each decoding every visible K and V row once.
-        try std.testing.expectEqual(@as(u64, 6 * n_vis * 2), grouped_rows.load(.monotonic));
+        for ([_]?*Pool{ pool, null }) |pl| {
+            no_group = true;
+            grouped_rows.store(0, .monotonic);
+            attend(Paged(cfg.T, cfg.codec), kv, &c, pl, &sel, n_tok, tail, &q, &w, n_vis, &want);
+            try std.testing.expectEqual(@as(u64, 0), grouped_rows.load(.monotonic));
+            no_group = false;
+            grouped_rows.store(0, .monotonic);
+            attend(Paged(cfg.T, cfg.codec), kv, &c, pl, &sel, n_tok, tail, &q, &w, n_vis, &got);
+            try std.testing.expectEqualSlices(f32, &want, &got);
+            // 4 threads: 2 chunks of 4 of a KV head's 8 query heads, 2 KV heads = 4 tasks
+            // (unpooled: one a KV head), each decoding every visible K and V row once;
+            // int8 goes head by head
+            const tasks: u64 = if (cfg.codec == .int8) 0 else if (pl != null) 4 else 2;
+            try std.testing.expectEqual(tasks * n_vis * 2, grouped_rows.load(.monotonic));
+        }
     }
 }
 

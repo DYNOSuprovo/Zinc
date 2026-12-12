@@ -310,15 +310,9 @@ pub const Scheduler = struct {
                 s.slots.saveIdle(s.opts.conv_idle_ns);
                 s.swept = now(s.io);
                 // fold in a finished spill's disk figure (noted on the helper)
-                if (s.cache.spill_cost.ns.load(.acquire) > 0) {
-                    s.cache.cost.noteDisk(s.cache.spill_cost.bytes.load(.acquire), s.cache.spill_cost.ns.swap(0, .acq_rel));
-                }
+                if (s.cache.spill_cost.take()) |f| s.cache.cost.noteDisk(f[0], f[1]);
                 // idle release: the shared prefixes go to disk too, when there is room there
-                if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) {
-                    const b = s.cache.budget;
-                    s.cache.shrinkTo(0);
-                    s.cache.budget = b;
-                }
+                if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) s.cache.releaseIdle();
             }
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);

@@ -99,23 +99,31 @@ pub const Store = struct {
     /// Save `snap` (the state after `tokens`); the files it extends go, then the budget is kept.
     pub fn save(self: *Store, snap: *const Snapshot, tokens: []const u32) !void {
         if (tokens.len < self.min_tokens) return;
-        return self.saveWith(snap, tokens, true);
+        _ = try self.saveWith(snap, tokens, true);
     }
 
     /// save for the prefix cache's evicted entries: any length (the caller weighed it), and
     /// the shorter files of the same tokens stay (an edit resumes from them).
     pub fn saveKeep(self: *Store, snap: *const Snapshot, tokens: []const u32) !void {
+        _ = try self.saveWith(snap, tokens, false);
+    }
+
+    /// saveKeep, saying whether it wrote (false: the file was there, only touched).
+    pub fn saveKeepWrote(self: *Store, snap: *const Snapshot, tokens: []const u32) !bool {
         return self.saveWith(snap, tokens, false);
     }
 
-    fn saveWith(self: *Store, snap: *const Snapshot, tokens: []const u32, prune_shorter: bool) !void {
+    fn saveWith(self: *Store, snap: *const Snapshot, tokens: []const u32, prune_shorter: bool) !bool {
         const t0 = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         const e: Entry = .{ .hash = keyHash(self.seed(snap.codec), tokens), .n = tokens.len };
         var buf: [64]u8 = undefined;
         const final = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, nameOf(&buf, e) });
         defer self.gpa.free(final);
         if (!prune_shorter) { // held already: refresh it
-            if (std.Io.Dir.cwd().statFile(self.io, final, .{})) |_| return touch(self.io, final) else |_| {}
+            if (std.Io.Dir.cwd().statFile(self.io, final, .{})) |_| {
+                touch(self.io, final);
+                return false;
+            } else |_| {}
         }
         var r: [8]u8 = undefined;
         self.io.random(&r);
@@ -135,6 +143,7 @@ pub const Store = struct {
         defer self.lock.unlock();
         if (self.auto) self.budget = autoBudget(freeBytes(self.dir)); // a filling disk lowers it
         self.prune(tokens, e, snap.codec, prune_shorter) catch {};
+        return true;
     }
 
     fn prune(self: *Store, tokens: []const u32, keep: Entry, codec: KvCodec, prune_shorter: bool) !void {

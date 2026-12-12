@@ -14,15 +14,26 @@
 const std = @import("std");
 const disk_cache = @import("disk_cache.zig");
 const conv_store = @import("conv_store.zig");
+const shutdown = @import("../sys/shutdown.zig");
 
-/// Where a finished spill's figures go (prefix_cache.zig's Cost, on the helper thread):
-/// the last finished spill's bytes and wall time, for the cache to fold in at leisure.
+/// Where a finished spill's figures go (prefix_cache.zig's Cost): a one-figure mailbox,
+/// filled on the helper only while empty, emptied by the scheduler's take, so a figure's
+/// bytes and time are always one spill's (two stores could pair one's bytes with another's).
 pub const CostSink = struct {
     bytes: std.atomic.Value(u64) = .init(0),
-    ns: std.atomic.Value(u64) = .init(0),
+    ns: std.atomic.Value(u64) = .init(0), // 0: empty
     pub fn note(s: *CostSink, bytes: u64, ns: u64) void {
-        s.bytes.store(bytes, .release);
+        if (ns == 0 or s.ns.load(.acquire) != 0) return;
+        s.bytes.store(bytes, .monotonic);
         s.ns.store(ns, .release);
+    }
+    /// The figure noted (bytes, ns), if any; empties the sink.
+    pub fn take(s: *CostSink) ?[2]u64 {
+        const ns = s.ns.load(.acquire);
+        if (ns == 0) return null;
+        const b = s.bytes.load(.monotonic);
+        s.ns.store(0, .release);
+        return .{ b, ns };
     }
 };
 const Snapshot = @import("snapshot.zig").Snapshot;
@@ -46,6 +57,10 @@ pub const Saver = struct {
     pending: usize = 0,
     /// Most spills queued at once (a queued one holds a forked snapshot).
     spill_max: usize = 16,
+    /// and their entries' bytes (copies + KV), under mutex: a queued clone keeps its
+    /// recurrent-state copy and the KV pages eviction meant to free. One always fits.
+    spill_bytes: u64 = 0,
+    spill_max_bytes: u64 = 1 << 30,
     /// The spill store the helper writes to (set by the scheduler/serve).
     store: ?*conv_store.Store = null,
     /// Called after a finished spill, on the helper, with its bytes and wall time.
@@ -107,12 +122,12 @@ pub const Saver = struct {
     /// `bytes` is the entry's size in bytes (Cost learns from finished spills).
     pub fn offerSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64) bool {
         s.mutex.lockUncancelable(s.io);
-        const ok = !s.stopped and s.pending < s.spill_max;
+        const ok = s.roomFor(bytes);
         s.mutex.unlock(s.io);
         if (!ok) return false;
         var job = s.cloneSpill(snap, tokens, bytes) catch return false;
         s.mutex.lockUncancelable(s.io);
-        if (s.stopped or s.pending >= s.spill_max) {
+        if (!s.roomFor(bytes)) {
             s.mutex.unlock(s.io);
             s.freeSpill(&job);
             return false;
@@ -123,9 +138,11 @@ pub const Saver = struct {
             return false;
         };
         s.pending += 1;
+        s.spill_bytes += bytes;
         if (s.thread == null) s.thread = std.Thread.spawn(.{}, run, .{s}) catch null;
         if (s.thread == null) {
             s.pending -= 1;
+            s.spill_bytes -= bytes;
             _ = s.spills.orderedRemove(s.spills.items.len - 1);
             s.mutex.unlock(s.io);
             s.freeSpill(&job);
@@ -134,6 +151,18 @@ pub const Saver = struct {
         s.cond.signal(s.io);
         s.mutex.unlock(s.io);
         return true;
+    }
+
+    /// Under mutex: a spill of `bytes` may queue now.
+    fn roomFor(s: *Saver, bytes: u64) bool {
+        return !s.stopped and s.pending < s.spill_max and (s.pending == 0 or s.spill_bytes + bytes <= s.spill_max_bytes);
+    }
+
+    /// The queue takes no more spills now (prefix_cache.zig's idle release waits for room).
+    pub fn full(s: *Saver) bool {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        return s.stopped or s.pending >= s.spill_max or (s.pending > 0 and s.spill_bytes >= s.spill_max_bytes);
     }
 
     fn cloneSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64) !Spill {
@@ -188,26 +217,17 @@ pub const Saver = struct {
                 var sp = s.spills.orderedRemove(0);
                 s.mutex.unlock(s.io);
                 const t0 = now(s.io);
-                var ok = false;
-                if (s.store) |st| {
-                    const before = st.saves.load(.acquire);
-                    st.saveKeep(&sp.snap, sp.tokens) catch {};
-                    // saveKeep touches (not counts) a file already there: count that too
-                    ok = st.saves.load(.acquire) > before or blk: {
-                        var b: [64]u8 = undefined;
-                        const path = std.fmt.allocPrint(s.gpa, "{s}/{s}", .{ st.dir, conv_store.nameOf(&b, .{ .hash = conv_store.keyHash(st.seed(sp.snap.codec), sp.tokens), .n = sp.tokens.len }) }) catch break :blk false;
-                        defer s.gpa.free(path);
-                        _ = std.Io.Dir.cwd().statFile(s.io, path, .{}) catch break :blk false;
-                        break :blk true;
-                    };
-                }
-                if (ok) {
+                // written, or a file already there touched (no disk figure: a touch is not
+                // a write, and its microseconds would read as TB/s); an error is a failure
+                const wrote: ?bool = if (s.store) |st| st.saveKeepWrote(&sp.snap, sp.tokens) catch null else null;
+                if (wrote) |w| {
                     _ = s.saves.fetchAdd(1, .monotonic);
-                    if (s.on_spill) |h| h.f(h.ctx, sp.bytes, now(s.io) -% t0);
+                    if (w) if (s.on_spill) |h| h.f(h.ctx, sp.bytes, now(s.io) -% t0);
                 } else _ = s.failed.fetchAdd(1, .monotonic);
                 s.freeSpill(&sp);
                 s.mutex.lockUncancelable(s.io);
                 s.pending -= 1;
+                s.spill_bytes -= sp.bytes;
                 s.cond.broadcast(s.io);
                 continue;
             }
@@ -238,14 +258,26 @@ pub const Saver = struct {
 
     /// Refuse new saves, let the one in flight end (a stop cuts it short: disk_cache
     /// checks), join the helper. Idempotent.
+    /// A signal stop (serve: the watchdog exits 5 s after it) drops the queued spills
+    /// unwritten (a cache: their prefixes prefill again) so the conversations' saves get
+    /// the time; any other stop (a quiet restart, tests) drains them.
     pub fn stop(s: *Saver) void {
+        var dropped: std.ArrayList(Spill) = .empty;
         s.mutex.lockUncancelable(s.io);
         s.stopped = true;
+        if (shutdown.timed()) {
+            dropped = s.spills;
+            s.spills = .empty;
+            s.pending -= dropped.items.len;
+            for (dropped.items) |sp| s.spill_bytes -= sp.bytes;
+        }
         const t = s.thread;
         s.thread = null;
         s.cond.broadcast(s.io);
         s.mutex.unlock(s.io);
         if (t) |th| th.join();
+        for (dropped.items) |*sp| s.freeSpill(sp);
+        dropped.deinit(s.gpa);
     }
 };
 
@@ -303,4 +335,99 @@ test "disk saver: one save at a time, one a gap, written on its own thread" {
     defer gpa.free(want);
     const got = (try model.prefill(&dst, toks[600..], true, null)).?;
     try testing.expectEqualSlices(f32, want, got);
+}
+
+test "disk saver: the cost sink keeps one spill's figure whole" {
+    var c: CostSink = .{};
+    c.note(5 << 20, 100);
+    c.note(7 << 20, 200); // full: dropped, never paired with the first one's time
+    try testing.expectEqual([2]u64{ 5 << 20, 100 }, c.take().?);
+    try testing.expect(c.take() == null);
+    c.note(7 << 20, 200);
+    try testing.expectEqual([2]u64{ 7 << 20, 200 }, c.take().?);
+}
+
+const Gate = struct {
+    var hold: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+    fn f(_: *anyopaque, _: u64, _: u64) void {
+        _ = entered.fetchAdd(1, .acq_rel);
+        while (hold.load(.acquire)) std.Thread.yield() catch {};
+    }
+};
+
+test "disk saver: spills queue by bytes; a signal stop drops the queued, the one in flight lands; a touch is no disk figure" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(model_zig.testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, model_zig.testdata.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    var toks: [4][300]u32 = undefined;
+    for (&toks[0], 0..) |*t, i| t.* = @intCast((i * 7 + 1) % 250);
+    for (1..4) |k| {
+        toks[k] = toks[0];
+        toks[k][299] = @intCast(250 + k); // another key, same length (the file holds 300)
+    }
+    _ = try model.prefill(&st, &toks[0], false, null);
+    var snap = try Snapshot.init(gpa, &st);
+    defer snap.deinit();
+    try snap.save(&st);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var store = conv_store.Store.init(testing.io, gpa, dir, 5, 1 << 40);
+
+    var s = Saver.init(gpa, testing.io);
+    defer s.deinit();
+    s.store = &store;
+    s.spill_max_bytes = 250;
+    var ctx: u8 = 0;
+    s.on_spill = .{ .ctx = &ctx, .f = Gate.f };
+    Gate.hold.store(true, .release);
+    Gate.entered.store(0, .release);
+    defer { // a failed check leaves no helper parked in the hook, no stop asked
+        Gate.hold.store(false, .release);
+        s.stop();
+        shutdown.reset();
+    }
+    try testing.expect(s.offerSpill(&snap, &toks[0], 100)); // in flight: held in the hook
+    while (Gate.entered.load(.acquire) == 0) std.Thread.yield() catch {};
+    try testing.expect(s.offerSpill(&snap, &toks[1], 100)); // queued: 200 <= 250
+    try testing.expect(!s.offerSpill(&snap, &toks[2], 100)); // 300 > 250: refused
+    shutdown.onSignalForTest(); // a signal stop (no watchdog runs in tests)
+    const Stopper = struct {
+        fn run(sv: *Saver) void {
+            sv.stop();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Stopper.run, .{&s});
+    while (!s.isStopped()) std.Thread.yield() catch {};
+    Gate.hold.store(false, .release);
+    th.join();
+    shutdown.reset();
+    try testing.expectEqual(@as(u64, 1), store.saves.load(.acquire)); // the queued one was dropped
+    try testing.expectEqual(@as(u64, 1), s.saves.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), s.pending);
+    try testing.expectEqual(@as(u64, 0), s.spill_bytes);
+
+    // the same key again: the file is there, touched; saved, but no disk figure
+    var s2 = Saver.init(gpa, testing.io);
+    defer s2.deinit();
+    s2.store = &store;
+    var sink: CostSink = .{};
+    s2.on_spill = .{ .ctx = &sink, .f = struct {
+        fn f(c: *anyopaque, b: u64, ns: u64) void {
+            const k: *CostSink = @ptrCast(@alignCast(c));
+            k.note(b, ns);
+        }
+    }.f };
+    try testing.expect(s2.offerSpill(&snap, &toks[0], 64 << 20));
+    s2.wait();
+    s2.stop();
+    try testing.expectEqual(@as(u64, 1), s2.saves.load(.acquire));
+    try testing.expect(sink.take() == null);
 }

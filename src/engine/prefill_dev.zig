@@ -837,7 +837,7 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
         return null;
     };
     x.min_tokens = o.min_tokens;
-    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} of {d} a layer, {d} slots of {d} ({d} MB), {s}\n", .{ x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.reg != null) "pinned in place" else "through a pinned ring" });
+    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} of {d} a layer, {d} slots of {d} ({d} MB), {s}, copy {d:.1} GB/s{s}\n", .{ x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.reg != null) "pinned in place" else "through a pinned ring", x.cost.copy_gbs, if (xpf.measured_copy_gbs != null) " measured" else "" });
     return x;
 }
 

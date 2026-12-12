@@ -138,7 +138,10 @@ pub const Snapshot = struct {
                 }
             }
         }
-        return .{ .arena = arena, .gpa = gpa, .pos = self.pos, .spans_len = self.spans_len, .codec = self.codec, .kv_f32 = self.kv_f32, .layers = layers, .copy_bytes = self.copy_bytes, .gdn = self.gdn };
+        // the copies in the ledger's states, as init's (a queued spill holds them)
+        const held = arena.queryCapacity();
+        mem.ram.getPtr(.states).take(held);
+        return .{ .arena = arena, .gpa = gpa, .ledgered = held, .pos = self.pos, .spans_len = self.spans_len, .codec = self.codec, .kv_f32 = self.kv_f32, .layers = layers, .copy_bytes = self.copy_bytes, .gdn = self.gdn };
     }
 
     /// Put `st` back where it was at `save`: its KV and index key tables become forks of

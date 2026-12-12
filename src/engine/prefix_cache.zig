@@ -345,10 +345,20 @@ pub const Cache = struct {
             }
         }
         const t0 = std.Io.Timestamp.now(s.io, .awake).nanoseconds;
-        s.saveKeep(&e.snap, e.tokens) catch return;
+        const wrote = s.saveKeepWrote(&e.snap, e.tokens) catch return;
         const dt: u64 = @intCast(@max(1, std.Io.Timestamp.now(s.io, .awake).nanoseconds - t0));
-        c.cost.noteDisk(e.bytes, dt);
+        if (wrote) c.cost.noteDisk(e.bytes, dt); // a touch is no disk figure
         c.spilled += 1;
+    }
+
+    /// The idle release: every entry but the pinned one goes, the worthwhile ones to disk.
+    /// With a saver only as many as its queue takes now: the rest go at a later sweep
+    /// (shrinkTo(0) would drop those past the queue's bound unwritten).
+    pub fn releaseIdle(c: *Cache) void {
+        while (c.entries.items.len > 0) {
+            if (c.saver) |sv| if (sv.full()) return;
+            if (!c.evict(null)) return;
+        }
     }
 
     /// Free memory down to `budget` bytes (the governor, lite mode, idle release), spilling

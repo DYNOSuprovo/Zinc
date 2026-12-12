@@ -24,6 +24,11 @@ pub fn requested() bool {
     return count.load(.acquire) > 0;
 }
 
+/// A stop the watchdog will cut short (a signal; not a quiet restart's `request`).
+pub fn timed() bool {
+    return requested() and !no_watchdog.load(.acquire);
+}
+
 pub fn check() Interrupted!void {
     if (requested()) return error.Interrupted;
 }

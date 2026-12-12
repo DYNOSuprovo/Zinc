@@ -985,7 +985,7 @@ test "decode GDN head kernels for dk 128 (one pass, norms folded in) match the g
         switch (which) {
             0 => try gpu.launch(try gpu.func("k_gdn_head"), .{ nv, 1, 1 }, .{ dv, 1, 1 }, 2 * dk * 4, params[0..16]),
             1 => try gpu.launch(try gpu.func("k_gdn_head1"), .{ nv, 1, 1 }, .{ 512, 1, 1 }, 0, params[0..16]),
-            else => try gpu.launch(try gpu.func("k_gdn_head1n"), .{ nv, 1, 1 }, .{ 256, 1, 1 }, 0, &params),
+            else => try gpu.launch(try gpu.func("k_gdn_head1n"), .{ nv, 1, 1 }, .{ 512, 1, 1 }, 0, &params),
         }
         outs[which] = try a.alloc(f32, nv * dv);
         states[which] = try a.alloc(f32, nv * dk * dv);
