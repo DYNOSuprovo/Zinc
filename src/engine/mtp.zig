@@ -46,6 +46,7 @@ pub const Mtp = struct {
     /// The plan reserved the head's experts VRAM (placement.mtp_x): taken at load and
     /// re-taken while there is room, never given back by Hold's window.
     x_planned: bool = false,
+    x_failed: bool = false, // its experts failed to load after their room was given: not again
     /// Why drafts run on the host (null: its own device step); said by `where`.
     host_why: ?[]const u8 = "no GPU",
     /// Host drafts' head (ZINC_MTP_LOWRANK): the low-rank head's candidates, k a shard, scored
@@ -252,9 +253,15 @@ pub const Mtp = struct {
         const d = self.dev orelse return;
         const bp = self.bp orelse return;
         // (rows a device step cannot hold never ask the cache for room)
-        if (d.xc != null or !d.gpu.act8 or !@import("bpx.zig").cacheable(bp)) return;
+        if (d.xc != null or self.x_failed or !d.gpu.act8 or !@import("bpx.zig").cacheable(bp)) return;
         if (!mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
-        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch return;
+        // failed with the room free: each retry would cut the cache again once it regrew
+        // (a calm), so the head drafts with the host's rows from here
+        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch |e| {
+            self.x_failed = true;
+            std.debug.print("zn: MTP head: its experts stay on the host ({s})\n", .{@errorName(e)});
+            return;
+        };
         self.decoder.layers[0].moe.bp = bp; // (the device step's resident path needs it)
     }
 

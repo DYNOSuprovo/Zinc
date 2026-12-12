@@ -367,6 +367,12 @@ test "shared card: the MTP head's experts get their room from the cache when it 
     const filler = zinc_cuda_buf_alloc(f0 - (keep + need - 100 * MiB));
     if (filler == 0) return error.SkipZigTest;
     defer zinc_cuda_buf_free(filler);
+    // the governor's poll holds the adapter's lock: the hook cannot run, nothing shrinks,
+    // and the next round asks again (a lost race must not park the head)
+    while (!a.mu.tryLock()) {}
+    try t.expect(!mtp_x.room(gpu, need));
+    a.mu.unlock();
+    try t.expectEqual(@as(usize, 8), x.quota);
     try t.expect(mtp_x.room(gpu, need));
     try t.expect(x.quota < 8 and gpu.freeVram() >= keep + need);
     try t.expectEqual(@as(u64, 0), placement.mtp_want.load(.monotonic));

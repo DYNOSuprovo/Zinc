@@ -334,3 +334,49 @@ test "unplanned plan (no room) and ZINC_MTP_XHOST=1: no Hold, experts never held
         try std.testing.expect(!h.expertsHeld() and placement.mtp_want.load(.monotonic) == want0);
     }
 }
+
+test "on the GPU: head experts that fail to load after their room was given are not tried again each round" {
+    const engine = @import("model.zig");
+    const hal = @import("../gpu/hal.zig");
+    const gpa = std.testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
+    const tc = parsed.value.object.getPtr("text_config").?;
+    inline for (.{ .{ "hidden_size", 128 }, .{ "moe_intermediate_size", 128 }, .{ "num_experts", 16 } }) |kv| try tc.object.put(a, kv[0], .{ .integer = kv[1] });
+    const cfg = try engine.Config.parse(a, try std.json.Stringify.valueAlloc(a, parsed.value, .{}));
+    var base: engine.Model = undefined;
+    base.cfg = cfg;
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try @import("mtp.zig").tinyMtpFile(a, cfg));
+    const lm = try a.alloc(u16, cfg.vocab_size * cfg.hidden_size);
+    @memset(lm, 0);
+    const m: @import("mat.zig").Mat = .{ .enc = .bf16, .rows = cfg.vocab_size, .cols = cfg.hidden_size, .data = std.mem.sliceAsBytes(lm) };
+    base.embed = m;
+    base.lm_head = m;
+    try gpu.uploadQ8(m);
+    const saved = placement.current;
+    defer placement.current = saved;
+    placement.current = null; // no plan: planned, roundDone (re)takes
+    var h = try engine.Mtp.init(gpa, &base, &ck);
+    defer h.deinit();
+    try h.bitplaneExperts(null);
+    h.useGpu(gpu);
+    if (h.dev == null) return error.SkipZigTest;
+    defer h.giveExperts();
+    h.giveExperts();
+    // the room is there (no adapter: free VRAM), the layer's allocation is refused
+    const need = gpuBytes(&cfg);
+    hal.refuse_above = need - 1;
+    defer hal.refuse_above = null;
+    h.roundDone(true);
+    try std.testing.expect(!h.expertsHeld());
+    const ops = hal.ledger.ops.load(.monotonic);
+    for (0..5) |_| h.roundDone(true);
+    try std.testing.expect(!h.expertsHeld());
+    try std.testing.expectEqual(ops, hal.ledger.ops.load(.monotonic)); // no VRAM touched again
+}

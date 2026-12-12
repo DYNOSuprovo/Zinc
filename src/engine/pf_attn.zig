@@ -314,12 +314,13 @@ pub const PfAttn = struct {
         return x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
     }
 
-    /// VRAM take() has yet to get (every layer's K/V asked for): none when slot's copy
-    /// serves, else a new one less the old it frees first.
-    pub fn takeBytes(slot: ?*const PfAttn, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
+    /// VRAM take() has yet to get (every layer's K/V asked for): null when slot's copy
+    /// serves (nothing made), else a new one less the old it frees first (0 when the old
+    /// was larger: a new one is still made, its slots sized by the reserve).
+    pub fn takeBytes(slot: ?*const PfAttn, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) ?u64 {
         const new = slotBytes(c, n_attn, n_attn, cap, n);
         const x = slot orelse return new;
-        return if (x.serves(st, gpu, cap, n)) 0 else new -| slotBytes(c, x.slots, n_attn, x.cap, x.n_cap);
+        return if (x.serves(st, gpu, cap, n)) null else new -| slotBytes(c, x.slots, n_attn, x.cap, x.n_cap);
     }
 
     fn check(x: *PfAttn, layers: anytype, p0: usize) void {

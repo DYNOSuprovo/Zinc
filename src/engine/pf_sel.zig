@@ -122,13 +122,13 @@ pub const PfSel = struct {
         return x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
     }
 
-    /// VRAM take() has yet to get: none when off or slot's copy serves, else a new one
-    /// less the old it frees first.
-    pub fn takeBytes(slot: ?*const PfSel, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
-        if (!on() or n_attn == 0 or c.idx_budget / c.idx_group > 1 << 16) return 0;
+    /// VRAM take() has yet to get: null when off or slot's copy serves (nothing made),
+    /// else a new one less the old it frees first (0 when the old was larger).
+    pub fn takeBytes(slot: ?*const PfSel, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) ?u64 {
+        if (!on() or n_attn == 0 or c.idx_budget / c.idx_group > 1 << 16) return null;
         const new = bytes(c, n_attn, cap, n);
         const x = slot orelse return new;
-        return if (x.serves(st, gpu, cap, n)) 0 else new -| bytes(c, n_attn, x.cap, x.n_cap);
+        return if (x.serves(st, gpu, cap, n)) null else new -| bytes(c, n_attn, x.cap, x.n_cap);
     }
 
     pub fn has(x: *const PfSel, li: usize) bool {

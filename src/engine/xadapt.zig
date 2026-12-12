@@ -451,8 +451,11 @@ pub fn mtpGrant(bytes: u64) bool {
     if (avail >= bytes) return true;
     const h = a.held.load(.monotonic);
     if (a.movable() < bytes - avail or h == a.mtp_failed) return false;
+    const oom = a.st.oom;
     if (oomHook(bytes - avail) and (if (B.memInfo()) |m| m.free else 0) -| keep >= bytes) return true;
-    a.mtp_failed = a.held.load(.monotonic);
+    // (only a shrink that ran and fell short: a hook that could not run, the governor's
+    // poll holding the lock, asks again next round)
+    if (a.st.oom != oom) a.mtp_failed = a.held.load(.monotonic);
     return false;
 }
 

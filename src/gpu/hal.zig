@@ -279,6 +279,17 @@ pub var oom_hook: ?*const fn (bytes: usize) bool = null;
 pub var refuse_above: ?usize = null;
 /// Tests: memInfo reports this many free bytes (VRAM pressure at planning time).
 pub var fake_free: ?u64 = null;
+/// Tests: a card of `total` bytes, `outside` of them another's: free is what the ledger
+/// leaves, and an allocation past it is refused at once (counted; no oom_hook retry).
+pub const FakeCard = struct {
+    total: u64,
+    outside: u64,
+    refused: usize = 0,
+    pub fn free(k: *const FakeCard) u64 {
+        return k.total -| k.outside -| mem.vramHeld();
+    }
+};
+pub var fake_card: ?*FakeCard = null;
 
 const GrowTable = struct {
     var seen: [32][]const u8 = @splat("");
@@ -576,6 +587,7 @@ const Dispatch = struct {
     pub fn memInfo() ?MemInfo {
         if (ctxDead()) return null;
         const m = memInfoReal() orelse return null;
+        if (fake_card) |k| return .{ .free = k.free(), .total = k.total };
         return if (fake_free) |f| .{ .free = f, .total = m.total } else m;
     }
     fn memInfoReal() ?MemInfo {
@@ -607,6 +619,10 @@ const Dispatch = struct {
     fn allocNow(bytes: usize) !DevPtr {
         if (ctxDead()) return error.GpuDead;
         if (refuse_above) |r| if (bytes > r) return error.GpuOom; // (tests: CUDA's and Vulkan's)
+        if (fake_card) |k| if (bytes > k.free()) {
+            k.refused += 1;
+            return error.GpuOom;
+        };
         if (!vulkan()) return Cuda.alloc(bytes);
         const p = Vk.alloc(bytes);
         if (p != 0) return p;

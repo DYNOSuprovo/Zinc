@@ -292,9 +292,10 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         var n_attn: usize = 0;
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
         const n = @min(tokens.len, per);
-        const sel = if (st.kv_f32 or st.trace != null) 0 else PfSel.takeBytes(d.pfs, st, gpu, c, n_attn, total, n);
-        const kv = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16) 0 else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
-        const want = kv + sel + leave + (if (kv + sel > 0) @as(u64, 300 << 20) else 0);
+        const sel = if (st.kv_f32 or st.trace != null) null else PfSel.takeBytes(d.pfs, st, gpu, c, n_attn, total, n);
+        const kv = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16) null else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
+        // (the reserve whenever either makes a new copy, even one smaller than the old)
+        const want = (kv orelse 0) + (sel orelse 0) + leave + (if (kv != null or sel != null) @as(u64, 300 << 20) else 0);
         const free = gpu.freeVram();
         if (want > free) _ = h(want - free);
     };
