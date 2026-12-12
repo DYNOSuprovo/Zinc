@@ -312,7 +312,7 @@ test "ledger: the experts probe, for a tier, a copy under way and done, locked a
     w.phase.store(.done, .monotonic);
     try std.testing.expectEqual(@as(u64, 4096), expertsHeld().bytes);
     // a RAM tier: its resident bytes, capped by what a copy has moved so far
-    var t: engine.xtier.Tiers = .{ .layers = &.{}, .counts = &.{}, .score = &.{}, .hot = &.{}, .expert_bytes = &.{}, .budget = .init(0), .span = &.{}, .max_hot = 0 };
+    var t: engine.xtier.Tiers = .{ .layers = &.{}, .counts = &.{}, .pfcounts = &.{}, .score = &.{}, .hot = &.{}, .expert_bytes = &.{}, .budget = .init(0), .span = &.{}, .max_hot = 0 };
     t.resident.store(3000, .monotonic);
     engine.xtier.current = &t;
     try std.testing.expectEqualStrings("RAM tier", expertsHeld().note);
