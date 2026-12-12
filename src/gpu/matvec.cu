@@ -1517,36 +1517,42 @@ extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix_ref(const unsigne
 // weights stream through __ldcs (read once), all 16 dp4a land before the four shuffle reductions
 // (interleaved step by step, the same tree per k), and each row's t == 0 thread accumulates the
 // k-ordered mix sum in a register -- warp 0 then only stores sm[] through put64q.
-extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned char *w, const float *r, const float *normed, float *out,
-                                                               signed char *xq, float *xs, unsigned H, float inv_hc) {
+// 512 threads, one pass: each thread also does the row 32 above its own (rr and rr + 32),
+// on the same warps; the quantizer warps and put64q are the originals, and every per-row
+// shuffle is over the same 16 lanes, so bit for bit the same. 512 threads fit two blocks
+// an SM on 20-SM Pascal, so 32 blocks run in one wave (was 1.6).
+extern "C" __global__ void __launch_bounds__(512, 2) k_hc_up_mix(const unsigned char *w, const float *r, const float *normed, float *out,
+                                                                   signed char *xq, float *xs, unsigned H, float inv_hc) {
     __shared__ __align__(16) signed char sq[256];
     __shared__ float ss[4], sm[64];
     constexpr size_t RB = (256 + 256 / 32 + 15) & ~15u;
     const unsigned t = threadIdx.x & 15, rr = threadIdx.x >> 4, base = blockIdx.x * 64;
-    float nv[4]; // the mixed values, issued with everything else
+    float nv[2][4];
     if (t == 0) {
 #pragma unroll
-        for (unsigned k = 0; k < 4; k++) nv[k] = normed[k * H + base + rr];
+        for (unsigned k = 0; k < 4; k++) { nv[0][k] = normed[k * H + base + rr]; nv[1][k] = normed[k * H + base + rr + 32]; }
     }
-    float q0 = 0.f, q1 = 0.f; // the rank values the quantizer threads need
+    float q0 = 0.f, q1 = 0.f;
     if (threadIdx.x < 128) {
         unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
         q0 = r[b0 + lane];
         q1 = r[b0 + 32 + lane];
     }
-    int4 v[4];
-    float s[4];
+    int4 v[2][4];
+    float s[2][4];
 #pragma unroll
-    for (unsigned k = 0; k < 4; k++) {
-        const unsigned char *row = w + (size_t)(k * H + base + rr) * RB;
-#if defined(__clang__) || defined(ZINC_HIP) // no __ldcs(int4 *): clang's sm_61 libdevice, ROCm
-        v[k] = ((const int4 *)row)[t];
+    for (unsigned p = 0; p < 2; p++)
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            const unsigned char *row = w + (size_t)(k * H + base + rr + p * 32) * RB;
+#if defined(__clang__) || defined(ZINC_HIP)
+            v[p][k] = ((const int4 *)row)[t];
 #else
-        v[k] = __ldcs(((const int4 *)row) + t);
+            v[p][k] = __ldcs(((const int4 *)row) + t);
 #endif
-        s[k] = __half2float(((const __half *)(row + 256))[t / 4]);
-    }
-    if (threadIdx.x < 128) { // the rank's int8 copy: a warp per 64, as put64q
+            s[p][k] = __half2float(((const __half *)(row + 256))[t / 4]);
+        }
+    if (threadIdx.x < 128) {
         unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
         float a = siluf(q0 * inv_hc), b = siluf(q1 * inv_hc);
         float m = fmaxf(fabsf(a), fabsf(b));
@@ -1559,26 +1565,34 @@ extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned ch
     __syncthreads();
     const int4 a = ((const int4 *)sq)[t];
     const float sx = ss[t / 4];
-    int d[4];
+    float acc[2][4];
 #pragma unroll
-    for (unsigned k = 0; k < 4; k++) {
-        d[k] = __dp4a(v[k].x, a.x, 0);
-        d[k] = __dp4a(v[k].y, a.y, d[k]);
-        d[k] = __dp4a(v[k].z, a.z, d[k]);
-        d[k] = __dp4a(v[k].w, a.w, d[k]);
+    for (unsigned p = 0; p < 2; p++) {
+        int d[4];
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            d[k] = __dp4a(v[p][k].x, a.x, 0);
+            d[k] = __dp4a(v[p][k].y, a.y, d[k]);
+            d[k] = __dp4a(v[p][k].z, a.z, d[k]);
+            d[k] = __dp4a(v[p][k].w, a.w, d[k]);
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) acc[p][k] = __fmul_rn(__fmul_rn(s[p][k], sx), (float)d[k]);
     }
-    float acc[4];
-#pragma unroll
-    for (unsigned k = 0; k < 4; k++) acc[k] = __fmul_rn(__fmul_rn(s[k], sx), (float)d[k]);
     for (int o = 8; o > 0; o >>= 1) {
 #pragma unroll
-        for (unsigned k = 0; k < 4; k++) acc[k] = __fadd_rn(acc[k], __shfl_down_sync(0xffffffffu, acc[k], o));
+        for (unsigned p = 0; p < 2; p++)
+#pragma unroll
+            for (unsigned k = 0; k < 4; k++) acc[p][k] = __fadd_rn(acc[p][k], __shfl_down_sync(0xffffffffu, acc[p][k], o));
     }
     if (t == 0) {
-        float m = 0.f;
 #pragma unroll
-        for (unsigned k = 0; k < 4; k++) m = __fmaf_rn(sigm(acc[k]), nv[k], m); // _rn: clang (sm_61) fused the first reduction step above into a FMA; the mix stays FMA, as in k_mix_q/k_hc_up_mix_ref on both compilers
-        sm[rr] = m;
+        for (unsigned p = 0; p < 2; p++) {
+            float m = 0.f;
+#pragma unroll
+            for (unsigned k = 0; k < 4; k++) m = __fmaf_rn(sigm(acc[p][k]), nv[p][k], m);
+            sm[rr + p * 32] = m;
+        }
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -1634,14 +1648,15 @@ extern "C" __global__ void k_inject_raw(float *streams, const float *y, const fl
     streams[i] += 2.f * sigm(raw[i / H] / hc) * y[i % H];
 }
 
-// k_gdn_head1 with the q/k l2 norms (k_l2norm) folded in.
-extern "C" __global__ void __launch_bounds__(512) k_gdn_head1n(float *S_all, const float *q, const float *k, const float *v, const float *z,
-                                                              const float *a, const float *b, const float *a_exp, const float *dt_bias,
-                                                              const float *normw, float *o_all, unsigned dk, unsigned dv, unsigned rep,
-                                                              float eps, unsigned gate_silu, float qscale) {
-    __shared__ float sq[128], sk[128], red[4][128], nrm[4];
-    unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
-    unsigned h = blockIdx.x, j = cg * 32 + lane;
+// k_gdn_head1 with the q/k l2 norms (k_l2norm) folded in. 256 threads (was 512): each
+// thread holds two row groups (rg = w/4 and rg+2); reductions keep their order, bit for bit.
+extern "C" __global__ void __launch_bounds__(256, 2) k_gdn_head1n(float *S_all, const float *q, const float *k, const float *v, const float *z,
+                                                                  const float *a, const float *b, const float *a_exp, const float *dt_bias,
+                                                                  const float *normw, float *o_all, unsigned dk, unsigned dv, unsigned rep,
+                                                                  float eps, unsigned gate_silu, float qscale) {
+    __shared__ float sq[128], sk[128], red[4][128], dlt[128], nrm[4];
+    const unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2, j = cg * 32 + lane;
+    const unsigned h = blockIdx.x;
     __shared__ float nq[4], nk[4];
     if (t < 128) { // the l2 norms of q (times qscale) and k, here instead of two launches
         float qv = q[(h / rep) * 128 + t], kv = k[(h / rep) * 128 + t];
@@ -1662,33 +1677,42 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_head1n(float *S_all, con
     float ax = a[h] + dt_bias[h];
     float sp = ax > 20.f ? ax : log1pf(__expf(ax));
     float decay = __expf(-a_exp[h] * sp), beta = sigm(b[h]);
-    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
-    float c[32], p = 0.f;
+    float c0[32], c1[32];
+    float p0 = 0.f, p1 = 0.f;
+    {
+        float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
 #pragma unroll
-    for (int r = 0; r < 32; r++) {
-        c[r] = S[r * 128] * decay;
-        p += c[r] * sk[rg * 32 + r];
-    }
-    red[rg][j] = p;
-    __syncthreads();
-    float delta = (v[h * 128 + j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
-    __syncthreads();
-    float o = 0.f;
+        for (int r = 0; r < 32; r++) { c0[r] = S[r * 128] * decay; p0 += c0[r] * sk[rg * 32 + r]; }
+        red[rg][j] = p0;
+        float *S2 = S_all + (size_t)h * 128 * 128 + (size_t)(rg + 2) * 32 * 128 + j;
 #pragma unroll
-    for (int r = 0; r < 32; r++) {
-        c[r] += sk[rg * 32 + r] * delta;
-        S[r * 128] = c[r];
-        o += c[r] * sq[rg * 32 + r];
+        for (int r = 0; r < 32; r++) { c1[r] = S2[r * 128] * decay; p1 += c1[r] * sk[(rg + 2) * 32 + r]; }
+        red[rg + 2][j] = p1;
     }
-    red[rg][j] = o;
     __syncthreads();
-    if (rg == 0) {
-        o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+    if (t < 128) dlt[j] = (v[h * 128 + j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
+    __syncthreads();
+    {
+        float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+        float o = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r++) { c0[r] += sk[rg * 32 + r] * dlt[j]; S[r * 128] = c0[r]; o += c0[r] * sq[rg * 32 + r]; }
+        red[rg][j] = o;
+        float *S2 = S_all + (size_t)h * 128 * 128 + (size_t)(rg + 2) * 32 * 128 + j;
+        float o2 = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r++) { c1[r] += sk[(rg + 2) * 32 + r] * dlt[j]; S2[r * 128] = c1[r]; o2 += c1[r] * sq[(rg + 2) * 32 + r]; }
+        red[rg + 2][j] = o2;
+    }
+    __syncthreads();
+    if (t < 128) {
+        float o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
         float s = warpSum(o * o);
         if (lane == 0) nrm[cg] = s;
     }
     __syncthreads();
-    if (rg == 0) {
+    if (t < 128) {
+        float o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
         float inv = rsqrtf((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + eps);
         float zz = z[h * 128 + j];
         float gate = gate_silu ? siluf(zz) : sigm(zz);
@@ -1721,23 +1745,23 @@ __device__ __forceinline__ void convPut(float *hist, unsigned cd, unsigned K, un
 // 128, a block per v head). z, a, b follow the cd conv inputs in raw. Each of a key head's
 // rep blocks convolves its q/k channels; the last to have read their history (cnt[kh], reset
 // after) shifts it, so no block reads history another has moved. xq null: no int8 copy.
-extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all, const float *raw, const float *conv, float *hist,
-                                                                   unsigned *cnt, const float *a_exp, const float *dt_bias,
-                                                                   const float *normw, float *o_all, signed char *xq, float *xs,
-                                                                   unsigned cd, unsigned key_dim, unsigned K, unsigned rep,
-                                                                   float eps, unsigned gate_silu, float qscale) {
-    __shared__ float sq[128], sk[128], sv[128], red[4][128], nrm[4], nq[4], nk[4], mx[4];
+// 256 threads (was 512): each thread holds two state row groups (rg = w/4 and rg+2), the
+// conv/norm/output phases run on threads 0..127 once, as before. Every
+// reduction keeps its order (warpSum lanes, red[0]+..+red[3], nrm sums), so bit for bit the
+// same; 256 threads fit two blocks an SM on Pascal, one wave on 20 SMs (was 1.6 waves).
+extern "C" __global__ void __launch_bounds__(256, 2) k_gdn_conv_head1n(float *S_all, const float *raw, const float *conv, float *hist,
+                                                                       unsigned *cnt, const float *a_exp, const float *dt_bias,
+                                                                       const float *normw, float *o_all, signed char *xq, float *xs,
+                                                                       unsigned cd, unsigned key_dim, unsigned K, unsigned rep,
+                                                                       float eps, unsigned gate_silu, float qscale) {
+    __shared__ float sq[128], sk[128], sv[128], red[4][128], dlt[128], nrm[4], nq[4], nk[4], mx[4];
     __shared__ unsigned last;
-    unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
-    unsigned h = blockIdx.x, j = cg * 32 + lane, kh = h / rep, nv = gridDim.x;
+    const unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, j = cg * 32 + lane;
+    const unsigned h = blockIdx.x, kh = h / rep, nv = gridDim.x;
     const float *z = raw + cd, *a = z + nv * 128, *b = a + nv;
-    unsigned cq = kh * 128 + t, ck = key_dim + cq, cv = 2 * key_dim + h * 128 + t;
-    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
-    float c[32], p = 0.f;
-#pragma unroll
-    for (int r = 0; r < 32; r++) c[r] = S[r * 128]; // in flight during the conv
     float hq[7], hk[7], hv[7], iq = 0.f, ik = 0.f, iv;
-    if (t < 128) {
+    if (t < 128) { // the conv, as before (threads 128..255 idle here)
+        const unsigned cq = kh * 128 + t, ck = key_dim + cq, cv = 2 * key_dim + h * 128 + t;
         float qv = convAt(raw, conv, hist, cd, K, cq, hq, iq), kv = convAt(raw, conv, hist, cd, K, ck, hk, ik);
         sv[t] = convAt(raw, conv, hist, cd, K, cv, hv, iv);
         convPut(hist, cd, K, cv, hv, iv); // the v channels are this block's alone
@@ -1753,6 +1777,7 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
     // this block's history reads have all returned (their values are used above): count it
     // done; the result is needed only at the end, so the atomic's latency hides
     unsigned done = t == 0 ? atomicAdd(cnt + kh, 1u) : 0;
+    if (t == 0) last = done == rep - 1;
     if (t < 128) {
         sq[t] *= qscale * rsqrtf(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
         sk[t] *= rsqrtf(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
@@ -1761,38 +1786,54 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
     float ax = a[h] + dt_bias[h];
     float sp = ax > 20.f ? ax : log1pf(__expf(ax));
     float decay = __expf(-a_exp[h] * sp), beta = sigm(b[h]);
+    // p over each row group (rg = pass*2 + w/4): red[rg][j]. (S*decay)*sk, the old order;
+    // the decayed state stays in registers for the update below.
+    float c0[32], c1[32];
+    float p0 = 0.f, p1 = 0.f;
+    {
+        const unsigned rg = w >> 2;
+        float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
 #pragma unroll
-    for (int r = 0; r < 32; r++) {
-        c[r] *= decay;
-        p += c[r] * sk[rg * 32 + r];
-    }
-    red[rg][j] = p;
-    __syncthreads();
-    float delta = (sv[j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
-    __syncthreads();
-    float o = 0.f;
+        for (int r = 0; r < 32; r++) { c0[r] = S[r * 128] * decay; p0 += c0[r] * sk[rg * 32 + r]; }
+        red[rg][j] = p0;
+        float *S2 = S_all + (size_t)h * 128 * 128 + (size_t)(rg + 2) * 32 * 128 + j;
 #pragma unroll
-    for (int r = 0; r < 32; r++) {
-        c[r] += sk[rg * 32 + r] * delta;
-        S[r * 128] = c[r];
-        o += c[r] * sq[rg * 32 + r];
+        for (int r = 0; r < 32; r++) { c1[r] = S2[r * 128] * decay; p1 += c1[r] * sk[(rg + 2) * 32 + r]; }
+        red[rg + 2][j] = p1;
     }
-    red[rg][j] = o;
     __syncthreads();
-    if (rg == 0) {
-        o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
-        float s = warpSum(o * o);
-        if (lane == 0) nrm[cg] = s;
-    }
-    if (t == 0) last = done == rep - 1;
+    if (t < 128) dlt[j] = (sv[j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
     __syncthreads();
     if (last && t < 128) { // every block of this key head has read its q/k history
+        const unsigned cq = kh * 128 + t, ck = key_dim + cq;
         convPut(hist, cd, K, cq, hq, iq);
         convPut(hist, cd, K, ck, hk, ik);
         if (t == 0) cnt[kh] = 0;
     }
+    // the delta update: c = decayed + sk*dlt[j], written back; o over sq, per row group
+    {
+        const unsigned rg = w >> 2;
+        float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+        float o = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r++) { c0[r] += sk[rg * 32 + r] * dlt[j]; S[r * 128] = c0[r]; o += c0[r] * sq[rg * 32 + r]; }
+        red[rg][j] = o;
+        float *S2 = S_all + (size_t)h * 128 * 128 + (size_t)(rg + 2) * 32 * 128 + j;
+        float o2 = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r++) { c1[r] += sk[(rg + 2) * 32 + r] * dlt[j]; S2[r * 128] = c1[r]; o2 += c1[r] * sq[(rg + 2) * 32 + r]; }
+        red[rg + 2][j] = o2;
+    }
+    __syncthreads();
     float y = 0.f;
-    if (rg == 0) {
+    if (t < 128) { // threads 0..127 are the old rg == 0 warps (cg = w)
+        float o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+        float s = warpSum(o * o);
+        if (lane == 0) nrm[cg] = s;
+    }
+    __syncthreads();
+    if (t < 128) {
+        float o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
         float inv = rsqrtf((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + eps);
         float zz = z[h * 128 + j];
         float gate = gate_silu ? siluf(zz) : sigm(zz);
@@ -1804,9 +1845,9 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
     }
     if (xq == nullptr) return;
     __syncthreads();
-    if (rg == 0) { // warps 0, 1 hold the first 64 outputs, warps 2, 3 the second
-        float m = fmaxf(mx[cg & 2], mx[cg | 1]), iv = m > 0.f ? 127.f / m : 0.f;
-        xq[h * 128 + j] = (signed char)__float2int_rn(y * iv);
+    if (t < 128) {
+        float m = fmaxf(mx[cg & 2], mx[cg | 1]), ivq = m > 0.f ? 127.f / m : 0.f;
+        xq[h * 128 + j] = (signed char)__float2int_rn(y * ivq);
         if ((j & 63) == 0) xs[h * 2 + j / 64] = m / 127.f;
     }
 }

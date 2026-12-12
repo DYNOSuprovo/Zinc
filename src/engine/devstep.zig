@@ -960,7 +960,7 @@ pub const Dev = struct {
             pc[15] = &eps;
             pc[16] = &gsl;
             pc[17] = &qs;
-            return d.gpu.launch(d.k.conv_head, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &pc);
+            return d.gpu.launch(d.k.conv_head, .{ @intCast(nv), 1, 1 }, .{ if (hal.vulkan()) @as(u32, 512) else 256, 1, 1 }, 0, &pc);
         }
         var conv = gd.conv;
         var hist = gd.hist;
@@ -999,7 +999,7 @@ pub const Dev = struct {
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
         if (fused) {
             var phn = [_]?*anyopaque{ &s, &qp, &kp, &vp, &z, &a, &b, &aexp, &dtb, &nw, &o, &dku, &dvu, &rep, &eps, &gs, &qs };
-            try d.gpu.launch(d.k.head1n, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &phn);
+            try d.gpu.launch(d.k.head1n, .{ @intCast(nv), 1, 1 }, .{ if (hal.vulkan()) @as(u32, 512) else 256, 1, 1 }, 0, &phn);
         } else try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         try d.gpu.quantX(d.o, vd);
     }

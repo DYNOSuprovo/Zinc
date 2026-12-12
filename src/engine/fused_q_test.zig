@@ -121,7 +121,7 @@ test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit"
         var os = outs[1][2];
         var hh: u32 = H;
         var p = [_]?*anyopaque{ &pw, &pr, &pn, &o, &oq, &os, &hh, &inv_hc };
-        try gpu.launch(try gpu.func("k_hc_up_mix"), .{ H / 64, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
+        try gpu.launch(try gpu.func("k_hc_up_mix"), .{ H / 64, 1, 1 }, .{ 512, 1, 1 }, 0, &p);
     }
     var got: [2][3][]f32 = undefined;
     for (&got, outs) |*g, b| for (g, b, [_]usize{ H, H / 4, H / 64 }) |*o, p, len| {
@@ -192,7 +192,7 @@ test "k_hc_up_mix equals k_hc_up_mix_ref bit for bit (seeds, magnitudes); timing
             var os = outs[way][2];
             var p = [_]?*anyopaque{ &pw, &pr, &pn, &o, &oq, &os, &hh, &inv };
             const f = if (way == 0) try gpu.func("k_hc_up_mix_ref") else try gpu.func("k_hc_up_mix");
-            try gpu.launch(f, .{ H / 64, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
+            try gpu.launch(f, .{ H / 64, 1, 1 }, .{ if (way == 0) @as(u32, 1024) else 512, 1, 1 }, 0, &p);
         }
         for (&got, outs) |*g, b| for (g, b) |*o, p| try gpu.get(o.*, p);
         for (0..3) |i| try testing.expectEqualSlices(u32, @ptrCast(got[0][i]), @ptrCast(got[1][i]));
@@ -206,11 +206,11 @@ test "k_hc_up_mix equals k_hc_up_mix_ref bit for bit (seeds, magnitudes); timing
         var inv: f32 = 0.25;
         var mark: [1]f32 = undefined;
         const us = struct {
-            fn run(g: *Gpu, f: hal.Func, p: []?*anyopaque, reps: usize, mk: *[1]f32, mp: hal.DevPtr) !f64 {
-                try g.launch(f, .{ H / 64, 1, 1 }, .{ 1024, 1, 1 }, 0, p);
+            fn run(g: *Gpu, f: hal.Func, blk: u32, p: []?*anyopaque, reps: usize, mk: *[1]f32, mp: hal.DevPtr) !f64 {
+                try g.launch(f, .{ H / 64, 1, 1 }, .{ blk, 1, 1 }, 0, p);
                 try g.get(mk, mp); // waits for the warm-up run
                 const t0 = Gpu.now();
-                for (0..reps) |_| try g.launch(f, .{ H / 64, 1, 1 }, .{ 1024, 1, 1 }, 0, p);
+                for (0..reps) |_| try g.launch(f, .{ H / 64, 1, 1 }, .{ blk, 1, 1 }, 0, p);
                 try g.get(mk, mp);
                 return @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / @as(f64, @floatFromInt(reps));
             }
@@ -223,8 +223,8 @@ test "k_hc_up_mix equals k_hc_up_mix_ref bit for bit (seeds, magnitudes); timing
         var oq1 = outs[1][1];
         var os1 = outs[1][2];
         var p_new = [_]?*anyopaque{ &pw, &pr, &pn, &o1, &oq1, &os1, &hh, &inv };
-        const t_ref = try us(gpu, try gpu.func("k_hc_up_mix_ref"), &p_ref, 1000, &mark, outs[0][0]);
-        const t_new = try us(gpu, try gpu.func("k_hc_up_mix"), &p_new, 1000, &mark, outs[0][0]);
+        const t_ref = try us(gpu, try gpu.func("k_hc_up_mix_ref"), 1024, &p_ref, 1000, &mark, outs[0][0]);
+        const t_new = try us(gpu, try gpu.func("k_hc_up_mix"), 512, &p_new, 1000, &mark, outs[0][0]);
         std.debug.print("k_hc_up_mix timing (H=2048, 1000 launches): ref {d:.2} us, new {d:.2} us\n", .{ t_ref, t_new });
     }
     try testing.expect(!gpu.failed);

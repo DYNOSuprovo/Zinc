@@ -88,6 +88,21 @@ fn mixes(a: std.mem.Allocator, ptx: []const u8) !std.StringHashMapUnmanaged(Mix)
     return m;
 }
 
+test "the one-block-per-SM kernels stay at half threads with two blocks an SM" {
+    // D4 (audits/1211-gpu.md): 32 blocks x 1024/512 threads is 1.6 waves on 20 SMs;
+    // __launch_bounds__(512, 2) / (256, 2) in matvec.cu puts them in one wave. A rebuild
+    // that loses the bounds (stale PTX) must fail here.
+    for ([_][]const u8{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
+        for ([_][2][]const u8{ .{ "k_hc_up_mix", ".maxntid 512" }, .{ "k_gdn_conv_head1n", ".maxntid 256" }, .{ "k_gdn_head1n", ".maxntid 256" } }) |e| {
+            var buf: [64]u8 = undefined;
+            const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{e[0]})) orelse return error.NoKernel;
+            const seg = ptx[at..][0..@min(2000, ptx.len - at)];
+            try testing.expect(std.mem.indexOf(u8, seg, e[1]) != null);
+            try testing.expect(std.mem.indexOf(u8, seg, ".minnctapersm 2") != null);
+        }
+    }
+}
+
 test "the sm_61 PTX keeps nvcc's 16-byte loads and inlining in the matvecs and GEMMs" {
     // clang lost int4's alignment on shared tiles (a byte at a time: GEMMs 4-14x slower),
     // copied uint4s as 8-byte halves, and left mvsQ8G's lambda a call with its weights on

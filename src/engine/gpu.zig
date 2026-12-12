@@ -1882,7 +1882,7 @@ pub const Gpu = struct {
         var hh: u32 = @intCast(H);
         var iv = inv_hc;
         var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &iv };
-        try self.launch(self.hcum.?, .{ @intCast(H / 64), 1, 1 }, .{ 1024, 1, 1 }, 0, &params);
+        try self.launch(self.hcum.?, .{ @intCast(H / 64), 1, 1 }, .{ if (hal.vulkan()) @as(u32, 1024) else 512, 1, 1 }, 0, &params);
         return true;
     }
 
