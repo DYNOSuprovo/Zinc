@@ -145,7 +145,9 @@ pub const Gpu = struct {
     bf_tc: bool = false,
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
-    hcum: ?hal.Func = null, // k_hc_up_mix (CUDA's mv_spec only); hcum_off: not in this module
+    hcum: ?hal.Func = null, // k_hc_up_mix4 (CUDA's mv_spec only); hcum_off: not in this module
+    hcum_cnt: hal.DevPtr = 0, // zeroed atomic counters [hcum_cnt_n] for k_hc_up_mix4
+    hcum_cnt_n: usize = 0,
     kt_file: ktune.File = undefined, // autotune cache (ktune.zig); kt_loaded/kt_off gate it
     kt_loaded: bool = false,
     kt_off: bool = false, // ZINC_TUNE=0, or no cache home: today's choices, no timing
@@ -227,7 +229,7 @@ pub const Gpu = struct {
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
         self.spec.off = if (libc.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else hal.vulkan(); // (none on Vulkan yet)
         // ZINC_MVS_RW: most weight rows a matvec group takes (default 1: the plain kernels)
-        self.spec.max_rw = if (libc.getenv("ZINC_MVS_RW")) |v| std.fmt.parseInt(u16, std.mem.span(v), 10) catch 1 else 1;
+        self.spec.max_rw = if (libc.getenv("ZINC_MVS_RW")) |v| std.fmt.parseInt(u16, std.mem.span(v), 10) catch 2 else 2;
         self.ktInit();
         self.loadTune();
         return self;
@@ -773,6 +775,7 @@ pub const Gpu = struct {
         self.freeScratch();
         B.free(self.q6w); // (0 is a no-op)
         B.free(self.q6y);
+        B.free(self.hcum_cnt);
         B.destroyStream(self.stream);
         B.unloadModule(self.mod);
         if (self.mod80 != null) B.unloadModule(self.mod80);
@@ -1857,6 +1860,20 @@ pub const Gpu = struct {
         return self.mvHit(w, m.enc, m.rows, m.cols, x, y);
     }
 
+    /// Pre-allocate zeroed atomic counters for k_hc_up_mix4 before graph capture.
+    pub fn ensureHcumCnt(self: *Gpu, ng: usize) !void {
+        if (self.hcum_cnt_n >= ng) return;
+        const n = @max(ng, 64);
+        const p = try B.allocFor(.scratch, n * 4);
+        const z = try self.gpa.alloc(f32, n);
+        defer self.gpa.free(z);
+        @memset(z, 0);
+        try self.put(p, z);
+        B.free(self.hcum_cnt);
+        self.hcum_cnt = p;
+        self.hcum_cnt_n = n;
+    }
+
     /// k_rank_act_q, the hyper-connection's up matvec and k_mix_q in one launch (rank: the
     /// down projection's floats, out: the mixed input with its int8 slot), bit for bit what
     /// they give apart. False: this shape or backend has no such kernel; run them apart.
@@ -1866,12 +1883,17 @@ pub const Gpu = struct {
         if (!w.q8 or w.q6 or w.fact or w.gl != 6) return false;
         const H = up.rows / 4;
         const pk = (try self.specFor(.q8q8, up.rows, 256)) orelse return false;
-        if (pk.t != 16 or pk.rw != 1) return false; // (its sums are T = 16's, one row a group)
+        if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
         const sl = (try self.slotFor(out, H)) orelse return false;
-        if (self.hcum == null) self.hcum = self.func("k_hc_up_mix") catch {
+        const ng = H / 64;
+        if (self.hcum == null) self.hcum = self.func("k_hc_up_mix4") catch {
             self.hcum_off = true;
             return false;
         };
+        if (self.hcum_cnt_n < ng) {
+            if (self.mode != .direct) return false;
+            try self.ensureHcumCnt(ng);
+        }
         if (prof.on) prof.shape(up.rows, up.cols);
         var pw = w.dev;
         var pr = rank;
@@ -1879,10 +1901,11 @@ pub const Gpu = struct {
         var po = out;
         var pq = sl.xq;
         var ps = sl.xs;
+        var pc = self.hcum_cnt;
         var hh: u32 = @intCast(H);
         var iv = inv_hc;
-        var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &iv };
-        try self.launch(self.hcum.?, .{ @intCast(H / 64), 1, 1 }, .{ if (hal.vulkan()) @as(u32, 1024) else 512, 1, 1 }, 0, &params);
+        var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &pc, &hh, &iv };
+        try self.launch(self.hcum.?, .{ @intCast(H / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return true;
     }
 
@@ -1893,8 +1916,8 @@ pub const Gpu = struct {
         const w = self.findHit(down) orelse return false;
         if (!w.q8 or w.q6 or w.fact or w.gl != 6) return false;
         const pk = (try self.specFor(.q8q8, down.rows, 512)) orelse return false;
-        if (pk.t != 32 or pk.rw != 1) return false; // (its sums are T = 32's, one row a group)
-        if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512") catch {
+        if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
+        if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512_r2") catch {
             self.siluq_off = true;
             return false;
         };
@@ -1905,7 +1928,7 @@ pub const Gpu = struct {
         var py = y;
         var rows: u32 = @intCast(down.rows);
         var params = [_]?*anyopaque{ &pw, &pg, &pu, &py, &rows };
-        try self.launch(self.siluq.?, .{ @intCast((down.rows + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        try self.launch(self.siluq.?, .{ @intCast((down.rows + 15) / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return true;
     }
 

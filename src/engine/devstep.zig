@@ -354,6 +354,7 @@ pub const Dev = struct {
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
+        if (!hal.metal and !hal.vulkan() and c.hidden_size >= 64) try gpu.ensureHcumCnt(c.hidden_size / 64);
         if (model.qch) |*q| {
             const qd = try gpa.create(@import("qch_dev.zig").Dev);
             errdefer gpa.destroy(qd);

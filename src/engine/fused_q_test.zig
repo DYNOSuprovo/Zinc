@@ -114,14 +114,18 @@ test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit"
         var p3 = [_]?*anyopaque{ &pn, &pg, &o, &oq, &os, &hh, &hc };
         try gpu.launch(try gpu.func("k_mix_q"), .{ (H / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p3);
     }
-    { // fused
-        try gpu.put(dr, &rank);
+    { // fused (128-block k_hc_up_mix4 across 2 back-to-back launches to verify counter reset)
+        try gpu.ensureHcumCnt(H / 64);
         var o = outs[1][0];
         var oq = outs[1][1];
         var os = outs[1][2];
+        var pc = gpu.hcum_cnt;
         var hh: u32 = H;
-        var p = [_]?*anyopaque{ &pw, &pr, &pn, &o, &oq, &os, &hh, &inv_hc };
-        try gpu.launch(try gpu.func("k_hc_up_mix"), .{ H / 64, 1, 1 }, .{ 512, 1, 1 }, 0, &p);
+        for (0..2) |_| {
+            try gpu.put(dr, &rank);
+            var p = [_]?*anyopaque{ &pw, &pr, &pn, &o, &oq, &os, &pc, &hh, &inv_hc };
+            try gpu.launch(try gpu.func("k_hc_up_mix4"), .{ H / 16, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        }
     }
     var got: [2][3][]f32 = undefined;
     for (&got, outs) |*g, b| for (g, b, [_]usize{ H, H / 4, H / 64 }) |*o, p, len| {
@@ -275,11 +279,11 @@ test "k_mv_silu_q8_512 equals k_silu_mul_q then mvs_q8q8_512_32, bit for bit" {
         var p2 = [_]?*anyopaque{ &pw, &pq, &ps, &py, &nr };
         try gpu.launch(try gpu.func("mvs_q8q8_512_32"), .{ rows * 32 / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
     }
-    { // fused
+    { // fused (r1 and r2 both bit-exact)
         try gpu.put(dg, &g);
         var py = y[1];
         var p = [_]?*anyopaque{ &pw, &pg, &pu, &py, &nr };
-        try gpu.launch(try gpu.func("k_mv_silu_q8_512"), .{ rows / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        try gpu.launch(try gpu.func("k_mv_silu_q8_512_r2"), .{ rows / 16, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
     }
     var got: [2][]f32 = undefined;
     for (&got, y) |*o, p| {
