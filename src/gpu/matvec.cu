@@ -2786,9 +2786,10 @@ template <int S> __device__ __forceinline__ unsigned nib4(unsigned b, int h) {
 
 // TC: the tensor cores (mma m8n8k16, sm_75+), warp w on rows 16 (w % 4), slots 16 (w / 4);
 // the same int32 sums and scale order as dp4a: the same floats
-template <bool BP3, bool TC>
+template <bool BP3, bool TC, bool STRIDED = false>
 __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
-                                       const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
+                                       const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols,
+                                       size_t slot_stride = 0) {
     const unsigned TB = BP3 ? 384 : 512;
     __shared__ __align__(16) unsigned char raw[8 * 512];
     __shared__ __align__(16) signed char sW[64 * XP_S];
@@ -2797,8 +2798,10 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
     __shared__ unsigned srow[XP_TN];
     uint4 it = work[blockIdx.y];
     unsigned tid = threadIdx.x, ng = cols / 128, rt0 = blockIdx.x * 8;
-    const unsigned char *m = w + (size_t)it.x * (rows / 8) * ng * TB;
-    const unsigned short *ms = sc + (size_t)it.x * rows * ng;
+    const unsigned char *m = w + (size_t)it.x * (STRIDED ? slot_stride : (size_t)(rows / 8) * ng * TB);
+    const unsigned short *ms = STRIDED
+        ? (const unsigned short *)((const unsigned char *)sc + (size_t)it.x * slot_stride)
+        : sc + (size_t)it.x * rows * ng;
     if (tid < XP_TN) srow[tid] = tid < it.z ? (order ? order[it.y + tid] / k : it.y + tid) : 0xffffffffu;
     __syncthreads();
     unsigned tr = tid & 31, tt = tid >> 5;
@@ -2933,6 +2936,19 @@ extern "C" __global__ void __launch_bounds__(256) k_xpf_dn(const unsigned char *
     xpTile<false, false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
 }
 
+// resident slot layout (XCache.res[li]): experts strided by slot_stride bytes
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_res(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                               const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols,
+                                                               unsigned long long slot_stride) {
+    xpTile<true, false, true>(w, sc, work, xq, xs, order, k, out, rows, cols, (size_t)slot_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_res(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                               const float *xs, float *out, unsigned rows, unsigned cols,
+                                                               unsigned long long slot_stride) {
+    xpTile<false, false, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols, (size_t)slot_stride);
+}
+
 #if XP_MMA
 extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                               const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
@@ -2942,6 +2958,18 @@ extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_tc(const unsigned cha
 extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                               const float *xs, float *out, unsigned rows, unsigned cols) {
     xpTile<false, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_res_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                                  const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols,
+                                                                  unsigned long long slot_stride) {
+    xpTile<true, true, true>(w, sc, work, xq, xs, order, k, out, rows, cols, (size_t)slot_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_res_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                                  const float *xs, float *out, unsigned rows, unsigned cols,
+                                                                  unsigned long long slot_stride) {
+    xpTile<false, true, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols, (size_t)slot_stride);
 }
 #endif
 

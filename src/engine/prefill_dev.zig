@@ -219,7 +219,41 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // decode's attention mirror is rebuilt from the host after every prefill (push marks it
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
+    // unmap empty or barely-populated decode cache slabs during prefill so chunkPlan gets 4K chunks without lending lm_head
+    var xc_slabs: usize = 0;
+    if (tokens.len >= 512 and @import("xadapt.zig").active == null) if (d.xc) |xc_| {
+        const empty = xc_.s.fills == 0;
+        const sparse = tokens.len >= 2048 and xc_.s.fills <= 32;
+        if (!xc_.region.fixed and xc_.region.mapped > 0 and xc_.s.n_pending == 0 and (empty or sparse)) {
+            const prev = xc_.region.mapped;
+            hal.Backend.syncStream(gpu.stream) catch {};
+            if (xc_.region.resize(0)) |_| {
+                if (!empty) {
+                    for (0..xc_.s.total()) |sl| xc_.s.evict(sl);
+                }
+                xc_slabs = prev;
+            } else |_| {}
+        }
+    };
     const b = &d.pf;
+    defer if (xc_slabs > 0) {
+        const xc_ = d.xc.?;
+        xc_.region.resize(xc_slabs) catch {
+            gpu.dropSlots();
+            b.free(d);
+            gpu.dropBq();
+            d.dropScratch();
+            xc_.region.resize(xc_slabs) catch {};
+        };
+        if (xc_.region.mapped < xc_slabs) {
+            const cap_slots = xc_.region.bytes() / xc_.stride;
+            var nres_c: usize = 0;
+            for (xc_.res) |p| nres_c += @intFromBool(p != 0);
+            const non_res = xc_.layers -| nres_c;
+            const q = if (non_res > 0) cap_slots / non_res else 0;
+            xc_.setQuota(nres_c, q) catch {};
+        }
+    };
     const plan = chunkPlan(m, st, d, tokens.len, @max(1, per_in), gpu.lendable(m.lm_head));
     var per = plan.per;
     // the lm_head's VRAM to the expert ring for the prompt (its bytes wait on the host; back
@@ -290,7 +324,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // at long context decode's mirror (rebuilt after the prompt anyway) gives up its VRAM
     if (total > long_from) if (d.ad) |x| x.dropMirror();
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
-    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0) else 0) else 0;
+    const n_res = resCount(m, d);
+    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytesRes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0, n_res < m.layers.len) else 0) else 0;
     // decode's expert cache (serve) gives back what attention's K/V (with the reserve it sizes
     // its slots by), the selection's keys and the ring have yet to take: not a kept copy (D5)
     if (hal.oom_hook) |h| if (tokens.len >= 1024) {
@@ -343,9 +378,11 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
-        // (a short tail whose copy would cost more than the CPU's experts: on the CPU)
-        const on_gpu = if (xp) |x| n >= x.min_tokens and streamPays(x, c, n) and try x.begin(n) else false;
-        if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d}\n", .{ done, n, if (on_gpu) xp.?.eg else 0, E });
+        // (a short tail whose copy would cost more than the CPU's experts: on the CPU; resident layers still run on GPU)
+        const want_stream = if (xp) |x| x.spans.len > 0 and n >= x.min_tokens and streamPays(x, c, n) else false;
+        const want_res = if (xp) |x| x.n_res > 0 and n >= 2 else false;
+        const on_gpu = if (xp) |x| (want_stream or want_res) and try x.beginMode(n, want_stream) else false;
+        if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d} ({d} layers resident)\n", .{ done, n, if (on_gpu and want_stream and xp.?.ring != 0) xp.?.eg else 0, E, if (on_gpu) xp.?.n_res else 0 });
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 try gpu.get(ch.streams[0 .. n * H4], b.streams);
@@ -415,7 +452,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
             try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
             pp.mark(.moe_mm);
-            if (on_gpu and xp.?.has(li)) {
+            if (on_gpu and xp.?.hasRes(li)) {
+                try routedOnGpuRes(c, st, xp.?, &ch, b, li, n);
+            } else if (on_gpu and want_stream and xp.?.ring != 0 and xp.?.has(li)) {
                 try routedOnGpu(c, st, mo, xp.?, &ch, b, li, n);
             } else if (n <= 255 and @import("pf_xcache.zig").usable(d, c, st, mo, li) and xrx.ok(d, arena.allocator(), H, @min(255, tokens.len, per))) {
                 // short chunk: the VRAM cache's hits beside the CPU's misses (B4), same bits
@@ -650,6 +689,42 @@ pub fn gpuRoutes(k: usize) bool {
     return !route_off and k <= 32;
 }
 
+fn routedOnGpuRes(c: anytype, st: *State, x: *xpf.XPf, ch: *prefill.Chunk, b: *Bufs, li: usize, n: usize) !void {
+    const H = c.hidden_size;
+    const E = c.num_experts;
+    const gpu = x.gpu;
+    const k = c.top_k;
+    if (!gpuRoutes(k)) {
+        try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+        moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]);
+    } else {
+        var pl = b.logits;
+        var Eu: u32 = @intCast(E);
+        var ku: u32 = @intCast(k);
+        var norm: u32 = @intFromBool(c.norm_topk_prob);
+        var ps = b.rsel;
+        var pw = b.rw;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &norm, &ps, &pw };
+        try gpu.launch(try gpu.func("k_route_n"), .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(@ptrCast(ch.mb.sel[0 .. n * k]), b.rsel);
+        try gpu.get(ch.mb.wts[0 .. n * k], b.rw);
+        moe.sortSlots(&ch.mb, n * k, E);
+    }
+    const rtr = @import("route_trace.zig");
+    if (rtr.on()) rtr.add(c.layer_kinds.len, E, k, li, n, k, k, ch.mb.sel, ch.mb.wts);
+    pp.mark(.route);
+    const tm = @import("gpu.zig").Gpu.now();
+    defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+    var used: usize = 0;
+    if (ttft.on()) for (0..E) |e| {
+        used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
+    };
+    try x.launchRes(li, &ch.mb, n, b.x);
+    ttft.experts(used, E, 0);
+    try x.finish(n, b.y, false);
+    pp.mark(.xsum);
+}
+
 fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *prefill.Chunk, b: *Bufs, li: usize, n: usize) !void {
     const H = c.hidden_size;
     const E = c.num_experts;
@@ -749,6 +824,18 @@ const lend_ms_per_gb: f64 = 200;
 /// run the prompt (experts streamed or on the CPU, the lm_head lent to the ring or not) gets
 /// its largest chunk; the least modelled time wins. ZINC_PF_LEND=0|1 and ZINC_XPF=0 pin
 /// those choices. `head`: bytes the lm_head would lend (0: none).
+fn resCount(m: *const Model, d: *const Dev) usize {
+    if (hal.metal or hal.vulkan()) return 0;
+    const xc_ = d.xc orelse return 0;
+    var n: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        if (xc_.resident(li)) if (l.moe.bp) |bp| if (bp.gu.len > 0 and bp.gu[0].kind == .bp3 and bp.dn[0].kind == .q4) {
+            n += 1;
+        };
+    }
+    return n;
+}
+
 fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize, head: usize) Plan {
     const lend_env: ?bool = if (std.c.getenv("ZINC_PF_LEND")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else null;
     const can_lend = head > 0 and (lend_env orelse true) and n_tok >= lend_min;
@@ -772,6 +859,8 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     const cache = if (hal.oom_hook != null) if (@import("xadapt.zig").active) |a| a.x.heldBytes() else 0 else 0;
     const free = d.gpu.freeVram() + d.pf.cap * buf + held + held_sel + cache;
     const layers = m.layers.len;
+    const n_res = resCount(m, d);
+    const need_ring = n_res < layers;
     // (none fits: the caller's chunk, the streamer and attention asking for themselves)
     var best: Plan = .{ .per = per, .stream = can_stream };
     var best_ms = std.math.inf(f64);
@@ -779,7 +868,7 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     for ([_]bool{ true, false }) |stream| {
         if (stream and !can_stream) continue;
         for ([_]bool{ false, true }) |lend| {
-            if (lend and !(stream and can_lend)) continue;
+            if (lend and !(stream and can_lend and need_ring)) continue;
             const lent: usize = if (lend) head else 0;
             for (0..cands.len + 1) |i| {
                 const cand = if (i < cands.len) cands[i] else per; // (the caller's last)
@@ -787,7 +876,7 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
                 // attention at its least (a slot of K/V: layers take turns sending theirs up)
                 const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
                 const sel = PfSel.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, cand);
-                const xp = if (stream and cand >= opts.?.min_tokens) streamDriverBytes(c, cand, lent) else 0;
+                const xp = if (stream and (cand >= opts.?.min_tokens or n_res > 0)) streamDriverBytesRes(c, cand, lent, need_ring and cand >= opts.?.min_tokens) else 0;
                 // (attention leaves 300 MB free; 50 MB of slack)
                 if (cand * tok + xp + kv + sel + (350 << 20) > free) continue;
                 const n = @min(cand, n_tok);
@@ -809,12 +898,16 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
 /// (xpf.acquire's carving: ring and work buffers there if they fit, else the ring alone):
 /// a layer of ring, its work buffers, and the 300 MB it leaves free.
 fn streamDriverBytes(c: anytype, n: usize, lent: usize) u64 {
+    return streamDriverBytesRes(c, n, lent, true);
+}
+
+fn streamDriverBytesRes(c: anytype, n: usize, lent: usize, with_ring: bool) u64 {
     const H = c.hidden_size;
     const I = c.moe_inter;
-    const ring = c.num_experts * expertBytes(c);
+    const ring = if (with_ring) c.num_experts * expertBytes(c) else 0;
     const act = n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
     if (ring + act + 8 * 256 <= lent) return 0;
-    if (ring <= lent) return act + (300 << 20);
+    if (with_ring and ring <= lent) return act + (300 << 20);
     return ring + act + (300 << 20);
 }
 
@@ -824,14 +917,16 @@ fn streamDriverBytes(c: anytype, n: usize, lent: usize) u64 {
 fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts or d.xpf_off) return null;
     const o = xpf.Opts.fromEnv() orelse return null;
-    if (cap < o.min_tokens) return null;
+    const n_res = resCount(m, d);
+    if (cap < o.min_tokens and (n_res == 0 or cap < 2)) return null;
+    const res_opt: ?xpf.XPf.Res = if (n_res > 0) .{ .ptrs = d.xc.?.res, .stride = d.xc.?.slot_bytes, .off = d.xc.?.off } else null;
     if (d.xpf) |x| {
         // (experts attached again since: its spans are stale)
-        const same = for (m.layers, 0..) |*l, li| {
+        const same = if (x.spans.len == 0) true else for (m.layers, 0..) |*l, li| {
             if (x.has(li)) break if (l.moe.bp) |bp| x.spans[0][0].ptr == bp.gu[0].data else false;
         } else false;
         const rewarm = x.unpinned_warm and !@import("warm.zig").pinUnsafe(); // can pin now
-        if (x.cap >= cap and same and !rewarm) return x;
+        if (x.cap >= cap and same and !rewarm and x.matchesRes(res_opt)) return x;
         x.deinit();
         d.xpf = null;
     }
@@ -840,7 +935,8 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (m.layers.len > layers.len) return null;
     for (m.layers, layers[0..m.layers.len]) |*l, *o2| o2.* = if (l.moe.bp) |bp| bp else null;
     const io: ?std.Io = if (st.pool) |p| p.io else null;
-    d.xpf = xpf.XPf.init(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o) catch |e| blk: {
+    const want_ring = cap >= o.min_tokens;
+    d.xpf = xpf.XPf.initRes(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o, res_opt, want_ring) catch |e| blk: {
         @import("diag.zig").set("{s}", .{@errorName(e)});
         break :blk null;
     };
@@ -852,7 +948,7 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     };
     x.min_tokens = o.min_tokens;
     attachCache(x, d, m); // held experts copy device-to-device (B3); null: as before
-    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} of {d} a layer, {d} slots of {d} ({d} MB), {s}, copy {d:.1} GB/s{s}\n", .{ x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.reg != null) "pinned in place" else "through a pinned ring", x.cost.copy_gbs, if (xpf.measured_copy_gbs != null) " measured" else "" });
+    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} layers resident, {d} streamed ({d} of {d} a layer, {d} slots of {d} ({d} MB), {s}, copy {d:.1} GB/s{s})\n", .{ x.n_res, x.spans.len, x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.spans.len == 0) "all resident" else if (x.reg != null) "pinned in place" else "through a pinned ring", x.cost.copy_gbs, if (xpf.measured_copy_gbs != null) " measured" else "" });
     return x;
 }
 

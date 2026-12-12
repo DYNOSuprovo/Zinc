@@ -792,3 +792,42 @@ test "experts streamed through a matrix's lent VRAM give the same floats; restor
         try testing.expectEqualSlices(f32, y0, y1);
     }
 }
+
+test "resident VRAM experts match streamed prefill experts bit for bit" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    const c = try chunk(a, rnd, N);
+    const plain = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
+    defer plain.deinit();
+    const xcache = @import("xcache.zig");
+    const xc = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 0, K, .{ .bits = .{ 3, 4 } })).?;
+    defer xc.deinit();
+    try xc.makeResident(0, r.layers[0].?, .experts);
+    const res: xpf.XPf.Res = .{ .ptrs = xc.res, .stride = xc.slot_bytes, .off = xc.off };
+    const xr = (try xpf.XPf.initRes(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 }, res, true)).?;
+    defer xr.deinit();
+    try testing.expect(xr.hasRes(0) and !xr.has(0) and xr.has(1) and !xr.hasRes(1));
+    try testing.expect(try xr.beginMode(N, true));
+    const xd = try gpu.allocF32(N * H);
+    defer gpu.freeDev(xd);
+    const yd = try gpu.allocF32(N * H);
+    defer gpu.freeDev(yd);
+    try gpu.put(xd, c.x);
+    const want0 = try run(gpu, plain, a, r, c, N, 0);
+    try xr.launchRes(0, &c.b, N, xd);
+    try xr.finish(N, yd, false);
+    const got0 = try a.alloc(f32, N * H);
+    try gpu.get(got0, yd);
+    for (want0, got0) |w, g| try testing.expectEqual(w, g);
+    // layer 1 still streams normally beside resident layer 0
+    const want1 = try run(gpu, plain, a, r, c, N, 1);
+    const got1 = try run(gpu, xr, a, r, c, N, 1);
+    for (want1, got1) |w, g| try testing.expectEqual(w, g);
+}

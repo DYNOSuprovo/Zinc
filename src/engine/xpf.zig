@@ -217,6 +217,11 @@ pub const XPf = struct {
     lix: []i32, // model layer -> streamed layer, or -1
     spans: []Spans,
     seeds: []?[2]u32,
+    res: []Ptr = &.{}, // model layer -> resident VRAM experts (XCache.res), 0 if not resident
+    res_seeds: []?[2]u32 = &.{},
+    res_stride: usize = 0,
+    res_off: [4]usize = .{ 0, 0, 0, 0 },
+    n_res: usize = 0,
     ring: Ptr = 0,
     copy: hal.Stream = null,
     ev_free: [max_ring]hal.Event = @splat(null),
@@ -249,6 +254,9 @@ pub const XPf = struct {
     wmax: usize,
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
+    k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
+
+    pub const Res = struct { ptrs: []const Ptr, stride: usize, off: [4]usize };
 
     /// Layers launched (tests check the experts streamed).
     pub var launches: usize = 0;
@@ -262,15 +270,21 @@ pub const XPf = struct {
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
+        return initRes(gpa, gpu, io, layers, E, H, I, k, cap, o, null, true);
+    }
+
+    /// init with optional VRAM-resident layers (XCache.res) run directly without PCIe copies;
+    /// want_ring false allocates only work buffers for resident layers (short prompts).
+    pub fn initRes(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts, res: ?Res, want_ring: bool) !?*XPf {
         short = false;
         if (E > xl.max_experts) return refuse("experts past the stack buffers");
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
         const eg = E - @as(usize, @intFromFloat(@round((o.cpu orelse 0) * @as(f32, @floatFromInt(E)))));
-        if (eg == 0) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
-        const pe = @min(o.piece, eg);
-        const ppl = (eg + pe - 1) / pe;
+        if (eg == 0 and res == null) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
+        const pe = @max(1, @min(o.piece, @max(1, eg)));
+        const ppl = if (eg > 0) (eg + pe - 1) / pe else 1;
         const slot_bytes = pe * (per[0] + per[1] + per[2] + per[3]);
         const wmax = P / TN + E;
         const tab_words = 4 * wmax + 3 * P;
@@ -283,17 +297,39 @@ pub const XPf = struct {
         x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .auto = o.cpu == null, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, layers.len);
+        x.res = try gpa.alloc(Ptr, layers.len);
+        @memset(x.res, 0);
+        x.res_seeds = try gpa.alloc(?[2]u32, layers.len);
+        @memset(x.res_seeds, null);
+        const can_res = res != null and !hal.metal and !hal.vulkan();
         var n: usize = 0;
-        for (layers, x.lix) |l, *ix| {
+        for (layers, x.lix, 0..) |l, *ix, li| {
             ix.* = -1;
             if (l) |ly| if (spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max))) {
-                ix.* = @intCast(n);
-                n += 1;
+                if (can_res and li < res.?.ptrs.len and res.?.ptrs[li] != 0) {
+                    x.res[li] = res.?.ptrs[li];
+                    x.res_seeds[li] = if (ly.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
+                    x.n_res += 1;
+                } else if (eg > 0) {
+                    ix.* = @intCast(n);
+                    n += 1;
+                }
             };
         }
-        if (n == 0 or (!o.pin and io == null)) {
+        if ((n == 0 and x.n_res == 0) or (n > 0 and !o.pin and io == null)) {
             x.deinit();
             return refuse("no layer's experts in the streamable formats");
+        }
+        if (x.n_res > 0) {
+            x.res_stride = res.?.stride;
+            x.res_off = res.?.off;
+            const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
+            x.k_res[0] = try gpu.func(if (use_tc) "k_xpf_gu_res_tc" else "k_xpf_gu_res");
+            x.k_res[1] = try gpu.func(if (use_tc) "k_xpf_dn_res_tc" else "k_xpf_dn_res");
+        }
+        if (n == 0) {
+            x.min_r = 0;
+            x.want_r = 0;
         }
         x.spans = try gpa.alloc(Spans, n);
         x.seeds = try gpa.alloc(?[2]u32, n);
@@ -320,11 +356,11 @@ pub const XPf = struct {
         @memset(x.ev_end, null);
         x.skip = o.skip;
         x.early = o.early;
-        if (o.skip) for (x.ev_beg, x.ev_end) |*a, *b| {
+        if (o.skip and n > 0) for (x.ev_beg, x.ev_end) |*a, *b| {
             a.* = B.createTimedEvent() orelse return error.GpuEventFailed;
             b.* = B.createTimedEvent() orelse return error.GpuEventFailed;
         };
-        if (o.skip) for (&x.ev_l) |*e| {
+        if (o.skip and n > 0) for (&x.ev_l) |*e| {
             e.* = B.createTimedEvent() orelse return error.GpuEventFailed;
         };
         x.cost = measuredCost();
@@ -332,43 +368,68 @@ pub const XPf = struct {
         x.order = o.order;
         @memset(x.pshare, 1 / @as(f32, @floatFromInt(E)));
         x.forget();
-        if (o.hot) |p| x.loadHot(p);
+        if (o.hot) |p| if (n > 0) x.loadHot(p);
         x.host = try gpa.alloc(u32, tab_words);
         x.wstart = try gpa.alloc(u32, ppl + 1);
         x.all = try gpu.allocFor(.prefill, 1);
         try gpu.put(x.all, &.{@bitCast(@as(u32, 0xffffffff))});
-        x.copy = B.createStream() orelse return error.NoGpu;
-        for (x.ev_free[0..want_r], x.ev_copied[0..want_r]) |*a, *b| {
-            a.* = B.createEvent() orelse return error.GpuEventFailed;
-            b.* = B.createEvent() orelse return error.GpuEventFailed;
+        if (n > 0) {
+            x.copy = B.createStream() orelse return error.NoGpu;
+            for (x.ev_free[0..want_r], x.ev_copied[0..want_r]) |*a, *b| {
+                a.* = B.createEvent() orelse return error.GpuEventFailed;
+                b.* = B.createEvent() orelse return error.GpuEventFailed;
+            }
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
         if (gpu.hasTc() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
             x.k_[2] = try gpu.func("k_xpf_gu_tc");
             x.k_[5] = try gpu.func("k_xpf_dn_tc");
         }
-        if (!try x.acquire()) {
+        const need_ring = n > 0 and want_ring;
+        var ok = try x.acquireMode(need_ring);
+        if (!ok and need_ring and x.n_res > 0) ok = try x.acquireMode(false);
+        if (!ok) {
             x.deinit();
             short = true;
             return null;
         }
-        // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
-        x.unpinned_warm = o.pin and @import("warm.zig").pinUnsafe();
-        if (o.pin and !x.unpinned_warm) x.pin();
-        if (x.reg == null) {
-            const i = io orelse {
-                x.deinit();
-                return refuse("cannot page-lock the experts, and no thread pool for the pinned ring");
-            };
-            x.stager = try Stager.init(gpa, i, x.copy, 4 * pe);
+        if (n > 0) {
+            // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
+            x.unpinned_warm = o.pin and @import("warm.zig").pinUnsafe();
+            if (o.pin and !x.unpinned_warm) x.pin();
+            if (x.reg == null) {
+                const i = io orelse {
+                    x.deinit();
+                    return refuse("cannot page-lock the experts, and no thread pool for the pinned ring");
+                };
+                x.stager = try Stager.init(gpa, i, x.copy, 4 * pe);
+            }
         }
         return x;
     }
 
-    /// The ring and work buffers, as many slots as the budget gives (false: refused). With
-    /// VRAM lent (`lent`): the ring there, beside the work buffers if a layer's ring still
-    /// fits, else alone; the driver gives what is left over.
-    fn acquire(x: *XPf) !bool {
+    /// The ring (if with_ring) and work buffers, as many slots as the budget gives (false: refused).
+    fn acquireMode(x: *XPf, with_ring: bool) !bool {
+        if (!with_ring or x.spans.len == 0) {
+            x.R = 0;
+            const lb = if (lent) |l| l.bytes else 0;
+            x.carve = lb >= x.act + 8 * carve_align;
+            if (!x.carve) {
+                const got: u64 = if (planner) |p| p(x.act, x.act) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+                if (got < x.act) {
+                    diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ x.act >> 20, got >> 20 });
+                    return false;
+                }
+            }
+            x.allocAll() catch |e| {
+                x.release();
+                if (e != error.GpuOom) return e;
+                diag.set("{d} MB of VRAM for the work buffers refused", .{x.act >> 20});
+                return false;
+            };
+            if (x.carve) carves += 1;
+            return true;
+        }
         const lb = if (lent) |l| l.bytes else 0;
         const beside = @min(x.want_r, (lb -| (x.act + 8 * carve_align)) / x.slot_bytes);
         const alone = @min(x.want_r, lb / x.slot_bytes);
@@ -419,6 +480,7 @@ pub const XPf = struct {
         const lb = lent.?.bytes;
         var at: usize = 0;
         for (x.sizes(), &r) |sz, *o| {
+            if (sz == 0) continue;
             const a = std.mem.alignForward(usize, at, carve_align);
             if (a + sz > lb) continue;
             o.* = a + 1;
@@ -437,6 +499,10 @@ pub const XPf = struct {
         const cv = x.carved();
         x.own = 0;
         for (x.bufs(), x.sizes(), cv, 0..) |p, sz, o, i| {
+            if (sz == 0) {
+                p.* = 0;
+                continue;
+            }
             if (o > 0) {
                 p.* = lent.?.dev + (o - 1);
             } else {
@@ -513,6 +579,8 @@ pub const XPf = struct {
         x.gpa.free(x.used);
         B.free(x.all);
         x.gpa.free(x.lix);
+        x.gpa.free(x.res);
+        x.gpa.free(x.res_seeds);
         x.gpa.free(x.spans);
         x.gpa.free(x.seeds);
         x.gpa.free(x.host);
@@ -547,17 +615,46 @@ pub const XPf = struct {
         x.fresh = true;
     }
 
+    /// Whether model layer li runs directly from VRAM-resident experts.
+    pub fn hasRes(x: *const XPf, li: usize) bool {
+        return li < x.res.len and x.res[li] != 0;
+    }
+
+    /// Whether cached resident pointers still match XCache's current resident layers.
+    pub fn matchesRes(x: *const XPf, res: ?Res) bool {
+        if (res == null) return x.n_res == 0;
+        const r = res.?;
+        if (x.n_res > 0 and (x.res_stride != r.stride or !std.mem.eql(usize, &x.res_off, &r.off))) return false;
+        for (x.res, 0..) |p, li| {
+            const cur: Ptr = if (li < r.ptrs.len) r.ptrs[li] else 0;
+            if (p != cur) return false;
+        }
+        return true;
+    }
+
     /// At a chunk of n tokens' start: get the first layer's pieces copying under the trunk.
     /// False: no VRAM for it now (the chunk's experts run on the CPU).
     pub fn begin(x: *XPf, n: usize) !bool {
-        if (x.ring == 0 and !try x.acquire()) return false;
-        x.settle();
-        if (x.auto) try x.share(autoEg(x, n));
-        if (x.fresh) { // nothing in flight: each layer's order for this chunk
-            for (0..x.spans.len) |ix| x.decide(ix, n);
-            x.fresh = false;
+        return x.beginMode(n, true);
+    }
+
+    pub fn beginMode(x: *XPf, n: usize, want_stream: bool) !bool {
+        const need_ring = want_stream and x.spans.len > 0;
+        if (x.xq == 0 or (need_ring and x.ring == 0)) {
+            if (x.xq != 0) x.release();
+            var ok = try x.acquireMode(need_ring);
+            if (!ok and need_ring and x.n_res > 0) ok = try x.acquireMode(false);
+            if (!ok) return false;
         }
-        try x.seek(0);
+        if (need_ring and x.ring != 0) {
+            x.settle();
+            if (x.auto) try x.share(autoEg(x, n));
+            if (x.fresh) { // nothing in flight: each layer's order for this chunk
+                for (0..x.spans.len) |ix| x.decide(ix, n);
+                x.fresh = false;
+            }
+            try x.seek(0);
+        }
         return true;
     }
 
@@ -994,6 +1091,86 @@ pub const XPf = struct {
         for (x.last[ix * x.E ..][0..x.E], 0..) |*c, e| c.* = b.start[e + 1] - b.start[e];
         x.pend = ix;
         x.n_last = n;
+        pp.mark(.xker);
+    }
+
+    /// Queue all E experts of VRAM-resident layer li (zero PCIe copy, single launch per stage).
+    pub fn launchRes(x: *XPf, li: usize, b: *const moe.Batch, n: usize, xd: Ptr) !void {
+        const gpu = x.gpu;
+        const H = x.H;
+        const I = x.I;
+        const P = n * x.k;
+        std.debug.assert(n <= x.cap and x.hasRes(li));
+        launches += 1;
+        const Pc = x.cap * x.k;
+        const work = x.host[0 .. 4 * x.wmax];
+        const order = x.host[4 * x.wmax ..][0..Pc];
+        const inv = x.host[4 * x.wmax + Pc ..][0..Pc];
+        const wts = x.host[4 * x.wmax + 2 * Pc ..][0..Pc];
+        @memcpy(order[0..P], b.order[0..P]);
+        @memcpy(wts[0..P], @as([]const u32, @ptrCast(b.wts[0..P])));
+        for (order[0..P], 0..) |sl, i| inv[sl] = @intCast(i);
+        var nw: u32 = 0;
+        for (0..x.E) |e| {
+            var t = b.start[e];
+            const end = b.start[e + 1];
+            while (t < end) : (t += TN) {
+                work[4 * nw ..][0..4].* = .{ @intCast(e), t, @min(TN, end - t), 0 };
+                nw += 1;
+            }
+        }
+        try gpu.put(x.tab, @ptrCast(x.host));
+        var px = xd;
+        var pq = x.xq;
+        var ps = x.xs;
+        const seeds = x.res_seeds[li];
+        if (seeds) |sd| {
+            var cols: u32 = @intCast(H);
+            var seed = sd[0];
+            var p = [_]?*anyopaque{ &px, &pq, &ps, &cols, &seed };
+            try gpu.launch(x.k_[1], .{ @intCast(n), 1, 1 }, .{ @intCast(@min(1024, H / 2)), 1, 1 }, 0, &p);
+        } else {
+            var flat: u32 = @intCast(n * H);
+            var p = [_]?*anyopaque{ &px, &pq, &ps, &flat };
+            try gpu.launch(x.k_[0], .{ @intCast((n * H / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        }
+        if (nw > 0) {
+            const base = x.res[li];
+            var w = base + x.res_off[0];
+            var sc = base + x.res_off[1];
+            var wk = x.tab;
+            var ord = x.tab + 16 * x.wmax;
+            var kk: u32 = @intCast(x.k);
+            var out = x.gu;
+            var rows: u32 = @intCast(2 * I);
+            var cols: u32 = @intCast(H);
+            var stride: u64 = x.res_stride;
+            var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols, &stride };
+            try gpu.launch(x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, 0, &p1);
+            var g = x.gu;
+            var all = x.all;
+            var a = x.aq;
+            var as = x.as;
+            var Iu: u32 = @intCast(I);
+            if (seeds) |sd| {
+                var seed = sd[1];
+                var p2 = [_]?*anyopaque{ &g, &all, &a, &as, &Iu, &seed };
+                try gpu.launch(x.k_[4], .{ @intCast(P), 1, 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+            } else {
+                var p2 = [_]?*anyopaque{ &g, &all, &a, &as, &Iu };
+                try gpu.launch(x.k_[3], .{ @intCast((I / 64 + 7) / 8), @intCast(P), 1 }, .{ 256, 1, 1 }, 0, &p2);
+            }
+            var wd = base + x.res_off[2];
+            var sd2 = base + x.res_off[3];
+            var aq = x.aq;
+            var asd = x.as;
+            var yk = x.yk;
+            var rows2: u32 = @intCast(H);
+            var cols2: u32 = @intCast(I);
+            var p3 = [_]?*anyopaque{ &wd, &sd2, &wk, &aq, &asd, &yk, &rows2, &cols2, &stride };
+            try gpu.launch(x.k_res[1], .{ rows2 / 64, nw, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        }
+        x.pend = null;
         pp.mark(.xker);
     }
 
