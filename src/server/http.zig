@@ -24,6 +24,7 @@ const Governor = @import("../gov/governor.zig").Governor;
 const Image = @import("../engine/session.zig").Image;
 const shutdown = @import("../sys/shutdown.zig");
 const tools_mod = @import("../tools/tools.zig");
+const beneath = @import("../tools/beneath.zig");
 const agent = @import("agent.zig");
 const agent_api = @import("agent_api.zig");
 const tools_http = @import("tools_http.zig");
@@ -384,6 +385,18 @@ fn hasHeader(req_hdrs: []const u8, name: []const u8) bool {
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) return true;
+    }
+    return false;
+}
+
+/// Whether header `name` carries `value` (any case, trimmed).
+fn headerValueIs(req_hdrs: []const u8, name: []const u8, value: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, req_hdrs, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[colon + 1 ..], " \t"), value)) return true;
     }
     return false;
 }
@@ -2460,6 +2473,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
     defer ledger.ram.getPtr(.requests).resize(ledgered, 0);
     var hdr_end: ?usize = null;
     var expected_total: usize = 0;
+    var cl_given = false; // a Content-Length header framed the body (B9 cuts the surplus only then)
     var saw_eof = false;
     // a client that drips bytes passes the per-read timeout; this bounds the whole read
     const deadline = nowMs() + cfg.read_timeout_ms;
@@ -2502,10 +2516,19 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
                     },
                     error.TooLarge => max_req_bytes,
                 };
+                cl_given = hasHeader(req_buf.items[0..p], "Content-Length");
                 expected_total = std.math.add(usize, hdr_end.?, cl) catch max_req_bytes + 1;
                 if (expected_total > max_req_bytes) {
                     sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
                     return;
+                }
+                // B10: a client waiting on Expect: 100-continue must not stall; refusals
+                // above have already returned, so they never get this interim reply
+                if (std.mem.endsWith(u8, std.mem.sliceTo(req_buf.items[0..p], '\r'), "HTTP/1.1") and
+                    headerValueIs(req_buf.items[0..p], "Expect", "100-continue") and
+                    req_buf.items.len < expected_total)
+                {
+                    writeAll(cfd, "HTTP/1.1 100 Continue\r\n\r\n") catch {};
                 }
             } else if (req_buf.items.len > max_header_bytes) {
                 return sendHttp(cfd, "431 Request Header Fields Too Large", "application/json", "{\"error\":{\"message\":\"headers exceed 64 KiB\"}}");
@@ -2514,6 +2537,11 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
         if (hdr_end != null and req_buf.items.len >= expected_total) break;
     }
     if (req_buf.items.len == 0) return;
+    // B9: the read loop may have overshot Content-Length into a pipelined request;
+    // handlers must see exactly the declared bytes. With no Content-Length there is no
+    // body by the spec, but a body sent in the same write as the headers was served as
+    // one before B9 (many tests send requests so): that stays as it was
+    if (cl_given and hdr_end != null and req_buf.items.len >= expected_total) req_buf.shrinkRetainingCapacity(expected_total);
     if (hdr_end == null or req_buf.items.len < expected_total) {
         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"the request ended before its headers or Content-Length\"}}");
         return;
@@ -2725,6 +2753,96 @@ fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: 
     }
 }
 
+/// Stream a `GET /zinc/files/...` download (B7/C9): a workspace file or an upload's
+/// `data`, sent in 64 KiB pieces like serveDisk. Returns false when `req` is not one
+/// (the buffered route in tools_http.zig handles the rest). Gate: the access verdict.
+fn serveFileDownload(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: libc.fd_t) bool {
+    if (!std.mem.startsWith(u8, req, "GET ")) return false;
+    const target = requestPath(req);
+    if (!std.mem.startsWith(u8, target, "/zinc/files")) return false;
+    const io = cfg.io orelse return false;
+    const store = (cfg.tools orelse return false).env.store orelse return false;
+    if (verdict(cfg, req, fd) != .ok) {
+        const r = refusal(verdict(cfg, req, fd), req);
+        sendHttp(fd, r.status, "application/json", r.body);
+        return true;
+    }
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rest = target["/zinc/files".len..];
+    var file: std.Io.File = undefined;
+    var dir: std.Io.Dir = undefined;
+    var mime_name: []const u8 = "file";
+    if (std.mem.startsWith(u8, rest, "/w/")) {
+        const p = rest[3..];
+        const slash = std.mem.indexOfScalar(u8, p, '/') orelse {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        const decoded = tools_http.percentDecode(a, p[slash + 1 ..]) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        const clean = tools_mod.files.cleanPath(a, decoded) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        mime_name = clean;
+        const ws_path = store.workspace(a, p[0..slash]) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        dir = std.Io.Dir.cwd().openDir(io, ws_path, .{}) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        defer dir.close(io);
+        file = beneath.openRead(io, dir, clean) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+    } else {
+        if (rest.len < 2 or rest[0] != '/') return false;
+        const id = rest[1..];
+        tools_mod.files.checkId(id) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        const info = store.info(a, id) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+        mime_name = info.name;
+        const data_path = std.fmt.allocPrint(a, "{s}/files/{s}/data", .{ store.root, id }) catch return true;
+        file = std.Io.Dir.cwd().openFile(io, data_path, .{}) catch {
+            sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+            return true;
+        };
+    }
+    defer file.close(io);
+    const st = file.stat(io) catch {
+        sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+        return true;
+    };
+    if (st.kind != .file) {
+        sendHttp(fd, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
+        return true;
+    }
+    var header_buf: [512]u8 = undefined;
+    const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ tools_http.mimeType(mime_name), st.size }) catch return true;
+    writeAll(fd, header) catch return true;
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < st.size) {
+        const n = file.readPositionalAll(io, buffer[0..@min(buffer.len, st.size - offset)], offset) catch break;
+        if (n == 0) break;
+        writeAll(fd, buffer[0..n]) catch break;
+        offset += n;
+    }
+    return true;
+}
+
 const static_api_names = access.api_roots;
 
 fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?[]u8 {
@@ -2865,6 +2983,8 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     if (std.mem.startsWith(u8, req, "GET ")) if (conv_api.split(std.mem.sliceTo(requestPath(req), '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stream") and verdict(cfg, req, fd) == .ok)
         return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
+    // B7 (C9): stream /zinc/files downloads instead of holding the file in RAM
+    if (serveFileDownload(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd, .{ .root = doc }) catch |err| {
         if (api) |route| reportChatFailure(fd, route, err, false, frontFit());
         return;
