@@ -175,6 +175,15 @@ pub fn zincTestGlobal(i: usize) ?Global {
             hOptU(&h, hal.fake_free);
             break :blk .{ .name = "hal.fake_free", .hash = h.final() };
         },
+        29 => blk: {
+            if (hal.fake_card) |k| {
+                h64(&h, 1);
+                h64(&h, k.total);
+                h64(&h, k.outside);
+                h64(&h, @intCast(k.refused));
+            } else h64(&h, 0);
+            break :blk .{ .name = "hal.fake_card", .hash = h.final() };
+        },
         9 => blk: {
             hBool(&h, load.qch_off);
             break :blk .{ .name = "load.qch_off", .hash = h.final() };

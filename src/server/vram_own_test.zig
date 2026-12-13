@@ -1,6 +1,9 @@
 //! The expert cache beside four decoding streams (D5): zn's own VRAM is not pressure,
 //! another program's is. GPU tier: the widened tiny model, a 40 MiB slot a layer, the
-//! governor's VRAM poll as serve runs it, the card filled to leave 1 GiB free.
+//! governor's VRAM poll as serve runs it. The card the controller polls is the test seam
+//! (hal.fake_card: an outside holding, as in vram_share_test), never the real card's
+//! reading: this GPU is shared, and in batch28 a real 0-bytes-free reading mid-decode
+//! shrank the cache 8->3 and failed this test (merge-logs run-1213-063221).
 const std = @import("std");
 const testing = std.testing;
 const hal = @import("../gpu/hal.zig");
@@ -13,14 +16,49 @@ const xcache = @import("../engine/xcache.zig");
 const xadapt = @import("../engine/xadapt.zig");
 const placement = @import("../engine/placement.zig");
 const gov = @import("../gov/governor.zig");
+const mem = @import("../mem/mem.zig");
 const dt = @import("../engine/determinism_test.zig");
 const sch = @import("scheduler_test.zig");
 
-// another program's VRAM: the driver's own allocator, not the HAL's (no ledger entry)
-extern "c" fn zinc_cuda_buf_alloc(bytes: usize) u64;
-extern "c" fn zinc_cuda_buf_free(p: u64) void;
-
 const MiB: u64 = 1 << 20;
+
+/// The card memInfo reports (hal.fake_card, read by the poll): `outside` is the other
+/// program's holding, the ledger fills the rest — as vram_share_test's card() builds it.
+/// The test moves `outside` to inject and release the other program.
+var card: hal.FakeCard = .{ .total = 0, .outside = 0 };
+
+fn otherMoves(by: i64) void {
+    if (by >= 0) card.outside += @intCast(by) else card.outside -|= @intCast(-by); // saturating: releasing more than held floors at 0
+}
+
+test "otherMoves saturates at zero instead of wrapping the outside holding" {
+    card = .{ .total = 100, .outside = 5 };
+    otherMoves(-10); // more released than held: the holding floors at 0, never wraps
+    try testing.expectEqual(@as(u64, 0), card.outside);
+    otherMoves(10);
+    try testing.expectEqual(@as(u64, 10), card.outside);
+}
+
+test "hal.fake_card is in the test runner's global snapshot, so a leak fails the test" {
+    const kit = @import("../testkit.zig");
+    const saved = hal.fake_card;
+    defer hal.fake_card = saved;
+    card = .{ .total = 1234567, .outside = 7654321 };
+    hal.fake_card = &card;
+    var set_hash: ?u64 = null;
+    for (0..64) |i| {
+        const g = kit.zincTestGlobal(i) orelse break;
+        if (std.mem.eql(u8, g.name, "hal.fake_card")) set_hash = g.hash;
+    }
+    hal.fake_card = null;
+    var null_hash: ?u64 = null;
+    for (0..64) |i| {
+        const g = kit.zincTestGlobal(i) orelse break;
+        if (std.mem.eql(u8, g.name, "hal.fake_card")) null_hash = g.hash;
+    }
+    try testing.expect(set_hash != null); // tracked at all (the entry exists)
+    try testing.expect(set_hash != null_hash); // and setting it moves the snapshot
+}
 
 /// Budget -> slots a layer by the cache's real stride (no resident layers).
 const Lin = struct {
@@ -30,10 +68,6 @@ const Lin = struct {
         return .{ .slots = @intCast(@min(max, b / per)) };
     }
 };
-
-fn free() u64 {
-    return hal.Backend.memInfo().?.free;
-}
 
 /// Wait up to `ms` for the cache to reach `cond` against `q` slots a layer.
 fn waitQuota(x: *const xcache.XCache, comptime cond: enum { eq, lt }, q: usize, ms: u64) bool {
@@ -92,12 +126,14 @@ test "VRAM: four streams keep the expert cache's slots; another program's VRAM t
         defer one[0].got.deinit(gpa);
         try sch.runAll(s, m, &one);
     }
-    // the rest of the card is another program's, but for 1 GiB
-    const f0 = free();
-    if (f0 < 1536 * MiB) return @import("../testkit.zig").skip("needs 1.5 GiB of free VRAM", .{});
-    const filler = zinc_cuda_buf_alloc(f0 - 1024 * MiB);
-    if (filler == 0) return error.SkipZigTest;
-    defer zinc_cuda_buf_free(filler);
+    // the controller polls the test's card, not the shared one: an outside holding that
+    // leaves 1 GiB free over the ledger, however busy the real GPU is (the cache's own
+    // slabs still allocate for real, so the card needs room for those)
+    // outside starts at the kernels figure decide() adds on top of the ledger, so its
+    // computed outside is 0 here and moves byte for byte with the other program's holding
+    card = .{ .total = mem.vramHeld() + mem.kernels.load(.monotonic) + 1024 * MiB, .outside = mem.kernels.load(.monotonic) };
+    hal.fake_card = &card;
+    defer hal.fake_card = null;
     var g = gov.Governor.init(testing.io, .{ .vram_adapt = a.hook(), .psi_trigger = false, .period_ms = 3_600_000, .vram_ms = 50 });
     slots.hook = g.hook();
     defer slots.hook = null;
@@ -127,15 +163,11 @@ test "VRAM: four streams keep the expert cache's slots; another program's VRAM t
     try testing.expectEqual(st0.oom, a.st.oom);
     try testing.expectEqual(full, x.quota);
 
-    // another program takes VRAM down to 96 MiB under keep: the cache gives it back
-    const other = zinc_cuda_buf_alloc(free() -| (512 - 96) * MiB);
-    try testing.expect(other != 0);
-    var freed = false;
-    defer if (!freed) zinc_cuda_buf_free(other);
+    // another program takes the mocked card down to 96 MiB under keep: the cache gives back
+    otherMoves((1024 - 96) * MiB);
     try testing.expect(waitQuota(x, .lt, full, 2000));
     std.debug.print("VRAM own: another program: slots {d} -> {d}\n", .{ full, x.quota });
     // it leaves: after the calm, the slots come back
-    zinc_cuda_buf_free(other);
-    freed = true;
+    otherMoves(-@as(i64, @intCast((1024 - 96) * MiB))); // back to the start
     try testing.expect(waitQuota(x, .eq, full, 5000));
 }
