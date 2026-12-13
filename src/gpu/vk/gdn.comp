@@ -180,6 +180,56 @@ void main() {
 }
 #endif
 
+// 2D-parallel GDN causal depthwise conv (read-only hist, writes qkv): grid ((cd+255)/256, (n+63)/64).
+#ifdef K_k_gdn_conv_n2d
+PC { ptr raw, conv, hist, qkv; uint cd, K, n; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    uint t0 = BID.y * 64u, t1 = min(t0 + 64u, p.n);
+    F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist), qkv = F32(p.qkv);
+    if (K == 4u) {
+        float w0 = w.v[0], w1 = w.v[1], w2 = w.v[2], w3 = w.v[3];
+        int j0 = int(t0) - 3, j1 = int(t0) - 2, j2 = int(t0) - 1;
+        float r0 = j0 >= 0 ? raw.v[uint(j0) * cd + ch] : hist.v[uint(3 + j0) * cd + ch];
+        float r1 = j1 >= 0 ? raw.v[uint(j1) * cd + ch] : hist.v[uint(3 + j1) * cd + ch];
+        float r2 = j2 >= 0 ? raw.v[uint(j2) * cd + ch] : hist.v[uint(3 + j2) * cd + ch];
+        for (uint t = t0; t < t1; t++) {
+            float r3 = raw.v[t * cd + ch];
+            float acc = fma(w2, r2, fma(w1, r1, fma(w0, r0, w3 * r3)));
+            qkv.v[t * cd + ch] = siluf(acc);
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+        }
+        return;
+    }
+    for (uint t = t0; t < t1; t++) {
+        float acc = w.v[K - 1u] * raw.v[t * cd + ch];
+        for (uint k = 0; k + 1u < K; k++) {
+            int j = int(t) - int(K - 1u) + int(k);
+            float xv = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+            acc += w.v[k] * xv;
+        }
+        qkv.v[t * cd + ch] = siluf(acc);
+    }
+}
+#endif
+
+// Update GDN conv history from the last K-1 rows of raw (after k_gdn_conv_n2d).
+#ifdef K_k_gdn_hist_n
+PC { ptr raw, hist; uint cd, K, n; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    F32 raw = F32(p.raw), hist = F32(p.hist);
+    for (uint k = 0; k + 1u < K; k++) {
+        int j = int(p.n) - int(K - 1u) + int(k);
+        hist.v[k * cd + ch] = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+    }
+}
+#endif
+
 #ifdef K_k_l2norm_n
 PC { ptr x; uint dim; float scale; uint heads, stride; } p;
 void main() {

@@ -788,7 +788,7 @@ pub const Dev = struct {
         var cdu: u32 = @intCast(cd);
         var K: u32 = @intCast(c.conv_kernel);
         var nn: u32 = @intCast(n);
-        const conv2d_on = n > 64 and !hal.metal and !hal.vulkan() and !hal.hip and d.gdn_conv2d_on and !d.k_gdn_conv2d_off;
+        const conv2d_on = n > 64 and !hal.metal and d.gdn_conv2d_on and !d.k_gdn_conv2d_off;
         if (conv2d_on and d.k_gdn_conv2d == null) {
             const f0 = d.gpu.func("k_gdn_conv_n2d") catch null;
             const f1 = d.gpu.func("k_gdn_hist_n") catch null;

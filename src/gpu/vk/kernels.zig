@@ -33,12 +33,14 @@ pub const list = [_]Kernel{
     .{ .name = "mmw_q8q8", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=32", "-DQQ" }, .dot = true },
     .{ .name = "mmb_q8q8", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=256", "-DQQ" }, .dot = true },
 } ++ each("trunk", &.{
-    "k_group_rms",   "k_rank_act",  "k_mix",        "k_inject_act", "k_inject",     "k_inject_raw",
-    "k_moe_out",     "k_gdn_conv",  "k_l2norm",     "k_gdn_head",   "k_silu_mul",   "k_add_scaled_sig",
-    "k_add",         "k_argmax",    "k_argmax_fin", "k_spin",       "k_handoff",    "k_fetch",
-    "k_group_rms_q", "k_add_rms_q", "k_rank_act_q", "k_mix_q",      "k_silu_mul_q", "k_ple_core",
+    "k_group_rms",    "k_rank_act",        "k_mix",              "k_inject_act",  "k_inject",     "k_inject_raw",
+    "k_moe_out",      "k_gdn_conv",        "k_l2norm",           "k_gdn_head",    "k_silu_mul",   "k_add_scaled_sig",
+    "k_add",          "k_argmax",          "k_argmax_fin",       "k_spin",        "k_handoff",    "k_fetch",
+    "k_group_rms_q",  "k_add_rms_q",       "k_rank_act_q",       "k_mix_q",       "k_silu_mul_q", "k_ple_core",
+    "k_inject_rms_q", "k_inject_rms_q4",   "k_moe_inject_n",     "k_mix_qn",      "k_ple_norms_n",
+    "k_ple_conv_n",   "k_ple_ring_n",      "k_embed_bf16_expand", "k_embed_f32_expand",
 }) ++ each("gdn", &.{
-    "k_gdn_head1", "k_gdn_head1n", "k_gdn_conv_head1n", "k_gdn_conv_n", "k_l2norm_n", "k_gdn_head_n", "k_gdn_head_n128",
+    "k_gdn_head1", "k_gdn_head1n", "k_gdn_conv_head1n", "k_gdn_conv_n", "k_gdn_conv_n2d", "k_gdn_hist_n", "k_l2norm_n", "k_gdn_head_n", "k_gdn_head_n128",
 }) ++ each("moe", &.{
     "k_xc_act", "k_route",  "k_route_n",     "k_xc_act_rot", "k_rot_quant_xn", "k_xe_quant",
     "k_xe_act", "k_xe_sum", "k_xe_sum_rows", "k_xe_rot_x",   "k_xe_act_rot",
