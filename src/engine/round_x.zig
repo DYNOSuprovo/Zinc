@@ -125,7 +125,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
             return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
         }
     };
-    cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
+    cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, true, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
     cnt.distinct = distinct(ch, E);
     return cnt;
 }
@@ -133,8 +133,9 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
 /// n rows' cached (or resident) experts, each row's summed into y + r H as the CPU sums
 /// them (routing order: sumRows), so the cache changes no bit. Hits run on the GPU (each
 /// row's int8 x from xr.row(r)), the rest on the CPU (hits' weights go to 0 in mb) while
-/// they do; misses may fill the cache. How many hits.
-pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *State, mo: anytype, li: usize, mb: *const moe.Batch, n: usize, xs: []const f32, resident: bool, xr: anytype, y: Ptr) !u64 {
+/// they do; misses may fill the cache, unless `count` is false (prefill: peek only, no
+/// LFU, hit/miss or candidate bookkeeping, review-b18 finding 3). How many hits.
+pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *State, mo: anytype, li: usize, mb: *const moe.Batch, n: usize, xs: []const f32, resident: bool, count: bool, xr: anytype, y: Ptr) !u64 {
     const k = c.top_k;
     const H = c.hidden_size;
     const bp = mo.bp.?;
@@ -154,7 +155,7 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
         const t = &T[r * (1 + mh)];
         const o = &O[r * (1 + mh)];
         W[r * mh + o.*] = w;
-        if (if (resident) e else x.lookupW(li, e, w)) |s| {
+        if (if (resident) e else if (count) x.lookupW(li, e, w) else x.peek(li, e)) |s| {
             T[r * (1 + mh) + 1 + t.*] = s;
             O[r * (1 + mh) + 1 + o.*] = t.*;
             t.* += 1;
@@ -180,7 +181,7 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     for (slots[0..nm], 0..) |sl, i| if (sl != i) @memcpy(mb.slot_y[i * H ..][0..H], mb.slot_y[sl * H ..][0..H]);
     if (nm > 0) try d.gpu.put(rx.yc, mb.slot_y[0 .. nm * H]);
     try x.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, rx.yc, y);
-    if (!resident) for (misses, 0..) |w, i| {
+    if (!resident and count) for (misses, 0..) |w, i| {
         var b = w;
         while (b != 0) : (b &= b - 1) try x.missed(li, i * 64 + @ctz(b), bp);
     };

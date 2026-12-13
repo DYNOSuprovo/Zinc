@@ -285,6 +285,13 @@ pub const XCache = struct {
         return if (x.s.lookupW(li, e, w)) |sl| x.phys[sl] else null;
     }
 
+    /// The slot of (layer, expert) if it has landed, counting nothing (Slots.peek,
+    /// physical slot): prefill may serve experts decode filled, but its uses are not
+    /// decode's, so they must not move LFU, hit/miss stats or admission (B4).
+    pub fn peek(x: *XCache, li: usize, e: usize) ?u32 {
+        return if (x.s.peek(li, e)) |sl| x.phys[sl] else null;
+    }
+
     /// Device pointer of (layer, expert) if the VRAM cache already holds it: a resident
     /// layer's expert, else a landed slot (no use counted: a copy is not routing, and it
     /// would skew decode's LFU and hit rate). The expert sits at off[] per span, so a

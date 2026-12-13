@@ -2,8 +2,9 @@
 //! xpf's 256 tokens prefill ran every expert on the CPU and never consulted the cache
 //! decode had filled. Same split as a decode round (round_x.mixed): hits and resident
 //! experts on the GPU, misses on the CPU while they run, each row summed in routing
-//! order, so no bit changes. Opt-in (ZINC_PF_XCACHE=1) until measured: prefill lookups also
-//! feed the decode cache's LFU counts (review-b18: 84% -> 28% printed hits, tiny model).
+//! order, so no bit changes. Opt-in (ZINC_PF_XCACHE=1) until measured: lookups peek (no LFU,
+//! hit/miss or candidate bookkeeping), so decode policy after a prompt is as with it off
+//! (review-b18 finding 3: counting moved printed hits 84% -> 28%, tiny model).
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
@@ -97,8 +98,7 @@ pub fn run(d: *Dev, c: *const Config, st: *State, mo: anytype, li: usize, n: usi
     const H = c.hidden_size;
     const x = d.xc.?;
     const bp = mo.bp.?;
-    x.note(li, n * c.top_k);
-    x.setLayer(bp);
+    x.setLayer(bp); // no note(): prefill is left out of the decode hit rate, as mixed's peek
     moe.routeBatch(c, li, &ch.mb, n);
     if (st.routes) |g| g.put(li, n, ch.mb.sel, c.top_k);
     try quant(d, rx, bp, H, n);
@@ -112,7 +112,7 @@ pub fn run(d: *Dev, c: *const Config, st: *State, mo: anytype, li: usize, n: usi
             return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
         }
     };
-    const got = try round_x.mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], x.resident(li), R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, b.y);
+    const got = try round_x.mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], x.resident(li), false, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, b.y);
     hits += got;
     return got;
 }
