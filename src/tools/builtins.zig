@@ -3,7 +3,7 @@ const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const tool = @import("tool.zig");
 const extract = @import("extract.zig");
-const bm25 = @import("bm25.zig");
+const rag = @import("rag.zig");
 const files = @import("files.zig");
 const webtools = @import("webtools.zig");
 pub const sandbox = @import("sandbox.zig");
@@ -20,7 +20,7 @@ pub fn addAll(reg: *tool.Registry) !void {
     try reg.add(.{ .name = "read_file", .description = "Read an attached or workspace file by name, by lines.", .schema =
         \\{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["name"]}
     , .verb = "Reading", .subject = "name", .untrusted = true, .call = readFile });
-    try reg.add(.{ .name = "search_files", .description = "Search the attached documents that were too large to show whole.", .schema =
+    try reg.add(.{ .name = "search_files", .description = "Search attached documents, unpacked archives, and workspace files with file:line citations.", .schema =
         \\{"type":"object","properties":{"query":{"type":"string"},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["query"]}
     , .verb = "Searching files for", .subject = "query", .untrusted = true, .call = searchFiles });
     try reg.add(.{ .name = "run_code", .description = "Run Python or bash in a sandbox: no network, the conversation's workspace as the current directory. Returns stdout, stderr, the exit code and new files.", .schema =
@@ -81,13 +81,26 @@ fn searchFiles(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const a = c.arena;
     const store = c.env.store orelse return error.NoFileStore;
     const q = try need(args, "query");
-    var list: std.ArrayList(bm25.Chunk) = .empty;
-    for (try store.attached(a, c.conversation)) |f| try bm25.chunks(a, f.name, try attachedText(c, store, f), 1500, &list);
-    const top = try bm25.search(a, list.items, q, 5);
-    if (top.len == 0) return .{ .text = "No passages match.", .summary = "No matches" };
+    var list: std.ArrayList(rag.Chunk) = .empty;
+    var attached_names: std.ArrayList([]const u8) = .empty;
+    for (try store.attached(a, c.conversation)) |f| {
+        try attached_names.append(a, f.name);
+        try rag.chunkLines(a, f.name, try attachedText(c, store, f), 1500, &list);
+    }
+    if (c.conversation.len > 0) {
+        if (store.workspacePath(a, c.conversation)) |ws| {
+            rag.indexDir(a, store.io, ws, attached_names.items, .{ .chunk_bytes = 1500 }, &list) catch {};
+        } else |_| {}
+    }
+    const embed_model = c.env.embed_model orelse if (c.env.embed_lazy) |l| l.get() else null;
+    const res = try rag.search(a, list.items, q, 5, embed_model);
+    if (res.hits.len == 0) return .{ .text = "No passages match.", .summary = "No matches" };
     var out: std.ArrayList(u8) = .empty;
-    for (top) |h| try out.print(a, "[{s}, from line {d}]\n{s}\n\n", .{ h.doc, h.line, h.text });
-    return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "{d} passages", .{top.len}) };
+    for (res.hits) |h| {
+        const cite = try h.citation(a);
+        try out.print(a, "[{s}]\n{s}\n\n", .{ cite, h.text });
+    }
+    return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "{d} passages", .{res.hits.len}) };
 }
 
 fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {

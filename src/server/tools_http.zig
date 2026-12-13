@@ -2,6 +2,7 @@
 const std = @import("std");
 const http = @import("http.zig");
 const tools = @import("../tools/tools.zig");
+const embed_http = @import("embed_http.zig");
 
 fn reply(alloc: std.mem.Allocator, status: []const u8, ctype: []const u8, body: []const u8) !http.Response {
     return .{ .status = status, .content_type = ctype, .body = try alloc.dupe(u8, body) };
@@ -31,6 +32,11 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     const target = std.mem.sliceTo(std.mem.sliceTo(line[@min(line.len, @as(usize, if (post) 5 else 4))..], ' '), '?');
     if (get and std.mem.eql(u8, target, "/zinc/mcp/tools")) return try mcpTools(alloc, cfg);
     if (get and std.mem.startsWith(u8, target, "/zinc/favicon/")) return try favicon(alloc, cfg, target["/zinc/favicon/".len..]);
+    if (post and std.mem.eql(u8, target, "/zinc/rag/search")) {
+        const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
+        const body = if (sep + 4 <= req.len) req[sep + 4 ..] else "";
+        return try ragSearch(alloc, cfg, body);
+    }
     if (!std.mem.startsWith(u8, target, "/zinc/files") and !std.mem.eql(u8, target, "/zinc/tools/approve")) return null;
     const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
     const head = req[0..sep];
@@ -121,6 +127,150 @@ fn approve(alloc: std.mem.Allocator, body: []const u8) !http.Response {
     if (d == .pending) return err(alloc, "400 Bad Request", "decision: allow, deny or always");
     if (!tools.approvals.decide(p.value.id, p.value.conversation, d)) return err(alloc, "404 Not Found", "no such call is waiting");
     return reply(alloc, "200 OK", "application/json", "{\"ok\":true}");
+}
+
+/// `POST /zinc/rag/search`: cited search over uploaded files/ZIPs (`file_id`/`file_ids`),
+/// a conversation's files/workspace (`conversation`), or a configured `--rag-dir` folder.
+fn ragSearch(alloc: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8) !http.Response {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch
+        return err(alloc, "400 Bad Request", "invalid JSON body");
+    if (parsed != .object) return err(alloc, "400 Bad Request", "request body must be a JSON object");
+    const obj = parsed.object;
+
+    const q_v = obj.get("query") orelse return err(alloc, "400 Bad Request", "missing required field 'query'");
+    if (q_v != .string) return err(alloc, "400 Bad Request", "query must be a string");
+    const query = std.mem.trim(u8, q_v.string, " \t\r\n");
+    if (query.len == 0) return err(alloc, "400 Bad Request", "query must not be empty");
+
+    var top_k: usize = 5;
+    if (obj.get("top_k")) |kv| {
+        if (kv != .integer or kv.integer < 1 or kv.integer > 20) return err(alloc, "400 Bad Request", "top_k must be between 1 and 20");
+        top_k = @intCast(kv.integer);
+    }
+
+    var chunks: std.ArrayList(tools.rag.Chunk) = .empty;
+    var had_source = false;
+    const rag_opts: tools.rag.Opts = .{};
+    var budget: tools.rag.Budget = .{};
+
+    var file_ids: std.ArrayList([]const u8) = .empty;
+    if (obj.get("file_id")) |fv| {
+        if (fv != .string or fv.string.len == 0) return err(alloc, "400 Bad Request", "file_id must be a non-empty string");
+        try file_ids.append(a, fv.string);
+    }
+    if (obj.get("file_ids")) |fv| {
+        if (fv != .array) return err(alloc, "400 Bad Request", "file_ids must be an array of strings");
+        if (fv.array.items.len > 32) return err(alloc, "400 Bad Request", "at most 32 file_ids per request");
+        for (fv.array.items) |it| {
+            if (it != .string or it.string.len == 0) return err(alloc, "400 Bad Request", "file_ids elements must be non-empty strings");
+            var dup = false;
+            for (file_ids.items) |existing| if (std.mem.eql(u8, existing, it.string)) {
+                dup = true;
+                break;
+            };
+            if (!dup) try file_ids.append(a, it.string);
+        }
+    }
+
+    if (file_ids.items.len > 0) {
+        had_source = true;
+        const store = (cfg.tools orelse return err(alloc, "503 Service Unavailable", "tools are off")).env.store orelse
+            return err(alloc, "503 Service Unavailable", "no file store");
+        for (file_ids.items) |fid| {
+            if (budget.exhausted(rag_opts)) break;
+            const info = store.info(a, fid) catch return err(alloc, "404 Not Found", "file not found");
+            const room = budget.remaining(rag_opts);
+            if (info.bytes > room) return err(alloc, "413 Payload Too Large", "file exceeds RAG request byte budget");
+            if (std.ascii.endsWithIgnoreCase(info.name, ".zip")) {
+                const raw = store.read(a, fid) catch return err(alloc, "404 Not Found", "file not found");
+                budget.bytes_seen +|= raw.len;
+                tools.rag.indexZipBudget(a, store.io, raw, "", rag_opts, &budget, &chunks) catch
+                    return err(alloc, "400 Bad Request", "invalid zip archive");
+            } else {
+                const txt = store.text(a, fid) catch "";
+                budget.files_seen += 1;
+                budget.bytes_seen +|= @max(info.bytes, txt.len);
+                if (txt.len > 0) try tools.rag.chunkLines(a, info.name, txt, rag_opts.chunk_bytes, &chunks);
+            }
+        }
+    }
+
+    if (obj.get("conversation")) |cv| {
+        if (cv != .string or cv.string.len == 0) return err(alloc, "400 Bad Request", "conversation must be a non-empty string");
+        had_source = true;
+        const store = (cfg.tools orelse return err(alloc, "503 Service Unavailable", "tools are off")).env.store orelse
+            return err(alloc, "503 Service Unavailable", "no file store");
+        const ws = store.workspacePath(a, cv.string) catch return err(alloc, "400 Bad Request", "invalid conversation id");
+        var attached_names: std.ArrayList([]const u8) = .empty;
+        for (store.attached(a, cv.string) catch &.{}) |f| {
+            if (budget.exhausted(rag_opts)) break;
+            try attached_names.append(a, f.name);
+            const room = budget.remaining(rag_opts);
+            const txt = if (store.isUnedited(a, cv.string, f.id, f.name))
+                (store.text(a, f.id) catch "")
+            else blk: {
+                const raw = store.readWorkspace(a, cv.string, f.name, room) catch break :blk store.text(a, f.id) catch "";
+                break :blk tools.extract.text(a, store.io, f.name, raw, null) catch "";
+            };
+            budget.files_seen += 1;
+            budget.bytes_seen +|= txt.len;
+            if (txt.len > 0 and txt.len <= room) try tools.rag.chunkLines(a, f.name, txt, rag_opts.chunk_bytes, &chunks);
+        }
+        tools.rag.indexDirSubBudget(a, store.io, ws, "", attached_names.items, rag_opts, &budget, &chunks) catch {};
+    }
+
+    if (obj.get("subdir") != null or !had_source) {
+        if (cfg.rag_dir) |root_path| {
+            const io = cfg.io orelse return err(alloc, "503 Service Unavailable", "no io available");
+            had_source = true;
+            var sub: []const u8 = "";
+            if (obj.get("subdir")) |sv| {
+                if (sv != .string) return err(alloc, "400 Bad Request", "subdir must be a string");
+                sub = sv.string;
+            }
+            tools.rag.indexDirSubBudget(a, io, root_path, sub, &.{}, rag_opts, &budget, &chunks) catch |e| switch (e) {
+                error.BadPath => return err(alloc, "400 Bad Request", "invalid subdir"),
+                error.FileNotFound, error.NotDir => return err(alloc, "404 Not Found", "subdir not found"),
+                error.AccessDenied, error.SymLinkLoop => return err(alloc, "403 Forbidden", "subdir escapes rag root"),
+                else => return err(alloc, "500 Internal Server Error", "failed to index rag directory"),
+            };
+        } else if (!had_source) {
+            return err(alloc, "400 Bad Request", "specify file_id, file_ids, conversation, or start zn serve with --rag-dir <dir>");
+        }
+    }
+
+    const embed_model = embed_http.resolveModel(cfg);
+    const res = try tools.rag.search(a, chunks.items, query, top_k, embed_model);
+
+    const HitJson = struct {
+        path: []const u8,
+        start_line: usize,
+        end_line: usize,
+        citation: []const u8,
+        score: f32,
+        text: []const u8,
+    };
+    const hits_json = try a.alloc(HitJson, res.hits.len);
+    for (res.hits, hits_json) |h, *o| {
+        o.* = .{
+            .path = h.path,
+            .start_line = h.start_line,
+            .end_line = h.end_line,
+            .citation = try h.citation(a),
+            .score = h.score,
+            .text = h.text,
+        };
+    }
+    const resp_body = try std.json.Stringify.valueAlloc(a, .{
+        .query = query,
+        .mode = @tagName(res.mode),
+        .hits = hits_json,
+    }, .{});
+    return reply(alloc, "200 OK", "application/json", resp_body);
 }
 
 const Part = struct { name: []const u8, data: []const u8 };
@@ -234,4 +384,48 @@ test "GET /zinc/favicon/<domain>: 200 with type and cache header, 404, bad domai
     defer t.allocator.free(svg.body);
     try t.expectEqualStrings("404 Not Found", svg.status);
     try t.expectEqualStrings("application/json", svg.content_type);
+}
+
+test "POST /zinc/rag/search indexes uploaded zip archive and rag_dir with exact file:line citations" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+
+    var store: tools.files.Store = .{ .root = try std.fmt.allocPrint(a, "{s}/store", .{root}), .io = t.io };
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = a }, .env = .{ .io = t.io, .store = &store } };
+
+    // upload a real .zip archive and query it via POST /zinc/rag/search
+    const zip_bytes = try tools.rag.buildTestZip(a, &.{
+        .{ .name = "notes/arch.md", .body = "header line\nsecond line\nquantized experts stream over pcie\nfourth line\n" },
+        .{ .name = "notes/misc.txt", .body = "unrelated grocery list\n" },
+    });
+    const saved = try store.save(a, "bundle.zip", zip_bytes);
+
+    // also prepare a rag_dir with a subfolder
+    try tmp.dir.createDirPath(t.io, "docs/sub");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "docs/sub/spec.md", .data = "intro\nspeculative drafting uses mtp heads\nend\n" });
+    const rag_root = try std.fmt.allocPrint(a, "{s}/docs", .{root});
+
+    const cfg: http.ServerConfig = .{ .io = t.io, .tools = &rt, .rag_dir = rag_root };
+
+    const req_zip = try std.fmt.allocPrint(a, "POST /zinc/rag/search HTTP/1.1\r\nHost: localhost\r\n\r\n{{\"query\":\"quantized experts\",\"file_id\":\"{s}\"}}", .{saved.id});
+    const r_zip = (try route(t.allocator, cfg, req_zip)).?;
+    defer t.allocator.free(r_zip.body);
+    try t.expectEqualStrings("200 OK", r_zip.status);
+    try t.expect(std.mem.indexOf(u8, r_zip.body, "\"citation\":\"notes/arch.md:1-4\"") != null);
+    try t.expect(std.mem.indexOf(u8, r_zip.body, "\"mode\":\"bm25\"") != null);
+
+    const r_dir = (try route(t.allocator, cfg, "POST /zinc/rag/search HTTP/1.1\r\nHost: localhost\r\n\r\n{\"query\":\"mtp heads\",\"subdir\":\"sub\"}")).?;
+    defer t.allocator.free(r_dir.body);
+    try t.expectEqualStrings("200 OK", r_dir.status);
+    try t.expect(std.mem.indexOf(u8, r_dir.body, "\"citation\":\"sub/spec.md:1-3\"") != null);
+
+    const r_bad = (try route(t.allocator, cfg, "POST /zinc/rag/search HTTP/1.1\r\nHost: localhost\r\n\r\n{\"query\":\"mtp\",\"subdir\":\"../store\"}")).?;
+    defer t.allocator.free(r_bad.body);
+    try t.expectEqualStrings("400 Bad Request", r_bad.status);
 }

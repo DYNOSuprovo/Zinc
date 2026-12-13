@@ -68,10 +68,15 @@ pub const Store = struct {
         };
     }
 
+    /// The conversation's workspace path without creating any directories.
+    pub fn workspacePath(s: *const Store, a: std.mem.Allocator, conv: []const u8) ![]const u8 {
+        try checkConv(conv);
+        return s.path(a, &.{ "workspaces", conv });
+    }
+
     /// The conversation's workspace, made if new.
     pub fn workspace(s: *const Store, a: std.mem.Allocator, conv: []const u8) ![]const u8 {
-        try checkConv(conv);
-        const p = try s.path(a, &.{ "workspaces", conv });
+        const p = try s.workspacePath(a, conv);
         try cwd().createDirPath(s.io, p);
         return p;
     }

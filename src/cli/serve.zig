@@ -22,6 +22,7 @@ const ple = @import("../engine/ple.zig");
 const shutdown = @import("../sys/shutdown.zig");
 const conv_setup = @import("conv_setup.zig");
 const vram_knobs = @import("vram_knobs.zig");
+const embed = @import("../embed/embed.zig");
 
 /// Where scripts/get-ui.sh installs the chat UI.
 fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
@@ -103,7 +104,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools] [--long-reserve] [--no-search-prefetch] [--vram-keep MIB] [--expert-cache-max MIB] [--gen-timeout SECS] [--gen-idle SECS]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools] [--long-reserve] [--no-search-prefetch] [--vram-keep MIB] [--expert-cache-max MIB] [--gen-timeout SECS] [--gen-idle SECS] [--embed-model DIR] [--rag-dir DIR]`
 /// --vram-keep / --expert-cache-max: VRAM left free for other programs, and the most the
 /// experts hold in VRAM, for a card shared with another server (vram_knobs.zig, docs/26 §11.1).
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
@@ -187,6 +188,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var compact_at: ?usize = null; // --compact-at: tokens; 0 off
     var gen_timeout_s: ?u64 = null; // --gen-timeout
     var gen_idle_s: ?u64 = null; // --gen-idle
+    var embed_model_dir: ?[]const u8 = if (libc.getenv("ZINC_EMBED_MODEL")) |v| (if (std.mem.span(v).len > 0) std.mem.span(v) else null) else @import("running.zig").configStr(io, arena, home, "embed_model");
+    var rag_dir: ?[]const u8 = if (libc.getenv("ZINC_RAG_DIR")) |v| (if (std.mem.span(v).len > 0) std.mem.span(v) else null) else @import("running.zig").configStr(io, arena, home, "rag_dir");
     var api_key: ?[]const u8 = if (libc.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var knob_flags: vram_knobs.Knobs = .{}; // --vram-keep, --expert-cache-max
     var i: usize = 0;
@@ -239,7 +242,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage);
             if (ctx > (1 << 24)) return badFlag(err, a, usage);
             ctx_given = true;
-        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--vram-keep")) knob_flags.keep = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--expert-cache-max")) knob_flags.cache_max = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-timeout")) gen_timeout_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-idle")) gen_idle_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else return badFlag(err, a, usage);
+        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--vram-keep")) knob_flags.keep = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--expert-cache-max")) knob_flags.cache_max = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-timeout")) gen_timeout_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-idle")) gen_idle_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--embed-model")) embed_model_dir = v else if (std.mem.eql(u8, a, "--rag-dir")) rag_dir = v else return badFlag(err, a, usage);
     }
     // the startup log: header, one row a stage, the ready line (--verbose: every line)
     ui.force_ascii = ascii_only or ascii_output;
@@ -496,7 +499,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (prefetch_wire) |*p| p.join();
     var warm_pool: tools.warm.Pool = .init(gpa, io);
     defer warm_pool.deinit();
-    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on, .prefetch = if (prefetch_wire) |*p| p else null, .warm = if (tools_on) &warm_pool else null } };
+    var embed_lazy: ?embed.Lazy = if (embed_model_dir) |ed| .{ .gpa = gpa, .io = io, .dir = ed, .threads = threads } else null;
+    defer if (embed_lazy) |*l| l.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on, .prefetch = if (prefetch_wire) |*p| p else null, .warm = if (tools_on) &warm_pool else null, .embed_lazy = if (embed_lazy) |*l| l else null } };
     defer rt.reg.deinit();
     try tools.builtins.addAll(&rt.reg);
     // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp): init starts none;
@@ -568,6 +573,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .conv_store = cstore,
         .compact = .{ .at = compact_at orelse @import("../server/compact.zig").defaultAt(fit), .provisional = compact_at == null },
         .gen_limit = genLimit(io, arena, home, gen_timeout_s, gen_idle_s),
+        .embed_lazy = if (embed_lazy) |*l| l else null,
+        .rag_dir = rag_dir,
         .home = home,
         .restart = if (@import("../sys/os.zig").windows) null else restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
@@ -769,6 +776,7 @@ var idle_state: @import("../gov/idle.zig").Idle = .{};
 test {
     _ = vram_knobs;
     _ = @import("serve_stop_test.zig");
+    _ = @import("serve_cancel_test.zig");
     _ = @import("serve_conv_test.zig");
     _ = @import("serve_prefix_test.zig");
 }

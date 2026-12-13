@@ -50,7 +50,7 @@ pub const Out = struct {
         if (o.headers) return;
         o.headers = true;
         if (!o.stream) return;
-        try http.writeAll(o.fd, http.sse_headers);
+        try http.writeSseHeaders(o.fd);
         try o.sse("message_start", .{ .type = "message_start", .message = .{ .id = try o.msgId(), .type = "message", .role = "assistant", .model = http.model_id, .content = [0]u32{}, .stop_reason = null, .stop_sequence = null, .usage = .{ .input_tokens = 0, .output_tokens = 0 } } });
     }
 

@@ -10,6 +10,7 @@ const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
 const http = @import("http.zig");
+const request_cancel = @import("request_cancel.zig");
 
 pub const Ticket = struct {
     // set before submitting, read by the scheduler
@@ -186,6 +187,10 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
         const b = if (q.beat) |x| x.load(.monotonic) else beat;
         if (got.items.len > 0) s.limit.token() else if (b != beat or pings > 0 and produced == 0) s.limit.touch();
         beat = b;
+        if (!done and failure == null and request_cancel.isCancelled()) {
+            failure = error.RequestCancelled;
+            t.cancel.store(true, .release);
+        }
         if (!done and failure == null and s.limit.over()) t.cancel.store(true, .release);
         got.clearRetainingCapacity();
         if (done) break;

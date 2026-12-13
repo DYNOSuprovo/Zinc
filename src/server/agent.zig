@@ -732,7 +732,7 @@ const Out = struct {
     fn head(o: *Out) !void {
         if (o.headers or !o.stream) return;
         o.headers = true;
-        try http.writeAll(o.fd, http.sse_headers);
+        try http.writeSseHeaders(o.fd);
         const role = try http.roleChunk(o.alloc, "}\n\n");
         defer o.alloc.free(role);
         try http.writeAll(o.fd, role);

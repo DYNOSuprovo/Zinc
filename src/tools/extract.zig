@@ -62,8 +62,12 @@ pub fn utf8(a: std.mem.Allocator, data: []const u8) ![]const u8 {
 
 /// word/document.xml's runs: paragraphs as lines, tabs and breaks kept.
 pub fn docx(a: std.mem.Allocator, data: []const u8) ![]const u8 {
+    return docxLimited(a, data, 64 << 20);
+}
+
+pub fn docxLimited(a: std.mem.Allocator, data: []const u8, limit: usize) ![]const u8 {
     const z = try zipr.Zip.open(a, data);
-    const x = try z.read(a, z.find("word/document.xml") orelse return error.NotDocx, 64 << 20);
+    const x = try z.read(a, z.find("word/document.xml") orelse return error.NotDocx, limit);
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (std.mem.indexOfScalarPos(u8, x, i, '<')) |lt| {
