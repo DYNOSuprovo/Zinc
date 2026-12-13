@@ -2176,7 +2176,7 @@ test "prefill routes on the GPU only up to 32 experts a token (ad_route's room)"
 test "k_route_rows: every row's table and weights are the bytes n k_route launches write" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
-    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest; // k_route_rows is CUDA's
+    if (hal.metal) return error.SkipZigTest; // k_route_rows has no Metal twin yet
     const max_n = 8;
     const E = 256;
     const k = 8;

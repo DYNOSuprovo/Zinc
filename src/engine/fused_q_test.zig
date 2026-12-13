@@ -298,7 +298,7 @@ test "k_mv_silu_q8_512 equals k_silu_mul_q then mvs_q8q8_512_32, bit for bit" {
 test "k_mix_qn equals k_mix then k_quant_x over n tokens, bit for bit" {
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
-    if (hal.vulkan() or hal.metal) return error.SkipZigTest; // (CUDA only)
+    if (hal.metal) return error.SkipZigTest; // (no Metal twin)
     const H = 2048;
     const hc = 4;
     const T = 16;

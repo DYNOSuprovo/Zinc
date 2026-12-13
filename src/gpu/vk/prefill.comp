@@ -79,11 +79,19 @@ void main() {
 // slots; a workgroup does 64 rows of one item. Codes go in as 2c - (L-1) with half the scale.
 #if defined(K_k_xpf_gu) || defined(K_k_xpf_dn)
 #ifdef K_k_xpf_gu
+#ifdef RES
+PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; uint64_t slot_stride; } p;
+#else
 PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; } p;
+#endif
 #define BP3 true
 #define TB 384u
 #else
+#ifdef RES
+PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; uint64_t slot_stride; } p;
+#else
 PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; } p;
+#endif
 #define BP3 false
 #define TB 512u
 #endif
@@ -107,7 +115,11 @@ ivec4 ld4(bool x, uint o) { return x ? ivec4(sX[o], sX[o + 1], sX[o + 2], sX[o +
 void main() {
     uvec4 it = U32x4(p.work).v[BID.y];
     uint tid = TID.x, rows = p.rows, cols = p.cols, ng = cols / 128, rt0 = BID.x * 8;
+#ifdef RES
+    uint64_t m = p.w + uint64_t(it.x) * p.slot_stride, ms = p.sc + uint64_t(it.x) * p.slot_stride;
+#else
     uint64_t m = p.w + uint64_t(it.x) * (rows / 8) * ng * TB, ms = p.sc + uint64_t(it.x) * rows * ng * 2;
+#endif
 #ifdef K_k_xpf_gu
     if (tid < 32) srow[tid] = tid < it.z ? (p.order != 0 ? U32(p.order).v[it.y + tid] / p.k : it.y + tid) : 0xffffffffu;
 #else

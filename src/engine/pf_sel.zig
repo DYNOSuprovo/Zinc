@@ -201,7 +201,7 @@ pub const PfSel = struct {
     }
 
     pub fn canGpuPrep(x: *const PfSel, rot: usize) bool {
-        return x.f_idx != null and x.f_grp != null and !hal.metal and !hal.vulkan() and !hal.hip and x.D <= 256 and rot <= x.D;
+        return x.f_idx != null and x.f_grp != null and !hal.metal and x.D <= 256 and rot <= x.D;
     }
 
     pub const GpuPrepInfo = struct { t_cur: usize, n_full: usize, g_base: usize, completed_tail: bool };

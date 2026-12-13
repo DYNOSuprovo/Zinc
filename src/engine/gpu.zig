@@ -20,8 +20,10 @@ const hip_src: [:0]const u8 = @embedFile("../gpu/matvec.cu");
 const hip_headers = [_]hal.Header{
     .{ .name = "zinc_hip_compat.h", .text = @embedFile("../gpu/hip/compat.h") },
     .{ .name = "mv_spec.cuh", .text = @embedFile("../gpu/mv_spec.cuh") },
+    .{ .name = "mv_spec_instances.inc", .text = @embedFile("../gpu/mv_spec_instances.inc") },
     .{ .name = "mm_skinny.cuh", .text = @embedFile("../gpu/mm_skinny.cuh") },
     .{ .name = "gdn_tree.cuh", .text = @embedFile("../gpu/gdn_tree.cuh") },
+    .{ .name = "xexact.cuh", .text = @embedFile("../gpu/xexact.cuh") },
 };
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
@@ -2663,8 +2665,8 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     if (hal.metal) return error.SkipZigTest;
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
-    // the fused mv_spec kernels, k_mix_qn and k_route_t (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_hc_up_mix4_q6", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p", "k_ple_norms_n", "k_ple_conv_n", "k_ple_ring_n", "k_inject_rms_q", "k_inject_rms_q4", "k_moe_inject_n", "k_nv4_to_16", "k_xpf_gu_res", "k_xpf_dn_res", "k_pf_kvprep", "k_pf_idxprep", "k_pf_grp", "k_gdn_conv_n2d", "k_gdn_hist_n", "k_embed_bf16_expand", "k_embed_f32_expand", "k_xe_group_rows", "k_xe_mv_grp", "k_xe_act_rows", "k_xe_sum_routed_rows", "k_xe_rot_x_rows", "k_xe_act_rot_rows" };
+    // the fused mv_spec kernels and k_route_t (their unfused twins run on Vulkan)
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_hc_up_mix4_q6", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_route_t", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
@@ -2674,6 +2676,32 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
         std.debug.print("{s}: no Vulkan kernel (src/gpu/vk/kernels.zig)\n", .{name});
         return error.NoVulkanTwin;
     }
+}
+
+test "every local header included by matvec.cu under ZINC_HIP is in hip_headers" {
+    const Sources = struct {
+        fn hasHeader(name: []const u8) bool {
+            for (hip_headers) |h| if (std.mem.eql(u8, std.mem.span(h.name), name)) return true;
+            return false;
+        }
+        fn checkText(text: []const u8) !void {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                const t = std.mem.trim(u8, line, " \t\r");
+                if (!std.mem.startsWith(u8, t, "#include \"")) continue;
+                const rest = t["#include \"".len..];
+                const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+                const inc = rest[0..end];
+                if (std.mem.eql(u8, inc, "vision.cu")) continue; // guarded by #ifndef ZINC_HIP
+                if (!hasHeader(inc)) {
+                    std.debug.print("HIP header missing from gpu.zig hip_headers: {s}\n", .{inc});
+                    return error.MissingHipHeader;
+                }
+            }
+        }
+    };
+    try Sources.checkText(hip_src);
+    for (hip_headers) |h| try Sources.checkText(std.mem.span(h.text));
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {

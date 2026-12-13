@@ -156,7 +156,7 @@ fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, w
         var xq = q.xq;
         var xs = q.xs;
         if (pending) |pj| {
-            if (!hal.vulkan() and !hal.metal and !hal.hip) {
+            if (!hal.metal) {
                 if (H == 2048 and hc == 4 and !inj_rms4_off and !d.k_inj_rms_q4_off) {
                     if (d.k_inj_rms_q4 == null) {
                         d.k_inj_rms_q4 = gpu.func("k_inject_rms_q4") catch null;
@@ -198,7 +198,7 @@ fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, w
 fn finishPending(d: *Dev, b: *Bufs, c: anytype, n: usize, pj: PendingInj) !void {
     const H = c.hidden_size;
     if (pj.shy != 0) {
-        if (!hal.vulkan() and !hal.metal and !hal.hip) {
+        if (!hal.metal) {
             if (d.k_moe_inj_n == null) d.k_moe_inj_n = d.gpu.func("k_moe_inject_n") catch null;
             if (d.k_moe_inj_n) |kf| {
                 var st = b.streams;
@@ -235,7 +235,7 @@ fn preAfterNorm(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, n: usize, with_i
     var rank = b.rank;
     var nr: u32 = @intCast(c.hc_lowrank * n);
     var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
-    const want_q = with_inject and !hal.vulkan() and H % 64 == 0;
+    const want_q = with_inject and H % 64 == 0;
     if (!try gpu.hcUpMixPrefill(h.up, n, b.rank, b.normed, b.x, want_q, c.hc_count, inv_hc)) {
         if (try gpu.rowsQ(b.rank, c.hc_lowrank, n)) |q| {
             var xq = q.xq;
@@ -672,7 +672,7 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, l
     @import("ple.zig").gatherChunk(c, st, p, ps, chunk, ch.emb[0 .. n * E]);
     try gpu.put(b.x, ch.emb[0 .. n * E]);
     try gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
-    if (!hal.metal and !hal.vulkan() and !hal.hip and p.kernel <= 16 and !d.k_ple_pf_off) {
+    if (!hal.metal and p.kernel <= 16 and !d.k_ple_pf_off) {
         const fresh = d.pledev[li] == null;
         if (d.pleLayer(c, p, ps, li)) |pd| {
             if (d.k_ple_pf == null) {
@@ -730,7 +730,7 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, l
 fn embedToGpu(d: *Dev, st: *const State, table: @import("mat.zig").Mat, chunk: []const u32, p0: usize, scratch: []f32, bx: Ptr, bstreams: Ptr, H: usize, hc: usize) !void {
     const gpu = d.gpu;
     const n = chunk.len;
-    const gpu_on = !hal.metal and !hal.vulkan() and !hal.hip and !embed_gpu_off and !d.k_embed_pf_off and n <= 65535;
+    const gpu_on = !hal.metal and !embed_gpu_off and !d.k_embed_pf_off and n <= 65535;
     if (gpu_on) {
         if (d.k_embed_pf == null) {
             const k0 = gpu.func("k_embed_bf16_expand") catch null;
@@ -1085,7 +1085,7 @@ const lend_ms_per_gb: f64 = 200;
 /// its largest chunk; the least modelled time wins. ZINC_PF_LEND=0|1 and ZINC_XPF=0 pin
 /// those choices. `head`: bytes the lm_head would lend (0: none).
 fn resCount(m: *const Model, d: *const Dev) usize {
-    if (hal.metal or hal.vulkan()) return 0;
+    if (hal.metal) return 0;
     const xc_ = d.xc orelse return 0;
     const c = &m.cfg;
     var n: usize = 0;

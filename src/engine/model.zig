@@ -554,6 +554,7 @@ test {
     _ = @import("qch_dev.zig");
     _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");
+    _ = @import("parity_gpu_test.zig");
     _ = @import("q6_kernel_test.zig");
     _ = @import("q6_dispatch_test.zig");
     _ = @import("attn_fit.zig");

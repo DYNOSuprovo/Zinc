@@ -381,9 +381,9 @@ static char *compile(const char *src, int nh, const char **names, const char **t
     if (G.RtcCreate(&p, src, "zinc.cu", nh, texts, names) != 0) return NULL;
     char arch[96];
     snprintf(arch, sizeof arch, "--offload-arch=%s", G.arch);
-    const char *opts[] = {arch, "-O3", "-DZINC_HIP=1"};
+    const char *opts[] = {arch, "-O3", "-DZINC_HIP=1", "-DOCML_BASIC_ROUNDED_OPERATIONS=1"};
     char *code = NULL;
-    if (G.RtcCompile(p, 3, opts) == 0 && G.RtcCodeSize(p, n) == 0 && (code = malloc(*n)) && G.RtcCode(p, code) != 0) free(code), code = NULL;
+    if (G.RtcCompile(p, 4, opts) == 0 && G.RtcCodeSize(p, n) == 0 && (code = malloc(*n)) && G.RtcCode(p, code) != 0) free(code), code = NULL;
     if (!code && G.RtcLogSize) {
         size_t ls = 0;
         G.RtcLogSize(p, &ls);
@@ -401,7 +401,7 @@ ZincModule zinc_hip_load_source(const char *src, int nh, const char **names, con
     void *mod = NULL;
     if (!G.ready || !src) return NULL;
     uint64_t key = fnv(0xcbf29ce484222325ull, G.arch);
-    key = fnv(key, "hipRTC-O3-1");
+    key = fnv(key, "hipRTC-O3-2");
     key = fnv(key, src);
     for (int i = 0; i < nh; i++) key = fnv(fnv(key, names[i]), texts[i]);
     char path[1024];
