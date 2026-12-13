@@ -2681,7 +2681,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
 test "every local header included by matvec.cu under ZINC_HIP is in hip_headers" {
     const Sources = struct {
         fn hasHeader(name: []const u8) bool {
-            for (hip_headers) |h| if (std.mem.eql(u8, h.name, name)) return true;
+            for (hip_headers) |h| if (std.mem.eql(u8, std.mem.span(h.name), name)) return true;
             return false;
         }
         fn checkText(text: []const u8) !void {
@@ -2701,7 +2701,7 @@ test "every local header included by matvec.cu under ZINC_HIP is in hip_headers"
         }
     };
     try Sources.checkText(hip_src);
-    for (hip_headers) |h| try Sources.checkText(h.text);
+    for (hip_headers) |h| try Sources.checkText(std.mem.span(h.text));
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {
