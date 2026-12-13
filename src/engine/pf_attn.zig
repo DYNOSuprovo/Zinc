@@ -38,7 +38,9 @@ pub const PfAttn = struct {
     f: hal.Func = null,
     ftc: hal.Func = null, // k_pf_attend_tc (cc 8.0+), K/V F16 on the device then
     ftc2: hal.Func = null, // k_pf_attend_tc2: 2-token packed MMA for dense prefix
+    ftc4: hal.Func = null, // k_pf_attend_tc4: 4-token packed MMA for dense prefix
     ftc2s: hal.Func = null, // k_pf_attend_tc2_sparse: 2-token packed union MMA for sparse chunks
+    ftc4s: hal.Func = null, // k_pf_attend_tc4_sparse: 4-token packed union MMA for sparse chunks
     cvt: hal.Func = null, // k_bf16_f16
     fnv4: hal.Func = null, // k_nv4_to_16: decode NVFP4 rows directly to FP16/BF16 on GPU
     fq: hal.Func = null, // k_pf_qprep
@@ -137,7 +139,9 @@ pub const PfAttn = struct {
         if (rep == 8 and c.head_dim == 256 and tcOn()) if (try gpu.func80("k_pf_attend_tc")) |f| {
             x.ftc = f;
             x.ftc2 = (try gpu.func80("k_pf_attend_tc2")) orelse null;
+            x.ftc4 = (try gpu.func80("k_pf_attend_tc4")) orelse null;
             x.ftc2s = (try gpu.func80("k_pf_attend_tc2_sparse")) orelse null;
+            x.ftc4s = (try gpu.func80("k_pf_attend_tc4_sparse")) orelse null;
             x.cvt = (try gpu.func80("k_bf16_f16")).?;
         };
         x.fq = try gpu.func("k_pf_qprep");
@@ -668,7 +672,8 @@ pub const PfAttn = struct {
         var rot = x.rot;
         var eps = x.eps;
         var p = [_]?*anyopaque{ &src, &tb, &nw, &q, &g, &nh, &hd, &rot, &eps };
-        try gpu.launch(x.fq, .{ @intCast(n), x.nh, 1 }, .{ @min(256, x.hd), 1, 1 }, 0, &p);
+        const qblk: u32 = if (!hal.vulkan() and !hal.hip and !hal.metal and x.hd <= 256) 32 else @min(256, x.hd);
+        try gpu.launch(x.fq, .{ @intCast(n), x.nh, 1 }, .{ qblk, 1, 1 }, 0, &p);
     }
 
     /// Attention for the n tokens from p0, `at` tokens into the chunk (K/V up, kvUp): its own
@@ -721,14 +726,27 @@ pub const PfAttn = struct {
         const tc2s_on = tc2sOn();
         // dense prefix: tokens with p < kb * gsz see every prior token directly (2-token MMA)
         const dense_end = @as(usize, x.kb) * x.gsz;
-        if (x.ftc2) |f2| if (toff_ == 0 and p0 < dense_end) {
+        if (toff_ == 0 and p0 < dense_end) {
             const dn = @min(n, dense_end - p0);
-            if (dn >= 2) {
+            if (x.ftc4 != null and dn >= 4) {
+                var po_d = out + 4 * at * qd;
+                var first_d: u32 = @intCast(p0);
+                var nu_d: u32 = @intCast(dn);
+                var p4 = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &po_d, &first_d, &nu_d, &nh, &nkv, &hd, &scale, &toff };
+                try x.gpu.launch(x.ftc4.?, .{ @intCast((dn + 3) / 4), x.nkv, 1 }, .{ 256, 1, 1 }, 0, &p4);
+                if (dn == n) return;
+                p0 += dn;
+                n -= dn;
+                pq += 4 * dn * qd;
+                pg += 4 * dn * qd;
+                ps += 4 * dn * x.kb;
+                at += dn;
+            } else if (x.ftc2 != null and dn >= 2) {
                 var po_d = out + 4 * at * qd;
                 var first_d: u32 = @intCast(p0);
                 var nu_d: u32 = @intCast(dn);
                 var p2 = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &po_d, &first_d, &nu_d, &nh, &nkv, &hd, &scale, &toff };
-                try x.gpu.launch(f2, .{ @intCast((dn + 1) / 2), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p2);
+                try x.gpu.launch(x.ftc2.?, .{ @intCast((dn + 1) / 2), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p2);
                 if (dn == n) return;
                 p0 += dn;
                 n -= dn;
@@ -737,9 +755,14 @@ pub const PfAttn = struct {
                 ps += 4 * dn * x.kb;
                 at += dn;
             }
-        };
+        }
         var po = out + 4 * at * qd;
         var first: u32 = @intCast(p0);
+        if (x.ftc4s) |f4s| if (tc2s_on and n >= 4 and x.gsz > 0 and 16 % x.gsz == 0 and x.kb <= 512 and (p0 + n) / x.gsz <= 32768) {
+            var nu: u32 = @intCast(n);
+            var p4s = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nu, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
+            return x.gpu.launch(f4s, .{ @intCast((n + 3) / 4), x.nkv, 1 }, .{ 256, 1, 1 }, 0, &p4s);
+        };
         if (x.ftc2s) |f2s| if (tc2s_on and n >= 2 and x.gsz > 0 and 16 % x.gsz == 0 and x.kb <= 512 and (p0 + n) / x.gsz <= 65536) {
             var nu: u32 = @intCast(n);
             var p2s = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nu, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };

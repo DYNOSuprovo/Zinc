@@ -6,6 +6,7 @@ const Gpu = @import("gpu.zig").Gpu;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const math = @import("math.zig");
+const Mat = @import("mat.zig").Mat;
 const nvfp4 = @import("../kv/nvfp4.zig");
 const safetensors = @import("../pack/safetensors.zig");
 
@@ -1020,5 +1021,111 @@ test "k_embed_bf16_expand and k_embed_f32_expand match CPU broadcast bit for bit
             }
         }
     }
+    try testing.expect(!gpu.failed);
+}
+
+test "hcUpMixPrefill matches unfused rank_act_q + mmDev + k_mix_qn" {
+    if (hal.metal) return error.SkipZigTest;
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    gpu.act8 = true;
+    const a = testing.allocator;
+    const H: usize = 128;
+    const hc: usize = 4;
+    const cols: usize = 256;
+    const rows: usize = hc * H;
+    const n: usize = 69; // odd & ragged across 32- and 64-token tiles (tests half-warp tail)
+    const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
+    var prng = std.Random.DefaultPrng.init(0x4c09);
+    const rnd = prng.random();
+
+    const w_f32 = try a.alloc(f32, rows * cols);
+    defer a.free(w_f32);
+    for (w_f32) |*v| v.* = rnd.floatNorm(f32) * 0.2;
+    const rank_h = try a.alloc(f32, n * cols);
+    defer a.free(rank_h);
+    for (rank_h) |*v| v.* = rnd.floatNorm(f32);
+    const normed_h = try a.alloc(f32, n * hc * H);
+    defer a.free(normed_h);
+    for (normed_h) |*v| v.* = rnd.floatNorm(f32);
+
+    const w_mat: Mat = .{ .data = std.mem.sliceAsBytes(w_f32), .rows = rows, .cols = cols, .enc = .f32 };
+    _ = try gpu.uploadQ8(w_mat);
+
+    const d_rank = try B.allocFor(.scratch, rank_h.len * 4);
+    defer B.free(d_rank);
+    const d_normed = try B.allocFor(.scratch, normed_h.len * 4);
+    defer B.free(d_normed);
+    const d_gate = try B.allocFor(.scratch, n * rows * 4);
+    defer B.free(d_gate);
+    const d_out0 = try B.allocFor(.scratch, n * H * 4);
+    defer B.free(d_out0);
+    const d_out1 = try B.allocFor(.scratch, n * H * 4);
+    defer B.free(d_out1);
+
+    // Unfused reference: k_rank_act_q -> mmDev -> k_mix_qn
+    try B.upload(d_rank, std.mem.sliceAsBytes(rank_h), gpu.stream);
+    try B.upload(d_normed, std.mem.sliceAsBytes(normed_h), gpu.stream);
+    {
+        const rk_q = (try gpu.rowsQ(d_rank, cols, n)).?;
+        var pr = d_rank;
+        var pxq = rk_q.xq;
+        var pxs = rk_q.xs;
+        var nr: u32 = @intCast(n * cols);
+        var iv = inv_hc;
+        var p1 = [_]?*anyopaque{ &pr, &pxq, &pxs, &nr, &iv };
+        try gpu.launch(try gpu.func("k_rank_act_q"), .{ (nr / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        try gpu.mmDev(w_mat, n, d_rank, d_gate);
+        const oq = (try gpu.rowsQ(d_out0, H, n)).?;
+        var pn = d_normed;
+        var pg = d_gate;
+        var po = d_out0;
+        var oxq = oq.xq;
+        var oxs = oq.xs;
+        var hu: u32 = @intCast(H);
+        var hcu: u32 = @intCast(hc);
+        var nu: u32 = @intCast(n);
+        var p2 = [_]?*anyopaque{ &pn, &pg, &po, &oxq, &oxs, &hu, &hcu, &nu };
+        try gpu.launch(try gpu.func("k_mix_qn"), .{ (H * n / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+    }
+    const o0 = try a.alloc(f32, n * H);
+    defer a.free(o0);
+    const q0 = try a.alloc(i8, n * H);
+    defer a.free(q0);
+    const s0 = try a.alloc(f32, n * H / 64);
+    defer a.free(s0);
+    try B.download(std.mem.sliceAsBytes(o0), d_out0, gpu.stream);
+    try B.download(std.mem.sliceAsBytes(q0), gpu.bq, gpu.stream);
+    try B.download(std.mem.sliceAsBytes(s0), gpu.bs, gpu.stream);
+    try B.syncStream(gpu.stream);
+
+    // Fused hcUpMixPrefill (with_q = true)
+    try B.upload(d_rank, std.mem.sliceAsBytes(rank_h), gpu.stream);
+    const ran = try gpu.hcUpMixPrefill(w_mat, n, d_rank, d_normed, d_out1, true, hc, inv_hc);
+    if (!ran) return error.SkipZigTest;
+    const o1 = try a.alloc(f32, n * H);
+    defer a.free(o1);
+    const q1 = try a.alloc(i8, n * H);
+    defer a.free(q1);
+    const s1 = try a.alloc(f32, n * H / 64);
+    defer a.free(s1);
+    try B.download(std.mem.sliceAsBytes(o1), d_out1, gpu.stream);
+    try B.download(std.mem.sliceAsBytes(q1), gpu.bq, gpu.stream);
+    try B.download(std.mem.sliceAsBytes(s1), gpu.bs, gpu.stream);
+    try B.syncStream(gpu.stream);
+
+    for (o0, o1) |v0, v1| try testing.expectApproxEqAbs(v0, v1, 1e-4 * (1 + @abs(v0)));
+    for (s0, s1) |v0, v1| try testing.expectApproxEqAbs(v0, v1, 1e-4 * (1 + @abs(v0)));
+    for (q0, q1) |v0, v1| try testing.expect(@abs(@as(i32, v0) - @as(i32, v1)) <= 1);
+
+    // Fused hcUpMixPrefill (with_q = false)
+    @memset(o1, 0);
+    try B.upload(d_out1, std.mem.sliceAsBytes(o1), gpu.stream);
+    const ran_noq = try gpu.hcUpMixPrefill(w_mat, n, d_rank, d_normed, d_out1, false, hc, inv_hc);
+    try testing.expect(ran_noq);
+    try testing.expect(!gpu.bq_keep);
+    try B.download(std.mem.sliceAsBytes(o1), d_out1, gpu.stream);
+    try B.syncStream(gpu.stream);
+    for (o0, o1) |v0, v1| try testing.expectApproxEqAbs(v0, v1, 1e-4 * (1 + @abs(v0)));
     try testing.expect(!gpu.failed);
 }

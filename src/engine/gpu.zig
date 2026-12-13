@@ -2071,11 +2071,20 @@ pub const Gpu = struct {
     /// Fused prefill hyper-connection: silu(rank * inv_hc) quant + up GEMM (q8 or q6) + sigmoid mix
     /// + optional int8 quant of out, skipping the b.gate intermediate and k_mix_qn launch.
     pub fn hcUpMixPrefill(self: *Gpu, up: Mat, n: usize, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, with_q: bool, hc: usize, inv_hc: f32) !bool {
-        if (hcpf_off or self.k_hcpf_off or hal.metal or hal.vulkan() or hal.hip or !self.act8 or tc_off or gemm_off or self.mod80 == null or hc != 4 or up.cols != 256 or n < 64 or up.rows % (4 * 64) != 0) return false;
+        if (hcpf_off or self.k_hcpf_off or hal.metal or !self.act8 or gemm_off or hc != 4 or up.cols != 256 or n < 64 or up.rows % (4 * 64) != 0) return false;
+        const use_sm80 = !hal.vulkan() and !hal.hip and !tc_off and self.mod80 != null;
+        const use_vk_coop = hal.vulkan() and !tc_off and self.coop;
+        const use_dp4a = !use_sm80 and !use_vk_coop;
+        if (!use_sm80 and !use_vk_coop and !use_dp4a) return false;
         const w = self.findHit(up) orelse return false;
         if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
         if (self.k_hcpf == null) {
-            self.k_hcpf = try self.func80("mm_hc_up_mix_tc80");
+            self.k_hcpf = if (use_sm80)
+                try self.func80("mm_hc_up_mix_tc80")
+            else if (use_vk_coop)
+                self.func("mm_hc_up_mix_tc") catch null
+            else
+                self.func("mm_hc_up_mix") catch null;
             if (self.k_hcpf == null) {
                 self.k_hcpf_off = true;
                 return false;
@@ -2087,7 +2096,7 @@ pub const Gpu = struct {
         if (w.q6) {
             const rb8 = @import("mat.zig").q8RowBytes(256);
             try self.ensureQ6(up.rows * rb8, 0);
-            if (self.k_q6 == null) self.k_q6 = .{ try self.func("k_q6_unpack"), try self.func("k_rows_scatter") };
+            if (self.k_q6 == null) self.k_q6 = .{ self.func("k_q6_unpack") catch return false, self.func("k_rows_scatter") catch return false };
             var ps_u = w.dev;
             var pd_u = self.q6w;
             var rows_u: u32 = @intCast(up.rows);
@@ -2112,8 +2121,10 @@ pub const Gpu = struct {
         var nn: u32 = @intCast(n);
         var iv = inv_hc;
         var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &nn, &iv };
-        const grid_x: u32 = @intCast((H / 64) * ((n + 63) / 64));
-        try self.launch(kf, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        const tn: usize = if (use_dp4a) 32 else 64;
+        const blk: u32 = if (use_vk_coop) 128 else 256;
+        const grid_x: u32 = @intCast((H / 64) * ((n + tn - 1) / tn));
+        try self.launch(kf, .{ grid_x, 1, 1 }, .{ blk, 1, 1 }, 0, &params);
         return true;
     }
 
@@ -2646,7 +2657,7 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
     for (V.table) |e| {
         const name = std.mem.span(e.name);
         if (std.mem.endsWith(u8, name, ".dot")) continue;
-        const want = ptxParams(ptx, name) orelse return error.NoPtxTwin;
+        const want = ptxParams(ptx, name) orelse (if (std.mem.endsWith(u8, name, "_tc")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse return error.NoPtxTwin;
         var sz: [24]u8 = undefined;
         const f = V.Backend.getFunc(m, e.name) catch |err| {
             // (cooperative-matrix kernels load only where the device has them)

@@ -51,6 +51,7 @@ pub const list = [_]Kernel{
     "k_pf_grp",      "k_pf_score",     "k_pf_attend",
 }) ++ each("gdn_tree", &.{ "k_gdn_conv_t", "k_gdn_head_t", "k_gdn_head_t128" }) ++ each("dflash", &.{ "k_df_conv", "k_df_rope", "k_df_ring", "k_df_attn", "k_df_topk" }) ++ each("prefill", &.{"k_xpf_sum"}) ++ each("gdnc", &.{ "k_gdn_prep", "k_gdn_state", "k_gdn_out" }) ++ [_]Kernel{
     .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
+    .{ .name = "mm_hc_up_mix", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES" }, .dot = true },
@@ -59,6 +60,7 @@ pub const list = [_]Kernel{
     .{ .name = "k_xe_mv_grp", .src = "moe", .dot = true },
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
+    .{ .name = "mm_hc_up_mix_tc", .src = "coop" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
     .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
     .{ .name = "k_xpf_gu_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DCOOP" } },

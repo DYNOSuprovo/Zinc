@@ -415,6 +415,7 @@ void main() {
         d1 += sg * F32x4(shyt + uint64_t(b1) * 4).v[0];
     }
     F32 inp = F32(p.inj + uint64_t(t) * 4ul * 4);
+    vec4 sv0[4], sv1[4];
     for (uint s = 0; s < 4u; s++) {
         uint64_t o = (uint64_t(t) * 4ul + uint64_t(s)) * 2048ul;
         uint64_t g = p.streams + o * 4;
@@ -423,15 +424,20 @@ void main() {
         vec4 v1 = F32x4(g + uint64_t(b1) * 4).v[0] + f * d1;
         F32x4(g + uint64_t(b0) * 4).v[0] = v0;
         F32x4(g + uint64_t(b1) * 4).v[0] = v1;
+        sv0[s] = v0;
+        sv1[s] = v1;
         float ss = warpSum(dot(v0, v0) + dot(v1, v1));
         if (ln == 0u) part4[s][wp] = ss;
-        barrier();
+    }
+    barrier();
+    for (uint s = 0; s < 4u; s++) {
+        uint64_t o = (uint64_t(t) * 4ul + uint64_t(s)) * 2048ul;
         float tot = part4[s][0] + part4[s][1] + part4[s][2] + part4[s][3] +
                     part4[s][4] + part4[s][5] + part4[s][6] + part4[s][7];
         float inv = inversesqrt(tot / 2048.f + p.eps);
         uint64_t ww = p.w + uint64_t(s) * 2048ul * 4;
-        vec4 a0 = v0 * inv * F32x4(ww + uint64_t(b0) * 4).v[0];
-        vec4 a1 = v1 * inv * F32x4(ww + uint64_t(b1) * 4).v[0];
+        vec4 a0 = sv0[s] * inv * F32x4(ww + uint64_t(b0) * 4).v[0];
+        vec4 a1 = sv1[s] * inv * F32x4(ww + uint64_t(b1) * 4).v[0];
         F32x4(p.out_ + (o + b0) * 4).v[0] = a0;
         F32x4(p.out_ + (o + b1) * 4).v[0] = a1;
         float m0 = subgroupClusteredMax(max(max(abs(a0.x), abs(a0.y)), max(abs(a0.z), abs(a0.w))), 16u);

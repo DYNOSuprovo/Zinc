@@ -75,14 +75,16 @@ shared float s_inv, s_g;
 
 // y = rmsNorm(x, w), then y[0..rot) rotated (math.rmsNorm, math.rotate)
 void normRope(F32 x, F32 w, uint n, uint rot, float eps, F32 cs, F32 sn) {
+    for (uint i = TID.x; i < n; i += BDIM.x) y[i] = x.v[i];
+    barrier();
     if (TID.x == 0) {
         precise float ss = 0.f;
-        for (uint i = 0; i < n; i++) ss = ss + x.v[i] * x.v[i];
+        for (uint i = 0; i < n; i++) ss = ss + y[i] * y[i];
         s_inv = divRn(1.f, sqrtRn(divRn(ss, float(n)) + eps));
     }
     barrier();
     for (uint i = TID.x; i < n; i += BDIM.x) {
-        precise float v = (x.v[i] * s_inv) * w.v[i];
+        precise float v = (y[i] * s_inv) * w.v[i];
         y[i] = v;
     }
     barrier();
