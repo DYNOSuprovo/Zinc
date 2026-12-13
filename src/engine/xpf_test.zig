@@ -806,7 +806,6 @@ test "resident VRAM experts match streamed prefill experts bit for bit" {
     const c = try chunk(a, rnd, N);
     const plain = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
     defer plain.deinit();
-    const xcache = @import("xcache.zig");
     const xc = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 0, K, .{ .bits = .{ 3, 4 } })).?;
     defer xc.deinit();
     try xc.makeResident(0, r.layers[0].?, .experts);
@@ -830,4 +829,10 @@ test "resident VRAM experts match streamed prefill experts bit for bit" {
     const want1 = try run(gpu, plain, a, r, c, N, 1);
     const got1 = try run(gpu, xr, a, r, c, N, 1);
     for (want1, got1) |w, g| try testing.expectEqual(w, g);
+    // evicting resident layer 0 (as xadapt does under VRAM pressure) drops hasRes immediately
+    const p0 = xc.res[0];
+    try xc.setResident(0, 0);
+    @import("../gpu/hal.zig").Backend.free(p0);
+    try testing.expect(!xr.hasRes(0));
+    try testing.expect(!xr.matchesRes(.{ .ptrs = xc.res, .stride = xc.slot_bytes, .off = xc.off }));
 }

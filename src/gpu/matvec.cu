@@ -3154,8 +3154,8 @@ extern "C" __global__ void __launch_bounds__(256) k_nv4_to_16(const unsigned cha
     float v1 = ad_e2m1f(b >> 4) * sc;
     unsigned short *o = dst + r * hd + j * 2;
     if (to_f16) {
-        unsigned short h0 = __half_as_ushort(__float2half_rn(v0));
-        unsigned short h1 = __half_as_ushort(__float2half_rn(v1));
+        unsigned short h0 = __half_as_ushort(__float2half_rn(fminf(fmaxf(v0, -65504.f), 65504.f)));
+        unsigned short h1 = __half_as_ushort(__float2half_rn(fminf(fmaxf(v1, -65504.f), 65504.f)));
         *(unsigned *)o = (unsigned)h0 | ((unsigned)h1 << 16);
     } else {
         *(unsigned *)o = (unsigned)ad_bf16(v0) | ((unsigned)ad_bf16(v1) << 16);

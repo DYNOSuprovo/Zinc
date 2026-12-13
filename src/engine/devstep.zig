@@ -393,13 +393,13 @@ pub const Dev = struct {
         }
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.tls) |s2| s2.deinit(d.gpa, d.xc); // before xc: deinit reads xc.lbp, freed by x.deinit
+        if (d.xpf) |x| x.deinit();
         if (d.xc) |x| {
             if (x.uses > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of routed experts served from VRAM ({d:.1}% of cached layers' lookups), {d} fills\n", .{ x.quota, 100 * x.hitRate(), 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), x.s.fills });
             if (moe.routeBiasEps() > 0) std.debug.print("route bias eps {d}: {d} swaps (CPU route {d}, GPU route {d})\n", .{ moe.routeBiasEps(), d.bias_swaps + (if (d.xr) |r| r.swaps else 0), d.bias_swaps, if (d.xr) |r| r.swaps else 0 });
             @import("xfreq.zig").save(x);
             x.deinit();
         }
-        if (d.xpf) |x| x.deinit();
         if (d.pfa) |x| x.deinit();
         if (d.pfs) |x| x.deinit();
         if (d.ad) |a| a.deinit();

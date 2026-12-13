@@ -218,6 +218,8 @@ pub const XPf = struct {
     spans: []Spans,
     seeds: []?[2]u32,
     res: []Ptr = &.{}, // model layer -> resident VRAM experts (XCache.res), 0 if not resident
+    res_live: []const Ptr = &.{}, // live XCache.res slice, checked against xadapt eviction
+    res_elig: []bool = &.{}, // model layer eligible for GPU prefill (spansOf + rot_max)
     res_seeds: []?[2]u32 = &.{},
     res_stride: usize = 0,
     res_off: [4]usize = .{ 0, 0, 0, 0 },
@@ -299,28 +301,32 @@ pub const XPf = struct {
         x.lix = try gpa.alloc(i32, layers.len);
         x.res = try gpa.alloc(Ptr, layers.len);
         @memset(x.res, 0);
+        x.res_elig = try gpa.alloc(bool, layers.len);
+        @memset(x.res_elig, false);
         x.res_seeds = try gpa.alloc(?[2]u32, layers.len);
         @memset(x.res_seeds, null);
         const can_res = res != null and !hal.metal and !hal.vulkan();
         var n: usize = 0;
         for (layers, x.lix, 0..) |l, *ix, li| {
             ix.* = -1;
-            if (l) |ly| if (spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max))) {
+            if (layerEligible(l, E, H, I)) {
+                x.res_elig[li] = true;
                 if (can_res and li < res.?.ptrs.len and res.?.ptrs[li] != 0) {
                     x.res[li] = res.?.ptrs[li];
-                    x.res_seeds[li] = if (ly.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
+                    x.res_seeds[li] = if (l.?.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
                     x.n_res += 1;
                 } else if (eg > 0) {
                     ix.* = @intCast(n);
                     n += 1;
                 }
-            };
+            }
         }
         if ((n == 0 and x.n_res == 0) or (n > 0 and !o.pin and io == null)) {
             x.deinit();
             return refuse("no layer's experts in the streamable formats");
         }
         if (x.n_res > 0) {
+            x.res_live = res.?.ptrs;
             x.res_stride = res.?.stride;
             x.res_off = res.?.off;
             const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
@@ -392,7 +398,11 @@ pub const XPf = struct {
         }
         const need_ring = n > 0 and want_ring;
         var ok = try x.acquireMode(need_ring);
-        if (!ok and need_ring and x.n_res > 0) ok = try x.acquireMode(false);
+        x.syncRes();
+        if (!ok and need_ring and x.n_res > 0) {
+            ok = try x.acquireMode(false);
+            x.syncRes();
+        }
         if (!ok) {
             x.deinit();
             short = true;
@@ -585,6 +595,7 @@ pub const XPf = struct {
         B.free(x.all);
         x.gpa.free(x.lix);
         x.gpa.free(x.res);
+        x.gpa.free(x.res_elig);
         x.gpa.free(x.res_seeds);
         x.gpa.free(x.spans);
         x.gpa.free(x.seeds);
@@ -620,9 +631,19 @@ pub const XPf = struct {
         x.fresh = true;
     }
 
-    /// Whether model layer li runs directly from VRAM-resident experts.
+    /// Whether model layer li runs directly from VRAM-resident experts (live-checked against eviction).
     pub fn hasRes(x: *const XPf, li: usize) bool {
-        return li < x.res.len and x.res[li] != 0;
+        return li < x.res.len and x.res[li] != 0 and li < x.res_live.len and x.res_live[li] == x.res[li];
+    }
+
+    fn syncRes(x: *XPf) void {
+        if (x.n_res == 0) return;
+        for (x.res, 0..) |*p, li| {
+            if (p.* != 0 and (li >= x.res_live.len or x.res_live[li] != p.*)) {
+                p.* = 0;
+                x.n_res -= 1;
+            }
+        }
     }
 
     /// Whether cached resident pointers still match XCache's current resident layers.
@@ -631,7 +652,7 @@ pub const XPf = struct {
         const r = res.?;
         if (x.n_res > 0 and (x.res_stride != r.stride or !std.mem.eql(usize, &x.res_off, &r.off))) return false;
         for (x.res, 0..) |p, li| {
-            const cur: Ptr = if (li < r.ptrs.len) r.ptrs[li] else 0;
+            const cur: Ptr = if (li < x.res_elig.len and x.res_elig[li] and li < r.ptrs.len) r.ptrs[li] else 0;
             if (p != cur) return false;
         }
         return true;
@@ -648,8 +669,14 @@ pub const XPf = struct {
         if (x.xq == 0 or (need_ring and x.ring == 0)) {
             if (x.xq != 0) x.release();
             var ok = try x.acquireMode(need_ring);
-            if (!ok and need_ring and x.n_res > 0) ok = try x.acquireMode(false);
+            x.syncRes();
+            if (!ok and need_ring and x.n_res > 0) {
+                ok = try x.acquireMode(false);
+                x.syncRes();
+            }
             if (!ok) return false;
+        } else {
+            x.syncRes();
         }
         if (need_ring and x.ring != 0) {
             x.settle();
@@ -1231,6 +1258,12 @@ pub const XPf = struct {
 fn refuse(why: []const u8) ?*XPf {
     diag.set("{s}", .{why});
     return null;
+}
+
+/// Whether a model layer's experts can run on GPU prefill (streamed or resident).
+pub fn layerEligible(l: ?bpx.Layer, E: usize, H: usize, I: usize) bool {
+    const ly = l orelse return false;
+    return spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max));
 }
 
 /// The four spans of a layer in the file's formats (BP3 gate_up, Q4 down, no zeros), or null.

@@ -289,6 +289,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         if (!xc_.region.fixed and xc_.region.mapped > 0 and xc_.s.n_pending == 0 and (empty or sparse or tight)) {
             const prev = xc_.region.mapped;
             hal.Backend.syncStream(gpu.stream) catch {};
+            if (xc_.fstream != null) hal.Backend.syncStream(xc_.fstream) catch {};
             if (xc_.region.resize(0)) |_| {
                 if (!empty) {
                     for (0..xc_.s.total()) |sl| xc_.s.evict(sl);
@@ -946,11 +947,10 @@ const lend_ms_per_gb: f64 = 200;
 fn resCount(m: *const Model, d: *const Dev) usize {
     if (hal.metal or hal.vulkan()) return 0;
     const xc_ = d.xc orelse return 0;
+    const c = &m.cfg;
     var n: usize = 0;
     for (m.layers, 0..) |*l, li| {
-        if (xc_.resident(li)) if (l.moe.bp) |bp| if (bp.gu.len > 0 and bp.gu[0].kind == .bp3 and bp.dn[0].kind == .q4) {
-            n += 1;
-        };
+        if (xc_.resident(li) and xpf.layerEligible(l.moe.bp, c.num_experts, c.hidden_size, c.moe_inter)) n += 1;
     }
     return n;
 }

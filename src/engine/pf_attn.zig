@@ -479,6 +479,8 @@ pub const PfAttn = struct {
         const cap = @min(rows, 4096);
         if (x.nv4_cap >= cap and x.nv4_buf != 0) return;
         B.free(x.nv4_buf);
+        x.nv4_buf = 0;
+        x.nv4_cap = 0;
         x.nv4_buf = try B.allocFor(.prefill, cap * rb);
         x.nv4_cap = cap;
     }
