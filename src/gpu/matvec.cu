@@ -1512,19 +1512,24 @@ extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams
 
 // One-CTA-per-token fused inject + RMSNorm + int8 quant for hc = 4, group = 2048: reads y/shy once across all 4 streams.
 // grid = (n, 1, 1), block = (1024, 1, 1).
-extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q4(float *streams, const float *y, const float *shy, const float *scale,
-                                                                   const float *inj, const float *w, float *out, signed char *xq,
-                                                                   float *xs, float eps) {
+extern "C" __global__ void __launch_bounds__(256) k_inject_rms_q4(float *streams, const float *y, const float *shy, const float *scale,
+                                                                  const float *inj, const float *w, float *out, signed char *xq,
+                                                                  float *xs, float eps) {
+    __shared__ float part[4][8];
     unsigned t = blockIdx.x;
     unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
+    unsigned b0 = (wp * 2) * 128 + lane * 4;
+    unsigned b1 = b0 + 128;
     const float *yt = y + (size_t)t * 2048;
-    float d0 = yt[i0], d1 = yt[i1];
+    float4 d0 = *(const float4 *)(yt + b0);
+    float4 d1 = *(const float4 *)(yt + b1);
     if (shy) {
         const float *shyt = shy + (size_t)t * 2048;
         float sg = sigm(scale[t]);
-        d0 += sg * shyt[i0];
-        d1 += sg * shyt[i1];
+        float4 s0 = *(const float4 *)(shyt + b0);
+        float4 s1 = *(const float4 *)(shyt + b1);
+        d0.x += sg * s0.x; d0.y += sg * s0.y; d0.z += sg * s0.z; d0.w += sg * s0.w;
+        d1.x += sg * s1.x; d1.y += sg * s1.y; d1.z += sg * s1.z; d1.w += sg * s1.w;
     }
     const float *in = inj + (size_t)t * 4;
 #pragma unroll
@@ -1532,21 +1537,50 @@ extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q4(float *stream
         size_t o = ((size_t)t * 4 + s) * 2048;
         float *g = streams + o;
         float f = in[s];
-        float v0 = g[i0] + f * d0;
-        float v1 = g[i1] + f * d1;
-        g[i0] = v0;
-        g[i1] = v1;
-        float inv = rsqrtf(blockSum(v0 * v0 + v1 * v1) / 2048.f + eps);
+        float4 v0 = *(const float4 *)(g + b0);
+        float4 v1 = *(const float4 *)(g + b1);
+        v0.x += f * d0.x; v0.y += f * d0.y; v0.z += f * d0.z; v0.w += f * d0.w;
+        v1.x += f * d1.x; v1.y += f * d1.y; v1.z += f * d1.z; v1.w += f * d1.w;
+        *(float4 *)(g + b0) = v0;
+        *(float4 *)(g + b1) = v1;
+        float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w +
+                   v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+        ss = warpSum(ss);
+        if (lane == 0) part[s][wp] = ss;
+        __syncthreads();
+        float tot = part[s][0] + part[s][1] + part[s][2] + part[s][3] +
+                    part[s][4] + part[s][5] + part[s][6] + part[s][7];
+        float inv = rsqrtf(tot / 2048.f + eps);
         const float *ww = w + (size_t)s * 2048;
-        float a = v0 * inv * ww[i0], b2 = v1 * inv * ww[i1];
-        out[o + i0] = a;
-        out[o + i1] = b2;
-        float m = fmaxf(fabsf(a), fabsf(b2));
-        for (int sh = 16; sh > 0; sh >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, sh));
-        float iv = m > 0.f ? 127.f / m : 0.f;
-        xq[o + i0] = (signed char)__float2int_rn(a * iv);
-        xq[o + i1] = (signed char)__float2int_rn(b2 * iv);
-        if (lane == 0) xs[o / 64 + wp] = m / 127.f;
+        float4 w0 = *(const float4 *)(ww + b0);
+        float4 w1 = *(const float4 *)(ww + b1);
+        float4 a0 = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
+        float4 a1 = make_float4(v1.x * inv * w1.x, v1.y * inv * w1.y, v1.z * inv * w1.z, v1.w * inv * w1.w);
+        *(float4 *)(out + o + b0) = a0;
+        *(float4 *)(out + o + b1) = a1;
+        float m0 = fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w)));
+        float m1 = fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w)));
+#pragma unroll
+        for (int sh = 8; sh > 0; sh >>= 1) {
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, sh));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, sh));
+        }
+        float iv0 = m0 > 0.f ? 127.f / m0 : 0.f;
+        float iv1 = m1 > 0.f ? 127.f / m1 : 0.f;
+        unsigned q0 = ((unsigned)(signed char)__float2int_rn(a0.x * iv0) & 0xffu) |
+                      (((unsigned)(signed char)__float2int_rn(a0.y * iv0) & 0xffu) << 8) |
+                      (((unsigned)(signed char)__float2int_rn(a0.z * iv0) & 0xffu) << 16) |
+                      (((unsigned)(signed char)__float2int_rn(a0.w * iv0) & 0xffu) << 24);
+        unsigned q1 = ((unsigned)(signed char)__float2int_rn(a1.x * iv1) & 0xffu) |
+                      (((unsigned)(signed char)__float2int_rn(a1.y * iv1) & 0xffu) << 8) |
+                      (((unsigned)(signed char)__float2int_rn(a1.z * iv1) & 0xffu) << 16) |
+                      (((unsigned)(signed char)__float2int_rn(a1.w * iv1) & 0xffu) << 24);
+        *(unsigned *)(xq + o + b0) = q0;
+        *(unsigned *)(xq + o + b1) = q1;
+        if ((lane & 15) == 0) {
+            xs[(o + b0) / 64] = m0 / 127.f;
+            xs[(o + b1) / 64] = m1 / 127.f;
+        }
     }
 }
 

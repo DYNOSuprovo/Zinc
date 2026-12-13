@@ -180,6 +180,8 @@ pub const Gpu = struct {
     q6y_cap: usize = 0,
     k_q6: ?[2]hal.Func = null, // k_q6_unpack, k_rows_scatter
     k_q4_unpack: ?hal.Func = null,
+    k_q4_80: ?[2]hal.Func = null, // mm_q4q8_tc80, mm_q4q8_tc80s (direct q4x8 TC GEMM)
+    k_hcpf: ?hal.Func = null, // mm_hc_up_mix_tc80 (fused prefill hyper-up+mix)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -1612,6 +1614,29 @@ pub const Gpu = struct {
             self.bq_keep = false;
             return self.skinny(w, enc, rows_n, cols_n, n, x, y, keep);
         }
+        // direct q4g x q8 SM80 Tensor Core GEMM: skips k_q4_unpack, q6w/q6y scratch, and halves weight bandwidth
+        const q4tc_on = if (libc.getenv("ZINC_MM_Q4TC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        if (w.q4 and q4tc_on and self.act8 and cols_n % 64 == 0 and n >= 64 and !tc_off and !gemm_off and self.mod80 != null) {
+            if (self.k_q4_80 == null) {
+                if (try self.func80("mm_q4q8_tc80")) |f0| if (try self.func80("mm_q4q8_tc80s")) |f1| {
+                    self.k_q4_80 = .{ f0, f1 };
+                };
+            }
+            if (self.k_q4_80) |k| {
+                const keep = self.takeKeep(x, cols_n, n);
+                try self.quantRows(x, cols_n, n, keep);
+                var pw = w.dev;
+                var pq = self.bq;
+                var ps = self.bs;
+                var py = y;
+                var rows: u32 = @intCast(rows_n);
+                var cols: u32 = @intCast(cols_n);
+                var nn: u32 = @intCast(n);
+                var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+                const bm: u32 = if (rows_n >= 1024) 128 else 64;
+                return self.launch(k[@intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+            }
+        }
         const rbp = if (w.q4) q4gRowBytes(cols_n, 64) else q6gRowBytes(cols_n, 64);
         const rb8 = @import("mat.zig").q8RowBytes(cols_n);
         var chunk = rows_n;
@@ -2024,6 +2049,50 @@ pub const Gpu = struct {
         var iv = inv_hc;
         var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &pc, &hh, &iv };
         try self.launch(kf, .{ @intCast(H / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        return true;
+    }
+
+    /// Fused prefill hyper-connection: silu(rank * inv_hc) quant + up GEMM (q8 or q6) + sigmoid mix
+    /// + optional int8 quant of out, skipping the b.gate intermediate and k_mix_qn launch.
+    pub fn hcUpMixPrefill(self: *Gpu, up: Mat, n: usize, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, with_q: bool, hc: usize, inv_hc: f32) !bool {
+        const on = if (libc.getenv("ZINC_HC_PF")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        if (!on or hal.metal or hal.vulkan() or hal.hip or !self.act8 or tc_off or gemm_off or self.mod80 == null or hc != 4 or up.cols != 256 or n < 64 or up.rows % (4 * 64) != 0) return false;
+        const w = self.findHit(up) orelse return false;
+        if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
+        if (self.k_hcpf == null) self.k_hcpf = try self.func80("mm_hc_up_mix_tc80");
+        const kf = self.k_hcpf orelse return false;
+        const H = up.rows / 4;
+        var pw = w.dev;
+        if (w.q6) {
+            const rb8 = @import("mat.zig").q8RowBytes(256);
+            try self.ensureQ6(up.rows * rb8, 0);
+            if (self.k_q6 == null) self.k_q6 = .{ try self.func("k_q6_unpack"), try self.func("k_rows_scatter") };
+            var ps_u = w.dev;
+            var pd_u = self.q6w;
+            var rows_u: u32 = @intCast(up.rows);
+            var cols_u: u32 = 256;
+            var pu = [_]?*anyopaque{ &ps_u, &pd_u, &rows_u, &cols_u };
+            try self.launch(self.k_q6.?[0], .{ rows_u, 1, 1 }, .{ 256, 1, 1 }, 0, &pu);
+            pw = self.q6w;
+        }
+        var pq: hal.DevPtr = 0;
+        var ps: hal.DevPtr = 0;
+        if (with_q) {
+            const q = (try self.rowsQ(out, H, n)) orelse return false;
+            pq = q.xq;
+            ps = q.xs;
+        } else {
+            self.bq_keep = false;
+        }
+        var pr = rank;
+        var pn = normed;
+        var po = out;
+        var hh: u32 = @intCast(H);
+        var nn: u32 = @intCast(n);
+        var iv = inv_hc;
+        var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &nn, &iv };
+        const grid_x: u32 = @intCast((H / 64) * ((n + 63) / 64));
+        try self.launch(kf, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return true;
     }
 

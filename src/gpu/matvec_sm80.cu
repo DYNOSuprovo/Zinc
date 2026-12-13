@@ -150,6 +150,285 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8_tc80s(const unsigned c
     gemm80<64, 128, 3, 2>(w, xq, xs, y, rows, cols, n);
 }
 
+// ---- direct q4g weights on int8 mma m16n8k32 (skips k_q4_unpack, halves weight traffic) ----
+#define T4_S 48 // 32 packed bytes + 16 pad: 16B-aligned for cp.async and bank-conflict-free for 8-row reads
+
+__device__ __forceinline__ size_t q4RowBytes(unsigned cols) { return ((size_t)cols / 2 + cols / 32 + 15) & ~(size_t)15; }
+
+__device__ __forceinline__ unsigned q4NibDecode(unsigned w, unsigned sh) {
+    return (((w >> sh) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+}
+
+template <int BM, int BN, int ST, int WMN>
+__device__ __forceinline__ void gemm80_q4(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                          unsigned rows, unsigned cols, unsigned n) {
+    constexpr int WM = BM / WMN, WN = BN / (8 / WMN), MI = WM / 16, NJ = WN / 8;
+    constexpr unsigned GR = 8;
+    __shared__ __align__(16) unsigned char sW4[ST][BM * T4_S];
+    __shared__ __align__(16) signed char sX[ST][BN * T8_S];
+    __shared__ unsigned sws[ST][BM];
+    __shared__ float sxs[ST][BN];
+    unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    unsigned nr = (rows + BM - 1) / BM, nt = (n + BN - 1) / BN, pid = blockIdx.x;
+    unsigned grp = pid / (GR * nt), fr = grp * GR, gs = min(GR, nr - fr), in = pid - grp * GR * nt;
+    unsigned r0 = (fr + in % gs) * BM, t0 = in / gs * BN;
+    unsigned wr = (wp % WMN) * WM, wt = (wp / WMN) * WN;
+    size_t rb4 = q4RowBytes(cols);
+    unsigned ng = cols / 64;
+    auto load = [&](unsigned g, int s) {
+#pragma unroll
+        for (int i = tid; i < BM * 2; i += 256) {
+            unsigned r = i >> 1, c = (i & 1) * 16;
+            bool ok = r0 + r < rows;
+            cpa16(sW4[s] + r * T4_S + c, w + (size_t)(ok ? r0 + r : 0) * rb4 + g * 32 + c, ok);
+        }
+#pragma unroll
+        for (int i = tid; i < BN * 4; i += 256) {
+            unsigned t = i >> 2, c = (i & 3) * 16;
+            bool ok = t0 + t < n;
+            cpa16(sX[s] + t * T8_S + c, xq + (size_t)(ok ? t0 + t : 0) * cols + g * 64 + c, ok);
+        }
+        if (tid < BM) {
+            bool ok = r0 + tid < rows;
+            cpa4(&sws[s][tid], w + (size_t)(ok ? r0 + tid : 0) * rb4 + cols / 2 + (g & ~1u) * 2, ok);
+        } else if (tid - BM < BN) {
+            unsigned t = tid - BM;
+            bool ok = t0 + t < n;
+            cpa4(&sxs[s][t], xs + (size_t)(ok ? t0 + t : 0) * ng + g, ok);
+        }
+    };
+    float acc[MI][NJ][4];
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
+#pragma unroll
+    for (int s = 0; s < ST - 1; s++) {
+        if (s < ng) load(s, s);
+        cpaCommit();
+    }
+    unsigned lb = ((lane & 7) + 8 * (lane >> 4)) * T8_S + 16 * ((lane >> 3) & 1);
+    unsigned ar = lane >> 2, ac = lane & 3, aw = ac >> 1, ash = (ac & 1) * 4;
+    for (unsigned g = 0; g < ng; g++) {
+        int s = g % ST;
+        cpaWait<ST - 2>();
+        __syncthreads();
+        if (g + ST - 1 < ng) load(g + ST - 1, (g + ST - 1) % ST);
+        cpaCommit();
+        int ci[MI][NJ][4];
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int j = 0; j < NJ; j++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) ci[i][j][e] = 0;
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            unsigned fa[MI][4], fb[NJ / 2][4];
+#pragma unroll
+            for (int i = 0; i < MI; i++) {
+                const unsigned *p0 = (const unsigned *)(sW4[s] + (wr + 16 * i + ar) * T4_S);
+                const unsigned *p1 = (const unsigned *)(sW4[s] + (wr + 16 * i + 8 + ar) * T4_S);
+                fa[i][0] = q4NibDecode(p0[4 * k + aw], ash);
+                fa[i][1] = q4NibDecode(p1[4 * k + aw], ash);
+                fa[i][2] = q4NibDecode(p0[4 * k + 2 + aw], ash);
+                fa[i][3] = q4NibDecode(p1[4 * k + 2 + aw], ash);
+            }
+#pragma unroll
+            for (int j = 0; j < NJ / 2; j++) ldsm4(fb[j], sX[s] + (wt + 16 * j) * T8_S + lb + 32 * k);
+#pragma unroll
+            for (int i = 0; i < MI; i++)
+#pragma unroll
+                for (int j = 0; j < NJ; j++) mma16832(ci[i][j], fa[i], fb[j / 2][2 * (j & 1)], fb[j / 2][2 * (j & 1) + 1]);
+        }
+        unsigned sh = (g & 1) * 16;
+#pragma unroll
+        for (int i = 0; i < MI; i++) {
+            float s0 = __half2float(__ushort_as_half((unsigned short)(sws[s][wr + 16 * i + ar] >> sh)));
+            float s1 = __half2float(__ushort_as_half((unsigned short)(sws[s][wr + 16 * i + 8 + ar] >> sh)));
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                float x0 = sxs[s][wt + 8 * j + 2 * ac], x1 = sxs[s][wt + 8 * j + 2 * ac + 1];
+                acc[i][j][0] += i2f(ci[i][j][0]) * s0 * x0;
+                acc[i][j][1] += i2f(ci[i][j][1]) * s0 * x1;
+                acc[i][j][2] += i2f(ci[i][j][2]) * s1 * x0;
+                acc[i][j][3] += i2f(ci[i][j][3]) * s1 * x1;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                unsigned row = r0 + wr + 16 * i + ar + 8 * (e >> 1), t = t0 + wt + 8 * j + 2 * ac + (e & 1);
+                if (row < rows && t < n) y[(size_t)t * rows + row] = acc[i][j][e];
+            }
+}
+
+extern "C" __global__ void __launch_bounds__(256) mm_q4q8_tc80(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                                               unsigned rows, unsigned cols, unsigned n) {
+    gemm80_q4<128, 128, 2, 4>(w, xq, xs, y, rows, cols, n);
+}
+
+extern "C" __global__ void __launch_bounds__(256) mm_q4q8_tc80s(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                                                unsigned rows, unsigned cols, unsigned n) {
+    gemm80_q4<64, 128, 3, 2>(w, xq, xs, y, rows, cols, n);
+}
+
+// ---- fused prefill hyper-connection up GEMM + sigmoid mix + optional int8 quant ----
+__device__ __forceinline__ float siluf80(float x) { return x / (1.f + __expf(-x)); }
+
+// Block owns 64 output channels j0..j0+63 x 64 tokens t0..t0+63 across all 4 hyper streams
+// (hc = 4, cols = 256): rank is activated+quantized once into sX and reused across 4 streams,
+// eliminating the 134 MB b.gate buffer and k_mix_qn launch.
+extern "C" __global__ void __launch_bounds__(256) mm_hc_up_mix_tc80(const unsigned char *w, const float *rank, const float *normed,
+                                                                    float *out, signed char *xq, float *xs, unsigned H, unsigned n, float inv_hc) {
+    __shared__ __align__(16) union {
+        struct {
+            signed char sX[4][64 * T8_S];
+            signed char sW[2][64 * T8_S];
+            unsigned sws[2][64];
+            float sxs[4][64];
+        } p1;
+        float sOut[64][65];
+    } sm;
+    unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    unsigned nj = H / 64, pid = blockIdx.x;
+    unsigned j0 = (pid % nj) * 64, t0 = (pid / nj) * 64;
+    // Phase 1: silu(rank * inv_hc) -> int8 per 64 into sm.p1.sX[g][t], reused across 4 streams
+    for (unsigned idx = wp; idx < 256; idx += 8) {
+        unsigned lt = idx >> 2, g = idx & 3;
+        unsigned t = t0 + lt;
+        if (t < n) {
+            const float *rp = rank + (size_t)t * 256 + g * 64;
+            float a = siluf80(rp[lane] * inv_hc), b = siluf80(rp[32 + lane] * inv_hc);
+            float m = fmaxf(fabsf(a), fabsf(b));
+            for (int sh = 16; sh > 0; sh >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, sh));
+            float iv = m > 0.f ? 127.f / m : 0.f;
+            sm.p1.sX[g][lt * T8_S + lane] = (signed char)__float2int_rn(a * iv);
+            sm.p1.sX[g][lt * T8_S + 32 + lane] = (signed char)__float2int_rn(b * iv);
+            if (lane == 0) sm.p1.sxs[g][lt] = m / 127.f;
+        } else {
+            sm.p1.sX[g][lt * T8_S + lane] = 0;
+            sm.p1.sX[g][lt * T8_S + 32 + lane] = 0;
+            if (lane == 0) sm.p1.sxs[g][lt] = 0.f;
+        }
+    }
+    __syncthreads();
+    constexpr size_t RB = (256 + 256 / 32 + 15) & ~15u;
+    unsigned wr = (wp & 3) * 16, wt = (wp >> 2) * 32;
+    unsigned la = ((lane & 7) + 8 * ((lane >> 3) & 1)) * T8_S + 16 * (lane >> 4);
+    unsigned lb = ((lane & 7) + 8 * (lane >> 4)) * T8_S + 16 * ((lane >> 3) & 1);
+    float mix[4][4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) mix[j][e] = 0.f;
+    auto loadW8 = [&](unsigned rbase, unsigned g, int s) {
+        unsigned r = tid >> 2, c = (tid & 3) * 16;
+        cpa16(sm.p1.sW[s] + r * T8_S + c, w + (size_t)(rbase + r) * RB + g * 64 + c, true);
+        if (tid < 64) cpa4(&sm.p1.sws[s][tid], w + (size_t)(rbase + tid) * RB + 256 + (g & ~1u) * 2, true);
+    };
+#pragma unroll
+    for (unsigned st = 0; st < 4; st++) {
+        unsigned rbase = st * H + j0;
+        float gacc[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) gacc[j][e] = 0.f;
+        if (st > 0) __syncthreads();
+        loadW8(rbase, 0, 0);
+        cpaCommit();
+#pragma unroll
+        for (unsigned g = 0; g < 4; g++) {
+            int s = g & 1;
+            cpaWait<0>();
+            __syncthreads();
+            if (g + 1 < 4) {
+                loadW8(rbase, g + 1, s ^ 1);
+                cpaCommit();
+            }
+            int ci[4][4] = {};
+#pragma unroll
+            for (int k = 0; k < 2; k++) {
+                unsigned fa[4], fb[2][4];
+                ldsm4(fa, sm.p1.sW[s] + wr * T8_S + la + 32 * k);
+                ldsm4(fb[0], sm.p1.sX[g] + wt * T8_S + lb + 32 * k);
+                ldsm4(fb[1], sm.p1.sX[g] + (wt + 16) * T8_S + lb + 32 * k);
+#pragma unroll
+                for (int j = 0; j < 4; j++) mma16832(ci[j], fa, fb[j >> 1][2 * (j & 1)], fb[j >> 1][2 * (j & 1) + 1]);
+            }
+            unsigned sh = (g & 1) * 16;
+            float s0 = __half2float(__ushort_as_half((unsigned short)(sm.p1.sws[s][wr + (lane >> 2)] >> sh)));
+            float s1 = __half2float(__ushort_as_half((unsigned short)(sm.p1.sws[s][wr + 8 + (lane >> 2)] >> sh)));
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float x0 = sm.p1.sxs[g][wt + 8 * j + 2 * (lane & 3)];
+                float x1 = sm.p1.sxs[g][wt + 8 * j + 2 * (lane & 3) + 1];
+                gacc[j][0] += i2f(ci[j][0]) * s0 * x0;
+                gacc[j][1] += i2f(ci[j][1]) * s0 * x1;
+                gacc[j][2] += i2f(ci[j][2]) * s1 * x0;
+                gacc[j][3] += i2f(ci[j][3]) * s1 * x1;
+            }
+        }
+        float (*sN)[65] = (float (*)[65])sm.p1.sW;
+        for (unsigned hf = 0; hf < 2; hf++) {
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                unsigned e = tid + 256 * i;
+                unsigned lt = e >> 4, c4 = (e & 15) * 4;
+                unsigned t = t0 + hf * 32 + lt;
+                float4 nv = t < n ? *(const float4 *)(normed + ((size_t)t * 4 + st) * H + j0 + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                sN[lt][c4] = nv.x; sN[lt][c4 + 1] = nv.y; sN[lt][c4 + 2] = nv.z; sN[lt][c4 + 3] = nv.w;
+            }
+            __syncthreads();
+            if ((wp >> 2) == hf) {
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        unsigned lr = wr + (lane >> 2) + 8 * (e >> 1);
+                        unsigned lt = 8 * j + 2 * (lane & 3) + (e & 1);
+                        mix[j][e] += (1.f / (1.f + __expf(-gacc[j][e]))) * sN[lt][lr];
+                    }
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            unsigned lt = wt + 8 * j + 2 * (lane & 3) + (e & 1);
+            unsigned lr = wr + (lane >> 2) + 8 * (e >> 1);
+            sm.sOut[lt][lr] = mix[j][e] * 0.25f;
+        }
+    __syncthreads();
+    for (unsigned lt = wp; lt < 64; lt += 8) {
+        unsigned t = t0 + lt;
+        if (t >= n) break;
+        float a = sm.sOut[lt][lane];
+        float b = sm.sOut[lt][32 + lane];
+        size_t base = (size_t)t * H + j0;
+        out[base + lane] = a;
+        out[base + 32 + lane] = b;
+        if (xq) {
+            float m = fmaxf(fabsf(a), fabsf(b));
+            for (int sh = 16; sh > 0; sh >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, sh));
+            float iv = m > 0.f ? 127.f / m : 0.f;
+            xq[base + lane] = (signed char)__float2int_rn(a * iv);
+            xq[base + 32 + lane] = (signed char)__float2int_rn(b * iv);
+            if (lane == 0) xs[(size_t)t * (H / 64) + (j0 / 64)] = m / 127.f;
+        }
+    }
+}
+
 // ---- bf16 weights on f16 mma m16n8k16 (prefill GEMMs over a bf16 trunk) ----
 
 // x [n][cols] to F16 times 2^(15-e), e the exponent of the row's largest |x| (which lands in
