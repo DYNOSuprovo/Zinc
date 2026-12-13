@@ -807,7 +807,6 @@ pub const Scheduler = struct {
     /// ending. It resumes in resumePaused; the cut in setWindow's `.held` is only the
     /// fallback when nothing else can progress (lane e-pause-2).
     fn recheck(s: *Scheduler, t: *Ticket) void {
-        if (kv_share.olderPaused(s, t)) return s.pauseFor(t);
         s.makeRoomFor(t);
         const n = kv_share.next(s, t, s.windowEnd(t));
         if (n == .reach and rShrinks(s, t, n)) return s.pauseFor(t);
@@ -870,7 +869,6 @@ pub const Scheduler = struct {
         if (!t.mem_paused) {
             s.mem_pauses += 1;
             t.mem_pause_since = at;
-            s.ended +%= 1; // forward window yielded: an older paused peer may resume now
         }
         t.mem_paused = true;
         t.mem_epoch = s.ended;
