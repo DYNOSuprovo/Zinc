@@ -2,6 +2,7 @@
 //! room as it grows, and under a --ram plan concurrent replies share it. Stepped by hand.
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
+const Thread = std.Thread;
 const testing = std.testing;
 const http = @import("http.zig");
 const hf = @import("http_fuzz.zig");
@@ -243,4 +244,60 @@ test "kv budget (review-b11 F3): under a plan a newcomer that fits alone waits f
     try testing.expectEqual(pb.ids.len - 4, try a.tokens());
     try testing.expectEqual(@as(usize, 40), try b.tokens());
     try testing.expectEqual(@as(u64, 1), s.mem_waits);
+}
+
+test "keepalive flag on: a request queued for memory past the wait bound still gets its 503 + Retry-After" {
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    http.test_early200 = true; // ZINC_EARLY_200=1
+    defer http.test_early200 = null;
+    http.test_interval_ms = 0; // every ping is due: the early 200 would fire pre-admission
+    defer http.test_interval_ms = null;
+    defer http.resetEarlyHeaders();
+    const body = "{\"max_tokens\":400,\"messages\":[{\"role\":\"user\",\"content\":\"abcdefgh\"}]}";
+    const p = try http.promptIds(testing.allocator, &e.tok, .openai, body, .{});
+    defer p.deinit(testing.allocator);
+    // two prompts of p.ids.len fit alone; a prompt plus its first reply window plus the
+    // other's reservation does not, so the second waits past the 10 ms bound
+    const reply_floor = 32; // kv_room.replyFloor() in Env.init
+    const cap = (2 * p.ids.len + reply_floor + 4) * kv_room.heldTok(&e.model, .bf16);
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = cap, .sessions = 0 };
+    var sl = try Slots.init(testing.allocator, &e.model, .{ .output = e.out }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    // a 10 ms memory-wait bound: the second request is refused (503) while queued
+    const s = try Scheduler.create(testing.allocator, testing.io, &sl, .{ .chunk = 64, .mem_wait_ms = 10 });
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release); // stepped by hand below (pause/unpause like the F3 test)
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &sl, .scheduler = s, .tokenizer = &e.tok, .max_tokens = 400, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    const hdr = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    var a: Call = .{ .cfg = cfg, .req = hdr ++ body };
+    var b: Call = .{ .cfg = cfg, .req = hdr ++ body };
+    const ta = try Thread.spawn(.{}, Call.run, .{&a});
+    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    // A alone: tick until it is admitted and producing
+    for (0..100_000) |_| {
+        s.pause();
+        _ = s.tick();
+        const made = if (s.active.items.len > 0) s.active.items[0].produced else 0;
+        s.unpause();
+        if (made >= 3) break;
+    } else return error.Timeout;
+    const tb = try Thread.spawn(.{}, Call.run, .{&b});
+    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    // B waits for memory beside A; its 10 ms bound passes while A is held mid-reply
+    while (!(a.done.load(.acquire) and b.done.load(.acquire))) {
+        s.pause();
+        _ = s.tick();
+        s.unpause();
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    ta.join();
+    tb.join();
+    defer testing.allocator.free(a.out);
+    defer testing.allocator.free(b.out);
+    try testing.expectStringStartsWith(b.out, "HTTP/1.1 503");
+    try testing.expect(std.mem.indexOf(u8, b.out, "Retry-After: 10\r\n") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, b.out, "HTTP/1.1 "));
 }

@@ -9,6 +9,7 @@ const sampler = @import("../tok/sampler.zig");
 const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
+const http = @import("http.zig");
 
 pub const Ticket = struct {
     // set before submitting, read by the scheduler
@@ -148,6 +149,9 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
             if (s.generation_usage) |u| u.prompt_ns = t.prompt_ns;
         }
         t.lock.unlock();
+        // bufferedHook early-200s only once admitted: before that this ticket
+        // may still be refused for memory (503/529 + Retry-After must stay real)
+        http.noteAdmitted(t.admitted.load(.acquire));
         if (s.granted == null and t.admitted.load(.acquire)) s.granted = t.grant; // think_budget's cap
         if (failure == null) {
             for (0..pings) |_| if (hook) |h| h.f(h.ctx) catch |e| {

@@ -317,6 +317,7 @@ fn keepAlive(ctx: *anyopaque) anyerror!void {
 }
 
 pub fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
+    armWire(k.fd);
     lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(k)), .f = keepAlive };
 }
 
@@ -658,6 +659,139 @@ pub fn writeAll(fd: libc.fd_t, data: []const u8) error{SocketWriteFailed}!void {
         if (n <= 0) return error.SocketWriteFailed;
         off += @intCast(n);
     }
+    noteWire(fd);
+}
+
+/// Wire keep-alive state for the reply on this connection thread: after 15 s
+/// without a byte, a buffered (non-stream) JSON reply sends its 200 headers
+/// early (no Content-Length) and then whitespace bytes (legal leading JSON
+/// whitespace) until the body; an SSE reply sends a comment/ping line. Fast
+/// replies never tick, so their bytes are unchanged. Once the early headers
+/// are out the status is committed: a later failure is reported as a 200
+/// with the API's own error JSON as the body (a client that checks only the
+/// status sees a 200), never a second status line. `sendHttp` is the single
+/// choke point that enforces this. One request per connection thread, so the
+/// state is this reply's; serveRequest clears it.
+///
+/// The early 200 commits the status, so it is off unless ZINC_EARLY_200=1:
+/// a failure past the interval then arrives as a 200 with an error body and
+/// SDKs like openai-python return an empty reply instead of raising/retrying
+/// (owner decision 12-12). Unset or 0: no early headers, no whitespace, the
+/// real status codes as before. SSE comments/pings are unaffected (they are
+/// not headers), and neither runs until a scheduled request is admitted:
+/// before admission it may still be refused for memory (503/529,
+/// Retry-After), which must keep its real status; lane.zig reports admission
+/// here, and direct (unscheduled) generation counts as admitted.
+pub const keepalive_interval_ms: i64 = 15_000;
+threadlocal var ka_fd: ?libc.fd_t = null;
+threadlocal var ka_sent: bool = false;
+threadlocal var ka_armed_ms: i64 = 0;
+threadlocal var ka_last_ms: i64 = 0;
+threadlocal var ka_interval_override: ?i64 = null;
+threadlocal var ka_admitted: bool = true; // until lane.run says a ticket is queued
+
+/// Tests only: the interval for every thread (a connection thread's own override cannot be
+/// set from the test). null: the real interval.
+pub var test_interval_ms: ?i64 = null;
+/// Tests only: the ZINC_EARLY_200 flag for every thread. null: the real flag.
+pub var test_early200: ?bool = null;
+
+fn kaInterval() i64 {
+    return ka_interval_override orelse test_interval_ms orelse keepalive_interval_ms;
+}
+
+fn early200On() bool {
+    if (test_early200) |v| return v;
+    const v = libc.getenv("ZINC_EARLY_200") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+pub fn armWire(fd: libc.fd_t) void {
+    // early headers out on fd: the status is committed for the rest of the reply (a tool
+    // loop's next step arms again; re-arming here would let a second status line out)
+    if (ka_sent and ka_fd != null and ka_fd.? == fd) return;
+    ka_fd = fd;
+    ka_sent = false;
+    ka_armed_ms = nowMs();
+    ka_last_ms = ka_armed_ms;
+}
+
+pub fn resetEarlyHeaders() void {
+    ka_fd = null;
+    ka_sent = false;
+    ka_armed_ms = 0;
+    ka_last_ms = 0;
+    ka_interval_override = null;
+    ka_admitted = true;
+}
+
+/// lane.zig: this thread's scheduled ticket was admitted (or not yet). Until
+/// then tickJson/tickSse only check the connection and send nothing.
+pub fn noteAdmitted(admitted: bool) void {
+    ka_admitted = admitted;
+}
+
+pub fn earlyHeadersSent() bool {
+    return ka_sent;
+}
+
+fn noteWire(fd: libc.fd_t) void {
+    if (ka_fd != null and ka_fd.? == fd) ka_last_ms = nowMs();
+}
+
+/// Whether no byte went out on `fd` for at least the keep-alive interval.
+pub fn wireDue(fd: libc.fd_t) bool {
+    return ka_fd != null and ka_fd.? == fd and nowMs() - ka_last_ms >= kaInterval();
+}
+
+/// Send the early 200 JSON headers once `min_elapsed_ms` passed since arming
+/// (0 in tests). Headers only: no Content-Length, Connection: close.
+pub fn maybeEarlyHeaders(fd: libc.fd_t, min_elapsed_ms: i64) !void {
+    if (ka_sent or !early200On() or !ka_admitted) return;
+    if (ka_fd == null or ka_fd.? != fd) armWire(fd);
+    if (min_elapsed_ms == 0) ka_interval_override = 0; // tests: due now
+    if (nowMs() - ka_armed_ms < min_elapsed_ms) return;
+    try checkConnection(fd);
+    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    ka_sent = true;
+}
+
+/// One whitespace keep-alive byte for a buffered JSON reply whose early
+/// headers are out and which has been silent for the interval.
+pub fn maybeKeepAlive(fd: libc.fd_t) !void {
+    if (!ka_sent or ka_fd == null or ka_fd.? != fd) return;
+    if (!wireDue(fd)) return;
+    try checkConnection(fd);
+    try writeAll(fd, " ");
+}
+
+/// Buffered-reply tick (per token / prefill chunk): early headers after the
+/// interval, then whitespace keep-alives. Sends nothing before the interval,
+/// with ZINC_EARLY_200 off, or until the request is admitted -- but always
+/// checks the connection first, as the pre-gate hooks did (a client that left
+/// during a long prefill or a queued wait must still stop the work).
+pub fn tickJson(fd: libc.fd_t) !void {
+    try checkConnection(fd);
+    if (!early200On() or !ka_admitted) return;
+    if (ka_fd == null or ka_fd.? != fd) armWire(fd);
+    if (!ka_sent) {
+        if (nowMs() - ka_armed_ms >= kaInterval() or nowMs() - ka_last_ms >= kaInterval()) try maybeEarlyHeaders(fd, kaInterval());
+        return;
+    }
+    try maybeKeepAlive(fd);
+}
+
+/// SSE tick during a silent stretch (tool-call body buffering, decode): a
+/// comment line (OpenAI/Responses) or Anthropic's ping event. Throttled to
+/// the interval since the last byte on the wire.
+pub fn tickSse(fd: libc.fd_t, api: chat.Api) !void {
+    if (shutdown.requested() or !ka_admitted) return; // callers end cleanly via shutdown checks
+    if (!wireDue(fd)) return;
+    try checkConnection(fd);
+    try writeAll(fd, switch (api) {
+        .anthropic => "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        else => ": keep-alive\n\n",
+    });
 }
 
 /// Format decoded Qwen4 output stream into OpenAI SSE chunks (data: {...}\n\n ... data: [DONE]\n\n).
@@ -823,6 +957,13 @@ pub fn sendHttp(fd: libc.fd_t, status: []const u8, content_type: []const u8, bod
 
 /// sendHttp with `extra` header lines, each ending in \r\n.
 fn sendHttpWith(fd: libc.fd_t, status: []const u8, content_type: []const u8, extra: []const u8, body: []const u8) void {
+    // Early 200 headers already committed the status (see tickJson): only the
+    // body follows, whatever it is (success JSON or an error JSON). Writing a
+    // second status line would corrupt the response.
+    if (ka_sent and ka_fd != null and ka_fd.? == fd) {
+        writeAll(fd, body) catch {};
+        return;
+    }
     var hdr_buf: [384]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
@@ -1192,6 +1333,12 @@ fn clientGone(ctx: *anyopaque) anyerror!void {
     try checkConnection(@as(*const libc.fd_t, @ptrCast(@alignCast(ctx))).*);
 }
 
+fn bufferedHook(ctx: *anyopaque) anyerror!void {
+    // prefill chunks of a buffered reply: early headers + whitespace keep-alives
+    const f: *const libc.fd_t = @ptrCast(@alignCast(ctx));
+    try tickJson(f.*);
+}
+
 fn generateBuffered(fd: ?libc.fd_t, lm: *engine.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
     const Buffer = struct {
         fd: ?libc.fd_t,
@@ -1204,7 +1351,10 @@ fn generateBuffered(fd: ?libc.fd_t, lm: *engine.Session, alloc: std.mem.Allocato
 
         fn onToken(self: *@This(), id: u32) !void {
             if (shutdown.requested()) return error.StopSequence; // a clean, short reply
-            if (self.fd) |f| try checkConnection(f);
+            if (self.fd) |f| {
+                try tickJson(f);
+                try checkConnection(f);
+            }
             try self.ids.append(self.alloc, id);
             // with stop strings, watch the text and end at the first one
             if (self.tok == null or self.filt.stops.len == 0) return;
@@ -1214,10 +1364,14 @@ fn generateBuffered(fd: ?libc.fd_t, lm: *engine.Session, alloc: std.mem.Allocato
             if (self.filt.hit != null) return error.StopSequence;
         }
     };
-    if (fd) |f| try checkConnection(f);
-    // a long prefill notices a client that left between chunks, not only at the first token
+    if (fd) |f| {
+        armWire(f); // kept after return: the reply's sendHttp sees early headers
+        try checkConnection(f);
+    }
+    // a long prefill notices a client that left between chunks, not only at the first token,
+    // and sends early headers + whitespace keep-alives (tickJson) while it runs
     var hook_fd = fd orelse -1;
-    if (fd != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_fd), .f = clientGone };
+    if (fd != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_fd), .f = bufferedHook };
     defer if (fd != null) {
         lm.st.chunk_hook = null;
     };
@@ -1227,7 +1381,10 @@ fn generateBuffered(fd: ?libc.fd_t, lm: *engine.Session, alloc: std.mem.Allocato
     defer buffer.safe.deinit(alloc);
     defer buffer.tmp.deinit(alloc);
     _ = try lm.generateStream(alloc, prompt, max_tokens, stop_id, sample, &buffer, Buffer.onToken);
-    if (fd) |f| try checkConnection(f);
+    if (fd) |f| {
+        try tickJson(f);
+        try checkConnection(f);
+    }
     return buffer.ids.toOwnedSlice(alloc);
 }
 
@@ -1944,6 +2101,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
             try self.filt.push(self.em.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
             if (self.filt.hit != null or self.ended) return error.StopSequence;
+            try tickSse(self.em.sink.?.fd, .responses);
             try checkConnection(self.em.sink.?.fd);
         }
     };
@@ -2125,6 +2283,7 @@ fn streamLiveOpenAi(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Session
             try self.dec.feed(self.safe.items, self, onEvent);
             if (self.filt.hit != null or self.ended) return error.StopSequence;
             if (self.timings_per_token) try self.emitTiming();
+            try tickSse(self.fd, .openai);
             try checkConnection(self.fd);
         }
     };
@@ -2279,6 +2438,7 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
             try self.filt.push(self.alloc, tmp.items, &self.safe);
             try self.dec.feed(self.safe.items, self, onEvent);
             if (self.filt.hit != null or self.ended) return error.StopSequence;
+            try tickSse(self.fd, .anthropic);
             try checkConnection(self.fd);
         }
     };
@@ -2853,6 +3013,7 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 }
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: libc.fd_t) void {
+    resetEarlyHeaders();
     reqlog.begin(req);
     reply_truncated = false;
     defer reqlog.end(reply_truncated);
@@ -4857,6 +5018,131 @@ test "model list carries created" {
     const v2 = try std.json.parseFromSlice(std.json.Value, alloc, one.body, .{});
     defer v2.deinit();
     try std.testing.expectEqual(@as(i64, 1700000000), v2.value.object.get("created").?.integer);
+}
+
+test "keepalive: early headers + whitespace keep-alive, then valid JSON; fast sendHttp unchanged" {
+    const alloc = std.testing.allocator;
+    test_early200 = true; // ZINC_EARLY_200=1
+    defer test_early200 = null;
+    defer resetEarlyHeaders();
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    defer _ = libc.close(fds[0]);
+    // arm early headers (200 JSON, no Content-Length), then a due keep-alive
+    try maybeEarlyHeaders(fds[0], 0);
+    try maybeKeepAlive(fds[0]);
+    try std.testing.expect(earlyHeadersSent());
+    sendHttp(fds[0], "200 OK", "application/json", "{\"x\":1}");
+    var buf: [1024]u8 = undefined;
+    const n: usize = @intCast(libc.read(fds[1], &buf, buf.len));
+    const wire = buf[0..n];
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"));
+    const body = wire[(std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return error.MissingHeaders) + 4 ..];
+    try std.testing.expect(std.mem.startsWith(u8, body, " "));
+    var v = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, body, " \r\n\t"), .{});
+    defer v.deinit();
+    try std.testing.expectEqual(@as(i64, 1), v.value.object.get("x").?.integer);
+    // after headers, sendHttp writes the body only (no second status line)
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "HTTP/1.1"));
+    // fast path: fresh state, sendHttp is byte-identical to before (status+CL+body)
+    resetEarlyHeaders();
+    sendHttp(fds[0], "200 OK", "application/json", "{\"y\":2}");
+    const n2: usize = @intCast(libc.read(fds[1], &buf, buf.len));
+    try std.testing.expectEqualSlices(u8, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"y\":2}", buf[0..n2]);
+}
+
+test "keepalive: after early headers an error is a 200 error JSON body, no second status line" {
+    const alloc = std.testing.allocator;
+    test_early200 = true;
+    defer test_early200 = null;
+    defer resetEarlyHeaders();
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    defer _ = libc.close(fds[0]);
+    try maybeEarlyHeaders(fds[0], 0);
+    try std.testing.expect(earlyHeadersSent());
+    reportChatFailure(fds[0], .openai, error.InvalidRequest, false, null);
+    resetEarlyHeaders();
+    var buf: [1024]u8 = undefined;
+    const n: usize = @intCast(libc.read(fds[1], &buf, buf.len));
+    const wire = buf[0..n];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "HTTP/1.1"));
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 OK"));
+    const body = wire[(std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return error.MissingHeaders) + 4 ..];
+    var v = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, body, " \r\n\t"), .{});
+    defer v.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, body, "invalid_request_error") != null);
+}
+
+test "keepalive: ZINC_EARLY_200 off (unset or 0): no early headers, no whitespace, byte-identical to main" {
+    test_early200 = false; // unset and 0 both read as off (early200On)
+    defer test_early200 = null;
+    defer resetEarlyHeaders();
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    defer _ = libc.close(fds[0]);
+    // ticks due and early headers asked for: nothing goes out, sendHttp stays main's bytes
+    try maybeEarlyHeaders(fds[0], 0);
+    try tickJson(fds[0]);
+    try std.testing.expect(!earlyHeadersSent());
+    sendHttp(fds[0], "200 OK", "application/json", "{\"x\":1}");
+    var buf: [1024]u8 = undefined;
+    const n: usize = @intCast(libc.read(fds[1], &buf, buf.len));
+    try std.testing.expectEqualSlices(u8, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"x\":1}", buf[0..n]);
+}
+
+test "keepalive review: a prefill chunk before admission still notices a client that left" {
+    // lane's ping hook ran before admission: the buffered hook must still check
+    // the connection (main's behaviour) even though it sends no bytes pre-admission.
+    defer resetEarlyHeaders();
+    noteAdmitted(false);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.close(fds[1]); // peer gone: the next chunk check must fail
+    try std.testing.expectError(error.ClientDisconnected, bufferedHook(@ptrCast(&fds[0])));
+}
+
+test "keepalive review: a tool-loop step tick still notices a client that left" {
+    // Out.tick runs pre-admission on the ping path: checkConnection must not be
+    // skipped just because tickJson sends nothing yet.
+    defer resetEarlyHeaders();
+    noteAdmitted(false);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.close(fds[1]); // peer gone
+    const Ctx = struct {
+        fd: libc.fd_t,
+        stream: bool = false,
+        fn tick(ctx: *anyopaque) anyerror!void {
+            try tickJson(@as(*const @This(), @ptrCast(@alignCast(ctx))).fd);
+        }
+    };
+    var c: Ctx = .{ .fd = fds[0] };
+    try std.testing.expectError(error.ClientDisconnected, Ctx.tick(@ptrCast(&c)));
+}
+
+test "keepalive: not admitted yet: no early 200, so a memory refusal keeps 503/529 + Retry-After" {
+    // flag on, interval due, but lane.run has not seen admission (queued for memory)
+    test_early200 = true;
+    defer test_early200 = null;
+    defer resetEarlyHeaders();
+    noteAdmitted(false);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    defer _ = libc.close(fds[0]);
+    try tickJson(fds[0]); // the queued request's ping hook: only checks the connection
+    try std.testing.expect(!earlyHeadersSent());
+    reportChatFailure(fds[0], .anthropic, error.MemoryBusy, false, null);
+    var buf: [1024]u8 = undefined;
+    const got = buf[0..@intCast(libc.read(fds[1], &buf, buf.len))];
+    try std.testing.expectStringStartsWith(got, "HTTP/1.1 529");
+    try std.testing.expect(std.mem.indexOf(u8, got, "Retry-After: 10\r\n") != null);
 }
 
 test {

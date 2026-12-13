@@ -9,6 +9,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | Variable | Effect |
 |---|---|
 | `ZINC_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
+| `ZINC_EARLY_200` | `1`: a slow buffered (non-stream) reply sends its 200 headers early (after 15 s) plus whitespace keep-alives, so a proxy's idle timeout does not abort it. Trade-off: a failure after that point arrives as a 200 with an error body, which SDKs like openai-python return as an empty reply instead of raising/retrying. Default off (unset/`0`): real status codes. Once admitted only; a request queued for memory keeps its 503/529 + Retry-After either way. |
 | `ZINC_NO_MLOCK` | Do not try to lock the experts in RAM. |
 | `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8. `q8` keeps hyper+GDN bf16 when they fit. |
 | `ZINC_GPU_EXACT` | With int8 weights, classes kept bf16 (default `none`). Classes: `lm_head mixer hyper_down hyper_up hyper_inj gdn_ab gdn_qkv gdn_z gdn_out attn shared ple`, groups `hyper gdn gdn_rest`. |

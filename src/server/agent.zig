@@ -582,6 +582,7 @@ const Gen = struct {
         }
         // keep-alives between prefill chunks: the sink's tick (it also sees a client that left)
         var hook_sink = sink;
+        if (g.fd) |f| http.armWire(f); // not reset after: sent early headers commit the status
         if (sink.tick != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_sink), .f = Live.ping };
         defer lm.st.chunk_hook = null;
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
@@ -637,6 +638,10 @@ const Live = struct {
         if (l.end_think) |e| {
             if (id == e) l.end_think = null else l.reasoning += 1;
         }
+        // a silent stretch (a tool-call body is held until it ends): the sink's own tick,
+        // at most once an interval -- a comment or ping on a stream, early headers then
+        // whitespace for a buffered reply (Out.tick); never http.tickJson on a stream
+        if (l.fd) |f| if (l.sink.tick != null and http.wireDue(f)) try ping(@ptrCast(&l.sink));
         try l.ids.append(l.a, id);
         l.text.clearRetainingCapacity();
         try l.tok.appendDecodedTokenMarked(l.a, &l.text, id);
@@ -795,7 +800,10 @@ const Out = struct {
     fn tick(ctx: *anyopaque) anyerror!void {
         const o: *Out = @ptrCast(@alignCast(ctx));
         try http.checkConnection(o.fd);
-        if (!o.stream) return;
+        if (!o.stream) {
+            try http.tickJson(o.fd);
+            return;
+        }
         try o.head();
         try http.writeAll(o.fd, ": keep-alive\n\n");
     }
