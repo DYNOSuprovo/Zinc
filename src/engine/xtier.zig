@@ -220,6 +220,7 @@ pub const Tiers = struct {
     /// round in progress. All or none move the whole span at once (one mapping, 2 MB
     /// pages, warm.swapIn's 4 threads), not expert by expert.
     pub fn setBudget(t: *Tiers, budget: u64) void {
+        if (@import("tlsplit.zig").movesBlocked()) return; // a split mapping lives: mremap would move its pages
         _ = warm.moving.fetchAdd(1, .acq_rel); // no page-lock may start over pages moving
         defer _ = warm.moving.fetchSub(1, .acq_rel);
         t.budget.store(budget, .release);
@@ -241,6 +242,7 @@ pub const Tiers = struct {
     /// A driver round: at most `max_move` bytes, or fill_bytes while the tier is far from
     /// full (start, a seeded tier, after idle), copying for at most round_ms either way.
     pub fn rebalance(t: *Tiers, max_move: u64) void {
+        if (@import("tlsplit.zig").movesBlocked()) return; // (see setBudget)
         _ = warm.moving.fetchAdd(1, .acq_rel);
         defer _ = warm.moving.fetchSub(1, .acq_rel);
         if (!t.mu.tryLock()) return;

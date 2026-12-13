@@ -3182,9 +3182,8 @@ extern "C" __global__ void __launch_bounds__(256) k_tl_gu(const unsigned char *p
                                                           const unsigned *ids, unsigned nexp, unsigned rows, unsigned ng,
                                                           const signed char *aq, const int *asum, const float *asc,
                                                           volatile unsigned *go, unsigned want, float *out, volatile unsigned *done) {
-    // NOTE (not wired): clang reads the non-aligned __shared__ signed char saq[] (and tile[])
-    // as uint4/int below at that byte alignment, not 16/4: vector loads would need AL there.
-    __shared__ signed char saq[TL_NG * 128];
+    // saq is 16-byte aligned (wired in devstep) so clang/nvcc emit ld.shared.v4 on it.
+    __shared__ __align__(16) signed char saq[TL_NG * 128];
     __shared__ int ssum[2 * TL_NG];
     __shared__ float ssc[2 * TL_NG];
     __shared__ unsigned sid[32];

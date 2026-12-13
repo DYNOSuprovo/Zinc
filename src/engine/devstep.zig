@@ -21,6 +21,7 @@ const prefetch = @import("prefetch.zig");
 const bpx = @import("bpx.zig");
 const Defer = @import("defer.zig").Defer;
 const xroute = @import("xroute.zig");
+const tlsplit = @import("tlsplit.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -138,6 +139,7 @@ pub const Dev = struct {
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
     xr: ?*xroute.XRoute = null, // routing and cache lookups on the GPU (xroute.zig)
     xr_off: bool = false, // refused once: not asked again
+    tls: ?*tlsplit.Split = null, // split-link for cache misses (tlsplit.zig, ZINC_TL_SPLIT=1)
     pledev: []?PleDev = &.{}, // per layer, made at the first GPU PLE step
     ple_state: ?*State = null, // the state whose PLE rings live in pledev (host rings stale)
     ple_steps: u64 = 0, // PLE layers launched on the GPU (tests check the path ran)
@@ -150,6 +152,10 @@ pub const Dev = struct {
     pub fn retire(d: *Dev) void {
         d.gpu.segAbort();
         d.gpu.graphs_on = false;
+        if (d.tls) |s2| { // retiring unregisters nothing else's pins either: a live
+            s2.deinit(d.gpa, d.xc); // split mapping must free before xpf's drop below
+            d.tls = null;
+        }
         d.ad_failed = true;
         if (d.ad) |a| {
             a.dropMirror();
@@ -222,6 +228,7 @@ pub const Dev = struct {
         d.am_part = 0;
         d.am_ids = 0;
         d.k_mix_qn = null;
+        d.tls = null; // deinit reads it; d.* = undefined above drops the default
         d.xr = null;
         d.xr_off = false;
         d.ple_state = null;
@@ -337,6 +344,13 @@ pub const Dev = struct {
         // the cached layers' misses on the GPU too, nothing of them back to the host
         if (std.c.getenv("ZINC_GPU_LOOP")) |v| xroute.loop = v[0] != '0';
         d.xc = try makeCache(gpa, gpu, model);
+        // split-link (tlsplit.zig): k of a cached layer's misses get their gate_up over PCIe
+        tlsplit.fromEnv();
+        if (tlsplit.on and d.xc != null and model.layers.len > 0) {
+            if (model.layers[0].moe.bp) |bp0| {
+                if (tlsplit.usable(bp0)) d.tls = tlsplit.Split.init(gpa, gpu, model.layers.len, 2 * c.moe_inter, c.hidden_size) catch null;
+            }
+        }
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
@@ -372,6 +386,7 @@ pub const Dev = struct {
             d.gpa.destroy(q);
         }
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
+        if (d.tls) |s2| s2.deinit(d.gpa, d.xc); // before xc: deinit reads xc.lbp, freed by x.deinit
         if (d.xc) |x| {
             if (x.uses > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of routed experts served from VRAM ({d:.1}% of cached layers' lookups), {d} fills\n", .{ x.quota, 100 * x.hitRate(), 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), x.s.fills });
             if (moe.routeBiasEps() > 0) std.debug.print("route bias eps {d}: {d} swaps (CPU route {d}, GPU route {d})\n", .{ moe.routeBiasEps(), d.bias_swaps + (if (d.xr) |r| r.swaps else 0), d.bias_swaps, if (d.xr) |r| r.swaps else 0 });
@@ -436,6 +451,10 @@ pub const Dev = struct {
     /// Between requests: the prefill streamer goes (its VRAM ring and its page-lock of the
     /// experts); the next long prefill makes it again (Idle.release, before the experts move).
     pub fn dropXpf(d: *Dev) void {
+        if (d.tls) |s2| { // the idle unpin frees xpf's lock; the split's must go first
+            s2.deinit(d.gpa, d.xc);
+            d.tls = null;
+        }
         if (d.xpf) |x| x.deinit();
         d.xpf = null;
     }
@@ -1235,7 +1254,19 @@ pub const Dev = struct {
                 // stay inside the next segment (xc's pinned ring, audit D2)
                 try gpu.segEnd();
                 const t0 = Gpu.now();
-                const rows = moe.expertRows(c, st, m, d.host_xl[0..H], cs[0..nc]);
+                // split-link (tlsplit.zig, ZINC_TL_SPLIT=1): k of the misses' gate_up go to
+                // the GPU over PCIe beside the CPU's rest; k=0 is expertRows exactly. The
+                // misses keep routing order, and sumMixed sums in that order either way.
+                var split_k: usize = 0;
+                if (d.tls != null and tlsplit.on and bpx.cacheable(m.bp.?)) {
+                    split_k = tlsplit.pick(nc);
+                }
+                if (split_k > 0) {
+                    _ = tlsplit.missRows(c, st, m, d.tls, li, d.host_xl[0..H], cs[0..nc], split_k);
+                } else {
+                    _ = moe.expertRows(c, st, m, d.host_xl[0..H], cs[0..nc]);
+                }
+                const rows = st.moe_y[0 .. nc * H];
                 st.step_prof.moe += Gpu.now() - t0;
                 if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], st.moe_sel[nim..nsel], st.moe_w[nim..nsel]);
                 try xc.sumMixed(codes[0..sel.len], wts, rows, d.y);
