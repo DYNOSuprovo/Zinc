@@ -299,6 +299,13 @@ pub const Gpu = struct {
         return std.Io.Dir.cwd().readFileAllocOptions(io, p, gpa, .limited(64 << 20), .of(u8), 0) catch null;
     }
 
+    /// An override module is usable only if it has the kernels init look up first
+    /// (a stale matvec.ptx loads fine but lacks them: probe, else init dies later).
+    fn modUsable(m: hal.Module, names: []const [*:0]const u8) bool {
+        for (names) |n| _ = B.getFunc(m, n) catch return false;
+        return true;
+    }
+
     /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
     /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
     fn loadMod(gpa: std.mem.Allocator, src: *[:0]const u8, owned: *bool, mma_ok: *bool) ?hal.Module {
@@ -314,11 +321,20 @@ pub const Gpu = struct {
         if (!force and cc >= 75) {
             if (readPtxOverride(gpa, "matvec.ptx")) |ov| {
                 if (B.loadPtx(ov)) |m| {
-                    src.* = ov;
-                    owned.* = true;
-                    mma_ok.* = true;
-                    return m;
-                } else |_| gpa.free(ov);
+                    if (modUsable(m, &.{
+                        "mv_warp_bf16", "mv_warp_f16",  "mv_warp_f32", "mv_block_bf16", "mv_block_f16", "mv_block_f32",
+                        "mm_bf16",      "mm_f16",       "mm_f32",      "mv_warp_q8",    "mv_block_q8",  "mm_q8",
+                        "mv_warp_q8g",  "mv_block_q8g", "mm_q8g",
+                    })) {
+                        src.* = ov;
+                        owned.* = true;
+                        mma_ok.* = true;
+                        return m;
+                    }
+                    B.unloadModule(m);
+                    std.debug.print("zn: ZINC_PTX_DIR matvec.ptx lacks the core kernels; using the builtin ones\n", .{});
+                } else |_| {}
+                gpa.free(ov);
             }
             if (B.loadPtx(ptx)) |m| {
                 mma_ok.* = true;
@@ -328,10 +344,19 @@ pub const Gpu = struct {
         }
         if (readPtxOverride(gpa, "matvec_sm61.ptx")) |ov| {
             if (B.loadPtx(ov)) |m| {
-                src.* = ov;
-                owned.* = true;
-                return m;
-            } else |_| gpa.free(ov);
+                if (modUsable(m, &.{
+                    "mv_warp_bf16", "mv_warp_f16",  "mv_warp_f32", "mv_block_bf16", "mv_block_f16", "mv_block_f32",
+                    "mm_bf16",      "mm_f16",       "mm_f32",      "mv_warp_q8",    "mv_block_q8",  "mm_q8",
+                    "mv_warp_q8g",  "mv_block_q8g", "mm_q8g",
+                })) {
+                    src.* = ov;
+                    owned.* = true;
+                    return m;
+                }
+                B.unloadModule(m);
+                std.debug.print("zn: ZINC_PTX_DIR matvec_sm61.ptx lacks the core kernels; using the builtin ones\n", .{});
+            } else |_| {}
+            gpa.free(ov);
         }
         src.* = ptx61;
         return B.loadPtx(ptx61) catch null;
@@ -346,10 +371,15 @@ pub const Gpu = struct {
         if (libc.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
         if (readPtxOverride(self.gpa, "matvec_sm80.ptx")) |ov| {
             if (B.loadPtx(ov)) |m| {
-                self.src80 = ov;
-                self.src80_owned = true;
-                return m;
-            } else |_| self.gpa.free(ov);
+                if (modUsable(m, &.{ "mm_bf16_tc80", "mm_q8q8_tc80", "k_f16_rows" })) {
+                    self.src80 = ov;
+                    self.src80_owned = true;
+                    return m;
+                }
+                B.unloadModule(m);
+                std.debug.print("zn: ZINC_PTX_DIR matvec_sm80.ptx lacks the core kernels; using the builtin ones\n", .{});
+            } else |_| {}
+            self.gpa.free(ov);
         }
         return B.loadPtx(ptx80) catch null;
     }
@@ -2969,6 +2999,39 @@ test "every local header included by matvec.cu under ZINC_HIP is in hip_headers"
     };
     try Sources.checkText(hip_src);
     for (hip_headers) |h| try Sources.checkText(std.mem.span(h.text));
+}
+
+test "PTX override without the core kernels falls back to the builtin PTX" {
+    // A stale ZINC_PTX_DIR/matvec.ptx loads fine as a module but lacks kernels Gpu.init
+    // needs; it must be rejected (probe) instead of failing init with PtxFuncNotFound.
+    if (hal.metal or hal.vulkan() or hal.hip) return error.SkipZigTest;
+    if (!B.init(0)) return error.SkipZigTest;
+    defer B.shutdown();
+    const d = B.info() orelse return error.SkipZigTest;
+    if (d.cc_major * 10 + d.cc_minor < 75) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bogus: [:0]const u8 = ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry vec_add_f32(.param .u64 p) { ret; }\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "matvec.ptx", .data = bogus });
+    var dirbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dirpath = try std.fmt.bufPrint(&dirbuf, "{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const envx = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var dirz: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    @memcpy(dirz[0..dirpath.len], dirpath);
+    dirz[dirpath.len] = 0;
+    _ = envx.setenv("ZINC_PTX_DIR", &dirz, 1);
+    defer _ = envx.unsetenv("ZINC_PTX_DIR");
+    var src: [:0]const u8 = ptx;
+    var owned = false;
+    var mma_ok = false;
+    const m = Gpu.loadMod(std.testing.allocator, &src, &owned, &mma_ok) orelse return error.SkipZigTest;
+    defer B.unloadModule(m);
+    try std.testing.expect(!owned); // bogus override rejected: builtin PTX in use
+    try std.testing.expectEqual(@as([:0]const u8, ptx).ptr, src.ptr);
+    if (owned) std.testing.allocator.free(src);
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {
