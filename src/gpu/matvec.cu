@@ -601,6 +601,51 @@ extern "C" __global__ void k_gdn_conv_n(const float *raw, const float *conv, flo
     }
 }
 
+// 2D-parallel GDN causal depthwise conv (read-only hist, writes qkv): grid ((cd+255)/256, (n+63)/64).
+extern "C" __global__ void __launch_bounds__(256) k_gdn_conv_n2d(const float *raw, const float *conv, const float *hist,
+                                                                 float *qkv, unsigned cd, unsigned K, unsigned n) {
+    unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= cd) return;
+    unsigned t0 = blockIdx.y * 64;
+    unsigned t1 = t0 + 64 < n ? t0 + 64 : n;
+    const float *w = conv + (size_t)ch * K;
+    if (K == 4) {
+        float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+        auto tap = [&](int j) -> float {
+            return j >= 0 ? raw[(size_t)j * cd + ch] : hist[(size_t)(3 + j) * cd + ch];
+        };
+        float r0 = tap((int)t0 - 3), r1 = tap((int)t0 - 2), r2 = tap((int)t0 - 1);
+        for (unsigned t = t0; t < t1; t++) {
+            float r3 = raw[(size_t)t * cd + ch];
+            float acc = w3 * r3 + w0 * r0 + w1 * r1 + w2 * r2;
+            qkv[(size_t)t * cd + ch] = siluf(acc);
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+        }
+        return;
+    }
+    for (unsigned t = t0; t < t1; t++) {
+        float acc = w[K - 1] * raw[(size_t)t * cd + ch];
+        for (unsigned k = 0; k + 1 < K; k++) {
+            int j = (int)t - (int)(K - 1) + (int)k;
+            float xv = j >= 0 ? raw[(size_t)j * cd + ch] : hist[(size_t)(K - 1 + j) * cd + ch];
+            acc += w[k] * xv;
+        }
+        qkv[(size_t)t * cd + ch] = siluf(acc);
+    }
+}
+
+// Update GDN conv history from the last K-1 rows of raw (after k_gdn_conv_n2d).
+extern "C" __global__ void __launch_bounds__(256) k_gdn_hist_n(const float *raw, float *hist, unsigned cd, unsigned K, unsigned n) {
+    unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= cd) return;
+    for (unsigned k = 0; k + 1 < K; k++) {
+        int j = (int)n - (int)(K - 1) + (int)k;
+        hist[(size_t)k * cd + ch] = j >= 0 ? raw[(size_t)j * cd + ch] : hist[(size_t)(K - 1 + j) * cd + ch];
+    }
+}
+
 // L2-normalize heads of `dim` laid out as n tokens x `heads` at token stride `stride`.
 extern "C" __global__ void k_l2norm_n(float *x, unsigned dim, float scale, unsigned heads, unsigned stride) {
     float *h = x + (size_t)(blockIdx.x / heads) * stride + (size_t)(blockIdx.x % heads) * dim;
@@ -1393,7 +1438,28 @@ extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, c
                                                                float *xs, unsigned group, float eps, unsigned hc) {
     size_t o = (size_t)blockIdx.x * group;
     float *g = streams + o;
-    float f = 2.f * sigm(raw[blockIdx.x] / hc), sg = shy ? sigm(scale[0]) : 0.f, ss = 0.f;
+    float f = 2.f * sigm(raw[blockIdx.x] / hc), sg = shy ? sigm(scale[0]) : 0.f;
+    if (group == 2048) {
+        unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
+        float v0 = g[i0] + f * (shy ? y[i0] + sg * shy[i0] : y[i0]);
+        float v1 = g[i1] + f * (shy ? y[i1] + sg * shy[i1] : y[i1]);
+        g[i0] = v0;
+        g[i1] = v1;
+        float inv = rsqrtf(blockSum(v0 * v0 + v1 * v1) / 2048.f + eps);
+        const float *ww = w + o;
+        float a = v0 * inv * ww[i0], b = v1 * inv * ww[i1];
+        out[o + i0] = a;
+        out[o + i1] = b;
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        xq[o + i0] = (signed char)__float2int_rn(a * iv);
+        xq[o + i1] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) xs[o / 64 + wp] = m / 127.f;
+        return;
+    }
+    float ss = 0.f;
     for (unsigned i = threadIdx.x; i < group; i += blockDim.x) {
         float v = g[i] + f * (shy ? y[i] + sg * shy[i] : y[i]);
         g[i] = v;
@@ -1413,7 +1479,28 @@ extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams
     float *g = streams + o;
     const float *yt = y + (size_t)t * group;
     const float *shyt = shy ? shy + (size_t)t * group : nullptr;
-    float f = inj[b], sg = shyt ? sigm(scale[t]) : 0.f, ss = 0.f;
+    float f = inj[b], sg = shyt ? sigm(scale[t]) : 0.f;
+    if (group == 2048) {
+        unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
+        float v0 = g[i0] + f * (shyt ? yt[i0] + sg * shyt[i0] : yt[i0]);
+        float v1 = g[i1] + f * (shyt ? yt[i1] + sg * shyt[i1] : yt[i1]);
+        g[i0] = v0;
+        g[i1] = v1;
+        float inv = rsqrtf(blockSum(v0 * v0 + v1 * v1) / 2048.f + eps);
+        const float *ww = w + (size_t)s * 2048;
+        float a = v0 * inv * ww[i0], b2 = v1 * inv * ww[i1];
+        out[o + i0] = a;
+        out[o + i1] = b2;
+        float m = fmaxf(fabsf(a), fabsf(b2));
+        for (int sh = 16; sh > 0; sh >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, sh));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        xq[o + i0] = (signed char)__float2int_rn(a * iv);
+        xq[o + i1] = (signed char)__float2int_rn(b2 * iv);
+        if (lane == 0) xs[o / 64 + wp] = m / 127.f;
+        return;
+    }
+    float ss = 0.f;
     for (unsigned i = threadIdx.x; i < group; i += blockDim.x) {
         float v = g[i] + f * (shyt ? yt[i] + sg * shyt[i] : yt[i]);
         g[i] = v;
@@ -1421,6 +1508,46 @@ extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams
     }
     float inv = rsqrtf(blockSum(ss) / group + eps);
     normQ(g, w + (size_t)s * group, out, xq, xs, o, group, inv);
+}
+
+// One-CTA-per-token fused inject + RMSNorm + int8 quant for hc = 4, group = 2048: reads y/shy once across all 4 streams.
+// grid = (n, 1, 1), block = (1024, 1, 1).
+extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q4(float *streams, const float *y, const float *shy, const float *scale,
+                                                                   const float *inj, const float *w, float *out, signed char *xq,
+                                                                   float *xs, float eps) {
+    unsigned t = blockIdx.x;
+    unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
+    const float *yt = y + (size_t)t * 2048;
+    float d0 = yt[i0], d1 = yt[i1];
+    if (shy) {
+        const float *shyt = shy + (size_t)t * 2048;
+        float sg = sigm(scale[t]);
+        d0 += sg * shyt[i0];
+        d1 += sg * shyt[i1];
+    }
+    const float *in = inj + (size_t)t * 4;
+#pragma unroll
+    for (unsigned s = 0; s < 4; s++) {
+        size_t o = ((size_t)t * 4 + s) * 2048;
+        float *g = streams + o;
+        float f = in[s];
+        float v0 = g[i0] + f * d0;
+        float v1 = g[i1] + f * d1;
+        g[i0] = v0;
+        g[i1] = v1;
+        float inv = rsqrtf(blockSum(v0 * v0 + v1 * v1) / 2048.f + eps);
+        const float *ww = w + (size_t)s * 2048;
+        float a = v0 * inv * ww[i0], b2 = v1 * inv * ww[i1];
+        out[o + i0] = a;
+        out[o + i1] = b2;
+        float m = fmaxf(fabsf(a), fabsf(b2));
+        for (int sh = 16; sh > 0; sh >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, sh));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        xq[o + i0] = (signed char)__float2int_rn(a * iv);
+        xq[o + i1] = (signed char)__float2int_rn(b2 * iv);
+        if (lane == 0) xs[o / 64 + wp] = m / 127.f;
+    }
 }
 
 // Multi-token fused MoE scaled shared add + stream inject (reads y and shy once across all hc streams).
@@ -4145,21 +4272,62 @@ extern "C" __global__ void __launch_bounds__(256) k_ple_norms_n(const float *str
     for (unsigned i = threadIdx.x; i < H; i += blockDim.x) cin[base + i] = key[base + i] * inv_c * conv1p[woff + i];
 }
 
-// Batched PLE causal depthwise conv + residual add into streams for n tokens.
+// Batched PLE causal depthwise conv + residual add into streams for n tokens (8 tokens/CTA caches convw in registers).
 extern "C" __global__ void __launch_bounds__(256) k_ple_conv_n(float *streams, const float *key, const float *cin,
                                                                const float *convw, const float *ring, unsigned next0,
                                                                unsigned frames, unsigned H4, unsigned K, unsigned dil, unsigned n) {
-    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (size_t)n * H4) return;
-    const unsigned t = (unsigned)(idx / H4);
-    const unsigned ch = (unsigned)(idx % H4);
-    float acc = convw[(size_t)ch * K + K - 1] * cin[idx];
-    for (unsigned k = 0; k + 1 < K; k++) {
-        const unsigned age = (K - 1 - k) * dil;
-        const float v = age <= t
-            ? cin[(size_t)(t - age) * H4 + ch]
-            : ring[(size_t)(((next0 + t) % frames + frames - age) % frames) * H4 + ch];
-        acc += convw[(size_t)ch * K + k] * v;
+    const unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= H4) return;
+    const unsigned t0 = blockIdx.y * 8;
+    const unsigned t1 = t0 + 8 < n ? t0 + 8 : n;
+    float w[16];
+    const float *cw = convw + (size_t)ch * K;
+    for (unsigned k = 0; k < K; k++) w[k] = cw[k];
+    for (unsigned t = t0; t < t1; t++) {
+        const size_t idx = (size_t)t * H4 + ch;
+        float acc = w[K - 1] * cin[idx];
+        for (unsigned k = 0; k + 1 < K; k++) {
+            const unsigned age = (K - 1 - k) * dil;
+            const float v = age <= t
+                ? cin[(size_t)(t - age) * H4 + ch]
+                : ring[(size_t)(((next0 + t) % frames + frames - age) % frames) * H4 + ch];
+            acc += w[k] * v;
+        }
+        streams[idx] += key[idx] + acc * (1.f / (1.f + expf(-acc)));
     }
-    streams[idx] += key[idx] + acc * (1.f / (1.f + expf(-acc)));
+}
+
+// Advance resident VRAM PLE ring with the last min(n, frames) rows of cin.
+// grid = ((H4 + 255) / 256, min(n, frames), 1), block = (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) k_ple_ring_n(const float *cin, float *ring, unsigned next0,
+                                                               unsigned frames, unsigned H4, unsigned n) {
+    const unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= H4) return;
+    const unsigned keep = n < frames ? n : frames;
+    const unsigned t = (n - keep) + blockIdx.y;
+    const unsigned slot = (next0 + t) % frames;
+    ring[(size_t)slot * H4 + ch] = cin[(size_t)t * H4 + ch];
+}
+
+// Expand compact BF16 embeddings [n][H] to F32 hc streams [n][hc][H] in VRAM.
+extern "C" __global__ void __launch_bounds__(256) k_embed_bf16_expand(const unsigned short *src, float *streams,
+                                                                      unsigned H, unsigned hc, unsigned n) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned t = blockIdx.y;
+    if (j >= H || t >= n) return;
+    unsigned u = (unsigned)src[(size_t)t * H + j] << 16;
+    float v = __uint_as_float(u);
+    float *dst = streams + (size_t)t * hc * H + j;
+    for (unsigned s = 0; s < hc; s++) dst[(size_t)s * H] = v;
+}
+
+// Expand compact F32 embeddings [n][H] to hc streams [n][hc][H] in VRAM.
+extern "C" __global__ void __launch_bounds__(256) k_embed_f32_expand(const float *src, float *streams,
+                                                                     unsigned H, unsigned hc, unsigned n) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned t = blockIdx.y;
+    if (j >= H || t >= n) return;
+    float v = src[(size_t)t * H + j];
+    float *dst = streams + (size_t)t * hc * H + j;
+    for (unsigned s = 0; s < hc; s++) dst[(size_t)s * H] = v;
 }

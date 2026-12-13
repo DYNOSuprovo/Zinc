@@ -147,6 +147,10 @@ pub const Dev = struct {
     ple_steps: u64 = 0, // PLE layers launched on the GPU (tests check the path ran)
     k_ple: ?hal.Func = null,
     k_ple_p: ?hal.Func = null, // device-pointer pos variant so CUDA graphs stay unbroken
+    k_ple_pf: ?[3]hal.Func = null, // k_ple_norms_n, k_ple_conv_n, k_ple_ring_n
+    k_gdn_conv2d: ?[2]hal.Func = null, // k_gdn_conv_n2d, k_gdn_hist_n
+    k_inj_rms_q4: ?hal.Func = null,
+    k_embed_pf: ?[2]hal.Func = null, // k_embed_bf16_expand, k_embed_f32_expand
     ple_off: bool = false, // refused once: not asked again
 
     /// The GPU failed (sticky fault or a failed step): leave the device path for good.
@@ -240,6 +244,10 @@ pub const Dev = struct {
         d.ple_steps = 0;
         d.k_ple = null;
         d.k_ple_p = null;
+        d.k_ple_pf = null;
+        d.k_gdn_conv2d = null;
+        d.k_inj_rms_q4 = null;
+        d.k_embed_pf = null;
         d.ple_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
@@ -572,6 +580,20 @@ pub const Dev = struct {
         return pd;
     }
 
+    /// Ensure st owns the VRAM PLE rings (pulling any previous state's rings back and
+    /// uploading st's rings on first claim or when layer li's device ring was just made).
+    pub fn pleClaim(d: *Dev, st: *State, pd: PleDev, ps: *ple.PleState, fresh: bool) !void {
+        if (d.ple_state == null or !pleIs(d.ple_state.?, st)) {
+            if (d.ple_state) |old| try d.plePull(old);
+            for (st.layers, d.pledev) |*ls, pdl| if (ls.ple) |*psl| if (pdl) |pl| {
+                try d.gpu.put(pl.ring, psl.ring);
+            };
+            d.ple_state = st;
+        } else if (fresh) {
+            try d.gpu.put(pd.ring, ps.ring);
+        }
+    }
+
     /// host_ple, the gather's landing buffer, page-locked and mapped for puts by kernel.
     /// Made at the first GPU PLE step only (ZINC_PLE_GPU=1), so handoff keeps its slots for
     /// batch_pp when the PLE core runs on the CPU. With no free handoff slot the puts from
@@ -735,8 +757,24 @@ pub const Dev = struct {
         var cdu: u32 = @intCast(cd);
         var K: u32 = @intCast(c.conv_kernel);
         var nn: u32 = @intCast(n);
-        var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
-        try d.gpu.launch(kn[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        const conv2d_on = n > 64 and !hal.metal and !hal.vulkan() and !hal.hip and (if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true);
+        if (conv2d_on) {
+            if (d.k_gdn_conv2d == null) {
+                const f0 = d.gpu.func("k_gdn_conv_n2d") catch null;
+                const f1 = d.gpu.func("k_gdn_hist_n") catch null;
+                if (f0 != null and f1 != null) d.k_gdn_conv2d = .{ f0.?, f1.? };
+            }
+        }
+        if (conv2d_on and d.k_gdn_conv2d != null) {
+            const c2 = d.k_gdn_conv2d.?;
+            var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
+            try d.gpu.launch(c2[0], .{ @intCast((cd + 255) / 256), @intCast((n + 63) / 64), 1 }, .{ 256, 1, 1 }, 0, &p1);
+            var ph = [_]?*anyopaque{ &rawp, &hist, &cdu, &K, &nn };
+            try d.gpu.launch(c2[1], grid(cd), .{ 256, 1, 1 }, 0, &ph);
+        } else {
+            var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
+            try d.gpu.launch(kn[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        }
         var dku: u32 = @intCast(dk);
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var one: f32 = 1.0;
