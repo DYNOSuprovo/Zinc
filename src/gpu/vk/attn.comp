@@ -46,7 +46,7 @@ float get32(uint64_t q) {
     return uintBitsToFloat(uint(b.v[0]) | uint(b.v[1]) << 8 | uint(b.v[2]) << 16 | uint(b.v[3]) << 24);
 }
 
-#if defined(K_k_attn_prep) || defined(K_k_attn_prepq) || defined(K_k_attn_key8) || defined(K_k_nv4_rows) || defined(K_k_pf_qprep)
+#if defined(K_k_attn_prep) || defined(K_k_attn_prepq) || defined(K_k_attn_key8) || defined(K_k_nv4_rows) || defined(K_k_pf_qprep) || defined(K_k_pf_kvprep) || defined(K_k_pf_idxprep) || defined(K_k_pf_grp)
 shared float y[1024];
 shared float s_inv, s_g;
 
@@ -204,6 +204,168 @@ void main() { fp8Row(p.src + uint64_t(BID.x) * p.D * 4, p.D, p.dst + uint64_t(BI
 #ifdef K_k_nv4_rows
 PC { ptr src, dst; uint n; } p;
 void main() { nv4Row(p.src + uint64_t(BID.x) * p.n * 4, p.n, p.dst + uint64_t(BID.x) * (p.n / 2 + p.n / 16 + 4)); }
+#endif
+
+// Decode n_rows NVFP4 head rows directly to FP16 (clamped to +-65504) or BF16.
+#ifdef K_k_nv4_to_16
+PC { ptr src, dst; uint64_t n_rows; uint hd, to_f16; } p;
+void main() {
+    uint64_t idx = uint64_t(BID.x) * BDIM.x + TID.x;
+    uint half_hd = p.hd >> 1;
+    if (idx >= p.n_rows * uint64_t(half_hd)) return;
+    uint64_t r = idx / uint64_t(half_hd);
+    uint j = uint(idx - r * uint64_t(half_hd));
+    uint rb = half_hd + (p.hd >> 4) + 4u;
+    uint64_t row = p.src + r * uint64_t(rb);
+    float sc = ad_e4m3f(uint(U8(row + half_hd + (j >> 3)).v[0])) * get32(row + half_hd + (p.hd >> 4));
+    uint b = uint(U8(row + j).v[0]);
+    float v0 = ad_e2m1f(b & 0xFu) * sc;
+    float v1 = ad_e2m1f(b >> 4) * sc;
+    uint64_t o = p.dst + (r * uint64_t(p.hd) + uint64_t(j) * 2ul) * 2ul;
+    if (p.to_f16 != 0u) {
+        U32(o).v[0] = packHalf2x16(vec2(clamp(v0, -65504.f, 65504.f), clamp(v1, -65504.f, 65504.f)));
+    } else {
+        U32(o).v[0] = ad_bf16(v0) | (ad_bf16(v1) << 16);
+    }
+}
+#endif
+
+// Block (token t, kv head h): K's norm+rope, write K/V directly to device cache (F16/BF16)
+// and compact host staging (BF16 or NVFP4), matching attn.chunkPrep + kvUp bit-for-bit.
+#ifdef K_k_pf_kvprep
+PC { ptr kk, vv, tab, knorm, Kdev, Vdev, Khost, Vhost; uint nkv, hd, rot; float eps; uint flags; } p;
+shared uint sr[160];
+void doNv4(uint64_t src, uint64_t dst16, uint64_t dsth, uint hd, bool to_f16) {
+    uint half_hd = hd >> 1, nblk = hd >> 4, rb = half_hd + nblk + 4u;
+    if (TID.x == 0u) {
+        float m = 0.f;
+        for (uint i = 0; i < hd; i++) {
+            float v = xv(src, i);
+            if (!isinf(v) && !isnan(v)) m = max(m, abs(v));
+        }
+        s_g = divRn(m, 2688.f);
+        uint gu = floatBitsToUint(s_g);
+        for (uint k = 0; k < 4u; k++) sr[half_hd + nblk + k] = (gu >> (8u * k)) & 0xffu;
+    }
+    barrier();
+    float g = s_g;
+    for (uint b = TID.x; b < nblk; b += BDIM.x) {
+        float bm = 0.f;
+        for (uint i = 0; i < 16u; i++) {
+            float v = xv(src, b * 16u + i);
+            if (!isnan(v)) bm = max(bm, abs(v));
+        }
+        precise float g6 = 6.f * g;
+        uint sb = g > 0.f ? ad_e4m3(divRn(bm, g6)) : 0u;
+        precise float ds = ad_e4m3f(sb) * g;
+        for (uint j = 0; j < 8u; j++) {
+            uint lo = ds > 0.f ? ad_e2m1(divRn(xv(src, b * 16u + 2u * j), ds)) : 0u;
+            uint hi = ds > 0.f ? ad_e2m1(divRn(xv(src, b * 16u + 2u * j + 1u), ds)) : 0u;
+            sr[b * 8u + j] = lo | (hi << 4);
+        }
+        sr[half_hd + b] = sb;
+    }
+    barrier();
+    U8 oh = U8(dsth);
+    for (uint i = TID.x; i < rb; i += BDIM.x) oh.v[i] = uint8_t(sr[i]);
+    for (uint j = TID.x; j < half_hd; j += BDIM.x) {
+        float sc = ad_e4m3f(sr[half_hd + (j >> 3)]) * g;
+        uint b = sr[j];
+        float v0 = ad_e2m1f(b & 0xFu) * sc;
+        float v1 = ad_e2m1f(b >> 4) * sc;
+        uint64_t o = dst16 + uint64_t(j) * 4ul;
+        if (to_f16) {
+            U32(o).v[0] = packHalf2x16(vec2(clamp(v0, -65504.f, 65504.f), clamp(v1, -65504.f, 65504.f)));
+        } else {
+            U32(o).v[0] = ad_bf16(v0) | (ad_bf16(v1) << 16);
+        }
+    }
+    barrier();
+}
+void main() {
+    uint t = BID.x, h = BID.y, hd = p.hd;
+    uint64_t row = uint64_t(t) * p.nkv + h;
+    uint64_t kp = p.kk + row * hd * 4ul, vp = p.vv + row * hd * 4ul, cs = p.tab + uint64_t(t) * p.rot * 4ul;
+    normRope(F32(kp), F32(p.knorm), hd, p.rot, p.eps, F32(cs), F32(cs + uint64_t(p.rot / 2u) * 4ul));
+    bool to_f16 = (p.flags & 1u) != 0u;
+    bool nv4 = (p.flags & 2u) != 0u;
+    uint64_t kd = p.Kdev + row * hd * 2ul, vd = p.Vdev + row * hd * 2ul;
+    if (!nv4) {
+        U16 kh = U16(p.Khost + row * hd * 2ul), vh = U16(p.Vhost + row * hd * 2ul);
+        U16 kdu = U16(kd), vdu = U16(vd);
+        F32 vpf = F32(vp);
+        for (uint i = TID.x; i < hd; i += BDIM.x) {
+            uint kb = ad_bf16(y[i]), vb = ad_bf16(vpf.v[i]);
+            kh.v[i] = uint16_t(kb);
+            vh.v[i] = uint16_t(vb);
+            if (to_f16) {
+                kdu.v[i] = uint16_t(packHalf2x16(vec2(clamp(bf(kb), -65504.f, 65504.f), 0.f)) & 0xffffu);
+                vdu.v[i] = uint16_t(packHalf2x16(vec2(clamp(bf(vb), -65504.f, 65504.f), 0.f)) & 0xffffu);
+            } else {
+                kdu.v[i] = uint16_t(kb);
+                vdu.v[i] = uint16_t(vb);
+            }
+        }
+        return;
+    }
+    uint rb = (hd >> 1) + (hd >> 4) + 4u;
+    doNv4(0ul, kd, p.Khost + row * rb, hd, to_f16);
+    doNv4(vp, vd, p.Vhost + row * rb, hd, to_f16);
+}
+#endif
+
+// Block (token t, idx head h): indexer query norm+rope from b.pi straight into pfs.iq.
+#ifdef K_k_pf_idxprep
+PC { ptr pi, tab, iqnorm, iq_out; uint ih, D, rot; float eps; } p;
+void main() {
+    uint t = BID.x, h = BID.y;
+    uint64_t o = (uint64_t(t) * (p.ih + 1u) * p.D + uint64_t(h) * p.D) * 4ul;
+    uint64_t cs = p.tab + uint64_t(t) * p.rot * 4ul;
+    normRope(F32(p.pi + o), F32(p.iqnorm), p.D, p.rot, p.eps, F32(cs), F32(cs + uint64_t(p.rot / 2u) * 4ul));
+    F32 dst = F32(p.iq_out + o);
+    for (uint i = TID.x; i < p.D; i += BDIM.x) dst.v[i] = y[i];
+}
+#endif
+
+// Block g: average gsz tokens of indexer keys starting at t_cur + g*gsz, norm+rope, write into keys_out[g].
+#ifdef K_k_pf_grp
+PC { ptr pi, tab, iknorm, keys_out; uint t_cur, ih, D, rot, gsz; float eps; } p;
+shared float sacc[256];
+void main() {
+    uint tok0 = p.t_cur + BID.x * p.gsz, stride = (p.ih + 1u) * p.D;
+    float inv_g = divRn(1.f, float(p.gsz));
+    for (uint i = TID.x; i < p.D; i += BDIM.x) {
+        precise float acc = 0.f;
+        for (uint dt = 0; dt < p.gsz; dt++) acc = acc + F32(p.pi + (uint64_t(tok0 + dt) * stride + uint64_t(p.ih) * p.D + i) * 4ul).v[0];
+        precise float avg = acc * inv_g;
+        sacc[i] = avg;
+    }
+    barrier();
+    if (TID.x == 0u) {
+        precise float ss = 0.f;
+        for (uint i = 0; i < p.D; i++) ss = ss + sacc[i] * sacc[i];
+        s_inv = divRn(1.f, sqrtRn(divRn(ss, float(p.D)) + p.eps));
+    }
+    barrier();
+    F32 w = F32(p.iknorm);
+    for (uint i = TID.x; i < p.D; i += BDIM.x) {
+        precise float v = (sacc[i] * s_inv) * w.v[i];
+        y[i] = v;
+    }
+    barrier();
+    uint half_ = p.rot / 2u;
+    uint64_t cso = p.tab + uint64_t(tok0) * p.rot * 4ul;
+    F32 cs = F32(cso), sn = F32(cso + uint64_t(half_) * 4ul);
+    for (uint i = TID.x; i < half_; i += BDIM.x) {
+        float a = y[i], b = y[i + half_];
+        precise float u = a * cs.v[i] - b * sn.v[i];
+        precise float v = b * cs.v[i] + a * sn.v[i];
+        y[i] = u, y[i + half_] = v;
+    }
+    barrier();
+    F32 dst = F32(p.keys_out + uint64_t(BID.x) * p.D * 4ul);
+    for (uint i = TID.x; i < p.D; i += BDIM.x) dst.v[i] = y[i];
+}
 #endif
 
 // indexer score of each closed group; nothing under budget. A workgroup takes 64 groups, a

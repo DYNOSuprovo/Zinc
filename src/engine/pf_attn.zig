@@ -536,7 +536,7 @@ pub const PfAttn = struct {
     }
 
     pub fn canGpuPrep(x: *const PfAttn) bool {
-        return gpuPrepOn() and x.fkv != null and !x.gather and !hal.metal and !hal.vulkan() and !hal.hip and x.hd <= 256 and x.rot <= x.hd and (!x.nv4 or x.hd % 16 == 0);
+        return gpuPrepOn() and x.fkv != null and !x.gather and !hal.metal and x.hd <= 256 and x.rot <= x.hd and (!x.nv4 or x.hd % 16 == 0);
     }
 
     pub fn nrmIdxQ(x: *const PfAttn) Ptr {
