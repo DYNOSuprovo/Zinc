@@ -67,13 +67,13 @@ const Rig = struct {
             _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(&wg) }, 0, 2 * I, 3, null, planes[e * pb ..][0..pb], scales[e * sb ..][0..sb]);
             _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(&wd) }, 0, H, 4, null, dn[e * db ..][0..db], dsc[e * dsb ..][0..dsb]);
         }
-        var xg: [E]bpx.XMat = undefined;
-        var xd: [E]bpx.XMat = undefined;
+        const xg = try a.alloc(bpx.XMat, E);
+        const xd = try a.alloc(bpx.XMat, E);
         for (0..E) |e| {
             xg[e] = .init(.bp3, 2 * I, H, planes[e * pb ..].ptr, @ptrCast(scales[e * sb ..].ptr));
             xd[e] = .init(.q4, H, I, dn[e * db ..].ptr, @ptrCast(dsc[e * dsb ..].ptr));
         }
-        const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
+        const bp: bpx.Layer = .{ .gu = xg, .dn = xd };
         const x = try a.alloc(f32, H);
         for (x) |*v| v.* = rnd.floatNorm(f32);
         // the fields expertRows/bpStep read (the rest United by := defaults would need a
@@ -194,7 +194,7 @@ test "usable refuses what k_tl_gu cannot read exactly" {
     if (rig.bp.rot) |_| unreachable else {
         // (rig has none; the field alone must refuse)
         var bp4 = rig.bp;
-        bp4.rot = undefined;
+        bp4.rot = .{ .gu = &.{}, .dn = &.{}, .gu_seed = 0, .dn_seed = 0 };
         try t.expect(!tlsplit.usable(bp4));
     }
 }
