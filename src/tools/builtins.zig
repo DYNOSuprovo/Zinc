@@ -37,9 +37,15 @@ fn need(args: Obj, key: []const u8) ![]const u8 {
 /// Attached text for `f`: the edited workspace copy when it differs from the upload,
 /// else the stored extraction (keeps the cached PDF/DOCX text).
 fn attachedText(c: *Ctx, store: *files.Store, f: files.Info) ![]const u8 {
+    // unedited (identity matches the attach-time signature): the stored extraction,
+    // with no reread of the upload; edited: extract from the workspace copy.
+    if (store.isUnedited(c.arena, c.conversation, f.id, f.name)) return store.text(c.arena, f.id);
     const raw = store.readWorkspace(c.arena, c.conversation, f.name, 64 << 20) catch return store.text(c.arena, f.id);
-    const orig = try store.read(c.arena, f.id);
-    if (std.mem.eql(u8, raw, orig)) return store.text(c.arena, f.id);
+    if (store.recordedSig(c.arena, c.conversation, f.id) == null) {
+        // pre-signature attachment: fall back to the content comparison
+        const orig = try store.read(c.arena, f.id);
+        if (std.mem.eql(u8, raw, orig)) return store.text(c.arena, f.id);
+    }
     return extract.text(c.arena, c.env.io, f.name, raw, null);
 }
 

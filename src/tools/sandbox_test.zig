@@ -135,6 +135,43 @@ test "sandbox_files: a same-size rewrite with its mtime restored still shows in 
     try t.expectEqualStrings("new!", ch[0].bytes);
 }
 
+fn fdCount() !usize {
+    var d = try std.Io.Dir.cwd().openDir(t.io, "/proc/self/fd", .{ .iterate = true });
+    defer d.close(t.io);
+    var n: usize = 0;
+    var it = d.iterate();
+    while (try it.next(t.io)) |_| n += 1;
+    return n - 1; // not counting `d` itself
+}
+
+test "sandbox_files: a cut walk leaks no directory fds" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // many small subdirs (empty files are cheap, hardlinks hit btrfs's 64k cap):
+    // >max_walk entries, so the walk breaks at the limit with dirs still open
+    try tmp.dir.createDirPath(t.io, "a");
+    var nb: [32]u8 = undefined;
+    var fb: [32]u8 = undefined;
+    for (0..200) |d| {
+        const dn = try std.fmt.bufPrint(&nb, "a/d{d}", .{d});
+        try tmp.dir.createDirPath(t.io, dn);
+        for (0..600) |i| {
+            const fnm = try std.fmt.bufPrint(&fb, "{s}/f{d}", .{ dn, i });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = fnm, .data = "x" });
+        }
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const before_fds = try fdCount();
+    var cut = false;
+    _ = try sf.snapshotCut(sarena.allocator(), t.io, root, &cut);
+    try t.expect(cut);
+    try t.expectEqual(before_fds, try fdCount());
+}
+
 test "sandbox: hello in python and bash" {
     var w: Ws = undefined;
     try w.init();

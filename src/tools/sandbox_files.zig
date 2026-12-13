@@ -65,7 +65,12 @@ pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bo
     var d = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer d.close(io);
     var w = try d.walkSelectively(ar);
-    defer w.deinit();
+    // `deinit` frees memory only: close every dir still on the stack (all but the
+    // root item, whose dir is `d` above) on every exit, limit/error included.
+    defer {
+        while (w.stack.items.len > 1) w.leave(io);
+        w.deinit();
+    }
     var seen: usize = 0;
     while (w.next(io) catch null) |e| : (seen += 1) {
         if (seen >= max_walk) {
