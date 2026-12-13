@@ -56,8 +56,15 @@ pub fn envOpts() xslots.Opts {
     }
     if (libc.getenv("ZINC_XCACHE_WEIGHTED")) |v| o.weighted = v[0] != '0';
     if (libc.getenv("ZINC_XCACHE_STRATA")) |v| o = xslots.Opts.strata(@min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16)); // (rowbuf: fills x a slot, pinned)
-    if (libc.getenv("ZINC_XCACHE_REBAL")) |v| o.rebal = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+    if (libc.getenv("ZINC_XCACHE_REBAL")) |v|
+        o.rebal = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0
+    else
+        o.rebal = 128;
     if (libc.getenv("ZINC_XCACHE_FLOOR")) |v| xshares.floor = std.fmt.parseInt(usize, std.mem.span(v), 10) catch xshares.floor;
+    if (libc.getenv("ZINC_XCACHE_REBAL_MARGIN")) |v| {
+        const m = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (m >= 1.0) xshares.margin = m;
+    }
     return o;
 }
 
@@ -520,16 +527,14 @@ pub const XCache = struct {
         x.fills_waited = true;
     }
 
-    /// Every o.rebal tokens: the layers' quotas follow their counts (xshares), same total.
+    /// Every o.rebal tokens: shift slots toward hotter layers with hysteresis (xshares), same total.
     fn rebalance(x: *XCache) void {
         const rb = x.s.o.rebal;
-        if (rb == 0 or x.s.token % rb != 0 or x.s.n_pending != 0) return;
+        if (rb == 0 or x.s.token < rb or x.s.token % rb != 0 or x.s.n_pending != 0) return;
         const q = x.gpa.alloc(usize, x.layers) catch return;
         defer x.gpa.free(q);
-        xshares.shares(x.gpa, &x.s, xshares.floor, q) catch return;
-        var same = true;
-        for (q, 0..) |v, l| same = same and v == x.s.base[l + 1] - x.s.base[l];
-        if (!same) x.setQuotas(q, x.quota) catch {};
+        const moved = xshares.sharesHyst(x.gpa, &x.s, xshares.floor, xshares.margin, 0, q) catch return;
+        if (moved >= 2) x.setQuotas(q, x.quota) catch {};
     }
 
     /// Copy one expert into b and upload it to dst.
