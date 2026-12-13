@@ -33,6 +33,15 @@ pub const Moe = struct {
 
 const max_k = 64;
 
+/// Layers whose routed experts run BF16 despite a quantized file (`zn kld
+/// --bf16-layer`, paired attribution; empty off). Checked in step and batch.
+pub var bf16_layers: []const usize = &.{};
+
+fn layerIsBf16(li: usize) bool {
+    for (bf16_layers) |l| if (l == li) return true;
+    return false;
+}
+
 /// ZINC_BF16_DOWN=1: with a qmat experts file, down stays BF16 (measures down's share of the KL).
 pub fn bf16Down() bool {
     if (bf16_down == null) bf16_down = libc.getenv("ZINC_BF16_DOWN") != null;
@@ -155,7 +164,7 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
     st.timeDecode(.shared_router, router_start);
     const routed_start = st.decodeNow();
     defer st.timeDecode(.routed, routed_start);
-    runExperts(c, st, m, x, st.moe_sel[0..n], st.moe_w[0..n], out);
+    runExpertsLi(c, st, m, li, x, st.moe_sel[0..n], st.moe_w[0..n], out);
 }
 
 /// Route one token: st.moe_sel/moe_w[0..returned] get the experts and their weights (after
@@ -271,10 +280,14 @@ test "route bias eps=0 is route bit for bit, and eps>0 only swaps within the bou
 
 /// out = sum of wts[i] * expert sel[i](x).
 pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
+    runExpertsLi(c, st, m, std.math.maxInt(usize), x, sel, wts, out);
+}
+
+fn runExpertsLi(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const I = c.moe_inter;
 
-    const q = !st.bf16_experts and m.q_gate_up != null;
+    const q = !st.bf16_experts and !layerIsBf16(li) and m.q_gate_up != null;
     // only the bf16 experts stream from disk; quantized ones are meant to stay in RAM, and the
     // 16 madvise calls a layer cost real time
     if (st.prefetch and !q and (m.bp == null or st.bf16_experts)) for (sel) |e| {
@@ -287,7 +300,7 @@ pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, s
     const y = st.moe_y[0..H];
     const t0 = Gpu.now();
     defer st.expert_ns += Gpu.now() - t0;
-    if (m.bp != null and !st.bf16_experts) {
+    if (m.bp != null and !st.bf16_experts and !layerIsBf16(li)) {
         bpStep(c, st, m.bp.?, sel, x);
         for (wts, 0..) |wt, i| axpy(wt, st.moe_y[i * H ..][0..H], out);
     } else if (st.pool) |pool| {
@@ -500,7 +513,7 @@ fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batc
         }
     }
 
-    const q = !st.bf16_experts and m.q_gate_up != null;
+    const q = !st.bf16_experts and !layerIsBf16(li) and m.q_gate_up != null;
     const W = matmat.W;
     const wgu: W = if (q) .{ .q = m.q_gate_up.? } else .{ .m = m.gate_up };
     const wdn: W = if (q and !bf16Down()) .{ .q = m.q_down.? } else .{ .m = m.down };
@@ -514,7 +527,7 @@ fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batc
 
     if (out_) |o| @memset(o[0 .. n * H], 0);
     const t0 = Gpu.now();
-    if (m.bp != null and !st.bf16_experts) {
+    if (m.bp != null and !st.bf16_experts and !layerIsBf16(li)) {
         bpBatch(c, st, m.bp.?, b, n, x, out_, 0, E);
     } else for (0..E) |e| {
         const out = out_.?;
