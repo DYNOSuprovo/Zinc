@@ -635,6 +635,8 @@ pub const PfAttn = struct {
     }
 
     /// Download compact K/V bytes staged by kvPrep into host AttnState rows p0..p0+n.
+    /// Atomic from the caller's view: rows are claimed only after room for all of them
+    /// exists, so a failed put (OOM) leaves AttnState exactly as it was (PR75 review).
     pub fn kvFetchHost(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, p0: usize, n: usize) !void {
         try x.gpu.segEnd();
         try B.syncStream(x.gpu.stream);
@@ -642,6 +644,16 @@ pub const PfAttn = struct {
         const rk: *Rows = if (x.nv4) &as.k4 else &as.k;
         const rv: *Rows = if (x.nv4) &as.v4 else &as.v;
         const rb = rk.row_bytes;
+        const base: usize = if (x.nv4) p0 else rk.len;
+        // claim room for every new page first (and for the page-table tails): a failure
+        // here has touched nothing; the puts below then cannot fail on a fresh page
+        const npages = (base + n + rk.pageRows() - 1) >> rk.shift;
+        try rk.reserve(alloc, npages);
+        try rv.reserve(alloc, npages);
+        errdefer {
+            rk.truncate(base);
+            rv.truncate(base);
+        }
         for (0..n) |t| {
             if (x.nv4) {
                 _ = try rk.put(alloc, p0 + t);

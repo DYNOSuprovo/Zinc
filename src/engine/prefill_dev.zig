@@ -1317,3 +1317,15 @@ test "the plan's yardstick at the real shape: streaming pays at any chunk; a len
     const ring = 256 * expertBytes(c);
     try testing.expectEqual(streamDriverBytes(c, 4096, 0) - ring, streamDriverBytes(c, 4096, 500 << 20));
 }
+
+test "chunkPlan/leave keep exactly one 300MB reserve (PR75 e7c391ee double-count fix)" {
+    const testing = std.testing;
+    const c = .{ .hidden_size = 2048, .moe_inter = 512, .top_k = 8, .num_experts = 256 };
+    // the no-reserve form must be exactly the with-reserve form minus 300MB (or 0 when lent covers it)
+    const with_res = streamDriverBytesRes(c, 2048, 0, true, true);
+    const no_res = streamDriverBytesRes(c, 2048, 0, true, false);
+    try testing.expectEqual(with_res -| (300 << 20), no_res);
+    const with_res2 = streamDriverBytesRes(c, 2048, 500 << 20, true, true);
+    const no_res2 = streamDriverBytesRes(c, 2048, 500 << 20, true, false);
+    try testing.expectEqual(with_res2 -| (300 << 20), no_res2);
+}

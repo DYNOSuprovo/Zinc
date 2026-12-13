@@ -841,7 +841,8 @@ pub const Dev = struct {
             const nch: u32 = @intCast((n + 63) / 64);
             try d.gdnScratch(nv, n);
             if (d.kc == null) {
-                const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
+                // TF32 (3-MMA, not bit-exact) is opt-in: the default stays the FP32 chunkwise kernels (PR75 review: lossy defaults need a KL check)
+                const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
                 const tc = if (use_tc) blk: {
                     if (hal.vulkan()) {
                         const p = d.gpu.func("k_gdn_prep_tc") catch break :blk null;

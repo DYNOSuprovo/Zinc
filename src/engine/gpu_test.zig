@@ -788,7 +788,7 @@ const GdnIn = struct {
         var p_prep = [_]?*anyopaque{ &pq, &cdu, &kd, &pa, &pb, &pe, &pd, &scr, &rep, &nvu, &nn };
         var p_state = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &scr, &po, &rep, &nvu, &nn };
         var p_out = [_]?*anyopaque{ &pq, &cdu, &kd, &pz, &pw, &scr, &po, &rep, &nvu, &eps, &gsl, &nn };
-        const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
+        const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         var st_120 = false;
         const kc = if (use_tc) blk: {
             if (hal.vulkan()) {
@@ -859,6 +859,116 @@ test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged len
         for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
         for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
     }
+}
+
+test "gdnRun default does not pick the TF32 tc80 kernels (PR75 afd1918d)" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (gpu.func80("k_gdn_prep_tc80") catch null == null) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6e8);
+    const r = prng.random();
+    const devstep = model_zig.devstep;
+    const c = .{ .num_k_heads = 2, .k_head_dim = 128, .num_v_heads = 4, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const n = 200;
+    const vd = 4 * 128;
+    const cd = 2 * 2 * 128 + vd;
+    var bufs: [12]hal.DevPtr = @splat(0);
+    defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+    const host = [_][]f32{
+        try gdnFill(a, r, 4 * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1), try gdnFill(a, r, cd * 4, 0.5),
+        try gdnFill(a, r, 4, 0.5),              try gdnFill(a, r, 4, 0.5),    try gdnFill(a, r, 128, 1),
+        try gdnFill(a, r, n * cd, 1),           try gdnFill(a, r, n * vd, 1), try gdnFill(a, r, n * 4, 1),
+        try gdnFill(a, r, n * 4, 1),
+    };
+    for (host, 0..) |v, i| {
+        bufs[i] = try gpu.allocF32(v.len);
+        try gpu.put(bufs[i], v);
+    }
+    bufs[10] = try gpu.allocF32(n * vd);
+    bufs[11] = try gpu.allocF32(n * cd);
+    var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){
+        .{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] },
+    };
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.gdn = &gds;
+    d.gdn_on_dev = false;
+    d.kn = null;
+    d.k128 = null;
+    d.kc = null;
+    d.scr = 0;
+    d.scr_cap = 0;
+    d.gdn_regs = false;
+    defer if (d.scr != 0) gpu.freeDev(d.scr);
+    defer devstep.gdn_seq = false;
+    devstep.gdn_seq = false;
+    const gs = .{ .s = try a.dupe(f32, host[0]), .hist = try a.dupe(f32, host[1]) };
+    try d.gdnRun(c, 0, gs, n, bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11]);
+    try testing.expect(d.kc != null);
+    const kc = d.kc.?;
+    const tc_prep = (try gpu.func80("k_gdn_prep_tc80")).?;
+    try testing.expect(kc[0] != tc_prep);
+}
+
+test "gdnRun default (no ZINC_GDN_TC) matches the sequential FP32 recurrence (PR75 afd1918d)" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6e7);
+    const r = prng.random();
+    const devstep = model_zig.devstep;
+    const c = .{ .num_k_heads = 2, .k_head_dim = 128, .num_v_heads = 4, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const n = 512;
+    const vd = 4 * 128;
+    const cd = 2 * 2 * 128 + vd;
+    var bufs: [12]hal.DevPtr = @splat(0);
+    defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+    const host = [_][]f32{
+        try gdnFill(a, r, 4 * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1), try gdnFill(a, r, cd * 4, 0.5),
+        try gdnFill(a, r, 4, 0.5),              try gdnFill(a, r, 4, 0.5),    try gdnFill(a, r, 128, 1),
+        try gdnFill(a, r, n * cd, 1),           try gdnFill(a, r, n * vd, 1), try gdnFill(a, r, n * 4, 1),
+        try gdnFill(a, r, n * 4, 1),
+    };
+    for (host[3]) |*x| x.* = @abs(x.*);
+    for (host, 0..) |v, i| {
+        bufs[i] = try gpu.allocF32(v.len);
+        try gpu.put(bufs[i], v);
+    }
+    bufs[10] = try gpu.allocF32(n * vd);
+    bufs[11] = try gpu.allocF32(n * cd);
+    var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){
+        .{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] },
+    };
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.gdn = &gds;
+    d.gdn_on_dev = false;
+    d.kn = null;
+    d.k128 = null;
+    d.kc = null;
+    d.scr = 0;
+    d.scr_cap = 0;
+    d.gdn_regs = false;
+    defer if (d.scr != 0) gpu.freeDev(d.scr);
+    defer devstep.gdn_seq = false;
+    var o: [2][]f32 = undefined;
+    var s: [2][]f32 = undefined;
+    for (0..2) |w| {
+        devstep.gdn_seq = w == 0;
+        const gs = .{ .s = try a.dupe(f32, host[0]), .hist = try a.dupe(f32, host[1]) };
+        try d.gdnRun(c, 0, gs, n, bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11]);
+        o[w] = try a.alloc(f32, n * vd);
+        try gpu.get(o[w], bufs[10]);
+        s[w] = gs.s;
+    }
+    try testing.expect(d.scr != 0);
+    for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+    for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
 
 test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {

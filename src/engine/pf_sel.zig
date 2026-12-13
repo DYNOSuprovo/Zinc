@@ -308,6 +308,9 @@ pub const PfSel = struct {
             try x.gpu.segEnd();
             try B.syncStream(x.gpu.stream);
             const dl_base = info.g_base - @intFromBool(info.completed_tail);
+            // claim room first; a failure leaves the host groups and tail untouched
+            try as.groups.reserve(alloc, (dl_base + n_new + as.groups.pageRows() - 1) >> as.groups.shift);
+            errdefer as.groups.truncate(dl_base);
             for (0..n_new) |_| _ = try as.groups.put(alloc, as.groups.len);
             const rb = x.D * 4;
             var g: usize = 0;
