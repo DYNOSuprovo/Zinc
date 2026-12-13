@@ -58,6 +58,8 @@ static struct {
     CUresult (*cuModuleLoadData)(void **, const void *);
     CUresult (*cuModuleUnload)(void *);
     CUresult (*cuModuleGetFunction)(void **, void *, const char *);
+    CUresult (*cuFuncGetAttribute)(int *, int, void *);
+    CUresult (*cuFuncSetAttribute)(void *, int, int);
     CUresult (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
     CUresult (*cuStreamBeginCapture)(void *, int);
     CUresult (*cuStreamEndCapture)(void *, void **);
@@ -142,6 +144,8 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuModuleLoadData          = dlsym(G.lib, "cuModuleLoadData");
         G.cuModuleUnload            = dlsym(G.lib, "cuModuleUnload");
         G.cuModuleGetFunction       = dlsym(G.lib, "cuModuleGetFunction");
+        G.cuFuncGetAttribute        = dlsym(G.lib, "cuFuncGetAttribute");
+        G.cuFuncSetAttribute        = dlsym(G.lib, "cuFuncSetAttribute");
         G.cuLaunchKernel            = dlsym(G.lib, "cuLaunchKernel");
         G.cuStreamBeginCapture      = dlsym(G.lib, "cuStreamBeginCapture_v2");
         G.cuStreamEndCapture        = dlsym(G.lib, "cuStreamEndCapture");
@@ -549,7 +553,15 @@ ZincFunc zinc_cuda_get_func(ZincModule mod, const char *name) {
     bind();
     void *fn = nullptr;
     if (!G.ready || !G.cuModuleGetFunction || !mod || !name) return nullptr;
-    return G.cuModuleGetFunction(&fn, mod, name) == 0 ? fn : nullptr;
+    if (G.cuModuleGetFunction(&fn, mod, name) != 0) return nullptr;
+    if (G.cuFuncGetAttribute && G.cuFuncSetAttribute) {
+        int smem = 0;
+        /* CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1, PREFERRED_SHARED_MEMORY_CARVEOUT = 9, MAX_SHARED = 100 */
+        if (G.cuFuncGetAttribute(&smem, 1, fn) == 0 && smem > 49152) {
+            (void)G.cuFuncSetAttribute(fn, 9, 100);
+        }
+    }
+    return fn;
 }
 
 bool zinc_cuda_launch(ZincFunc fn,
