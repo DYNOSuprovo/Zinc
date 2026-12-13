@@ -571,6 +571,210 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2(const float *q
         }
 }
 
+// 2-token packed m16n8k16 sparse attention (rep = 8, hd = 256, gsz dividing 16, kb <= 512,
+// ng1 <= 65536): merges consecutive tokens' selected groups via a bitset in sk (before the
+// main loop) so shared K/V groups load once and fill all 16 M-rows of each tensor-core MMA.
+extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const float *q, const float *gate,
+    const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0, unsigned n,
+    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale, unsigned toff) {
+    __shared__ __align__(16) unsigned char sk[2][PA_K * 512], sv[2][PA_K * 512];
+    __shared__ float ss[4][32][9];
+    __shared__ unsigned su_grp[1024];
+    __shared__ unsigned char su_msk[1024];
+    __shared__ unsigned s_nu;
+    unsigned t0 = blockIdx.x * 2, t1 = t0 + 1;
+    bool has1 = t1 < n;
+    unsigned g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    unsigned r = lane >> 2, c = lane & 3, kvd = nkv * 256;
+    unsigned n_tok0 = p0 + t0 + 1, n_tok1 = has1 ? (p0 + t1 + 1) : n_tok0;
+    unsigned ng0 = n_tok0 / gsz, ns0 = min(ng0, kb), ts0 = ng0 * gsz;
+    unsigned ng1 = n_tok1 / gsz, ns1 = min(ng1, kb), ts1 = ng1 * gsz;
+    const unsigned *st0 = sel + (size_t)t0 * kb;
+    const unsigned *st1 = sel + (size_t)(has1 ? t1 : t0) * kb;
+    unsigned max_words = (ng1 + 31u) >> 5;
+    unsigned *bits0 = (unsigned *)sk[0];
+    unsigned *bits1 = (unsigned *)sk[1];
+    for (unsigned i = tid; i < max_words; i += 128) bits0[i] = 0u, bits1[i] = 0u;
+    if (tid == 0) s_nu = ns0;
+    __syncthreads();
+    for (unsigned i = tid; i < ns0; i += 128) {
+        unsigned gr = st0[i];
+        atomicOr(bits0 + (gr >> 5), 1u << (gr & 31));
+    }
+    if (has1) {
+        for (unsigned i = tid; i < ns1; i += 128) {
+            unsigned gr = st1[i];
+            atomicOr(bits1 + (gr >> 5), 1u << (gr & 31));
+        }
+    }
+    __syncthreads();
+    for (unsigned i = tid; i < ns0; i += 128) {
+        unsigned gr = st0[i];
+        su_grp[i] = gr;
+        unsigned m = 1u;
+        if (has1 && ((bits1[gr >> 5] >> (gr & 31)) & 1u)) m |= 2u;
+        su_msk[i] = (unsigned char)m;
+    }
+    if (has1 && w == 0) {
+        unsigned nu = ns0;
+        for (unsigned base = 0; base < ns1; base += 32) {
+            unsigned idx = base + lane;
+            unsigned gr = idx < ns1 ? st1[idx] : 0u;
+            bool only1 = idx < ns1 && (((bits0[gr >> 5] >> (gr & 31)) & 1u) == 0u);
+            unsigned mask = __ballot_sync(0xffffffffu, only1);
+            if (only1) {
+                unsigned pos = nu + __popc(mask & ((1u << lane) - 1u));
+                su_grp[pos] = gr;
+                su_msk[pos] = 2u;
+            }
+            nu += __popc(mask);
+        }
+        if (lane == 0) s_nu = nu;
+    }
+    __syncthreads();
+    unsigned nu = s_nu;
+    unsigned gpt = PA_K / gsz; // groups packed into one PA_K=16 tile
+    unsigned sel_tiles = (nu + gpt - 1) / gpt;
+    unsigned tail_n = n_tok1 - ts0; // 0..gsz (always <= PA_K)
+    unsigned tail_tiles = tail_n > 0 ? 1u : 0u;
+    unsigned tiles = sel_tiles + tail_tiles;
+
+    const float *qr0 = q + ((size_t)t0 * nh + g * 8 + r) * 256 + 64 * w;
+    const float *qr1 = q + ((size_t)(has1 ? t1 : t0) * nh + g * 8 + r) * 256 + 64 * w;
+    float qs = scale * 1.4426950408889634f;
+    unsigned fq0[4][2], fq1[4][2];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        fq0[k][0] = h2(qr0[16 * k + 2 * c] * qs, qr0[16 * k + 2 * c + 1] * qs);
+        fq0[k][1] = h2(qr0[16 * k + 8 + 2 * c] * qs, qr0[16 * k + 9 + 2 * c] * qs);
+        fq1[k][0] = has1 ? h2(qr1[16 * k + 2 * c] * qs, qr1[16 * k + 2 * c + 1] * qs) : 0u;
+        fq1[k][1] = has1 ? h2(qr1[16 * k + 8 + 2 * c] * qs, qr1[16 * k + 9 + 2 * c] * qs) : 0u;
+    }
+    auto load = [&](unsigned tile, int s) {
+        bool is_tail = tile >= sel_tiles;
+#pragma unroll
+        for (int i = 0; i < PA_K * 32 / 128; i++) {
+            unsigned e = tid + 128 * i, kr = e >> 5, ch = e & 31;
+            bool ok;
+            unsigned row = 0;
+            if (!is_tail) {
+                unsigned u = tile * gpt + (kr / gsz);
+                ok = u < nu;
+                if (ok) row = su_grp[u] * gsz + (kr % gsz);
+            } else {
+                ok = kr < tail_n;
+                if (ok) row = ts0 + kr + toff;
+            }
+            size_t o = (size_t)row * kvd + g * 256 + ch * 8;
+            cpa16(sk[s] + paOff(kr, ch), K + o, ok);
+            cpa16(sv[s] + paOff(kr, ch), V + o, ok);
+        }
+    };
+    float o[8][4], m0 = -INFINITY, l0 = 0.f, m1 = -INFINITY, l1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    load(0, 0);
+    cpaCommit();
+    unsigned kk = (lane & 7) + 8 * (lane >> 4), kc = (lane >> 3) & 1;
+    unsigned vk = (lane & 7) + 8 * ((lane >> 3) & 1), vc = lane >> 4;
+    for (unsigned i = 0; i < tiles; i++) {
+        int s = i & 1;
+        if (i + 1 < tiles) load(i + 1, s ^ 1);
+        cpaCommit();
+        cpaWait<1>();
+        __syncthreads();
+        float sp[2][4] = {};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            unsigned b[4];
+            ldsm4(b, sk[s] + paOff(kk, 8 * w + 2 * k + kc));
+            mma16816_full(sp[0], fq0[k][0], fq1[k][0], fq0[k][1], fq1[k][1], b[0], b[1]);
+            mma16816_full(sp[1], fq0[k][0], fq1[k][0], fq0[k][1], fq1[k][1], b[2], b[3]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; e++) ss[w][lane][e] = sp[0][e], ss[w][lane][4 + e] = sp[1][e];
+        __syncthreads();
+        bool is_tail = i >= sel_tiles;
+        float sc0[4], sc1[4], p0v[4], p1v[4], ps0 = 0.f, ps1 = 0.f;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            int x0 = (e >> 1) * 4 + (e & 1);
+            int x1 = x0 + 2;
+            unsigned kr = 8 * (e >> 1) + 2 * c + (e & 1);
+            float v0 = ss[0][lane][x0] + ss[1][lane][x0] + ss[2][lane][x0] + ss[3][lane][x0];
+            float v1 = ss[0][lane][x1] + ss[1][lane][x1] + ss[2][lane][x1] + ss[3][lane][x1];
+            bool ok0, ok1;
+            if (!is_tail) {
+                unsigned u = i * gpt + (kr / gsz);
+                unsigned char msk = u < nu ? su_msk[u] : 0u;
+                ok0 = (msk & 1u) != 0;
+                ok1 = (msk & 2u) != 0;
+            } else {
+                unsigned pos = ts0 + kr;
+                ok0 = pos >= ts0 && pos < n_tok0;
+                ok1 = has1 && pos >= ts1 && pos < n_tok1;
+            }
+            sc0[e] = ok0 ? v0 : -INFINITY;
+            sc1[e] = ok1 ? v1 : -INFINITY;
+        }
+        float mt0 = fmaxf(fmaxf(sc0[0], sc0[1]), fmaxf(sc0[2], sc0[3]));
+        mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 1));
+        mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 2));
+        float mn0 = fmaxf(m0, mt0);
+        float cr0 = (m0 > -INFINITY) ? exp2f(m0 - mn0) : 1.f;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            p0v[e] = (sc0[e] > -INFINITY) ? exp2f(sc0[e] - mn0) : 0.f;
+            ps0 += p0v[e];
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        l0 = l0 * cr0 + ps0;
+        m0 = mn0;
+
+        float mt1 = fmaxf(fmaxf(sc1[0], sc1[1]), fmaxf(sc1[2], sc1[3]));
+        mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 1));
+        mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 2));
+        float mn1 = fmaxf(m1, mt1);
+        float cr1 = (m1 > -INFINITY) ? exp2f(m1 - mn1) : 1.f;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            p1v[e] = (sc1[e] > -INFINITY) ? exp2f(sc1[e] - mn1) : 0.f;
+            ps1 += p1v[e];
+        }
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l1 = l1 * cr1 + ps1;
+        m1 = mn1;
+
+        unsigned pa0 = h2(p0v[0], p0v[1]), pa2 = h2(p0v[2], p0v[3]);
+        unsigned pa1 = h2(p1v[0], p1v[1]), pa3 = h2(p1v[2], p1v[3]);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            unsigned b[4];
+            ldsm4t(b, sv[s] + paOff(vk, 8 * w + j + vc));
+            o[j][0] *= cr0; o[j][1] *= cr0; o[j][2] *= cr1; o[j][3] *= cr1;
+            o[j + 1][0] *= cr0; o[j + 1][1] *= cr0; o[j + 1][2] *= cr1; o[j + 1][3] *= cr1;
+            mma16816_full(o[j], pa0, pa1, pa2, pa3, b[0], b[1]);
+            mma16816_full(o[j + 1], pa0, pa1, pa2, pa3, b[2], b[3]);
+        }
+        __syncthreads();
+    }
+    size_t ob0 = ((size_t)t0 * nh + g * 8 + r) * 256 + 64 * w + 2 * c;
+    size_t ob1 = ((size_t)t1 * nh + g * 8 + r) * 256 + 64 * w + 2 * c;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            size_t i0 = ob0 + 8 * j + e;
+            out[i0] = o[j][e] / l0 * (1.f / (1.f + expf(-gate[i0])));
+            if (has1) {
+                size_t i1 = ob1 + 8 * j + e;
+                out[i1] = o[j][2 + e] / l1 * (1.f / (1.f + expf(-gate[i1])));
+            }
+        }
+}
+
 // ---- prefill routed experts on sm_80+ int8 mma m16n8k32 + cp.async double buffering ----
 
 #define XP80_TN 32

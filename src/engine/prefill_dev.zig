@@ -60,9 +60,20 @@ pub const Bufs = struct {
     }
 
     /// [buffer, host]: buffers kept in another's VRAM, their uses never overlapping (normed
-    /// and gate live inside pre; raw from the GDN projections to the core, qkv inside it,
-    /// pq in attention layers only). ~96 KB a token less: longer chunks fit.
-    const aliases = [_][2]usize{ .{ 1, 7 }, .{ 3, 21 }, .{ 12, 7 } };
+    /// and gate live inside pre; raw from GDN projections to the core, qkv inside it, z in GDN
+    /// only, pq/pk/pv/pi in attention only, logits/sg/su/shy in MoE only).
+    const aliases = [_][2]usize{
+        .{ 1, 7 }, // normed -> raw
+        .{ 3, 21 }, // gate -> qkv
+        .{ 12, 7 }, // pq -> raw
+        .{ 13, 21 }, // pk -> qkv
+        .{ 15, 8 }, // pi -> z
+        .{ 16, 21 }, // logits -> qkv
+        .{ 17, 8 }, // sg -> z
+        .{ 18, 7 }, // su -> raw
+        .{ 20, 11 }, // shy -> o
+        .{ 2, 14 }, // rank -> pv
+    };
 
     fn aliased(i: usize) bool {
         for (aliases) |a| if (a[0] == i) return true;
@@ -298,7 +309,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     if (tokens.len >= 512 and @import("xadapt.zig").active == null) if (d.xc) |xc_| {
         const empty = xc_.s.fills == 0;
         const sparse = tokens.len >= 2048 and xc_.s.fills <= 32;
-        const tight = tokens.len >= 2048 and @import("placement.zig").avail(gpu) < (1500 << 20);
+        const tight = tokens.len >= 2048 and @import("placement.zig").avail(gpu) < (2400 << 20);
         if (!xc_.region.fixed and xc_.region.mapped > 0 and xc_.s.n_pending == 0 and (empty or sparse or tight)) {
             const prev = xc_.region.mapped;
             hal.Backend.syncStream(gpu.stream) catch {};
@@ -1143,10 +1154,11 @@ fn streamDriverBytesRes(c: anytype, n: usize, lent: usize, with_ring: bool, with
     const H = c.hidden_size;
     const I = c.moe_inter;
     const ring = if (with_ring) c.num_experts * expertBytes(c) else 0;
-    const act = n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
+    const gu_b: usize = if (2 * I <= H) 0 else 8 * I;
+    const act = n * (H + H / 16 + c.top_k * (gu_b + I + I / 16 + 4 * H + 16));
     const res: u64 = if (with_reserve) (300 << 20) else 0;
     if (ring + act + 8 * 256 <= lent) return 0;
-    if (with_ring and ring <= lent) return act + res;
+    if (with_ring and (ring <= lent or ring / 2 <= lent)) return act + res;
     return ring + act + res;
 }
 

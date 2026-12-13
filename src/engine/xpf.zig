@@ -268,6 +268,8 @@ pub const XPf = struct {
     pub var min_ring: ?usize = null;
     /// Rings carved from lent VRAM (tests check the lent path ran).
     pub var carves: usize = 0;
+    /// Tests that read x.gu after down has overwritten x.yk set this to keep them separate.
+    pub var no_alias_gu: bool = false;
 
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
@@ -290,7 +292,8 @@ pub const XPf = struct {
         const slot_bytes = pe * (per[0] + per[1] + per[2] + per[3]);
         const wmax = P / TN + E;
         const tab_words = 4 * wmax + 3 * P;
-        const act = P / k * (H + H / 16) + P * (8 * I + I + I / 16 + 4 * H) + 4 * tab_words + 4;
+        const gu_b: usize = if (!no_alias_gu and 2 * I <= H) 0 else 8 * I;
+        const act = P / k * (H + H / 16) + P * (gu_b + I + I / 16 + 4 * H) + 4 * tab_words + 4;
         const want_r = @min(2 * ppl, max_ring);
         // a ring of less than a layer leaves most copies outside the trunk: slower than the
         // CPU in the bench below 512 tokens
@@ -446,11 +449,12 @@ pub const XPf = struct {
             return true;
         }
         const lb = if (lent) |l| l.bytes else 0;
+        const carve_min = @min(x.min_r, @max(2, x.ppl / 2));
         const beside = @min(x.want_r, (lb -| (x.act + 8 * carve_align)) / x.slot_bytes);
         const alone = @min(x.want_r, lb / x.slot_bytes);
-        x.carve = beside >= x.min_r or alone >= x.min_r;
+        x.carve = beside >= carve_min or alone >= carve_min;
         if (x.carve) {
-            x.R = if (beside >= x.min_r) beside else alone;
+            x.R = if (beside >= carve_min) beside else alone;
             const drv = x.driverBytes();
             const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
             if (got < drv) {
@@ -483,9 +487,13 @@ pub const XPf = struct {
         return .{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab };
     }
 
+    fn aliasGu(x: *const XPf) bool {
+        return !no_alias_gu and 2 * x.I <= x.H;
+    }
+
     fn sizes(x: *const XPf) [8]usize {
         const P = x.cap * x.k;
-        return .{ x.R * x.slot_bytes, x.cap * x.H, x.cap * x.H / 16, P * 8 * x.I, P * x.I, P * x.I / 16, P * 4 * x.H, 4 * x.host.len };
+        return .{ x.R * x.slot_bytes, x.cap * x.H, x.cap * x.H / 16, if (x.aliasGu()) 0 else P * 8 * x.I, P * x.I, P * x.I / 16, P * 4 * x.H, 4 * x.host.len };
     }
 
     /// Where each buffer sits in the lent VRAM, as offset + 1 (0: the driver's), ring first.
@@ -525,6 +533,7 @@ pub const XPf = struct {
                 x.own |= @as(u8, 1) << @intCast(i);
             }
         }
+        if (x.aliasGu()) x.gu = x.yk;
         // xpTile reads rows of xq and aq (H, I multiples of 128) 16 bytes at a time
         if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(x.xq % 16 == 0 and x.aq % 16 == 0);
     }
@@ -1087,12 +1096,12 @@ pub const XPf = struct {
                 var wk = x.tab + 16 * w0;
                 var ord = x.tab + 16 * x.wmax;
                 var kk: u32 = @intCast(x.k);
-                var out = x.gu;
+                var out = if (x.aliasGu()) x.yk + p0 * (4 * H - 8 * I) else x.gu;
                 var rows: u32 = @intCast(2 * I);
                 var cols: u32 = @intCast(H);
                 var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols };
                 try gpu.launch(x.k_[2], .{ rows / 64, nwj, 1 }, .{ 256, 1, 1 }, 0, &p1);
-                var g = x.gu + p0 * 8 * I;
+                var g = if (x.aliasGu()) x.yk + p0 * 4 * H else x.gu + p0 * 8 * I;
                 var all = x.all;
                 var a = x.aq + p0 * I;
                 var as = x.as + p0 * I / 16;

@@ -38,6 +38,7 @@ pub const PfAttn = struct {
     f: hal.Func = null,
     ftc: hal.Func = null, // k_pf_attend_tc (cc 8.0+), K/V F16 on the device then
     ftc2: hal.Func = null, // k_pf_attend_tc2: 2-token packed MMA for dense prefix
+    ftc2s: hal.Func = null, // k_pf_attend_tc2_sparse: 2-token packed union MMA for sparse chunks
     cvt: hal.Func = null, // k_bf16_f16
     fnv4: hal.Func = null, // k_nv4_to_16: decode NVFP4 rows directly to FP16/BF16 on GPU
     fq: hal.Func = null, // k_pf_qprep
@@ -136,6 +137,7 @@ pub const PfAttn = struct {
         if (rep == 8 and c.head_dim == 256 and tcOn()) if (try gpu.func80("k_pf_attend_tc")) |f| {
             x.ftc = f;
             x.ftc2 = (try gpu.func80("k_pf_attend_tc2")) orelse null;
+            x.ftc2s = (try gpu.func80("k_pf_attend_tc2_sparse")) orelse null;
             x.cvt = (try gpu.func80("k_bf16_f16")).?;
         };
         x.fq = try gpu.func("k_pf_qprep");
@@ -697,15 +699,16 @@ pub const PfAttn = struct {
         return x.launch(s, p0, n, x.qd + 4 * at * qd, x.qd + 4 * (x.n_cap + at) * qd, sd, out, at, 0);
     }
 
-    fn launch(x: *PfAttn, s: usize, p0: usize, n: usize, q_: Ptr, g_: Ptr, s_: Ptr, out: Ptr, at: usize, toff_: u32) !void {
+    fn launch(x: *PfAttn, s: usize, p0_in: usize, n_in: usize, q_in: Ptr, g_in: Ptr, s_in: Ptr, out: Ptr, at_in: usize, toff_: u32) !void {
         const qd = x.nh * x.hd;
-        var pq = q_;
-        var pg = g_;
-        var ps = s_;
+        var p0 = p0_in;
+        var n = n_in;
+        var pq = q_in;
+        var pg = g_in;
+        var ps = s_in;
+        var at = at_in;
         var pk = x.kv[2 * s];
         var pv = x.kv[2 * s + 1];
-        var po = out + 4 * at * qd;
-        var first: u32 = @intCast(p0);
         var nh = x.nh;
         var nkv = x.nkv;
         var hd = x.hd;
@@ -713,12 +716,34 @@ pub const PfAttn = struct {
         var kb = x.kb;
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.hd)));
         var toff = toff_;
-        var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
-        if (x.ftc2) |f2| if (toff_ == 0 and n >= 2 and p0 + n <= @as(usize, x.kb) * x.gsz) {
-            var nu: u32 = @intCast(n);
-            var p2 = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &po, &first, &nu, &nh, &nkv, &hd, &scale, &toff };
-            return x.gpu.launch(f2, .{ @intCast((n + 1) / 2), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p2);
+        const tc2s_on = if (libc.getenv("ZINC_PF_TC2S")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        // dense prefix: tokens with p < kb * gsz see every prior token directly (2-token MMA)
+        const dense_end = @as(usize, x.kb) * x.gsz;
+        if (x.ftc2) |f2| if (toff_ == 0 and p0 < dense_end) {
+            const dn = @min(n, dense_end - p0);
+            if (dn >= 2) {
+                var po_d = out + 4 * at * qd;
+                var first_d: u32 = @intCast(p0);
+                var nu_d: u32 = @intCast(dn);
+                var p2 = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &po_d, &first_d, &nu_d, &nh, &nkv, &hd, &scale, &toff };
+                try x.gpu.launch(f2, .{ @intCast((dn + 1) / 2), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p2);
+                if (dn == n) return;
+                p0 += dn;
+                n -= dn;
+                pq += 4 * dn * qd;
+                pg += 4 * dn * qd;
+                ps += 4 * dn * x.kb;
+                at += dn;
+            }
         };
+        var po = out + 4 * at * qd;
+        var first: u32 = @intCast(p0);
+        if (x.ftc2s) |f2s| if (tc2s_on and n >= 2 and x.gsz > 0 and 16 % x.gsz == 0 and x.kb <= 512 and (p0 + n) / x.gsz <= 65536) {
+            var nu: u32 = @intCast(n);
+            var p2s = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nu, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
+            return x.gpu.launch(f2s, .{ @intCast((n + 1) / 2), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p2s);
+        };
+        var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
         if (x.ftc) |f| return x.gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
         try x.gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
     }

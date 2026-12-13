@@ -412,6 +412,8 @@ test "the GEMMs decode the tiles exactly; the smallest ring the planner can gran
     const r = try rig(a, rnd);
     xpf.planner = grantMin;
     defer xpf.planner = null;
+    xpf.XPf.no_alias_gu = true;
+    defer xpf.XPf.no_alias_gu = false;
     const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
     defer x.deinit();
     try testing.expectEqual(x.ppl, x.R); // the floor: a layer
