@@ -441,6 +441,12 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
+        const gpu_prep = pfa != null and pfs != null and attn.batched(n) and !st.kv_f32 and st.kv_codec != .int8 and pfa.?.canGpuPrep() and pfs.?.canGpuPrep(c.rotary_dim);
+        if (gpu_prep) {
+            const r2 = c.rotary_dim / 2;
+            for (0..n) |t| st.ropeAt(st.pos3(p0 + t), tab[t * 2 * r2 ..][0..r2], tab[t * 2 * r2 + r2 ..][0..r2]);
+            try pfa.?.setTab(tab, n);
+        }
         // (a short tail whose copy would cost more than the CPU's experts: on the CPU; resident layers still run on GPU)
         const want_stream = if (xp) |x| x.spans.len > 0 and n >= x.min_tokens and streamPays(x, c, n) else false;
         const want_res = if (xp) |x| x.n_res > 0 and n >= x.min_tokens else false;
@@ -478,34 +484,48 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.mmDevEach(&.{ a.q, a.k, a.v, a.idx }, n, b.x, &.{ b.pq, b.pk, b.pv, b.pi });
                     pp.mark(.attn_mm);
                     const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
-                    if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
-                    try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
-                    try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
-                    try gpu.get(ch.iq[0 .. n * idn], b.pi);
-                    const t0 = @import("gpu.zig").Gpu.now();
                     const gsel = pfs != null and attn.batched(n);
-                    if (on_dev) {
-                        try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
-                        ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
-                        pp.mark(.attn_cpu);
-                        try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
-                        if (gsel) { // groups and attention all on the GPU
-                            try pfa.?.kvUp(li, &ls.attn.?, p0, n);
-                            try pfs.?.select(li, &ls.attn.?.groups, p0, n, ch.iq[0 .. n * idn], 0, n);
-                            try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
-                        } else try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
-                    } else if (gsel) { // the GPU's groups; gathered K/V on the GPU, else the CPU
-                        var gb: GatherBy = .{ .s = pfs.?, .x = pfg, .out = b.o, .nv4 = st.kv_codec == .nvfp4, .pool = st.pool };
-                        if (!try attn.chunkBy(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim], &gb))
-                            try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                    const t0 = @import("gpu.zig").Gpu.now();
+                    if (on_dev and gsel and gpu_prep and try pfa.?.kvPrep(li, &ls.attn.?, p0, n, b.pk, b.pv, a.k_norm1p)) {
+                        try pfa.?.qprep(b.pq, a.q_norm1p, &.{}, n);
+                        const ginfo = try pfs.?.prepAndSelectDev(li, &ls.attn.?, st.allocator, p0, n, b.pi, pfa.?.tab, pfa.?.nrmIdxQ(), pfa.?.nrmIdxK(), a.idx_q1p, a.idx_k1p, pfa.?.rot, pfa.?.eps, st, ch.iq[0 .. n * idn]);
+                        try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
+                        st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
+                        pp.mark(.attn);
+                        try gpu.mmDev(a.o, n, b.o, b.y);
+                        pp.mark(.attn_mm);
+                        try pfa.?.kvFetchHost(li, &ls.attn.?, st.allocator, p0, n);
+                        try pfs.?.fetchGroupsHost(li, &ls.attn.?, st.allocator, p0, n, b.pi, st, ginfo, ch.iq[0 .. n * idn]);
+                        st.pos = p0 + n - 1;
+                        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
                     } else {
-                        try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
-                        try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                        if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
+                        try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
+                        try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
+                        try gpu.get(ch.iq[0 .. n * idn], b.pi);
+                        if (on_dev) {
+                            try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
+                            ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
+                            pp.mark(.attn_cpu);
+                            try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
+                            if (gsel) { // groups and attention all on the GPU
+                                try pfa.?.kvUp(li, &ls.attn.?, p0, n);
+                                try pfs.?.select(li, &ls.attn.?.groups, p0, n, ch.iq[0 .. n * idn], 0, n);
+                                try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
+                            } else try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
+                        } else if (gsel) { // the GPU's groups; gathered K/V on the GPU, else the CPU
+                            var gb: GatherBy = .{ .s = pfs.?, .x = pfg, .out = b.o, .nv4 = st.kv_codec == .nvfp4, .pool = st.pool };
+                            if (!try attn.chunkBy(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim], &gb))
+                                try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                        } else {
+                            try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
+                            try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                        }
+                        st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
+                        pp.mark(.attn);
+                        try gpu.mmDev(a.o, n, b.o, b.y);
+                        pp.mark(.attn_mm);
                     }
-                    st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
-                    pp.mark(.attn);
-                    try gpu.mmDev(a.o, n, b.o, b.y);
-                    pp.mark(.attn_mm);
                 },
             }
             try preAdd(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = b.y });

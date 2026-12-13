@@ -8,6 +8,9 @@ const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
 const Config = @import("config.zig").Config;
+const AttnState = @import("attn.zig").AttnState;
+const State = @import("state.zig").State;
+const math = @import("math.zig");
 const Rows = @import("../kv/pages.zig").Rows;
 const Ptr = hal.DevPtr;
 
@@ -29,6 +32,8 @@ pub const PfSel = struct {
     s: Ptr = 0, // [tb][cap/gsz]
     sel: Ptr = 0, // [n_cap][kb]
     f: [2]hal.Func = @splat(null),
+    f_idx: hal.Func = null, // k_pf_idxprep
+    f_grp: hal.Func = null, // k_pf_grp
     ih: usize,
     D: usize,
     gsz: usize,
@@ -73,7 +78,7 @@ pub const PfSel = struct {
         var f: [2]hal.Func = undefined;
         for (&f, [_][*:0]const u8{ "k_pf_score", "k_pf_topk" }) |*p, name| p.* = gpu.func(name) catch return null;
         const x = try gpa.create(PfSel);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .keys = &.{}, .have = &.{}, .last = &.{}, .cap = cap, .n_cap = n, .tb = subBatch(c, cap, n), .f = f, .ih = c.idx_heads, .D = c.idx_head_dim, .gsz = c.idx_group, .kb = c.idx_budget / c.idx_group };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .keys = &.{}, .have = &.{}, .last = &.{}, .cap = cap, .n_cap = n, .tb = subBatch(c, cap, n), .f = f, .f_idx = gpu.func("k_pf_idxprep") catch null, .f_grp = gpu.func("k_pf_grp") catch null, .ih = c.idx_heads, .D = c.idx_head_dim, .gsz = c.idx_group, .kb = c.idx_budget / c.idx_group };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -161,6 +166,12 @@ pub const PfSel = struct {
         try x.keysUp(ix, groups);
         const id = (x.ih + 1) * x.D;
         try B.upload(x.iq + from * id * 4, std.mem.sliceAsBytes(iq[from * id ..][0 .. cnt * id]), gpu.stream);
+        try x.launchSelect(ix, p0, from, cnt);
+    }
+
+    fn launchSelect(x: *PfSel, ix: usize, p0: usize, from: usize, cnt: usize) !void {
+        const gpu = x.gpu;
+        const id = (x.ih + 1) * x.D;
         const G = groupsCap0(x);
         var t0: usize = 0;
         while (t0 < cnt) : (t0 += x.tb) {
@@ -186,6 +197,134 @@ pub const PfSel = struct {
             var se = x.sel + (from + t0) * x.kb * 4;
             var p2 = [_]?*anyopaque{ &s, &ld, &se, &first, &gs, &kb };
             try gpu.launch(x.f[1], .{ nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
+        }
+    }
+
+    pub fn canGpuPrep(x: *const PfSel, rot: usize) bool {
+        return x.f_idx != null and x.f_grp != null and !hal.metal and !hal.vulkan() and !hal.hip and x.D <= 256 and rot <= x.D;
+    }
+
+    pub const GpuPrepInfo = struct { t_cur: usize, n_full: usize, g_base: usize };
+
+    /// GPU indexer prep + selection directly from device b.pi (no iq host round-trip).
+    pub fn prepAndSelectDev(
+        x: *PfSel,
+        li: usize,
+        as: *AttnState,
+        alloc: std.mem.Allocator,
+        p0: usize,
+        n: usize,
+        pi: Ptr,
+        tab_dev: Ptr,
+        iq_nrm_dev: Ptr,
+        ik_nrm_dev: Ptr,
+        iq_norm: []const f32,
+        ik_norm: []const f32,
+        rot_in: u32,
+        eps_in: f32,
+        st: *State,
+        tmp_pi: []f32,
+    ) !GpuPrepInfo {
+        const ix: usize = @intCast(x.lix[li]);
+        std.debug.assert(n <= x.n_cap and p0 + n <= x.cap);
+        calls += 1;
+        const gpu = x.gpu;
+        try gpu.segEnd();
+        try B.upload(iq_nrm_dev, std.mem.sliceAsBytes(iq_norm[0..x.D]), gpu.stream);
+        try B.upload(ik_nrm_dev, std.mem.sliceAsBytes(ik_norm[0..x.D]), gpu.stream);
+        {
+            var p_pi = pi;
+            var p_tb = tab_dev;
+            var p_iqn = iq_nrm_dev;
+            var p_iq = x.iq;
+            var ih: u32 = @intCast(x.ih);
+            var D: u32 = @intCast(x.D);
+            var rot = rot_in;
+            var eps = eps_in;
+            var pa = [_]?*anyopaque{ &p_pi, &p_tb, &p_iqn, &p_iq, &ih, &D, &rot, &eps };
+            try gpu.launch(x.f_idx.?, .{ @intCast(n), ih, 1 }, .{ @intCast(@min(256, x.D)), 1, 1 }, 0, &pa);
+        }
+        var t_cur: usize = 0;
+        if (as.tail_n > 0) {
+            const take_n = @min(n, x.gsz - as.tail_n);
+            const id = (x.ih + 1) * x.D;
+            try gpu.get(tmp_pi[0 .. take_n * id], pi);
+            for (0..take_n) |dt| {
+                for (as.tail, tmp_pi[dt * id + x.ih * x.D ..][0..x.D]) |*dst, kv| dst.* += kv;
+                as.tail_n += 1;
+            }
+            t_cur = take_n;
+            if (as.tail_n == x.gsz) {
+                const inv_g = 1.0 / @as(f32, @floatFromInt(x.gsz));
+                for (as.tail) |*v| v.* *= inv_g;
+                math.rmsNorm(as.tail, ik_norm, eps_in);
+                st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
+                math.rotate(as.tail[0..rot_in], st.cos2, st.sin2);
+                const row_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, try as.groups.put(alloc, as.groups.len)));
+                @memcpy(row_dst, as.tail);
+                @memset(as.tail, 0.0);
+                as.tail_n = 0;
+            }
+        }
+        try x.keysUp(ix, &as.groups);
+        const g_base = as.groups.len;
+        const n_full = (n - t_cur) / x.gsz;
+        if (n_full > 0) {
+            var p_pi = pi;
+            var p_tb = tab_dev;
+            var p_ikn = ik_nrm_dev;
+            var p_keys = x.keys[ix] + g_base * x.D * 4;
+            var tc: u32 = @intCast(t_cur);
+            var ih: u32 = @intCast(x.ih);
+            var D: u32 = @intCast(x.D);
+            var rot = rot_in;
+            var gsz: u32 = @intCast(x.gsz);
+            var eps = eps_in;
+            var pa = [_]?*anyopaque{ &p_pi, &p_tb, &p_ikn, &p_keys, &tc, &ih, &D, &rot, &gsz, &eps };
+            try gpu.launch(x.f_grp.?, .{ @intCast(n_full), 1, 1 }, .{ @intCast(@min(256, x.D)), 1, 1 }, 0, &pa);
+            x.have[ix] = g_base + n_full;
+        }
+        try x.launchSelect(ix, p0, 0, n);
+        return .{ .t_cur = t_cur, .n_full = n_full, .g_base = g_base };
+    }
+
+    /// Download compact new group keys (~32 KB for 4K tok) and any trailing tail (<gsz tokens) into host AttnState.
+    pub fn fetchGroupsHost(
+        x: *PfSel,
+        li: usize,
+        as: *AttnState,
+        alloc: std.mem.Allocator,
+        p0: usize,
+        n: usize,
+        pi: Ptr,
+        st: *const State,
+        info: GpuPrepInfo,
+        tmp_pi: []f32,
+    ) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        if (info.n_full > 0) {
+            for (0..info.n_full) |_| _ = try as.groups.put(alloc, as.groups.len);
+            const rb = x.D * 4;
+            var g: usize = 0;
+            while (g < info.n_full) {
+                const row_i = info.g_base + g;
+                const end = @min(info.g_base + info.n_full, ((row_i >> as.groups.shift) + 1) << as.groups.shift);
+                const cnt = end - row_i;
+                try B.download(as.groups.rowMut(row_i).ptr[0 .. cnt * rb], x.keys[ix] + row_i * rb, x.gpu.stream);
+                g += cnt;
+            }
+            @memcpy(std.mem.sliceAsBytes(x.last[ix * x.D ..][0..x.D]), as.groups.row(as.groups.len - 1));
+        }
+        const rem_start = info.t_cur + info.n_full * x.gsz;
+        if (rem_start < n) {
+            const rem = n - rem_start;
+            const id = (x.ih + 1) * x.D;
+            try x.gpu.get(tmp_pi[0 .. rem * id], pi + rem_start * id * 4);
+            if (as.tail_n == 0) as.tail_pos3 = st.pos3(p0 + rem_start);
+            for (0..rem) |dt| {
+                for (as.tail, tmp_pi[dt * id + x.ih * x.D ..][0..x.D]) |*dst, kv| dst.* += kv;
+                as.tail_n += 1;
+            }
         }
     }
 

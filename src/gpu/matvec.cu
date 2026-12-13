@@ -3493,6 +3493,93 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_qprep(const float *qg, co
     }
 }
 
+// Block (token t, kv head h): K's norm+rope, write K/V directly to device cache (F16/BF16)
+// and compact host staging (BF16 or NVFP4), matching attn.chunkPrep + kvUp bit-for-bit.
+extern "C" __global__ void __launch_bounds__(256) k_pf_kvprep(const float *kk, const float *vv, const float *tab,
+    const float *knorm, unsigned short *Kdev, unsigned short *Vdev, unsigned char *Khost, unsigned char *Vhost,
+    unsigned nkv, unsigned hd, unsigned rot, float eps, unsigned flags) {
+    __shared__ float y[256];
+    __shared__ unsigned char sr[160];
+    unsigned t = blockIdx.x, h = blockIdx.y;
+    size_t row = (size_t)t * nkv + h;
+    const float *kp = kk + row * hd, *vp = vv + row * hd, *cs = tab + (size_t)t * rot;
+    ad_norm_rope(kp, knorm, y, hd, rot, eps, cs, cs + rot / 2);
+    bool to_f16 = (flags & 1u) != 0;
+    bool nv4 = (flags & 2u) != 0;
+    unsigned short *kd = Kdev + row * hd, *vd = Vdev + row * hd;
+    if (!nv4) {
+        unsigned short *kh = (unsigned short *)Khost + row * hd, *vh = (unsigned short *)Vhost + row * hd;
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+            unsigned short kb = ad_bf16(y[i]), vb = ad_bf16(vp[i]);
+            kh[i] = kb;
+            vh[i] = vb;
+            if (to_f16) {
+                kd[i] = __half_as_ushort(__float2half_rn(fminf(fmaxf(ad_f32(kb), -65504.f), 65504.f)));
+                vd[i] = __half_as_ushort(__float2half_rn(fminf(fmaxf(ad_f32(vb), -65504.f), 65504.f)));
+            } else {
+                kd[i] = kb;
+                vd[i] = vb;
+            }
+        }
+        return;
+    }
+    unsigned half_hd = hd >> 1, nblk = hd >> 4, rb = half_hd + nblk + 4;
+    unsigned char *kh = Khost + row * rb, *vh = Vhost + row * rb;
+    auto do_nv4 = [&](const float *src, unsigned short *dst16, unsigned char *dsth) {
+        ad_nv4_row(src, hd, sr);
+        for (unsigned i = threadIdx.x; i < rb; i += blockDim.x) dsth[i] = sr[i];
+        unsigned gu = (unsigned)sr[half_hd + nblk] | ((unsigned)sr[half_hd + nblk + 1] << 8) |
+                      ((unsigned)sr[half_hd + nblk + 2] << 16) | ((unsigned)sr[half_hd + nblk + 3] << 24);
+        float g = __uint_as_float(gu);
+        for (unsigned j = threadIdx.x; j < half_hd; j += blockDim.x) {
+            float sc = ad_e4m3f(sr[half_hd + (j >> 3)]) * g;
+            unsigned b = sr[j];
+            float v0 = ad_e2m1f(b & 0xFu) * sc;
+            float v1 = ad_e2m1f(b >> 4) * sc;
+            if (to_f16) {
+                unsigned short h0 = __half_as_ushort(__float2half_rn(fminf(fmaxf(v0, -65504.f), 65504.f)));
+                unsigned short h1 = __half_as_ushort(__float2half_rn(fminf(fmaxf(v1, -65504.f), 65504.f)));
+                *(unsigned *)(dst16 + 2 * j) = (unsigned)h0 | ((unsigned)h1 << 16);
+            } else {
+                *(unsigned *)(dst16 + 2 * j) = (unsigned)ad_bf16(v0) | ((unsigned)ad_bf16(v1) << 16);
+            }
+        }
+        __syncthreads();
+    };
+    do_nv4(y, kd, kh);
+    do_nv4(vp, vd, vh);
+}
+
+// Block (token t, idx head h): indexer query norm+rope from b.pi straight into pfs.iq.
+extern "C" __global__ void __launch_bounds__(256) k_pf_idxprep(const float *pi, const float *tab, const float *iqnorm,
+    float *iq_out, unsigned ih, unsigned D, unsigned rot, float eps) {
+    __shared__ float y[256];
+    unsigned t = blockIdx.x, h = blockIdx.y;
+    size_t o = (size_t)t * (ih + 1) * D + (size_t)h * D;
+    const float *cs = tab + (size_t)t * rot;
+    ad_norm_rope(pi + o, iqnorm, y, D, rot, eps, cs, cs + rot / 2);
+    for (unsigned i = threadIdx.x; i < D; i += blockDim.x) iq_out[o + i] = y[i];
+}
+
+// Block g: average gsz tokens of indexer keys starting at t_cur + g*gsz, norm+rope, write into keys_out[g].
+extern "C" __global__ void __launch_bounds__(256) k_pf_grp(const float *pi, const float *tab, const float *iknorm,
+    float *keys_out, unsigned t_cur, unsigned ih, unsigned D, unsigned rot, unsigned gsz, float eps) {
+    __shared__ float sacc[256], y[256];
+    unsigned tok0 = t_cur + blockIdx.x * gsz;
+    unsigned stride = (ih + 1) * D;
+    float inv_g = __fdiv_rn(1.f, (float)gsz);
+    for (unsigned i = threadIdx.x; i < D; i += blockDim.x) {
+        float acc = 0.f;
+        for (unsigned dt = 0; dt < gsz; dt++) acc = __fadd_rn(acc, pi[(size_t)(tok0 + dt) * stride + (size_t)ih * D + i]);
+        sacc[i] = __fmul_rn(acc, inv_g);
+    }
+    __syncthreads();
+    const float *cs = tab + (size_t)tok0 * rot;
+    ad_norm_rope(sacc, iknorm, y, D, rot, eps, cs, cs + rot / 2);
+    float *dst = keys_out + (size_t)blockIdx.x * D;
+    for (unsigned i = threadIdx.x; i < D; i += blockDim.x) dst[i] = y[i];
+}
+
 // toff: the open tail's rows sit toff past their positions (pf_attn's gathered K/V: the
 // chunk's recent rows after the union of its groups; 0 otherwise, wrapping).
 extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, const float *gate,

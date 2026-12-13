@@ -41,11 +41,15 @@ pub const PfAttn = struct {
     cvt: hal.Func = null, // k_bf16_f16
     fnv4: hal.Func = null, // k_nv4_to_16: decode NVFP4 rows directly to FP16/BF16 on GPU
     fq: hal.Func = null, // k_pf_qprep
+    fkv: hal.Func = null, // k_pf_kvprep
     nv4: bool = false, // device K/V sourced from NVFP4 host rows (as.k4/as.v4)
     nv4_buf: Ptr = 0, // device staging for raw NVFP4 upload chunks
     nv4_cap: usize = 0,
-    tab: Ptr = 0, // [n][rot] cos | sin, for qprep
-    nrm: Ptr = 0, // q's norm weights
+    kv_stage: Ptr = 0, // compact K+V staging for GPU kvprep -> host AttnState download
+    kv_stage_cap: usize = 0,
+    tab: Ptr = 0, // [n][rot] cos | sin, for qprep/kvprep/idxprep
+    nrm: Ptr = 0, // norm weights: [q hd | k hd | idx_q D | idx_k D]
+    idx_d: u32 = 0,
     rot: u32,
     eps: f32,
     nh: u32,
@@ -83,7 +87,7 @@ pub const PfAttn = struct {
     pub fn slotBytes(c: *const Config, slots: usize, n_attn: usize, cap: usize, n: usize) u64 {
         _ = n_attn;
         const kvd = c.num_kv_heads * c.head_dim;
-        return slots * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim) + 4 * c.head_dim;
+        return slots * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim) + 4 * (2 * c.head_dim + 2 * c.idx_head_dim);
     }
 
     /// For contexts up to `cap` tokens in chunks of up to `n`; null when off, the shape is
@@ -109,7 +113,7 @@ pub const PfAttn = struct {
             return null;
         }
         const x = try gpa.create(PfAttn);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = slots, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group) };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = slots, .cap = cap, .n_cap = n, .idx_d = @intCast(c.idx_head_dim), .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group) };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -135,9 +139,10 @@ pub const PfAttn = struct {
             x.cvt = (try gpu.func80("k_bf16_f16")).?;
         };
         x.fq = try gpu.func("k_pf_qprep");
+        x.fkv = gpu.func("k_pf_kvprep") catch null;
         x.fnv4 = gpu.func("k_nv4_to_16") catch null;
         x.tab = try B.allocFor(.prefill, n * 4 * c.rotary_dim);
-        x.nrm = try B.allocFor(.prefill, 4 * c.head_dim);
+        x.nrm = try B.allocFor(.prefill, 4 * (2 * c.head_dim + 2 * c.idx_head_dim));
         x.stage = B.allocHostRing(n * 4 * x.kb) catch .{};
         return x;
     }
@@ -349,6 +354,7 @@ pub const PfAttn = struct {
         x.gpa.free(x.gsel);
         for (x.kv) |p| B.free(p);
         B.free(x.nv4_buf);
+        B.free(x.kv_stage);
         B.free(x.qd);
         B.free(x.sd);
         B.free(x.tab);
@@ -522,13 +528,128 @@ pub const PfAttn = struct {
         }
     }
 
+    /// Whether GPU K/V + indexer prep is enabled (ZINC_PF_GPUPREP=0 disables for A/B).
+    pub fn gpuPrepOn() bool {
+        return if (libc.getenv("ZINC_PF_GPUPREP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    }
+
+    pub fn canGpuPrep(x: *const PfAttn) bool {
+        return gpuPrepOn() and x.fkv != null and !x.gather and !hal.metal and !hal.vulkan() and !hal.hip and x.hd <= 256 and x.rot <= x.hd;
+    }
+
+    pub fn nrmIdxQ(x: *const PfAttn) Ptr {
+        return x.nrm + 4 * (2 * @as(usize, x.hd));
+    }
+
+    pub fn nrmIdxK(x: *const PfAttn) Ptr {
+        return x.nrm + 4 * (2 * @as(usize, x.hd) + @as(usize, x.idx_d));
+    }
+
+    /// Upload the chunk's RoPE cos/sin table once per chunk.
+    pub fn setTab(x: *PfAttn, tab: []const f32, n: usize) !void {
+        try x.gpu.segEnd();
+        try B.upload(x.tab, std.mem.sliceAsBytes(tab[0 .. n * x.rot]), x.gpu.stream);
+    }
+
+    fn ensureKvStage(x: *PfAttn, need: usize) bool {
+        if (x.kv_stage_cap >= need and x.kv_stage != 0) return true;
+        B.free(x.kv_stage);
+        x.kv_stage = 0;
+        x.kv_stage_cap = 0;
+        x.kv_stage = B.allocFor(.prefill, need) catch return false;
+        x.kv_stage_cap = need;
+        return true;
+    }
+
+    /// GPU K/V prep: norm+rope K, write device K/V directly (F16/BF16, exact NVFP4 round-trip
+    /// when nv4), and stage compact K/V bytes for kvFetchHost. Returns false if VRAM short.
+    pub fn kvPrep(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize, pk: Ptr, pv: Ptr, knorm: []const f32) !bool {
+        if (!x.canGpuPrep()) return false;
+        const rb_tok = if (x.nv4) as.k4.row_bytes else as.k.row_bytes;
+        if (!x.ensureKvStage(2 * n * rb_tok)) return false;
+        const ix: usize = @intCast(x.lix[li]);
+        const s = ix % x.slots;
+        std.debug.assert(p0 + n <= x.cap);
+        try x.gpu.segEnd();
+        if (x.held[s] != x.lix[li]) {
+            refills += @intFromBool(x.held[s] >= 0);
+            x.held[s] = x.lix[li];
+            x.have[s] = 0;
+        }
+        const from = @min(x.have[s], p0);
+        if (from < p0) {
+            if (x.nv4) {
+                try x.uploadNv4Rows(x.kv[2 * s], &as.k4, from, p0);
+                try x.uploadNv4Rows(x.kv[2 * s + 1], &as.v4, from, p0);
+            } else {
+                try up(x.gpu, x.kv[2 * s], &as.k, from, p0);
+                try up(x.gpu, x.kv[2 * s + 1], &as.v, from, p0);
+                if (x.cvt != null) for ([_]Ptr{ x.kv[2 * s], x.kv[2 * s + 1] }) |d| {
+                    var p = d + from * as.k.row_bytes;
+                    var cnt: u64 = (p0 - from) * as.k.row_bytes / 2;
+                    var pa = [_]?*anyopaque{ &p, &cnt };
+                    try x.gpu.launch(x.cvt, .{ @intCast((cnt + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+                };
+            }
+        }
+        const kn_dev = x.nrm + 4 * @as(usize, x.hd);
+        try B.upload(kn_dev, std.mem.sliceAsBytes(knorm[0..x.hd]), x.gpu.stream);
+        const row16 = @as(usize, x.nkv) * x.hd * 2;
+        var p_kk = pk;
+        var p_vv = pv;
+        var p_tb = x.tab;
+        var p_kn = kn_dev;
+        var p_kd = x.kv[2 * s] + p0 * row16;
+        var p_vd = x.kv[2 * s + 1] + p0 * row16;
+        var p_kh = x.kv_stage;
+        var p_vh = x.kv_stage + n * rb_tok;
+        var nkv = x.nkv;
+        var hd = x.hd;
+        var rot = x.rot;
+        var eps = x.eps;
+        var flags: u32 = @as(u32, @intFromBool(x.cvt != null)) | (@as(u32, @intFromBool(x.nv4)) << 1);
+        var pa = [_]?*anyopaque{ &p_kk, &p_vv, &p_tb, &p_kn, &p_kd, &p_vd, &p_kh, &p_vh, &nkv, &hd, &rot, &eps, &flags };
+        try x.gpu.launch(x.fkv.?, .{ @intCast(n), x.nkv, 1 }, .{ @min(256, x.hd), 1, 1 }, 0, &pa);
+        x.have[s] = p0 + n;
+        return true;
+    }
+
+    /// Download compact K/V bytes staged by kvPrep into host AttnState rows p0..p0+n.
+    pub fn kvFetchHost(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, p0: usize, n: usize) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        const rk: *Rows = if (x.nv4) &as.k4 else &as.k;
+        const rv: *Rows = if (x.nv4) &as.v4 else &as.v;
+        const rb = rk.row_bytes;
+        for (0..n) |t| {
+            if (x.nv4) {
+                _ = try rk.put(alloc, p0 + t);
+                _ = try rv.put(alloc, p0 + t);
+            } else {
+                _ = try rk.put(alloc, rk.len);
+                _ = try rv.put(alloc, rv.len);
+            }
+        }
+        const kv_base: usize = if (x.nv4) p0 else rk.len - n;
+        for ([_]*Rows{ rk, rv }, [_]Ptr{ x.kv_stage, x.kv_stage + n * rb }) |r, src_base| {
+            var t: usize = 0;
+            while (t < n) {
+                const row_i = kv_base + t;
+                const end = @min(kv_base + n, ((row_i >> r.shift) + 1) << r.shift);
+                const cnt = end - row_i;
+                try B.download(r.rowMut(row_i).ptr[0 .. cnt * rb], src_base + t * rb, x.gpu.stream);
+                t += cnt;
+            }
+        }
+        @memcpy(x.last[2 * ix * rb ..][0..rb], rk.row(kv_base + n - 1));
+        @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], rv.row(kv_base + n - 1));
+    }
+
     /// The chunk's n queries and gates made on the GPU from the projection qg (device,
-    /// [n][2 q_dim]): q's norm weights, tab [n][rot] cos | sin (attn.chunkPrep's). attend
-    /// then takes empty q and gate.
+    /// [n][2 q_dim]): q's norm weights, tab [n][rot] cos | sin (empty if setTab already ran).
     pub fn qprep(x: *PfAttn, qg: Ptr, norm: []const f32, tab: []const f32, n: usize) !void {
         const gpu = x.gpu;
         try gpu.segEnd();
-        try B.upload(x.tab, std.mem.sliceAsBytes(tab[0 .. n * x.rot]), gpu.stream);
+        if (tab.len > 0) try B.upload(x.tab, std.mem.sliceAsBytes(tab[0 .. n * x.rot]), gpu.stream);
         try B.upload(x.nrm, std.mem.sliceAsBytes(norm[0..x.hd]), gpu.stream);
         var src = qg;
         var tb = x.tab;
