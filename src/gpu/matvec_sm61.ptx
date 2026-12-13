@@ -244993,16 +244993,16 @@ $L__BB398_2:
 	// begin inline asm
 	dp4a.s32.s32 %r77, %r10, %r73, %r76;
 	// end inline asm
-	mul.f32 	%r80, %r15, %r79;
+	mul.rn.f32 	%r80, %r15, %r79;
 	cvt.rn.f32.s32 	%r81, %r72;
-	mul.f32 	%r82, %r80, %r81;
-	mul.f32 	%r83, %r16, %r79;
+	mul.rn.f32 	%r82, %r80, %r81;
+	mul.rn.f32 	%r83, %r16, %r79;
 	cvt.rn.f32.s32 	%r84, %r77;
-	mul.f32 	%r85, %r83, %r84;
+	mul.rn.f32 	%r85, %r83, %r84;
 	shfl.sync.down.b32 	%r86, %r82, 16, 31, -1;
-	fma.rn.f32 	%r87, %r80, %r81, %r86;
+	add.f32 	%r87, %r82, %r86;
 	shfl.sync.down.b32 	%r88, %r85, 16, 31, -1;
-	fma.rn.f32 	%r89, %r83, %r84, %r88;
+	add.f32 	%r89, %r85, %r88;
 	shfl.sync.down.b32 	%r90, %r87, 8, 31, -1;
 	add.f32 	%r91, %r87, %r90;
 	shfl.sync.down.b32 	%r92, %r89, 8, 31, -1;
@@ -245215,16 +245215,16 @@ $L__BB399_2:
 	// begin inline asm
 	dp4a.s32.s32 %r101, %r11, %r97, %r100;
 	// end inline asm
-	mul.f32 	%r103, %r16, %r102;
+	mul.rn.f32 	%r103, %r16, %r102;
 	cvt.rn.f32.s32 	%r104, %r96;
-	mul.f32 	%r105, %r103, %r104;
-	mul.f32 	%r106, %r17, %r102;
+	mul.rn.f32 	%r105, %r103, %r104;
+	mul.rn.f32 	%r106, %r17, %r102;
 	cvt.rn.f32.s32 	%r107, %r101;
-	mul.f32 	%r108, %r106, %r107;
+	mul.rn.f32 	%r108, %r106, %r107;
 	shfl.sync.down.b32 	%r109, %r105, 16, 31, -1;
-	fma.rn.f32 	%r110, %r103, %r104, %r109;
+	add.f32 	%r110, %r105, %r109;
 	shfl.sync.down.b32 	%r111, %r108, 16, 31, -1;
-	fma.rn.f32 	%r112, %r106, %r107, %r111;
+	add.f32 	%r112, %r108, %r111;
 	shfl.sync.down.b32 	%r113, %r110, 8, 31, -1;
 	add.f32 	%r114, %r110, %r113;
 	shfl.sync.down.b32 	%r115, %r112, 8, 31, -1;
@@ -245521,16 +245521,16 @@ $L__BB400_2:
 	// begin inline asm
 	dp4a.s32.s32 %r183, %r11, %r179, %r182;
 	// end inline asm
-	mul.f32 	%r185, %r16, %r184;
+	mul.rn.f32 	%r185, %r16, %r184;
 	cvt.rn.f32.s32 	%r186, %r178;
-	mul.f32 	%r187, %r185, %r186;
-	mul.f32 	%r188, %r17, %r184;
+	mul.rn.f32 	%r187, %r185, %r186;
+	mul.rn.f32 	%r188, %r17, %r184;
 	cvt.rn.f32.s32 	%r189, %r183;
-	mul.f32 	%r190, %r188, %r189;
+	mul.rn.f32 	%r190, %r188, %r189;
 	shfl.sync.down.b32 	%r191, %r187, 16, 31, -1;
-	fma.rn.f32 	%r192, %r185, %r186, %r191;
+	add.f32 	%r192, %r187, %r191;
 	shfl.sync.down.b32 	%r193, %r190, 16, 31, -1;
-	fma.rn.f32 	%r194, %r188, %r189, %r193;
+	add.f32 	%r194, %r190, %r193;
 	shfl.sync.down.b32 	%r195, %r192, 8, 31, -1;
 	add.f32 	%r196, %r192, %r195;
 	shfl.sync.down.b32 	%r197, %r194, 8, 31, -1;

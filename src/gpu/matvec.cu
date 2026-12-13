@@ -2116,7 +2116,8 @@ extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q8_512_r2(const unsi
     d1 = __dp4a(v1.y, a.y, d1);
     d1 = __dp4a(v1.z, a.z, d1);
     d1 = __dp4a(v1.w, a.w, d1);
-    float acc0 = s0 * sx * (float)d0, acc1 = s1 * sx * (float)d1;
+    // _rn muls (not a plain product): clang (sm_61) otherwise contracts the first shuffle-add below into an FMA, skipping this rounding -- 1 ulp off mvs_q8q8_512_32
+    float acc0 = __fmul_rn(__fmul_rn(s0, sx), (float)d0), acc1 = __fmul_rn(__fmul_rn(s1, sx), (float)d1);
     for (int o = 16; o > 0; o >>= 1) {
         acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
         acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
@@ -2157,7 +2158,7 @@ extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q4_512_r2(const unsi
     d1 = __dp4a(v1.y, a.y, d1);
     d1 = __dp4a(v1.z, a.z, d1);
     d1 = __dp4a(v1.w, a.w, d1);
-    float acc0 = s0 * sx * (float)d0, acc1 = s1 * sx * (float)d1;
+    float acc0 = __fmul_rn(__fmul_rn(s0, sx), (float)d0), acc1 = __fmul_rn(__fmul_rn(s1, sx), (float)d1); // _rn: see k_mv_silu_q8_512_r2
     for (int o = 16; o > 0; o >>= 1) {
         acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
         acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
@@ -2198,7 +2199,7 @@ extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q6_512_r2(const unsi
     d1 = __dp4a(v1.y, a.y, d1);
     d1 = __dp4a(v1.z, a.z, d1);
     d1 = __dp4a(v1.w, a.w, d1);
-    float acc0 = s0 * sx * (float)d0, acc1 = s1 * sx * (float)d1;
+    float acc0 = __fmul_rn(__fmul_rn(s0, sx), (float)d0), acc1 = __fmul_rn(__fmul_rn(s1, sx), (float)d1); // _rn: see k_mv_silu_q8_512_r2
     for (int o = 16; o > 0; o >>= 1) {
         acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
         acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
