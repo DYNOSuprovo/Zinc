@@ -231,7 +231,7 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint
 /// Map an experts file from `zn quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
 pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
-    const mapped = ckpt.mapFile(io, path) catch |e| {
+    const mapped = ckpt.mapFileExperts(io, path) catch |e| {
         try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };

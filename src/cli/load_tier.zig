@@ -26,8 +26,10 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
     }
     const t = try xtier.Tiers.create(std.heap.page_allocator, layers, bytes, budget, copied);
     t.willneed = willneedOn();
-    // per-expert verdicts: one compressed shard mutes only its own experts (xtier)
-    try t.deriveWillneed(engine.willneed.decide, engine.willneed.probe);
+    // per-expert verdicts: probed lazily on an expert's first route (xtier.wnAllowed,
+    // cached), not derived here: probing every piece cost ~1.5 s at a cold load
+    // (review-b18) and ran even with WILLNEED off. One compressed shard still
+    // mutes only its own experts.
     t.hyst = if (std.c.getenv("ZINC_XTIER_HYST")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else xtier.hyst_default;
     xtier.current = t;
     if (mapped) {

@@ -122,6 +122,13 @@ pub const Checkpoint = struct {
         return m;
     }
 
+    /// mapFile for the experts file: its view gets the same viewAdvice as mount's.
+    pub fn mapFileExperts(self: *Checkpoint, io: std.Io, path: []const u8) ![]const u8 {
+        const m = try self.mapFile(io, path);
+        @import("filemap.zig").viewAdvice(@intFromPtr(m.ptr), m.len);
+        return m;
+    }
+
     pub fn addFile(self: *Checkpoint, io: std.Io, path: []const u8) !void {
         try self.addSafetensors(try self.mapFile(io, path));
         self.ident +%= std.hash.Wyhash.hash(0, std.mem.asBytes(&last_stat));
@@ -222,7 +229,31 @@ pub const Checkpoint = struct {
     }
 };
 
-/// A safetensors file in memory: an 8-byte length, the header, then `payload` zero bytes.
+// A safetensors file in memory: an 8-byte length, the header, then `payload` zero bytes.
+test "mapFileExperts: ZINC_EXPERTS_RANDOM advises the experts view itself (smaps rr)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pg = std.heap.pageSize();
+    const io = std.testing.io;
+    const data = try std.testing.allocator.alloc(u8, 4 * pg);
+    defer std.testing.allocator.free(data);
+    @memset(data, 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.q4x", .data = data });
+    const filemap = @import("filemap.zig");
+    const saved = filemap.random_views;
+    defer filemap.random_views = saved;
+    for ([_]bool{ true, false }) |on| {
+        filemap.random_views = on;
+        var ck = Checkpoint.init(std.testing.allocator);
+        defer ck.deinit();
+        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/x.q4x", .{tmp.sub_path});
+        defer std.testing.allocator.free(path);
+        const m = try ck.mapFileExperts(io, path);
+        try std.testing.expectEqual(@as(?bool, on), filemap.randomAt(std.testing.allocator, @intFromPtr(m.ptr)));
+    }
+}
+
 fn testFile(a: std.mem.Allocator, header: []const u8, payload: usize) ![]u8 {
     const b = try a.alloc(u8, 8 + header.len + payload);
     std.mem.writeInt(u64, b[0..8], header.len, .little);
