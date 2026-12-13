@@ -24,7 +24,7 @@ const grid = Dev.grid;
 pub const head_bank = 2;
 pub const graph_len = 14;
 pub const max_branch = 9;
-const chain_bank = head_bank + 2;
+const chain_bank = head_bank + 3;
 const cut_bank = chain_bank + graph_len;
 const tree_bank = cut_bank + 2 * graph_len;
 
@@ -53,7 +53,7 @@ test "graph banks never collide" {
             try s.put(k, {});
         }
     }.f;
-    for ([_]usize{ 0, 1, head_bank, head_bank + 1 }) |b| try put(&seen, b);
+    for ([_]usize{ 0, 1, head_bank, head_bank + 1, head_bank + 2 }) |b| try put(&seen, b);
     for (0..64) |n| try put(&seen, chainBank(n));
     for (0..2) |si| for (0..64) |n| try put(&seen, cutBank(si, n));
     for (0..max_branch + 1) |a| for (0..max_branch + 1) |b| try put(&seen, treeBank(a, b));
@@ -147,13 +147,19 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const kv_dim = c.num_kv_heads * c.head_dim;
     const idn = (c.idx_heads + 1) * c.idx_head_dim;
     const pw = 2 * q_dim + 2 * kv_dim + idn;
+    var pending: ?prefill_dev.PendingInj = null;
     for (m.layers, st.layers, 0..) |*layer, *ls, li| {
         if (layer.ple) |*p| {
+            if (pending) |pj| {
+                try prefill_dev.finishPending(d, b, c, n, pj);
+                pending = null;
+            }
             try gpu.get(ch.streams[0 .. n * H4], b.streams);
             for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
             try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         }
-        try prefill_dev.pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+        try prefill_dev.preAdd(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true, pending);
+        pending = null;
         if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
         switch (layer.kind) {
             .linear_attention => {
@@ -182,8 +188,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 try gpu.mmDev(a.o, n, b.o, b.y);
             },
         }
-        try prefill_dev.inject(d, b, c, n);
-        try prefill_dev.pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+        try prefill_dev.preAdd(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = b.y });
         const mo = &layer.moe;
         try gpu.mmDevEach(&.{ mo.router, mo.sh_scale }, n, b.x, &.{ b.logits, b.scale }); // (uploaded together)
         if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n, false);
@@ -196,19 +201,16 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         v.prof.slots += xn.slots;
         v.prof.distinct += xn.distinct;
         v.prof.gpu_uses += xn.gpu;
-        if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
-        var y = b.y;
-        var shy = b.shy;
-        var sc = b.scale;
-        var Hu: u32 = @intCast(H);
-        var nn: u32 = @intCast(n);
-        var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-        try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
-        if (d.dfr) |f| try defer_rows.inject(f, d, c, li, b.streams, n);
-        try prefill_dev.inject(d, b, c, n);
+        if (d.dfr) |f| {
+            try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
+            try defer_rows.inject(f, d, c, li, b.streams, n);
+            try prefill_dev.finishPending(d, b, c, n, .{ .y = b.y, .shy = b.shy, .scale = b.scale });
+        } else {
+            pending = .{ .y = b.y, .shy = b.shy, .scale = b.scale };
+        }
     }
     // every position's logits, the new KV rows and the streams: one wait
-    try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
+    try prefill_dev.preAdd(d, b, c, &m.mixer, d.mixer_norm, n, false, pending);
     if (d.qd) |q| try q.apply(gpu, b.x, n);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)

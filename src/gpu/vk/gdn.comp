@@ -325,3 +325,47 @@ void main() {
         for (int i = 0; i < 128; i++) S.v[i * dv + j] = c[i];
 }
 #endif
+
+// State-only GDN commit for dk = 128, dv <= 128 (verify_dev.keep): 2 workgroups of 64 per head.
+#ifdef K_k_gdn_keep_n128
+PC { ptr S_all, qkv; uint cd, key_dim; ptr a, b, a_exp, dt_bias; uint dv, rep, nv, n; } p;
+shared float sk[128], sw[4];
+void main() {
+    uint h = BID.x >> 1, half_ = BID.x & 1u, tid = TID.x;
+    uint j = half_ * 64u + tid, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + uint64_t(h) * 128ul * dv * 4ul);
+    float c[128];
+    for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
+    uint ko = p.key_dim + (h / p.rep) * 128u;
+    for (uint t = 0; t < p.n; t++) {
+        F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4ul);
+        float k0 = row.v[ko + tid], k1 = row.v[ko + 64u + tid];
+        float s0 = warpSum(k0 * k0), s1 = warpSum(k1 * k1);
+        if ((tid & 31u) == 0u) {
+            sw[tid >> 5] = s0;
+            sw[2u + (tid >> 5)] = s1;
+        }
+        barrier();
+        float s = tid < 4u ? sw[tid] : 0.f;
+        if (tid < 32u) s = warpSum(s);
+        if (tid == 0u) sw[0] = s;
+        barrier();
+        float inv_k = inversesqrt(sw[0] + 1e-6f);
+        sk[tid] = k0 * inv_k;
+        sk[64u + tid] = k1 * inv_k;
+        barrier();
+        float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+        float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
+        float delta = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
+        }
+        delta = ((j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f) - delta) * beta;
+        for (int i = 0; i < 128; i++) c[i] += sk[i] * delta;
+        barrier();
+    }
+    if (j < dv)
+        for (int i = 0; i < 128; i++) S.v[i * dv + j] = c[i];
+}
+#endif

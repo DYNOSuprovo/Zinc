@@ -1594,8 +1594,13 @@ pub const Gpu = struct {
             e += ms[j].rows;
             out.e[j] = @intCast(e);
         }
+        const prev_keep = self.bq_keep;
+        const prev_pre = self.bq_pre;
         const keep = self.takeKeep(x, ms[0].cols, n);
-        return if (try self.skinnySpec(r.hit, ms[0].enc, r.rows, ms[0].cols, n, x, out, keep)) r.n else null;
+        if (try self.skinnySpec(r.hit, ms[0].enc, r.rows, ms[0].cols, n, x, out, keep)) return r.n;
+        self.bq_keep = prev_keep;
+        self.bq_pre = prev_pre;
+        return null;
     }
 
     /// Whether bq holds x's ([n][cols]) int8 copy for this multiply (mmDevEach, rowsQ);
@@ -1623,8 +1628,7 @@ pub const Gpu = struct {
     /// (k_q6_unpack / k_q4_unpack into q6w) and runs the int8 Tensor Core GEMMs.
     fn mmPacked(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (n <= skinny_max and !skinny_off and !hal.metal) {
-            const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == cols_n and self.bq_of[2] == n;
-            self.bq_keep = false;
+            const keep = self.takeKeep(x, cols_n, n);
             return self.skinny(w, enc, rows_n, cols_n, n, x, y, keep);
         }
         // direct q4g x q8 SM80 Tensor Core GEMM: skips k_q4_unpack, q6w/q6y scratch, and halves weight bandwidth
@@ -2677,7 +2681,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels and k_route_t (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_hc_up_mix4_q6", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_route_t", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_hc_up_mix4_q6", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_route_t", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend8_gqa", "k_attn_attend8_gqa_n" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
