@@ -534,7 +534,7 @@ pub const PfAttn = struct {
     }
 
     pub fn canGpuPrep(x: *const PfAttn) bool {
-        return gpuPrepOn() and x.fkv != null and !x.gather and !hal.metal and !hal.vulkan() and !hal.hip and x.hd <= 256 and x.rot <= x.hd;
+        return gpuPrepOn() and x.fkv != null and !x.gather and !hal.metal and !hal.vulkan() and !hal.hip and x.hd <= 256 and x.rot <= x.hd and (!x.nv4 or x.hd % 16 == 0);
     }
 
     pub fn nrmIdxQ(x: *const PfAttn) Ptr {
@@ -616,6 +616,8 @@ pub const PfAttn = struct {
 
     /// Download compact K/V bytes staged by kvPrep into host AttnState rows p0..p0+n.
     pub fn kvFetchHost(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, p0: usize, n: usize) !void {
+        try x.gpu.segEnd();
+        try B.syncStream(x.gpu.stream);
         const ix: usize = @intCast(x.lix[li]);
         const rk: *Rows = if (x.nv4) &as.k4 else &as.k;
         const rv: *Rows = if (x.nv4) &as.v4 else &as.v;
@@ -640,6 +642,7 @@ pub const PfAttn = struct {
                 t += cnt;
             }
         }
+        try B.syncStream(x.gpu.stream);
         @memcpy(x.last[2 * ix * rb ..][0..rb], rk.row(kv_base + n - 1));
         @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], rv.row(kv_base + n - 1));
     }

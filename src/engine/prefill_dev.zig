@@ -488,7 +488,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     const t0 = @import("gpu.zig").Gpu.now();
                     if (on_dev and gsel and gpu_prep and try pfa.?.kvPrep(li, &ls.attn.?, p0, n, b.pk, b.pv, a.k_norm1p)) {
                         try pfa.?.qprep(b.pq, a.q_norm1p, &.{}, n);
-                        const ginfo = try pfs.?.prepAndSelectDev(li, &ls.attn.?, st.allocator, p0, n, b.pi, pfa.?.tab, pfa.?.nrmIdxQ(), pfa.?.nrmIdxK(), a.idx_q1p, a.idx_k1p, pfa.?.rot, pfa.?.eps, st, ch.iq[0 .. n * idn]);
+                        const ginfo = try pfs.?.prepAndSelectDev(li, &ls.attn.?, p0, n, b.pi, pfa.?.tab, pfa.?.nrmIdxQ(), pfa.?.nrmIdxK(), a.idx_q1p, a.idx_k1p, pfa.?.rot, pfa.?.eps, st, ch.iq[0 .. n * idn]);
                         try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
                         st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
                         pp.mark(.attn);

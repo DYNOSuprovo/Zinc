@@ -204,14 +204,14 @@ pub const PfSel = struct {
         return x.f_idx != null and x.f_grp != null and !hal.metal and !hal.vulkan() and !hal.hip and x.D <= 256 and rot <= x.D;
     }
 
-    pub const GpuPrepInfo = struct { t_cur: usize, n_full: usize, g_base: usize };
+    pub const GpuPrepInfo = struct { t_cur: usize, n_full: usize, g_base: usize, completed_tail: bool };
 
     /// GPU indexer prep + selection directly from device b.pi (no iq host round-trip).
+    /// Leaves host AttnState untouched until fetchGroupsHost commits the chunk.
     pub fn prepAndSelectDev(
         x: *PfSel,
         li: usize,
-        as: *AttnState,
-        alloc: std.mem.Allocator,
+        as: *const AttnState,
         p0: usize,
         n: usize,
         pi: Ptr,
@@ -244,31 +244,32 @@ pub const PfSel = struct {
             var pa = [_]?*anyopaque{ &p_pi, &p_tb, &p_iqn, &p_iq, &ih, &D, &rot, &eps };
             try gpu.launch(x.f_idx.?, .{ @intCast(n), ih, 1 }, .{ @intCast(@min(256, x.D)), 1, 1 }, 0, &pa);
         }
+        try x.keysUp(ix, &as.groups);
         var t_cur: usize = 0;
-        if (as.tail_n > 0) {
-            const take_n = @min(n, x.gsz - as.tail_n);
+        var g_base = as.groups.len;
+        var completed_tail = false;
+        if (as.tail_n > 0 and as.tail_n + n >= x.gsz) {
+            const take_n = x.gsz - as.tail_n;
             const id = (x.ih + 1) * x.D;
+            var tail_buf: [256]f32 = undefined;
+            const tb = tail_buf[0..x.D];
+            @memcpy(tb, as.tail[0..x.D]);
             try gpu.get(tmp_pi[0 .. take_n * id], pi);
             for (0..take_n) |dt| {
-                for (as.tail, tmp_pi[dt * id + x.ih * x.D ..][0..x.D]) |*dst, kv| dst.* += kv;
-                as.tail_n += 1;
+                for (tb, tmp_pi[dt * id + x.ih * x.D ..][0..x.D]) |*dst, kv| dst.* += kv;
             }
+            const inv_g = 1.0 / @as(f32, @floatFromInt(x.gsz));
+            for (tb) |*v| v.* *= inv_g;
+            math.rmsNorm(tb, ik_norm, eps_in);
+            st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
+            math.rotate(tb[0..rot_in], st.cos2, st.sin2);
+            try B.upload(x.keys[ix] + g_base * x.D * 4, std.mem.sliceAsBytes(tb), gpu.stream);
+            g_base += 1;
+            x.have[ix] = g_base;
             t_cur = take_n;
-            if (as.tail_n == x.gsz) {
-                const inv_g = 1.0 / @as(f32, @floatFromInt(x.gsz));
-                for (as.tail) |*v| v.* *= inv_g;
-                math.rmsNorm(as.tail, ik_norm, eps_in);
-                st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
-                math.rotate(as.tail[0..rot_in], st.cos2, st.sin2);
-                const row_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, try as.groups.put(alloc, as.groups.len)));
-                @memcpy(row_dst, as.tail);
-                @memset(as.tail, 0.0);
-                as.tail_n = 0;
-            }
+            completed_tail = true;
         }
-        try x.keysUp(ix, &as.groups);
-        const g_base = as.groups.len;
-        const n_full = (n - t_cur) / x.gsz;
+        const n_full = if (as.tail_n > 0 and !completed_tail) 0 else (n - t_cur) / x.gsz;
         if (n_full > 0) {
             var p_pi = pi;
             var p_tb = tab_dev;
@@ -285,7 +286,7 @@ pub const PfSel = struct {
             x.have[ix] = g_base + n_full;
         }
         try x.launchSelect(ix, p0, 0, n);
-        return .{ .t_cur = t_cur, .n_full = n_full, .g_base = g_base };
+        return .{ .t_cur = t_cur, .n_full = n_full, .g_base = g_base, .completed_tail = completed_tail };
     }
 
     /// Download compact new group keys (~32 KB for 4K tok) and any trailing tail (<gsz tokens) into host AttnState.
@@ -302,18 +303,27 @@ pub const PfSel = struct {
         tmp_pi: []f32,
     ) !void {
         const ix: usize = @intCast(x.lix[li]);
-        if (info.n_full > 0) {
-            for (0..info.n_full) |_| _ = try as.groups.put(alloc, as.groups.len);
+        const n_new = info.n_full + @intFromBool(info.completed_tail);
+        if (n_new > 0) {
+            try x.gpu.segEnd();
+            try B.syncStream(x.gpu.stream);
+            const dl_base = info.g_base - @intFromBool(info.completed_tail);
+            for (0..n_new) |_| _ = try as.groups.put(alloc, as.groups.len);
             const rb = x.D * 4;
             var g: usize = 0;
-            while (g < info.n_full) {
-                const row_i = info.g_base + g;
-                const end = @min(info.g_base + info.n_full, ((row_i >> as.groups.shift) + 1) << as.groups.shift);
+            while (g < n_new) {
+                const row_i = dl_base + g;
+                const end = @min(dl_base + n_new, ((row_i >> as.groups.shift) + 1) << as.groups.shift);
                 const cnt = end - row_i;
                 try B.download(as.groups.rowMut(row_i).ptr[0 .. cnt * rb], x.keys[ix] + row_i * rb, x.gpu.stream);
                 g += cnt;
             }
+            try B.syncStream(x.gpu.stream);
             @memcpy(std.mem.sliceAsBytes(x.last[ix * x.D ..][0..x.D]), as.groups.row(as.groups.len - 1));
+        }
+        if (info.completed_tail) {
+            @memset(as.tail, 0.0);
+            as.tail_n = 0;
         }
         const rem_start = info.t_cur + info.n_full * x.gsz;
         if (rem_start < n) {
