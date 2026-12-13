@@ -28,6 +28,11 @@ pub const Scratch = struct {
     tw: Ptr, // [cap][1 + mh] u32 tables, [cap][1 + mh] codes, [cap][mh] weights (mixed)
     yk: Ptr, // [cap][mh][H] the hits' outputs
     yc: Ptr, // [cap * mh][H] the CPU's
+    b_gu: Ptr = 0, // [b_cap * mh][2 * I] batched verify gate_up
+    b_aq: Ptr = 0, // [b_cap * mh][I] i8 batched act
+    b_as: Ptr = 0, // [b_cap * mh][I / 64] f32 batched act scales
+    b_grp: Ptr = 0, // [1 + b_cap * mh * 18] u32 grouped distinct experts
+    b_cap: usize = 0,
     host: []u32, // tw's host copy, then [cap * mh] the CPU's slots (mixed)
     cap: usize,
     k_quant: hal.Func = null,
@@ -36,7 +41,23 @@ pub const Scratch = struct {
     /// v: anything with alloc(d, floats) !Ptr (Verify), a: host memory.
     pub fn make(v: anytype, d: *Dev, a: std.mem.Allocator, H: usize, cap: usize) !Scratch {
         const tw = cap * (2 + 3 * mh);
-        return .{ .xq = try v.alloc(d, cap * H / 4), .xs = try v.alloc(d, cap * H / 64), .tw = try v.alloc(d, tw), .yk = try v.alloc(d, cap * mh * H), .yc = try v.alloc(d, cap * mh * H), .host = try a.alloc(u32, tw + cap * mh), .cap = cap };
+        const b_cap: usize = @min(cap, 16);
+        const I: usize = if (d.xc) |xc_| xc_.inter else 0;
+        const do_b = I > 0 and b_cap >= 2;
+        return .{
+            .xq = try v.alloc(d, cap * H / 4),
+            .xs = try v.alloc(d, cap * H / 64),
+            .tw = try v.alloc(d, tw),
+            .yk = try v.alloc(d, cap * mh * H),
+            .yc = try v.alloc(d, cap * mh * H),
+            .b_gu = if (do_b) try v.alloc(d, b_cap * mh * 2 * I) else 0,
+            .b_aq = if (do_b) try v.alloc(d, b_cap * mh * I / 4) else 0,
+            .b_as = if (do_b) try v.alloc(d, b_cap * mh * I / 64) else 0,
+            .b_grp = if (do_b) try v.alloc(d, 1 + b_cap * mh * 18) else 0,
+            .b_cap = if (do_b) b_cap else 0,
+            .host = try a.alloc(u32, tw + cap * mh),
+            .cap = cap,
+        };
     }
 };
 
@@ -97,17 +118,25 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     x.setLayer(bp);
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
-        try quant(d, rx, bp, H, n);
         if (xcache.rowsBatched()) {
             try x.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            if (n >= 2 and n <= rx.b_cap and x.canBatchRows(bp.rot != null)) {
+                try x.quantRows(bf.x, rx.xq, rx.xs, n, if (bp.rot) |rt| rt.gu_seed else null);
+                try x.runRoutedRowsBatch(li, n, k, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, rx.yk, bf.y, if (bp.rot) |rt| rt.dn_seed else null);
+            } else {
+                try quant(d, rx, bp, H, n);
+                for (0..n) |r| {
+                    const q = try rowX(d, x, rx, bp, H, r);
+                    try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+                }
+            }
+        } else {
+            try quant(d, rx, bp, H, n);
             for (0..n) |r| {
                 const q = try rowX(d, x, rx, bp, H, r);
-                try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+                try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
+                try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
             }
-        } else for (0..n) |r| {
-            const q = try rowX(d, x, rx, bp, H, r);
-            try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
-            try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
         }
         return cnt;
     }
@@ -123,6 +152,9 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         H: usize,
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
+        }
+        pub fn xIn(r: @This()) Ptr {
+            return r.d.pf.x;
         }
     };
     cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, true, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
@@ -171,10 +203,39 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     };
     try d.gpu.put(rx.tw, @ptrCast(rx.host[0 .. 2 * rx.cap * (1 + mh) + n * mh]));
     const pool = if (resident) x.res[li] else x.pool;
-    for (0..n) |r| {
+    var batched = false;
+    if (n >= 2 and rx.b_cap >= 2 and x.canBatchRows(bp.rot != null)) {
+        const dn_seed: ?u32 = if (bp.rot) |rt| rt.dn_seed else null;
+        if (bp.rot) |rt| {
+            // callers with contiguous device x (round_x.end: d.pf.x; batch_round: off(d.pf.x, r0*H))
+            // only batch rotated rows when xr exposes a contiguous base via x_in
+            if (@hasDecl(@TypeOf(xr), "xIn")) {
+                const x_in = xr.xIn();
+                batched = true;
+                var r0: usize = 0;
+                while (r0 < n) : (r0 += rx.b_cap) {
+                    const cnt = @min(rx.b_cap, n - r0);
+                    try x.quantRows(off(x_in, r0 * H), rx.xq, rx.xs, cnt, rt.gu_seed);
+                    try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), dn_seed);
+                }
+            }
+        } else {
+            const q0 = try xr.row(0);
+            const q1 = try xr.row(1);
+            if (q1[0] == q0[0] + H and q1[1] == off(q0[1], H / 64)) {
+                batched = true;
+                var r0: usize = 0;
+                while (r0 < n) : (r0 += rx.b_cap) {
+                    const cnt = @min(rx.b_cap, n - r0);
+                    try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, q0[0] + r0 * H, off(q0[1], r0 * H / 64), rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), null);
+                }
+            }
+        }
+    }
+    if (!batched) for (0..n) |r| {
         const q = try xr.row(r);
         try x.hitsRow(pool, off(rx.tw, r * (1 + mh)), q[0], q[1], off(rx.yk, r * mh * H));
-    }
+    };
     try d.gpu.segEnd(); // the GPU's share runs while the CPU runs the rest
     moe.batchSlots(c, st, mo, li, mb, n, xs);
     // the CPU's rows packed in their codes' order (slots[i] >= i: in place)

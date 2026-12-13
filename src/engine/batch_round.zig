@@ -353,10 +353,21 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n, true);
         if (xcache.rowsBatched()) {
             try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
-            for (0..n) |r| {
+            var batched = false;
+            if (n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null)) {
+                if (b.rx == null and gpu.mode == .direct) _ = b.scratch(H) catch {};
+                if (b.rx) |*rx| if (n <= rx.b_cap) {
+                    const gu_seed: ?u32 = if (mo.bp.?.rot) |rt| rt.gu_seed else null;
+                    const dn_seed: ?u32 = if (mo.bp.?.rot) |rt| rt.dn_seed else null;
+                    try xc.?.quantRows(bf.x, rx.xq, rx.xs, n, gu_seed);
+                    try xc.?.runRoutedRowsBatch(li, n, k, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, rx.yk, bf.y, dn_seed);
+                    batched = true;
+                };
+            }
+            if (!batched) for (0..n) |r| {
                 const q = try rowX(b, xc.?, mo, H, p.r0 + r);
                 try xc.?.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
-            }
+            };
         } else for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, p.r0 + r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
@@ -400,6 +411,9 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         r0: usize,
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.b, r.x, r.mo, r.H, r.r0 + i);
+        }
+        pub fn xIn(r: @This()) Ptr {
+            return off(r.b.d.pf.x, r.r0 * r.H);
         }
     };
     _ = try round_x.mixed(d, xc.?, try b.scratch(H), c, st0, mo, li, &mb, n, xs, false, true, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0 }, bf.y);

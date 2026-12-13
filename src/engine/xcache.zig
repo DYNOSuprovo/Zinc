@@ -110,6 +110,7 @@ pub const XCache = struct {
     fill_pool: ?*@import("pool.zig").Pool = null, // worker pool for parallel fill staging
     k: [7]hal.Func,
     kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
+    kb: [6]hal.Func = .{ null, null, null, null, null, null }, // k_xe_group_rows, k_xe_mv_grp, k_xe_act_rows, k_xe_sum_routed_rows, k_xe_rot_x_rows, k_xe_act_rot_rows
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
@@ -224,6 +225,16 @@ pub const XCache = struct {
             break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];
         } else |_| try gpa.alloc(u8, nb);
         x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows"), if (hal.metal or hal.vulkan() or hal.hip) null else try gpu.func("k_route_rows") };
+        if (!hal.metal and !hal.vulkan() and !hal.hip) {
+            x.kb = .{
+                gpu.func("k_xe_group_rows") catch null,
+                gpu.func("k_xe_mv_grp") catch null,
+                gpu.func("k_xe_act_rows") catch null,
+                gpu.func("k_xe_sum_routed_rows") catch null,
+                gpu.func("k_xe_rot_x_rows") catch null,
+                gpu.func("k_xe_act_rot_rows") catch null,
+            };
+        }
         return x;
     }
 
@@ -716,6 +727,122 @@ pub const XCache = struct {
         var Hu: u32 = @intCast(x.hidden);
         var p = [_]?*anyopaque{ &yk, &yc, &ord, &wp, &cnt, &yp, &Hu };
         try x.gpu.launch(x.k[2], .{ @intCast((x.hidden + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    /// Whether multi-row grouped verify/serving expert batching is enabled (ZINC_ROUND_BATCH=0 disables).
+    pub fn batchOn() bool {
+        return if (libc.getenv("ZINC_ROUND_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    }
+
+    pub fn canBatchRows(x: *const XCache, rotated: bool) bool {
+        if (!batchOn() or x.kb[0] == null or x.kb[1] == null or x.kb[2] == null or x.kb[3] == null or x.hidden > 2048 or x.inter > 2048) return false;
+        return !rotated or (x.kb[4] != null and x.kb[5] != null);
+    }
+
+    /// Quantize (and FWHT-rotate when rot_seed is set) n contiguous rows from x_in into xq/xs.
+    pub fn quantRows(x: *XCache, x_in: Ptr, xq: Ptr, xs: Ptr, n: usize, rot_seed: ?u32) !void {
+        if (rot_seed) |s| {
+            var px = x_in;
+            var pq = xq;
+            var ps = xs;
+            var Hu: u32 = @intCast(x.hidden);
+            var su: u32 = s;
+            var p = [_]?*anyopaque{ &px, &pq, &ps, &Hu, &su };
+            try x.gpu.launch(x.kb[4].?, .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
+            return;
+        }
+        var px = x_in;
+        var pq = xq;
+        var ps = xs;
+        var cols: u32 = @intCast(n * x.hidden);
+        var p = [_]?*anyopaque{ &px, &pq, &ps, &cols };
+        try x.gpu.launch(x.k[4], .{ @intCast((n * x.hidden / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    /// Batched gate_up, act, down across n <= 16 rows: groups distinct experts so each expert's weights load once.
+    pub fn hitsRowsBatch(x: *XCache, pool_: Ptr, table: Ptr, tstride: usize, n: usize, xq: Ptr, xs: Ptr, b_gu: Ptr, b_aq: Ptr, b_as: Ptr, b_grp: Ptr, yk: Ptr, dn_rot_seed: ?u32) !void {
+        std.debug.assert(n >= 1 and n <= 16);
+        if (pool_ == x.pool) try x.fillsReady();
+        const stride = if (pool_ == x.pool) x.stride else x.slot_bytes;
+        const I = x.inter;
+        const H = x.hidden;
+        {
+            var pt = table;
+            var nu: u32 = @intCast(n);
+            var ts: u32 = @intCast(tstride);
+            var pg = b_grp;
+            var p0 = [_]?*anyopaque{ &pt, &nu, &ts, &pg };
+            try x.gpu.launch(x.kb[0].?, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p0);
+        }
+        const max_g: u32 = @intCast(n * max_hits);
+        var pool = pool_;
+        var pg = b_grp;
+        var sb: u64 = stride;
+        var moff: u64 = x.off[0];
+        var soff: u64 = x.off[1];
+        var pxq = xq;
+        var pxs = xs;
+        var xr1: u64 = H;
+        var xh1: u64 = 0;
+        var gu = b_gu;
+        var ors1: u32 = @intCast(max_hits * 2 * I);
+        var nrow: u32 = @intCast(2 * I);
+        var cols: u32 = @intCast(H);
+        var zp: f32 = x.layer_zp[0];
+        var L1 = lanes(H);
+        var f1: u32 = x.kinds[0].bits();
+        var p1 = [_]?*anyopaque{ &pool, &pg, &sb, &moff, &soff, &pxq, &pxs, &xr1, &xh1, &gu, &ors1, &nrow, &cols, &zp, &L1, &f1 };
+        try x.gpu.launch(x.kb[1].?, .{ blocks(2 * I), max_g, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        if (dn_rot_seed) |s| {
+            var pt = table;
+            var ts: u32 = @intCast(tstride);
+            var mhu: u32 = max_hits;
+            var aq = b_aq;
+            var as = b_as;
+            var Iu: u32 = @intCast(I);
+            var su: u32 = s;
+            var p2 = [_]?*anyopaque{ &gu, &pt, &ts, &mhu, &aq, &as, &Iu, &su };
+            try x.gpu.launch(x.kb[5].?, .{ max_hits, @intCast(n), 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+        } else {
+            var pt = table;
+            var ts: u32 = @intCast(tstride);
+            var mhu: u32 = max_hits;
+            var aq = b_aq;
+            var as = b_as;
+            var Iu: u32 = @intCast(I);
+            var p2 = [_]?*anyopaque{ &gu, &pt, &ts, &mhu, &aq, &as, &Iu };
+            try x.gpu.launch(x.kb[2].?, .{ @intCast((I / 64 + 7) / 8), max_hits, @intCast(n) }, .{ 256, 1, 1 }, 0, &p2);
+        }
+        var moff2: u64 = x.off[2];
+        var soff2: u64 = x.off[3];
+        var aq = b_aq;
+        var as = b_as;
+        var xr2: u64 = max_hits * I;
+        var xh2: u64 = I;
+        var pyk = yk;
+        var ors2: u32 = @intCast(max_hits * H);
+        var rows2: u32 = @intCast(H);
+        var cols2: u32 = @intCast(I);
+        var zp2: f32 = x.layer_zp[1];
+        var L2 = lanes(I);
+        var f2: u32 = x.kinds[1].bits();
+        var p3 = [_]?*anyopaque{ &pool, &pg, &sb, &moff2, &soff2, &aq, &as, &xr2, &xh2, &pyk, &ors2, &rows2, &cols2, &zp2, &L2, &f2 };
+        try x.gpu.launch(x.kb[1].?, .{ blocks(H), max_g, 1 }, .{ 256, 1, 1 }, 0, &p3);
+    }
+
+    /// Batched resident GPU-routed experts across n <= 16 rows (after routeRows).
+    pub fn runRoutedRowsBatch(x: *XCache, li: usize, n: usize, k: usize, xq: Ptr, xs: Ptr, b_gu: Ptr, b_aq: Ptr, b_as: Ptr, b_grp: Ptr, yk: Ptr, y: Ptr, dn_rot_seed: ?u32) !void {
+        try x.hitsRowsBatch(x.res[li], x.table, 1 + k, n, xq, xs, b_gu, b_aq, b_as, b_grp, yk, dn_rot_seed);
+        var pyk = yk;
+        var pt = x.table;
+        var ts: u32 = @intCast(1 + k);
+        var pw = x.wts;
+        var ws: u32 = @intCast(k);
+        var py = y;
+        var Hu: u32 = @intCast(x.hidden);
+        var mhu: u32 = max_hits;
+        var p4 = [_]?*anyopaque{ &pyk, &pt, &ts, &pw, &ws, &py, &Hu, &mhu };
+        try x.gpu.launch(x.kb[3].?, .{ @intCast((x.hidden + 255) / 256), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &p4);
     }
 
     /// A row's hits (its own table, [count | slots]) unsummed into yk ([max_hits][H]) for
