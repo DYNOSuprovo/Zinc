@@ -8,6 +8,7 @@ const xpf = @import("xpf.zig");
 const xhot = @import("xhot.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const Mat = @import("mat.zig").Mat;
+const xcache = @import("xcache.zig");
 
 const H = 256;
 const I = 128;
@@ -119,6 +120,135 @@ fn run(gpu: *Gpu, x: *xpf.XPf, a: std.mem.Allocator, r: Rig, c: Chunk, n: usize,
     const got = try a.alloc(f32, n * H);
     try gpu.get(got, yd);
     return got;
+}
+
+test "experts the VRAM cache holds are not re-copied: device copies, bit-identical" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(21);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    const c = try chunk(a, rnd, N);
+    // the decode cache, layer 0 resident (every expert held), layer 1 slots for 2
+    const saved_slab = xcache.slab_bytes;
+    xcache.slab_bytes = 1 << 16;
+    defer xcache.slab_bytes = saved_slab;
+    const sb = xcache.XCache.slotBytesBits(H, I, .{ 3, 4 }); // the rig's BP3/Q4 experts (the streamer's spans)
+    const xcch = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 2 * L * sb, K, .{ .res_layers = 1, .bits = .{ 3, 4 } })).?;
+    defer xcch.deinit();
+    try xcch.makeResident(0, r.layers[0].?, .experts);
+    // fill two slots of layer 2 through the cache's own miss/fill path
+    try xcch.missed(2, 1, r.layers[2].?);
+    try xcch.missed(2, 3, r.layers[2].?);
+    _ = xcch.decide();
+    try xcch.flushFills();
+    for ([_]bool{ true, false }) |pin| {
+        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = 0, .mb = 64 })).?;
+        defer x.deinit();
+        if (x.stager) |st| st.step = 5000;
+        // baseline: no cache attached, every expert streams from RAM
+        try testing.expect(try x.begin(N));
+        // the baseline copies the whole chunk's layers ahead (begin seeks layer 0)
+        var bl: [L][]f32 = undefined;
+        for (0..L) |li| bl[li] = try run(gpu, x, a, r, c, N, li);
+        const c0 = x.copied;
+        const base = try run(gpu, x, a, r, c, N, 0);
+        try testing.expectEqual(x.reused, 0);
+        _ = c0;
+        // attach the cache: layer 0 resident (all held), layer 2 two slots (experts 1, 3)
+        x.attachCache(cacheOf(xcch));
+        defer x.attachCache(null);
+        try x.share(x.eg - 1); // drains the copies in flight (a new chunk from the cache)
+        try x.share(x.eg + 1);
+        // a warm pass (pieces still in flight from the baseline go unused), then the
+        // measured one: between two begins exactly one cycle of pieces issues
+        for (0..2) |pass| {
+            try testing.expect(try x.begin(N));
+            const r1 = x.reused;
+            const c1 = x.copied;
+            var got: [L][]f32 = undefined;
+            for (0..L) |li| got[li] = try run(gpu, x, a, r, c, N, li);
+            if (pass == 0) continue;
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base), std.mem.sliceAsBytes(got[0]));
+            try testing.expect(try x.begin(N));
+            // one cycle: layer 0's E experts and layer 2's two slots reused, the rest
+            // (layer 1's E and layer 2's other E-2) streamed from RAM
+            try testing.expectEqual(@as(u64, E + 2), x.reused - r1);
+            try testing.expectEqual(@as(u64, (L * E - (E + 2)) * sb), x.copied - c1);
+            // the slot layer (2) and the streamed rotated one (1): bit-identical too
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bl[1]), std.mem.sliceAsBytes(got[1]));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bl[2]), std.mem.sliceAsBytes(got[2]));
+        }
+    }
+}
+
+/// The streamer's view of an XCache, as prefill_dev.cacheSrc builds it.
+fn cacheOf(xcch: *xcache.XCache) xpf.CacheSrc {
+    const Ad = struct {
+        fn held(ctx: *anyopaque, li: usize, e: usize) ?@import("../gpu/hal.zig").DevPtr {
+            const p: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return p.held(li, e);
+        }
+        fn share(ctx: *anyopaque, li: usize) f32 {
+            const p: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            if (p.resident(li)) return 1;
+            const q = p.s.base[li + 1] - p.s.base[li];
+            return @floatCast(@as(f64, @floatFromInt(q)) / @as(f64, @floatFromInt(p.experts)));
+        }
+        fn ready(ctx: *anyopaque) anyerror!void {
+            const p: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return p.waitFills();
+        }
+    };
+    return .{ .ctx = xcch, .held = Ad.held, .held_share = Ad.share, .ready = Ad.ready };
+}
+
+test "a fill still uploading is not what the streamer copies (D3 fills, B3 reuse)" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(22);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    const c = try chunk(a, rnd, N);
+    const saved_slab = xcache.slab_bytes;
+    xcache.slab_bytes = 1 << 16;
+    defer xcache.slab_bytes = saved_slab;
+    const sb = xcache.XCache.slotBytesBits(H, I, .{ 3, 4 });
+    for ([_]bool{ true, false }) |pin| {
+        const xcch = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 2 * L * sb, K, .{ .bits = .{ 3, 4 } })).?;
+        defer xcch.deinit();
+        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = 0, .mb = 64 })).?;
+        defer x.deinit();
+        if (x.stager) |st| st.step = 5000;
+        try testing.expect(try x.begin(N));
+        var bl: [L][]f32 = undefined;
+        for (0..L) |li| bl[li] = try run(gpu, x, a, r, c, N, li);
+        x.attachCache(cacheOf(xcch));
+        defer x.attachCache(null);
+        try x.share(x.eg - 1); // drain and rewind: the next begin issues every piece anew
+        try x.share(x.eg + 1);
+        // the main stream busy 200 ms: the fills below wait on its tail (fmain), so they
+        // land only after it. begin queues the first two layers' pieces at once (the ring
+        // holds 2 * ppl), so layer 0's slots are what a copy stream would read too early.
+        try gpu.spinNs(200_000_000);
+        try xcch.missed(0, 1, r.layers[0].?);
+        try xcch.missed(0, 3, r.layers[0].?);
+        _ = xcch.decide();
+        try xcch.flushFills();
+        try testing.expect(try x.begin(N));
+        var got: [L][]f32 = undefined;
+        for (0..L) |li| got[li] = try run(gpu, x, a, r, c, N, li);
+        try testing.expect(x.reused >= 2);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bl[0]), std.mem.sliceAsBytes(got[0]));
+    }
 }
 
 test "init refuses experts past max_experts" {
@@ -394,6 +524,7 @@ test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a qua
     x.eg = 0; // (no current share to keep)
     x.cost = .{};
     x.cpu_k = 1;
+    x.cache = null; // (partial streamer: no VRAM cache attached)
     for ([_]usize{ 256, 512, 1024, 1536, 2048, 4096 }, [_]usize{ 128, 160, 192, 224, 256, 256 }) |n, eg| {
         try testing.expectEqual(eg, x.autoEg(n));
     }

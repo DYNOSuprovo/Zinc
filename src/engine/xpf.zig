@@ -144,6 +144,21 @@ pub const Opts = struct {
 /// scales, down nibbles and scales (the file's layout). Other formats run on the CPU.
 const Spans = [4][]const u8;
 
+/// The VRAM expert cache as the streamer sees it (xcache.zig adapts XCache to this):
+/// `held` is the device pointer of (model layer, expert) if already in VRAM, null if
+/// not; `held_share` the fraction of the layer's experts held (resident_layers/E of
+/// slots: the cost model's held experts, xcost.heldShare). Provider state is the
+/// caller's (prefill_dev owns both). Held experts copy on the main stream after
+/// `ready` (the main stream waits for fills still uploading, D3): fills wait on the main
+/// stream's tail, and resizes and frees sync it, so none races the copy. The copy
+/// stream would race all three (and the stager queues its copies late).
+pub const CacheSrc = struct {
+    ctx: *anyopaque,
+    held: *const fn (ctx: *anyopaque, li: usize, e: usize) ?Ptr,
+    held_share: *const fn (ctx: *anyopaque, li: usize) f32,
+    ready: *const fn (ctx: *anyopaque) anyerror!void,
+};
+
 pub const XPf = struct {
     gpa: std.mem.Allocator,
     gpu: *Gpu,
@@ -172,6 +187,16 @@ pub const XPf = struct {
     known: [2]u64 = .{ 0, 0 }, // pieces whose layer's routing (used) is known
     used: []bool = &.{}, // [E] the launched layer's experts some token routes to
     copied: u64 = 0, // bytes queued for copy (tests, bench)
+    /// VRAM expert cache to reuse (audit B3): `held(li, e)` is the device pointer of the
+    /// expert if the cache already holds it, else null. Set by the caller after init
+    /// (prefill_dev), so the streamer's spans and the cache's slots must agree: same
+    /// H/I/E, slot bytes equal to one expert's four spans, spans at the slot's offsets.
+    /// A held expert is copied device-to-device into the ring (no PCIe traffic); a
+    /// resident layer's every expert is held. `reused` counts the experts so spared a
+    /// host copy (tests, bench); the cost model leaves held experts out of the copy
+    /// bytes (decide/autoEg via `heldShare`).
+    cache: ?CacheSrc = null,
+    reused: u64 = 0, // experts copied from the cache instead of RAM (tests, bench)
     ev_beg: []hal.Event = &.{}, // [layer] timed: routing known (launch)
     ev_end: []hal.Event = &.{}, // [layer] timed: its experts done (finish)
     last_ix: ?usize = null, // the layer finish ran last, this chunk
@@ -506,6 +531,22 @@ pub const XPf = struct {
         return li < x.lix.len and x.lix[li] >= 0;
     }
 
+    /// Model layer of streamed layer ix (the inverse of lix); ix itself if the table
+    /// does not cover it (tests build partial streamers).
+    fn li_of(x: *const XPf, ix: usize) usize {
+        for (x.lix, 0..) |v, li| if (v >= 0 and @as(usize, @intCast(v)) == ix) return li;
+        return ix;
+    }
+
+    /// Attach the VRAM expert cache to reuse (audit B3): held experts copy
+    /// device-to-device into the ring. Between chunks only (prefill_dev sets it at
+    /// streamer creation); null detaches. The caller guarantees the spans agree
+    /// (H/I/E and slot layout; prefill_dev checks).
+    pub fn attachCache(x: *XPf, cs: ?CacheSrc) void {
+        x.cache = cs;
+        x.fresh = true;
+    }
+
     /// At a chunk of n tokens' start: get the first layer's pieces copying under the trunk.
     /// False: no VRAM for it now (the chunk's experts run on the CPU).
     pub fn begin(x: *XPf, n: usize) !bool {
@@ -531,11 +572,7 @@ pub const XPf = struct {
     }
 
     fn drain(x: *XPf) !void {
-        if (x.stager) |st| {
-            const n = st.pushed.load(.acquire);
-            if (n > 0) try st.wait(n - 1);
-        }
-        if (x.copy != null) try B.syncStream(x.copy);
+        try x.drainCopies();
         try B.syncStream(x.gpu.stream);
         x.rewind();
     }
@@ -606,6 +643,13 @@ pub const XPf = struct {
         for (ids, 0..) |*v, e| v.* = @intCast(e);
     }
 
+    /// Fraction of a layer's experts the attached VRAM cache holds (0 without one:
+    /// the cost model then picks exactly as before). Resident layers hold all.
+    fn heldShareLayer(x: *const XPf, ix: usize) f32 {
+        const cs = x.cache orelse return 0;
+        return cs.held_share(cs.ctx, x.li_of(ix));
+    }
+
     /// Layer ix's order for chunks of n: hottest first where the model says it pays; with
     /// skip, its pieces copied before its routing.
     fn decide(x: *XPf, ix: usize, n: usize) void {
@@ -614,7 +658,7 @@ pub const XPf = struct {
         const c = x.rates();
         const sc = x.hsc[o..][0..x.E];
         const rk = x.rank[o..][0..x.E];
-        const ahead = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order);
+        const ahead = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order, xcost.heldShare(x.heldShareLayer(ix), x.eg));
         x.ranked[ix] = ahead.hot;
         x.je[ix] = @intCast(x.ppl);
         defer x.place(ix);
@@ -623,7 +667,7 @@ pub const XPf = struct {
         const j = if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(c, s, n, x.eg, x.pe, t);
         var od: [xl.max_experts]f32 = undefined; // the odds a token routes to each, by the chunk before
         xcost.odds(x.last[o..][0..x.E], sc, n, x.k, od[0..x.E]);
-        const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null);
+        const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null, xcost.heldShare(x.heldShareLayer(ix), x.eg));
         // where the model has it faster than copying ahead (both on its trunk; always at a
         // fixed ZINC_XPF_EARLY)
         if (x.early == null and sk.ms >= ahead.ms) return;
@@ -667,6 +711,15 @@ pub const XPf = struct {
         return x.ids[@as(usize, @intCast(x.lix[li])) * x.E ..][x.eg..x.E];
     }
 
+    /// Mean held share over the streamed layers (0 with no cache): the split's copy
+    /// term shrinks by it, so a cache holding a quarter of a layer streams more.
+    pub fn heldMean(x: *const XPf) f32 {
+        if (x.cache == null or x.spans.len == 0) return 0;
+        var t: f64 = 0;
+        for (0..x.spans.len) |ix| t += x.heldShareLayer(ix);
+        return @floatCast(t / @as(f64, @floatFromInt(x.spans.len)));
+    }
+
     /// The GPU's experts for a chunk of n: the least summed layer time (xpf_cost.zig) over
     /// whole pieces, each layer in its faster order, from hsc (profile and chunk before;
     /// uniform without either). The current eg stays unless 2% slower: a change drains the
@@ -681,17 +734,29 @@ pub const XPf = struct {
         const sc = if (one) u[0..x.E] else x.hsc;
         const rk = if (one) id[0..x.E] else x.rank;
         const c = x.rates();
-        const eg = xcost.pick(c, s, sc, rk, n, x.pe, x.order);
+        const eg = xcost.pick(c, s, sc, rk, n, x.pe, x.order, x.heldMean());
         if (eg == x.eg or x.eg == 0 or x.eg > x.E) return eg;
-        const t = xcost.total(c, s, sc, rk, n, eg, x.pe, x.order);
-        return if (t < 0.98 * xcost.total(c, s, sc, rk, n, x.eg, x.pe, x.order)) eg else x.eg;
+        const t = xcost.total(c, s, sc, rk, n, eg, x.pe, x.order, x.heldMean());
+        return if (t < 0.98 * xcost.total(c, s, sc, rk, n, x.eg, x.pe, x.order, x.heldMean())) eg else x.eg;
+    }
+
+    /// The ring's queued uploads done (the stager's jobs queued, the copy stream idle).
+    fn drainCopies(x: *XPf) !void {
+        if (x.stager) |st| {
+            const n = st.pushed.load(.acquire);
+            if (n > 0) try st.wait(n - 1);
+        }
+        if (x.copy != null) try B.syncStream(x.copy);
     }
 
     /// Make piece (layer ix, 0) the next to compute, and keep the ring's copies going.
     fn seek(x: *XPf, ix: usize) !void {
         const cycle = x.spans.len * x.ppl;
         if (x.cur % cycle != ix * x.ppl) {
-            // skipped layers (a short chunk, an error): their copies in flight go unused
+            // skipped layers (a short chunk, an error): their copies in flight go unused.
+            // Held experts copy on the main stream, unordered with those uploads into the
+            // same slots: let them land first
+            if (x.cache != null) try x.drainCopies();
             var g = x.issued - x.issued % cycle + ix * x.ppl;
             if (g < x.issued) g += cycle;
             x.cur = g;
@@ -727,6 +792,21 @@ pub const XPf = struct {
         return o;
     }
 
+    /// Span i's offset in the cache's slot: the same cumsums as `off` at one expert
+    /// (the ring packs pe experts span-major; a cache slot packs one expert's spans).
+    /// Equal when the cache's slot bits match the file's (prefill_dev checks).
+    fn cache_off(x: *const XPf, i: usize) usize {
+        var o: usize = 0;
+        for (x.per[0..i]) |p| o += p;
+        return o;
+    }
+
+    /// Is (model layer, expert) in the attached cache? One provider call, for issue's
+    /// run splitting (a host run stops at a held expert, which copies on its own).
+    fn heldAt(cs: CacheSrc, li: usize, e: usize) bool {
+        return cs.held(cs.ctx, li, e) != null;
+    }
+
     /// Queue piece g's copy into its slot (the bench calls it alone, to time copies).
     pub fn issue(x: *XPf, g: u64) !void {
         const ix = (g / x.ppl) % x.spans.len;
@@ -737,15 +817,32 @@ pub const XPf = struct {
         // routing known (skip): only the experts some token routes to; the others' places
         // keep stale bytes no work item reads
         const sel = x.skip and g >= x.known[0] and g < x.known[1];
+        const li = x.li_of(ix);
         var ns: usize = 0;
         var p = e0;
+        var ready = false;
         while (p < e0 + np) { // a run of adjacent experts: one copy a span
             if (sel and !x.used[ids[p]]) {
                 p += 1;
                 continue;
             }
+            const held = if (x.cache) |cs| cs.held(cs.ctx, li, ids[p]) else null;
+            if (held) |hp| { // VRAM cache holds it: device-to-device, no PCIe bytes (B3)
+                // on the main stream, now: after the fills land (ready), before any later
+                // fill, resize or free, and after this ring slot's last reader (queued on
+                // main before the slot came round: ev_free, then cur, then fill)
+                if (!ready) {
+                    try x.gpu.segEnd();
+                    try x.cache.?.ready(x.cache.?.ctx);
+                    ready = true;
+                }
+                for (0..4) |i| try B.copy(x.slot(s) + x.off(i) + (p - e0) * x.per[i], hp + x.cache_off(i), x.per[i], x.gpu.stream);
+                x.reused += 1;
+                p += 1;
+                continue;
+            }
             var q = p + 1;
-            while (q < e0 + np and ids[q] == ids[q - 1] + 1 and (!sel or x.used[ids[q]])) q += 1;
+            while (q < e0 + np and ids[q] == ids[q - 1] + 1 and (!sel or x.used[ids[q]]) and (x.cache == null or !heldAt(x.cache.?, li, ids[q]))) q += 1;
             for (0..4) |i| {
                 x.segs[ns] = .{ .src = x.spans[ix][i][ids[p] * x.per[i] ..][0 .. (q - p) * x.per[i]], .dst = x.slot(s) + x.off(i) + (p - e0) * x.per[i] };
                 x.copied += x.segs[ns].src.len;

@@ -285,6 +285,24 @@ pub const XCache = struct {
         return if (x.s.lookupW(li, e, w)) |sl| x.phys[sl] else null;
     }
 
+    /// Device pointer of (layer, expert) if the VRAM cache already holds it: a resident
+    /// layer's expert, else a landed slot (no use counted: a copy is not routing, and it
+    /// would skew decode's LFU and hit rate). The expert sits at off[] per span, so a
+    /// streamer whose spans match the slot's (bits square with the file's) can copy it
+    /// device-to-device instead of re-streaming it from RAM (audit B3). The copy goes on
+    /// the main stream after waitFills: fills, resizes and frees are all ordered on it.
+    pub fn held(x: *XCache, li: usize, e: usize) ?Ptr {
+        if (x.resident(li)) return x.res[li] + e * x.slot_bytes;
+        const sl = x.s.peek(li, e) orelse return null;
+        return x.pool + x.phys[sl] * x.stride;
+    }
+
+    /// The main stream waits for fills still uploading on the fill stream (D3), as the
+    /// decode step's first pool reader does: for a reader outside it (prefill's streamer).
+    pub fn waitFills(x: *XCache) !void {
+        return x.fillsReady();
+    }
+
     /// VRAM the slots and resident layers hold.
     pub fn heldBytes(x: *const XCache) u64 {
         var n: u64 = x.region.bytes();

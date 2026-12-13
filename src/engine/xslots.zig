@@ -130,6 +130,13 @@ pub const Slots = struct {
         return @intCast(sl);
     }
 
+    /// The slot of (layer, expert) if it has landed, counting nothing: the prefill
+    /// streamer copying an expert is not a use (no LFU/LRU score, no hit).
+    pub fn peek(s: *const Slots, li: usize, e: usize) ?u32 {
+        const sl = s.slot_of[li * s.experts + e];
+        return if (sl < 0) null else @intCast(sl);
+    }
+
     pub fn beginToken(s: *Slots) void {
         s.fills_left = s.o.fills;
         s.drop(); // left by a failed step

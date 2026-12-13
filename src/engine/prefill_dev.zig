@@ -21,6 +21,8 @@ const PfAttn = @import("pf_attn.zig").PfAttn;
 const PfSel = @import("pf_sel.zig").PfSel;
 const ttft = @import("ttft.zig");
 const pp = @import("pf_prof.zig");
+const xcache = @import("xcache.zig");
+const bpx = @import("bpx.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 const grid = Dev.grid;
@@ -712,10 +714,11 @@ fn layerMs(xs: ?*const xpf.XPf, c: anytype, n: usize, stream: bool) f64 {
     var id: [1024]u16 = undefined;
     @memset(u[0..E], 1 / @as(f32, @floatFromInt(E)));
     for (id[0..E], 0..) |*v, e| v.* = @intCast(e);
-    if (!stream) return xc.layerMs(k, s, u[0..E], n, 0, 0);
+    if (!stream) return xc.layerMs(k, s, u[0..E], n, 0, 0, 0);
     const pe = @max(1, @min(E, if (xpf.Opts.fromEnv()) |o| o.piece else 32));
-    const eg = xc.pick(k, s, u[0..E], id[0..E], n, pe, .id);
-    return xc.layerMs(k, s, u[0..E], n, eg, xc.runsOf(id[0..E], eg, pe));
+    const held = if (xs) |x| x.heldMean() else 0; // a cache at the plan's streamer: its held experts off the copy term
+    const eg = xc.pick(k, s, u[0..E], id[0..E], n, pe, .id, held);
+    return xc.layerMs(k, s, u[0..E], n, eg, xc.runsOf(id[0..E], eg, pe), xc.heldShare(held, eg));
 }
 
 /// Modelled ms of a prompt of n_tok in chunks of per, every layer.
@@ -848,8 +851,58 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
         return null;
     };
     x.min_tokens = o.min_tokens;
+    attachCache(x, d, m); // held experts copy device-to-device (B3); null: as before
     if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} of {d} a layer, {d} slots of {d} ({d} MB), {s}, copy {d:.1} GB/s{s}\n", .{ x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.reg != null) "pinned in place" else "through a pinned ring", x.cost.copy_gbs, if (xpf.measured_copy_gbs != null) " measured" else "" });
     return x;
+}
+
+/// The decode cache (d.xc) as the streamer sees it: experts it holds copy
+/// device-to-device into the ring instead of re-streaming from RAM (audit B3, ~25% of
+/// a copy-bound layer on a small card). Only when the slot layout is the streamer's:
+/// same H/I/E, slot bytes equal to one expert's four spans, spans at the slot's
+/// offsets (bits square: streamer BP3/Q4, cache widest bits BP3/Q4). Else null, and
+/// the streamer copies exactly as before.
+fn attachCache(x: *xpf.XPf, d: *Dev, m: *const Model) void {
+    const cs = cacheSrc(d, m, x) orelse {
+        x.attachCache(null);
+        return;
+    };
+    x.attachCache(cs);
+}
+
+fn cacheSrc(d: *Dev, m: *const Model, x: *const xpf.XPf) ?xpf.CacheSrc {
+    // opt-in until measured (review-b19): the cost credit moves the GPU/CPU split, so prefill bits change vs main
+    const on = if (libc.getenv("ZINC_XPF_REUSE")) |v| std.mem.span(v)[0] == '1' else false;
+    if (!on) return null;
+    const xcch = d.xc orelse return null;
+    const c = &m.cfg;
+    if (xcch.hidden != x.H or xcch.inter != x.I or xcch.experts != x.E) return null;
+    var xb: usize = 0;
+    for (x.per) |p| xb += p;
+    if (xcch.slot_bytes != xb) return null;
+    var co: usize = 0;
+    for (x.per, xcch.off) |p, o| {
+        if (o != co) return null;
+        co += p;
+    }
+    if (c.num_experts == 0 or xcch.layers != m.layers.len) return null;
+    const Ad = struct {
+        fn held(ctx: *anyopaque, li: usize, e: usize) ?Ptr {
+            const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return a.held(li, e);
+        }
+        fn share(ctx: *anyopaque, li: usize) f32 {
+            const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            if (a.resident(li)) return 1;
+            const q = a.s.base[li + 1] - a.s.base[li];
+            return @floatCast(@as(f64, @floatFromInt(q)) / @as(f64, @floatFromInt(a.experts)));
+        }
+        fn ready(ctx: *anyopaque) anyerror!void {
+            const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return a.waitFills();
+        }
+    };
+    return .{ .ctx = xcch, .held = Ad.held, .held_share = Ad.share, .ready = Ad.ready };
 }
 
 test "chunk buffers that run out of memory partway are all freed" {
