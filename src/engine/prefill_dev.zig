@@ -59,19 +59,16 @@ pub const Bufs = struct {
         return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy, &b.qkv, &b.rsel, &b.rw };
     }
 
-    /// [buffer, host]: buffers kept in another's VRAM, their uses never overlapping (normed
-    /// and gate live inside pre; raw from GDN projections to the core, qkv inside it, z in GDN
-    /// only, pq/pk/pv/pi in attention only, logits/sg/su/shy in MoE only).
+    /// [buffer, host]: buffers kept in another's VRAM, their uses never overlapping (normed,
+    /// rank and gate live inside pre; raw from GDN projections to the core, qkv inside it,
+    /// z in GDN only, pq/pk/pv/pi in prefill attention only; logits/sg/su/shy stay separate
+    /// because batch_pp overlaps one half's MoE with the other half's trunk).
     const aliases = [_][2]usize{
         .{ 1, 7 }, // normed -> raw
         .{ 3, 21 }, // gate -> qkv
         .{ 12, 7 }, // pq -> raw
         .{ 13, 21 }, // pk -> qkv
         .{ 15, 8 }, // pi -> z
-        .{ 16, 21 }, // logits -> qkv
-        .{ 17, 8 }, // sg -> z
-        .{ 18, 7 }, // su -> raw
-        .{ 20, 11 }, // shy -> o
         .{ 2, 14 }, // rank -> pv
     };
 
