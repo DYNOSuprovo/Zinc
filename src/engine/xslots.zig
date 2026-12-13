@@ -137,6 +137,15 @@ pub const Slots = struct {
         return if (sl < 0) null else @intCast(sl);
     }
 
+    /// Experts of layer li a slot actually holds (landed, peeked): the quota
+    /// (base[li+1]-base[li]) is only capacity; occupancy is what the streamer
+    /// can copy device-to-device, so the cost model credits this, not the quota.
+    pub fn heldCount(s: *const Slots, li: usize) usize {
+        var n: usize = 0;
+        for (0..s.experts) |e| n += @intFromBool(s.peek(li, e) != null);
+        return n;
+    }
+
     pub fn beginToken(s: *Slots) void {
         s.fills_left = s.o.fills;
         s.drop(); // left by a failed step

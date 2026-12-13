@@ -186,6 +186,41 @@ test "experts the VRAM cache holds are not re-copied: device copies, bit-identic
     }
 }
 
+// The streamer's cost credit counts only experts a slot actually holds (landed,
+// Slots.peek), resident layers included — not the slot quota. An empty but large
+// cache credits 0 (the split is no cache's); k landed experts credit k/E.
+test "the cost credit is occupancy: empty slots credit nothing, landed experts credit k" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(23);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    const saved_slab = xcache.slab_bytes;
+    xcache.slab_bytes = 1 << 16;
+    defer xcache.slab_bytes = saved_slab;
+    const sb = xcache.XCache.slotBytesBits(H, I, .{ 3, 4 });
+    // quota 6 a layer, frontend layers 1-2, nothing landed yet
+    const xcch = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 2 * L * sb, K, .{ .bits = .{ 3, 4 } })).?;
+    defer xcch.deinit();
+    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = true, .mb = 64 })).?;
+    defer x.deinit();
+    const none = x.autoEg(N);
+    x.attachCache(cacheOf(xcch));
+    defer x.attachCache(null);
+    try testing.expectEqual(@as(f32, 0), x.heldMean());
+    try testing.expectEqual(none, x.autoEg(N));
+    // land two experts in layer 0 through the cache's own miss/fill path
+    try xcch.missed(0, 1, r.layers[0].?);
+    try xcch.missed(0, 3, r.layers[0].?);
+    _ = xcch.decide();
+    try xcch.flushFills();
+    try testing.expectApproxEqAbs(@as(f32, 2.0 / 3.0 / @as(f32, @floatFromInt(E))), x.heldMean(), 1e-6); // (2/E + 0 + 0)/3
+}
+
 /// The streamer's view of an XCache, as prefill_dev.cacheSrc builds it.
 fn cacheOf(xcch: *xcache.XCache) xpf.CacheSrc {
     const Ad = struct {
@@ -195,9 +230,7 @@ fn cacheOf(xcch: *xcache.XCache) xpf.CacheSrc {
         }
         fn share(ctx: *anyopaque, li: usize) f32 {
             const p: *xcache.XCache = @ptrCast(@alignCast(ctx));
-            if (p.resident(li)) return 1;
-            const q = p.s.base[li + 1] - p.s.base[li];
-            return @floatCast(@as(f64, @floatFromInt(q)) / @as(f64, @floatFromInt(p.experts)));
+            return p.heldShare(li); // occupancy (landed slots), not the quota
         }
         fn ready(ctx: *anyopaque) anyerror!void {
             const p: *xcache.XCache = @ptrCast(@alignCast(ctx));

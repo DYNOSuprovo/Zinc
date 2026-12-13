@@ -248,7 +248,7 @@ pub fn layerBest(c: Cost, s: Shape, sc: []const f32, rank: []const u16, n: usize
 }
 
 /// The held experts' share of a layer's candidates: `held` is the fraction of the
-/// layer's experts the VRAM cache holds (resident: 1; quota slots: quota/E). Returns
+/// layer's experts the VRAM cache holds (resident: 1; slots: landed/E). Returns
 /// the count out of `eg` streamed, at most eg. With no cache attached the caller
 /// passes 0 and the split is exactly as before.
 pub fn heldShare(held: f32, eg: usize) f32 {

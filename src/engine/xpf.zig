@@ -146,8 +146,8 @@ const Spans = [4][]const u8;
 
 /// The VRAM expert cache as the streamer sees it (xcache.zig adapts XCache to this):
 /// `held` is the device pointer of (model layer, expert) if already in VRAM, null if
-/// not; `held_share` the fraction of the layer's experts held (resident_layers/E of
-/// slots: the cost model's held experts, xcost.heldShare). Provider state is the
+/// not; `held_share` the fraction of the layer's experts held (resident: 1, else
+/// landed slots/E: the cost model's held experts, xcost.heldShare). Provider state is the
 /// caller's (prefill_dev owns both). Held experts copy on the main stream after
 /// `ready` (the main stream waits for fills still uploading, D3): fills wait on the main
 /// stream's tail, and resizes and frees sync it, so none races the copy. The copy
@@ -644,7 +644,8 @@ pub const XPf = struct {
     }
 
     /// Fraction of a layer's experts the attached VRAM cache holds (0 without one:
-    /// the cost model then picks exactly as before). Resident layers hold all.
+    /// the cost model then picks exactly as before). Resident layers hold all;
+    /// slot layers hold only the experts a slot has landed (occupancy, not quota).
     fn heldShareLayer(x: *const XPf, ix: usize) f32 {
         const cs = x.cache orelse return 0;
         return cs.held_share(cs.ctx, x.li_of(ix));

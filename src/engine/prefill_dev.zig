@@ -893,9 +893,7 @@ fn cacheSrc(d: *Dev, m: *const Model, x: *const xpf.XPf) ?xpf.CacheSrc {
         }
         fn share(ctx: *anyopaque, li: usize) f32 {
             const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
-            if (a.resident(li)) return 1;
-            const q = a.s.base[li + 1] - a.s.base[li];
-            return @floatCast(@as(f64, @floatFromInt(q)) / @as(f64, @floatFromInt(a.experts)));
+            return a.heldShare(li); // occupancy (landed slots), not the quota
         }
         fn ready(ctx: *anyopaque) anyerror!void {
             const a: *xcache.XCache = @ptrCast(@alignCast(ctx));

@@ -297,6 +297,14 @@ pub const XCache = struct {
         return x.pool + x.phys[sl] * x.stride;
     }
 
+    /// Share of a layer's experts resident in the cache (resident: 1; else landed
+    /// slots / experts): what the streamer can reuse, not the slot quota. The
+    /// prefill cost model (xpf.zig heldShare) credits exactly this.
+    pub fn heldShare(x: *const XCache, li: usize) f32 {
+        if (x.resident(li)) return 1;
+        return @floatCast(@as(f64, @floatFromInt(x.s.heldCount(li))) / @as(f64, @floatFromInt(x.experts)));
+    }
+
     /// The main stream waits for fills still uploading on the fill stream (D3), as the
     /// decode step's first pool reader does: for a reader outside it (prefill's streamer).
     pub fn waitFills(x: *XCache) !void {
