@@ -1855,6 +1855,85 @@ extern "C" __global__ void __launch_bounds__(256) k_hc_up_mix4(const unsigned ch
     }
 }
 
+// k_hc_up_mix4 over q6g weights (256 cols -> 192 packed bytes + 8 scale bytes -> RB = 208)
+extern "C" __global__ void __launch_bounds__(256) k_hc_up_mix4_q6(const unsigned char *w, const float *r, const float *normed, float *out,
+                                                                  signed char *xq, float *xs, unsigned *cnt, unsigned H, float inv_hc) {
+    __shared__ __align__(16) signed char sq[256];
+    __shared__ float ss[4];
+    __shared__ unsigned is_last;
+    constexpr size_t RB = (256 / 4 * 3 + 256 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 15, rr = threadIdx.x >> 4;
+    const unsigned grp = blockIdx.x >> 2, base = blockIdx.x * 16;
+    float nv[4];
+    if (t == 0) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) nv[k] = normed[k * H + base + rr];
+    }
+    float q0 = 0.f, q1 = 0.f;
+    if (threadIdx.x < 128) {
+        unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
+        q0 = r[b0 + lane];
+        q1 = r[b0 + 32 + lane];
+    }
+    int4 v[4];
+    float s[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        const unsigned char *row = w + (size_t)(k * H + base + rr) * RB;
+        v[k] = q6Unpack16((const unsigned *)(row + 12 * t));
+        s[k] = __half2float(((const __half *)(row + 192))[t / 4]);
+    }
+    if (threadIdx.x < 128) {
+        unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
+        float a = siluf(q0 * inv_hc), b = siluf(q1 * inv_hc);
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        sq[b0 + lane] = (signed char)__float2int_rn(a * iv);
+        sq[b0 + 32 + lane] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) ss[b0 / 64] = m / 127.f;
+    }
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+    int d[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        d[k] = __dp4a(v[k].x, a.x, 0);
+        d[k] = __dp4a(v[k].y, a.y, d[k]);
+        d[k] = __dp4a(v[k].z, a.z, d[k]);
+        d[k] = __dp4a(v[k].w, a.w, d[k]);
+    }
+    float acc[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) acc[k] = __fmul_rn(__fmul_rn(s[k], sx), (float)d[k]);
+    for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) acc[k] = __fadd_rn(acc[k], __shfl_down_sync(0xffffffffu, acc[k], o));
+    }
+    if (t == 0) {
+        float m = 0.f;
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) m = __fmaf_rn(sigm(acc[k]), nv[k], m);
+        out[base + rr] = m / 4.f;
+    }
+    __syncthreads();
+    __threadfence();
+    if (threadIdx.x == 0) is_last = (atomicAdd(cnt + grp, 1u) == 3u) ? 1u : 0u;
+    __syncthreads();
+    if (is_last && threadIdx.x < 32) {
+        unsigned lane = threadIdx.x, gb = grp * 64;
+        if (lane == 0) cnt[grp] = 0u;
+        float a0 = ldcg_f32(out + gb + lane), b0 = ldcg_f32(out + gb + 32 + lane);
+        float m = fmaxf(fabsf(a0), fabsf(b0));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        xq[gb + lane] = (signed char)__float2int_rn(a0 * iv);
+        xq[gb + 32 + lane] = (signed char)__float2int_rn(b0 * iv);
+        if (lane == 0) xs[grp] = m / 127.f;
+    }
+}
+
 // k_silu_mul_q then mvs_q8q8_512_32 (the shared expert's down projection) in one launch: each
 // block quantizes silu(g) * u itself (8 warps, a group of 64 each), then its 8 rows' sums are
 // mvs_q8q8_512_32's, bit for bit.
@@ -1904,6 +1983,88 @@ extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q8_512_r2(const unsi
 #endif
     const float s0 = __half2float(((const __half *)(r0 + 512))[t / 4]);
     const float s1 = __half2float(((const __half *)(r1 + 512))[t / 4]);
+    const unsigned b0 = rr * 64;
+    const float a0 = siluf(g[b0 + t]) * u[b0 + t], a1 = siluf(g[b0 + 32 + t]) * u[b0 + 32 + t];
+    float m = fmaxf(fabsf(a0), fabsf(a1));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float iv = m > 0.f ? 127.f / m : 0.f;
+    sq[b0 + t] = (signed char)__float2int_rn(a0 * iv);
+    sq[b0 + 32 + t] = (signed char)__float2int_rn(a1 * iv);
+    if (t == 0) ss[rr] = m / 127.f;
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+    int d0 = __dp4a(v0.x, a.x, 0);
+    d0 = __dp4a(v0.y, a.y, d0);
+    d0 = __dp4a(v0.z, a.z, d0);
+    d0 = __dp4a(v0.w, a.w, d0);
+    int d1 = __dp4a(v1.x, a.x, 0);
+    d1 = __dp4a(v1.y, a.y, d1);
+    d1 = __dp4a(v1.z, a.z, d1);
+    d1 = __dp4a(v1.w, a.w, d1);
+    float acc0 = s0 * sx * (float)d0, acc1 = s1 * sx * (float)d1;
+    for (int o = 16; o > 0; o >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
+    }
+    if (t == 0) {
+        if (row0 < rows) y[row0] = acc0;
+        if (row0 + 1 < rows) y[row0 + 1] = acc1;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q4_512_r2(const unsigned char *w, const float *g, const float *u, float *y,
+                                                                      unsigned rows) {
+    __shared__ __align__(16) signed char sq[512];
+    __shared__ float ss[8];
+    constexpr size_t RB = (512 / 2 + 512 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 31, rr = threadIdx.x >> 5, row0 = blockIdx.x * 16 + rr * 2;
+    const unsigned char *r0 = w + (size_t)(row0 < rows ? row0 : rows - 1) * RB;
+    const unsigned char *r1 = w + (size_t)(row0 + 1 < rows ? row0 + 1 : rows - 1) * RB;
+    const int4 v0 = q4Unpack16((const uint2 *)(r0 + 8 * t)), v1 = q4Unpack16((const uint2 *)(r1 + 8 * t));
+    const float s0 = __half2float(((const __half *)(r0 + 256))[t / 4]);
+    const float s1 = __half2float(((const __half *)(r1 + 256))[t / 4]);
+    const unsigned b0 = rr * 64;
+    const float a0 = siluf(g[b0 + t]) * u[b0 + t], a1 = siluf(g[b0 + 32 + t]) * u[b0 + 32 + t];
+    float m = fmaxf(fabsf(a0), fabsf(a1));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float iv = m > 0.f ? 127.f / m : 0.f;
+    sq[b0 + t] = (signed char)__float2int_rn(a0 * iv);
+    sq[b0 + 32 + t] = (signed char)__float2int_rn(a1 * iv);
+    if (t == 0) ss[rr] = m / 127.f;
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+    int d0 = __dp4a(v0.x, a.x, 0);
+    d0 = __dp4a(v0.y, a.y, d0);
+    d0 = __dp4a(v0.z, a.z, d0);
+    d0 = __dp4a(v0.w, a.w, d0);
+    int d1 = __dp4a(v1.x, a.x, 0);
+    d1 = __dp4a(v1.y, a.y, d1);
+    d1 = __dp4a(v1.z, a.z, d1);
+    d1 = __dp4a(v1.w, a.w, d1);
+    float acc0 = s0 * sx * (float)d0, acc1 = s1 * sx * (float)d1;
+    for (int o = 16; o > 0; o >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
+    }
+    if (t == 0) {
+        if (row0 < rows) y[row0] = acc0;
+        if (row0 + 1 < rows) y[row0 + 1] = acc1;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q6_512_r2(const unsigned char *w, const float *g, const float *u, float *y,
+                                                                      unsigned rows) {
+    __shared__ __align__(16) signed char sq[512];
+    __shared__ float ss[8];
+    constexpr size_t RB = (512 / 4 * 3 + 512 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 31, rr = threadIdx.x >> 5, row0 = blockIdx.x * 16 + rr * 2;
+    const unsigned char *r0 = w + (size_t)(row0 < rows ? row0 : rows - 1) * RB;
+    const unsigned char *r1 = w + (size_t)(row0 + 1 < rows ? row0 + 1 : rows - 1) * RB;
+    const int4 v0 = q6Unpack16((const unsigned *)(r0 + 12 * t)), v1 = q6Unpack16((const unsigned *)(r1 + 12 * t));
+    const float s0 = __half2float(((const __half *)(r0 + 384))[t / 4]);
+    const float s1 = __half2float(((const __half *)(r1 + 384))[t / 4]);
     const unsigned b0 = rr * 64;
     const float a0 = siluf(g[b0 + t]) * u[b0 + t], a1 = siluf(g[b0 + 32 + t]) * u[b0 + 32 + t];
     float m = fmaxf(fabsf(a0), fabsf(a1));

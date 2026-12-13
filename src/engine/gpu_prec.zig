@@ -105,22 +105,23 @@ pub fn q4Role(model: *const Model, m: Mat) bool {
 /// Tests: the tiny model has no descriptor and no model widths; q6Role skips those two checks.
 pub var q6_test_any = false;
 
-/// Matrices a fused kernel reads as int8 (k_hc_up_mix: the hyper-connections' up matvecs;
-/// k_mv_silu_q8_512: the shared experts' down), and those outside the plan's classes.
-pub fn q6Excluded(model: *const Model, m: Mat) bool {
-    const c = classOf(model, m) orelse return true;
-    if (c == .router or c == .hyper_up) return true;
-    const p = m.data.ptr;
-    if (p == model.mixer.up.data.ptr) return true;
-    for (model.layers) |*l| if (p == l.moe.sh_down.data.ptr) return true;
-    return false;
+/// Whether ZINC_TRUNK_Q4=1 packs hyper/gdn_ab as q6 instead of leaving them q8 (ZINC_TRUNK_Q4_HYP=0 disables).
+pub fn trunkQ4HypOn() bool {
+    return if (libc.getenv("ZINC_TRUNK_Q4_HYP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
 }
 
-/// Matrices excluded from 4-bit trunk: all q6 exclusions plus precision-sensitive hyper and gdn_ab.
+/// Matrices excluded from 6-bit trunk: routers (bf16) and those outside the plan's classes.
+pub fn q6Excluded(model: *const Model, m: Mat) bool {
+    const c = classOf(model, m) orelse return true;
+    return c == .router;
+}
+
+/// Matrices excluded from 4-bit trunk: precision-sensitive hyper-connections, gdn_ab, and routers.
 pub fn q4Excluded(model: *const Model, m: Mat) bool {
     if (q6Excluded(model, m)) return true;
     const c = classOf(model, m) orelse return true;
-    return c == .hyper_down or c == .hyper_inj or c == .gdn_ab;
+    if (c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab) return true;
+    return m.data.ptr == model.mixer.up.data.ptr;
 }
 
 /// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6/q4, `q8` is its packed

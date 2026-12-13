@@ -365,14 +365,15 @@ test "q6 upload: the switch's matrices go up as q6 at q6's size, excluded roles 
     prec.q6_test_any = true; // (the tiny model has no descriptor)
     defer prec.q6_test_any = false;
 
-    // roles: what a fused kernel reads as int8 is excluded
+    // roles: only routers are excluded from q6 now that fused hc_up_mix4_q6 and mv_silu_q6_512 exist
     const l = &model.layers[0];
-    try testing.expect(prec.q6Excluded(&model, l.attn_hc.up) and prec.q6Excluded(&model, l.mlp_hc.up));
-    try testing.expect(prec.q6Excluded(&model, l.moe.sh_down) and prec.q6Excluded(&model, model.mixer.up));
+    try testing.expect(!prec.q6Excluded(&model, l.attn_hc.up) and !prec.q6Excluded(&model, l.mlp_hc.up));
+    try testing.expect(!prec.q6Excluded(&model, l.moe.sh_down) and !prec.q6Excluded(&model, model.mixer.up));
     try testing.expect(prec.q6Excluded(&model, l.moe.router));
     try testing.expect(!prec.q6Excluded(&model, model.lm_head) and !prec.q6Excluded(&model, l.moe.sh_gate));
     try testing.expect(!prec.q6Excluded(&model, l.gdn.?.qkv) and !prec.q6Excluded(&model, l.attn_hc.down));
-    try testing.expect(!prec.q6Role(&model, l.moe.sh_down) and !prec.q6Role(&model, l.attn_hc.up));
+    try testing.expectEqual(Gpu.q8Ok(l.moe.sh_down), prec.q6Role(&model, l.moe.sh_down));
+    try testing.expectEqual(Gpu.q8Ok(l.attn_hc.up), prec.q6Role(&model, l.attn_hc.up));
 
     // the plan's sizes drop with the switch on, by exactly the q8-to-q6 difference
     var total8: u64 = 0;
@@ -404,7 +405,8 @@ test "q6 upload: the switch's matrices go up as q6 at q6's size, excluded roles 
     }
     try testing.expect(n6 > 0);
     try testing.expectEqual(q6_bytes, s.q6_bytes);
-    try testing.expect(!gpu.residentQ6(l.attn_hc.up) and !gpu.residentQ6(l.moe.sh_down));
+    try testing.expectEqual(Gpu.q8Ok(l.attn_hc.up), gpu.residentQ6(l.attn_hc.up));
+    try testing.expectEqual(Gpu.q8Ok(l.moe.sh_down), gpu.residentQ6(l.moe.sh_down));
 }
 
 test "q6: a decoder with no descriptor (MTP's) keeps the trunk's kernel table" {

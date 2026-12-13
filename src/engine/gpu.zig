@@ -150,6 +150,7 @@ pub const Gpu = struct {
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     hcum: ?hal.Func = null, // k_hc_up_mix4 (CUDA's mv_spec only); hcum_off: not in this module
+    hcum_q6: ?hal.Func = null, // k_hc_up_mix4_q6
     hcum_cnt: hal.DevPtr = 0, // zeroed atomic counters [hcum_cnt_n] for k_hc_up_mix4
     hcum_cnt_n: usize = 0,
     kt_file: ktune.File = undefined, // autotune cache (ktune.zig); kt_loaded/kt_off gate it
@@ -162,6 +163,8 @@ pub const Gpu = struct {
     gemm80s: std.HashMapUnmanaged(ktune.Key, u1, ktune.KeyCtx, 80) = .empty, // mm_q8q8_tc80/80s choice per (rows, cols, n); 1 = the 64-row tile
     hcum_off: bool = false,
     siluq: ?hal.Func = null, // k_mv_silu_q8_512, likewise
+    siluq_q4: ?hal.Func = null, // k_mv_silu_q4_512_r2
+    siluq_q6: ?hal.Func = null, // k_mv_silu_q6_512_r2
     siluq_off: bool = false,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
     k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
@@ -1988,15 +1991,22 @@ pub const Gpu = struct {
     pub fn hcUpMix(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
         if (hal.metal or hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
         const w = self.findHit(up) orelse return false;
-        if (!w.q8 or w.q6 or w.q4 or w.fact or w.gl != 6) return false;
+        if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
         const H = up.rows / 4;
-        const pk = (try self.specFor(.q8q8, up.rows, 256)) orelse return false;
+        const fmt: spec.Fmt = if (w.q6) .q6q8 else .q8q8;
+        const pk = (try self.specFor(fmt, up.rows, 256)) orelse return false;
         if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
         const sl = (try self.slotFor(out, H)) orelse return false;
         const ng = H / 64;
-        if (self.hcum == null) self.hcum = self.func("k_hc_up_mix4") catch {
-            self.hcum_off = true;
-            return false;
+        const kf = if (w.q6) blk: {
+            if (self.hcum_q6 == null) self.hcum_q6 = self.func("k_hc_up_mix4_q6") catch return false;
+            break :blk self.hcum_q6.?;
+        } else blk: {
+            if (self.hcum == null) self.hcum = self.func("k_hc_up_mix4") catch {
+                self.hcum_off = true;
+                return false;
+            };
+            break :blk self.hcum.?;
         };
         if (self.hcum_cnt_n < ng) {
             if (self.mode != .direct) return false;
@@ -2013,7 +2023,7 @@ pub const Gpu = struct {
         var hh: u32 = @intCast(H);
         var iv = inv_hc;
         var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &pc, &hh, &iv };
-        try self.launch(self.hcum.?, .{ @intCast(H / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        try self.launch(kf, .{ @intCast(H / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return true;
     }
 
@@ -2022,12 +2032,22 @@ pub const Gpu = struct {
     pub fn mvSiluDown(self: *Gpu, down: Mat, g: hal.DevPtr, u: hal.DevPtr, y: hal.DevPtr) !bool {
         if (hal.metal or hal.vulkan() or self.siluq_off or !self.act8 or down.cols != 512) return false;
         const w = self.findHit(down) orelse return false;
-        if (!w.q8 or w.q6 or w.q4 or w.fact or w.gl != 6) return false;
-        const pk = (try self.specFor(.q8q8, down.rows, 512)) orelse return false;
+        if (!w.q8 or w.fact or w.gl != 6) return false;
+        const fmt: spec.Fmt = if (w.q4) .q4q8 else if (w.q6) .q6q8 else .q8q8;
+        const pk = (try self.specFor(fmt, down.rows, 512)) orelse return false;
         if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
-        if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512_r2") catch {
-            self.siluq_off = true;
-            return false;
+        const kf = if (w.q4) blk: {
+            if (self.siluq_q4 == null) self.siluq_q4 = self.func("k_mv_silu_q4_512_r2") catch return false;
+            break :blk self.siluq_q4.?;
+        } else if (w.q6) blk: {
+            if (self.siluq_q6 == null) self.siluq_q6 = self.func("k_mv_silu_q6_512_r2") catch return false;
+            break :blk self.siluq_q6.?;
+        } else blk: {
+            if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512_r2") catch {
+                self.siluq_off = true;
+                return false;
+            };
+            break :blk self.siluq.?;
         };
         if (prof.on) prof.shape(down.rows, down.cols);
         var pw = w.dev;
@@ -2036,7 +2056,7 @@ pub const Gpu = struct {
         var py = y;
         var rows: u32 = @intCast(down.rows);
         var params = [_]?*anyopaque{ &pw, &pg, &pu, &py, &rows };
-        try self.launch(self.siluq.?, .{ @intCast((down.rows + 15) / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        try self.launch(kf, .{ @intCast((down.rows + 15) / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return true;
     }
 
@@ -2548,7 +2568,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels, k_mix_qn and k_route_t (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p", "k_ple_norms_n", "k_ple_conv_n", "k_ple_ring_n", "k_inject_rms_q", "k_inject_rms_q4", "k_moe_inject_n", "k_nv4_to_16", "k_xpf_gu_res", "k_xpf_dn_res", "k_pf_kvprep", "k_pf_idxprep", "k_pf_grp", "k_gdn_conv_n2d", "k_gdn_hist_n", "k_embed_bf16_expand", "k_embed_f32_expand" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_hc_up_mix4_q6", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_mix_qn", "k_route_t", "k_route_rows", "k_rms_w", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa", "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n", "k_ple_core_p", "k_ple_norms_n", "k_ple_conv_n", "k_ple_ring_n", "k_inject_rms_q", "k_inject_rms_q4", "k_moe_inject_n", "k_nv4_to_16", "k_xpf_gu_res", "k_xpf_dn_res", "k_pf_kvprep", "k_pf_idxprep", "k_pf_grp", "k_gdn_conv_n2d", "k_gdn_hist_n", "k_embed_bf16_expand", "k_embed_f32_expand" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
