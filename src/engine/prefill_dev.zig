@@ -139,9 +139,9 @@ pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, 
     return preAdd(d, b, c, h, norm, n, with_inject, null);
 }
 
-const PendingInj = struct { y: Ptr, shy: Ptr = 0, scale: Ptr = 0 };
+pub const PendingInj = struct { y: Ptr, shy: Ptr = 0, scale: Ptr = 0 };
 
-fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool, pending: ?PendingInj) !void {
+pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool, pending: ?PendingInj) !void {
     const gpu = d.gpu;
     var H: u32 = @intCast(c.hidden_size);
     var hc: u32 = @intCast(c.hc_count);
@@ -195,7 +195,7 @@ fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, w
     return preAfterNorm(d, b, c, h, n, with_inject);
 }
 
-fn finishPending(d: *Dev, b: *Bufs, c: anytype, n: usize, pj: PendingInj) !void {
+pub fn finishPending(d: *Dev, b: *Bufs, c: anytype, n: usize, pj: PendingInj) !void {
     const H = c.hidden_size;
     if (pj.shy != 0) {
         if (!hal.metal) {

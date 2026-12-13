@@ -103,9 +103,12 @@ void main() {
         F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
         if (treeStart(t, p.tree) == t)
             for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
-        barrier();
-        sq[j] = row.v[(h / p.rep) * 128 + j];
-        sk[j] = row.v[p.key_dim + (h / p.rep) * 128 + j];
+        float qv = row.v[(h / p.rep) * 128 + j];
+        float kv = row.v[p.key_dim + (h / p.rep) * 128 + j];
+        precise float inv_q = 0.08838834764831845f * inversesqrt(blockSum(qv * qv) + 1e-6f);
+        precise float inv_k = inversesqrt(blockSum(kv * kv) + 1e-6f);
+        sq[j] = qv * inv_q;
+        sk[j] = kv * inv_k;
         barrier();
         float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
         float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);

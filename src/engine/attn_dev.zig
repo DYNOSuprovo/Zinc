@@ -195,9 +195,15 @@ pub const AttnDev = struct {
         for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8", "k_attn_attend8" }) |*f, n| f.* = gpu.func(n) catch |e| if (!i8_ok and std.mem.eql(u8, std.mem.span(n), "k_attn_attend8")) null else return e;
         a.combine_q = try gpu.func("k_attn_combine_q");
         for (&a.g2, [_][*:0]const u8{ "k_attn_score2", "k_attn_score2_8", "k_attn_topl", "k_attn_topf" }) |*f, n| f.* = gpu.func(n) catch null;
-        if (i8_ok) {
-            for (&a.gqa, [_][*:0]const u8{ "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa" }) |*f, n| f.* = gpu.func(n) catch null;
-            for (&a.batch_k, [_][*:0]const u8{ "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n" }) |*f, n| f.* = gpu.func(n) catch null;
+        if (!hal.metal) {
+            for (&a.gqa, [_][*:0]const u8{ "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend8_gqa" }, 0..) |*f, n, idx| {
+                if (idx == 2 and !i8_ok) continue;
+                f.* = gpu.func(n) catch null;
+            }
+            for (&a.batch_k, [_][*:0]const u8{ "k_attn_prep_n", "k_attn_score_n", "k_attn_topk_n", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_attend8_gqa_n", "k_attn_combine_n" }, 0..) |*f, n, idx| {
+                if (idx == 5 and !i8_ok) continue;
+                f.* = gpu.func(n) catch null;
+            }
         }
         a.meta = try gpu.allocFor(.mirror, 4 + 2 * m.rot);
         a.sel = try gpu.allocFor(.mirror, m.kb);
@@ -537,6 +543,21 @@ pub const AttnDev = struct {
             x.kg = @min(x.kg, from / m.gsz); // pick sends the rest
         };
         if (from < st.pos) try B.syncStream(a.gpu.stream); // the host pages may change once this returns
+        a.pos = st.pos;
+    }
+
+    /// Bookkeeping-only sync when the mirror already holds the exact kept rows and open tail:
+    /// validates state, clamps keys-only `kg` to `from / gsz`, and updates `a.pos` without uploading.
+    pub fn syncMeta(a: *AttnDev, st: *const State) !void {
+        if (a.stale or a.off or a.st != st or st.pos + 1 > a.cap or a.nv4 != (st.kv_codec == .nvfp4) or a.i8 != (st.kv_codec == .int8)) {
+            a.stale = true;
+            return;
+        }
+        const m = a.m;
+        const from = @min(a.pos, st.pos);
+        for (a.layers) |*l| if (l.*) |*x| if (!x.on and x.keys) {
+            x.kg = @min(x.kg, from / m.gsz);
+        };
         a.pos = st.pos;
     }
 

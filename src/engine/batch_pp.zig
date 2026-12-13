@@ -78,7 +78,7 @@ fn trunk(b: *BatchDev, m: *const Model, parts: [2]Part, h: usize, li: usize, swa
     const d = b.d;
     const c = &m.cfg;
     const p = parts[h];
-    try br.trunk(b, m, p, li, swap, saved);
+    try br.trunk(b, m, p, li, swap, saved, null);
     const v = br.view(&d.pf, c, p.r0);
     const host = landing(b, c, p, h);
     switch (br.needs(b, m, p, li)) {

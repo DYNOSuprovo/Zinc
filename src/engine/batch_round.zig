@@ -105,17 +105,23 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     try gpu.put(bf.streams, ch.streams[0 .. n * H4]);
     for (items, ss) |it, s| if (s.ga) |a| try a.beginRound(it.st, &.{s.len});
     const all: Part = .{ .items = items, .ss = ss, .r0 = 0, .n = n };
+    var pending: ?prefill_dev.PendingInj = null;
     if (pp) |h| try batch_pp.layers(b, m, .{
         .{ .items = items[0..h], .ss = ss[0..h], .r0 = 0, .n = ss[h].o },
         .{ .items = items[h..], .ss = ss[h..], .r0 = ss[h].o, .n = n - ss[h].o },
     }, swap, saved) else for (m.layers, 0..) |*layer, li| {
-        try trunk(b, m, all, li, swap, saved);
+        try trunk(b, m, all, li, swap, saved, pending);
+        pending = null;
         if (devstep.serial_shared) try shared(d, bf, c, &layer.moe, n, true);
         try experts(b, m, all, li, null);
-        if (d.dfr) |f| try defer_rows.land(f, d, li, layer.moe.bp, ch.xs[0 .. n * H], bf.inj, n);
-        try finish(b, m, all, li);
+        if (d.dfr) |f| {
+            try defer_rows.land(f, d, li, layer.moe.bp, ch.xs[0 .. n * H], bf.inj, n);
+            try finish(b, m, all, li);
+        } else {
+            pending = .{ .y = bf.y, .shy = bf.shy, .scale = bf.scale };
+        }
     }
-    try prefill_dev.pre(d, bf, c, &m.mixer, d.mixer_norm, n, false);
+    try prefill_dev.preAdd(d, bf, c, &m.mixer, d.mixer_norm, n, false, pending);
     if (d.qd) |q| try q.apply(gpu, bf.x, n);
     try gpu.mmDev(m.lm_head, n, bf.x, b.logits);
     for (ss) |s| if (s.ga) |a| try a.sendRound(s.len);
@@ -153,7 +159,7 @@ pub fn view(bf: *const prefill_dev.Bufs, c: anytype, r0: usize) prefill_dev.Bufs
 
 /// Part p's layer li up to its router logits: hyper-connections, the mixer (GDN on each
 /// stream's VRAM state, attention on its mirror or the CPU core), the router.
-pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev, saved: []const ?GdnDev) !void {
+pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev, saved: []const ?GdnDev, pending_in: ?prefill_dev.PendingInj) !void {
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
@@ -168,8 +174,15 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
     const pw = bd_zig.projWidth(c);
-    if (layer.ple) |*pl| try plePart(b, c, p, pl, li); // (a wait: no overlap in this layer)
-    try prefill_dev.pre(d, &v, c, &layer.attn_hc, d.attn_norm[li], n, true);
+    var pending = pending_in;
+    if (layer.ple) |*pl| {
+        if (pending) |pj| {
+            try prefill_dev.finishPending(d, &v, c, n, pj);
+            pending = null;
+        }
+        try plePart(b, c, p, pl, li); // (a wait: no overlap in this layer)
+    }
+    try prefill_dev.preAdd(d, &v, c, &layer.attn_hc, d.attn_norm[li], n, true, pending);
     switch (layer.kind) {
         .linear_attention => {
             const g = &layer.gdn.?;
@@ -204,7 +217,7 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
             var cpu = false;
             for (p.ss) |s| {
                 if (s.ga != null and s.ga.?.has(li)) {
-                    for (0..s.len) |j| try s.ga.?.layerAt(li, j, b.proj + (s.o + j) * pw * 4, bf.o + (s.o + j) * q_dim * 4);
+                    try s.ga.?.layerRange(li, 0, s.len, b.proj + s.o * pw * 4, bf.o + s.o * q_dim * 4);
                 } else cpu = true;
             }
             if (cpu) {
@@ -228,8 +241,7 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
             try gpu.mmDev(a.o, n, off(bf.o, p.r0 * q_dim), v.y);
         },
     }
-    try prefill_dev.inject(d, &v, c, n);
-    try prefill_dev.pre(d, &v, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+    try prefill_dev.preAdd(d, &v, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = v.y });
     try gpu.mmDev(layer.moe.router, n, v.x, v.logits);
 }
 
@@ -238,15 +250,8 @@ pub fn finish(b: *BatchDev, m: *const Model, p: Part, li: usize) !void {
     const c = &m.cfg;
     const d = b.d;
     var v = view(&d.pf, c, p.r0);
-    var y = v.y;
-    var shy = v.shy;
-    var sc = v.scale;
-    var Hu: u32 = @intCast(c.hidden_size);
-    var nn: u32 = @intCast(p.n);
-    var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-    try d.gpu.launch(d.k.add_sig, grid(c.hidden_size * p.n), .{ 256, 1, 1 }, 0, &pa);
     if (d.dfr) |f| try defer_rows.inject(f, d, c, li, v.streams, p.n);
-    try prefill_dev.inject(d, &v, c, p.n);
+    try prefill_dev.finishPending(d, &v, c, p.n, .{ .y = v.y, .shy = v.shy, .scale = v.scale });
 }
 
 /// What part p's experts at layer li need on the host: nothing (resident, routed on the

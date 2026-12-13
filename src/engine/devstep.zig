@@ -137,6 +137,7 @@ pub const Dev = struct {
     k_inj_rms_q: ?hal.Func = null, // prefill_dev fused inject + group_rms_q (CUDA only)
     k_moe_inj_n: ?hal.Func = null, // prefill_dev fused add_sig + inject (CUDA only)
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
+    k_gdn_keep: ?hal.Func = null, // state-only GDN commit for dk 128, dv <= 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
     xr: ?*xroute.XRoute = null, // routing and cache lookups on the GPU (xroute.zig)
@@ -861,6 +862,41 @@ pub const Dev = struct {
         }
     }
 
+    /// State-only GDN commit over n kept tokens (verify_dev.keep): skips q/o/z/normw/o_all
+    /// and both k_l2norm_n launches when dk == 128 and dv <= 128, matching gdnRun's state to the bit.
+    pub fn gdnKeep(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr, qkv: Ptr) !void {
+        const nk = c.num_k_heads;
+        const dk = c.k_head_dim;
+        const nv = c.num_v_heads;
+        const dv = c.v_head_dim;
+        if (hal.metal or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
+        const key_dim = nk * dk;
+        const cd = 2 * key_dim + nv * dv;
+        const gd = d.gdn[li].?;
+        if (d.kn == null) d.kn = .{ try d.gpu.func("k_gdn_conv_n"), try d.gpu.func("k_l2norm_n"), try d.gpu.func("k_gdn_head_n") };
+        if (d.k_gdn_keep == null) d.k_gdn_keep = try d.gpu.func("k_gdn_keep_n128");
+        var rawp = raw;
+        var conv = gd.conv;
+        var hist = gd.hist;
+        var qkvp = qkv;
+        var cdu: u32 = @intCast(cd);
+        var K: u32 = @intCast(c.conv_kernel);
+        var nn: u32 = @intCast(n);
+        var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
+        try d.gpu.launch(d.kn.?[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        var s = gd.s;
+        var kd: u32 = @intCast(key_dim);
+        var aa = ap;
+        var bb = bp;
+        var aexp = gd.a_exp;
+        var dtb = gd.dt_bias;
+        var dvu: u32 = @intCast(dv);
+        var rep: u32 = @intCast(nv / nk);
+        var nvu: u32 = @intCast(nv);
+        var pk = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &aa, &bb, &aexp, &dtb, &dvu, &rep, &nvu, &nn };
+        try d.gpu.launch(d.k_gdn_keep.?, .{ @intCast(nv * 2), 1, 1 }, .{ 64, 1, 1 }, 0, &pk);
+    }
+
     /// The attention mirror for this step, or null for the CPU core (made on first use).
     pub fn attnFor(d: *Dev, model: *const Model, st: *const State, n: usize) ?*attn_dev.AttnDev {
         // making or building the mirror syncs the stream: no capture may be open
@@ -1153,8 +1189,8 @@ pub const Dev = struct {
     /// hid_dev: the hidden streams are already in d.streams and are normed there (hid unused).
     pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat, hid_dev: bool = false };
 
-    /// step, from fused streams when `fuse` is set. Logits steps and others record their
-    /// graphs in banks d.bank and d.bank + 1.
+    /// step, from fused streams when `fuse` is set. Logits steps record in bank `d.bank`
+    /// (`d.bank + 2` when `fuse.hid_dev` norms d.streams on-device), and non-logit steps in `d.bank + 1`.
     pub fn stepFused(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype, fuse: ?Fuse) !?[]const f32 {
         const c = &model.cfg;
         d.fuse_hc = st.taps == null;
@@ -1162,7 +1198,8 @@ pub const Dev = struct {
         const E = c.num_experts;
         const gpu = d.gpu;
         const pinned_xl = d.pinned[0].host_ptr != null;
-        gpu.stepBeginAt(d.bank + @intFromBool(!want_logits));
+        const bank_off: usize = if (!want_logits) 1 else if (if (fuse) |f| f.hid_dev else false) 2 else 0;
+        gpu.stepBeginAt(d.bank + bank_off);
         errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
         if (d.dfr) |f| try f.begin(d, model, st);
         errdefer if (d.dfr) |f| f.abort();

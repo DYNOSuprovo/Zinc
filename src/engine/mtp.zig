@@ -185,9 +185,9 @@ pub const Mtp = struct {
         return mtp_x.planned();
     }
 
-    /// ZINC_MTP_CHAIN: the chained-draft path ("0" is off; unset is off until it defaults).
+    /// ZINC_MTP_CHAIN: the chained-draft path ("0" turns it off; on by default on CUDA, Vulkan, and HIP).
     fn chainEnv() bool {
-        const v = std.c.getenv("ZINC_MTP_CHAIN") orelse return false;
+        const v = std.c.getenv("ZINC_MTP_CHAIN") orelse return true;
         return !std.mem.eql(u8, std.mem.span(v), "0");
     }
 
@@ -204,7 +204,7 @@ pub const Mtp = struct {
             return;
         };
         const hal = @import("../gpu/hal.zig");
-        if (on and (hal.metal or hal.vulkan() or hal.hip)) { // k_rms_w is CUDA's
+        if (on and hal.metal) { // k_rms_w is not on Metal yet
             d.chain_hid = false;
             d.want_streams = true;
             self.chain = false;
@@ -925,7 +925,7 @@ test "compact q8 rows score as the full matrix's rows" {
 
 test "k_rms_w on the GPU equals math.rmsNorm bit for bit" {
     const hal = @import("../gpu/hal.zig");
-    if (hal.vulkan() or hal.metal or hal.hip) return @import("../testkit.zig").skip("k_rms_w is CUDA only", .{});
+    if (hal.metal) return @import("../testkit.zig").skip("k_rms_w is not on Metal", .{});
     const Gpu = @import("gpu.zig").Gpu;
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});
@@ -1005,7 +1005,7 @@ test "k_rms_w on the GPU equals math.rmsNorm bit for bit" {
 
 test "chained MTP drafts on the GPU match the host chain, draft by draft" {
     const hal = @import("../gpu/hal.zig");
-    if (hal.vulkan() or hal.metal or hal.hip) return @import("../testkit.zig").skip("the MTP chain is CUDA only", .{});
+    if (hal.metal) return @import("../testkit.zig").skip("the MTP chain is not on Metal", .{});
     const Gpu = @import("gpu.zig").Gpu;
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});

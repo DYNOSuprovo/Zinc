@@ -746,6 +746,57 @@ extern "C" __global__ void __launch_bounds__(128) k_gdn_head_n128(float *S_all, 
     }
 }
 
+// State-only GDN commit for dk = 128, dv <= 128 (verify_dev.keep): 2 blocks of 64 threads per
+// head, inline K L2-norm matching k_l2norm_n bit for bit, skips q/o/z/normw/o_all.
+extern "C" __global__ void __launch_bounds__(64) k_gdn_keep_n128(float *S_all, const float *qkv, unsigned cd, unsigned key_dim,
+                                                                 const float *a, const float *b, const float *a_exp,
+                                                                 const float *dt_bias, unsigned dv, unsigned rep,
+                                                                 unsigned nv, unsigned n) {
+    __shared__ float sk[128], sw[4];
+    unsigned h = blockIdx.x >> 1, half = blockIdx.x & 1u, tid = threadIdx.x;
+    unsigned j = half * 64u + tid;
+    float *S = S_all + (size_t)h * 128 * dv;
+    float c[128];
+#pragma unroll
+    for (int i = 0; i < 128; i++) c[i] = j < dv ? S[i * dv + j] : 0.f;
+    unsigned ko = key_dim + (h / rep) * 128u;
+    for (unsigned t = 0; t < n; t++) {
+        const float *row = qkv + (size_t)t * cd;
+        float k0 = row[ko + tid], k1 = row[ko + 64u + tid];
+        float s0 = warpSum(k0 * k0), s1 = warpSum(k1 * k1);
+        if ((tid & 31u) == 0u) {
+            sw[tid >> 5] = s0;
+            sw[2u + (tid >> 5)] = s1;
+        }
+        __syncthreads();
+        float s = tid < 4u ? sw[tid] : 0.f;
+        if (tid < 32u) s = warpSum(s);
+        if (tid == 0u) sw[0] = s;
+        __syncthreads();
+        float inv_k = rsqrtf(sw[0] + 1e-6f);
+        sk[tid] = k0 * inv_k;
+        sk[64u + tid] = k1 * inv_k;
+        __syncthreads();
+        float ax = a[(size_t)t * nv + h] + dt_bias[h];
+        float sp = ax > 20.f ? ax : log1pf(__expf(ax));
+        float decay = __expf(-a_exp[h] * sp), beta = sigm(b[(size_t)t * nv + h]);
+        float delta = 0.f;
+#pragma unroll
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
+        }
+        delta = ((j < dv ? row[2 * key_dim + h * dv + j] : 0.f) - delta) * beta;
+#pragma unroll
+        for (int i = 0; i < 128; i++) c[i] += sk[i] * delta;
+        __syncthreads();
+    }
+    if (j < dv) {
+#pragma unroll
+        for (int i = 0; i < 128; i++) S[i * dv + j] = c[i];
+    }
+}
+
 // ---- the same recurrence chunkwise (dk = dv = 128), WY form as in Gated DeltaNet ----
 // In a chunk of GC tokens with in-chunk log decay sums L_t and S0 the state at its start,
 // delta_t = beta_t (v_t - e^L_t S0^T k_t) - sum_{j<t} A_tj delta_j, A_tj = beta_t e^(L_t-L_j) k_t.k_j.
