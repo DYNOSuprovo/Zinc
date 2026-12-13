@@ -225,6 +225,137 @@ test "pull: a stalled connection fails in bounded time and resumes" {
     try loads(&e, "dl");
 }
 
+test "pull: a connect that never answers is bounded and names the host" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    // fill the listen backlog (listen(64) already; accept-queue fills with hang_once conns)
+    // hang_once: server accepts and stays silent; client TLS/HTTP wait must be bounded.
+    // For plain http the bounded leg is connect+request head; use stall_s/connect_s=1.
+    e.srv.hang_once.store(10_000, .release);
+    var o = try e.opts("dl");
+    o.retries = 0;
+    o.fetch.connect_s = 1;
+    o.fetch.stall_s = 1;
+    const io = testing.io;
+    const t0 = std.Io.Clock.awake.now(io);
+    try testing.expectError(error.ConnectTimedOut, pull.run(io, testing.allocator, &o));
+    const elapsed_ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 20_000);
+    const d = @import("../engine/diag.zig").last;
+    try testing.expect(std.mem.indexOf(u8, d, "127.0.0.1") != null);
+    try testing.expect(std.mem.indexOf(u8, d, "connect") != null);
+}
+
+test "pull: a TLS handshake that never finishes is bounded and names the host" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    e.srv.hang_once.store(10_000, .release);
+    var o = try e.opts("dl");
+    o.retries = 0;
+    // https to the silent loopback server: TCP probe passes, TLS ClientHello goes unanswered
+    o.source = .{ .url = try std.fmt.allocPrint(e.f.arena.allocator(), "https://127.0.0.1:{d}/", .{e.srv.port}) };
+    o.fetch.tls_s = 1;
+    o.fetch.connect_s = 5;
+    o.fetch.stall_s = 1;
+    const io = testing.io;
+    const t0 = std.Io.Clock.awake.now(io);
+    try testing.expectError(error.TlsTimedOut, pull.run(io, testing.allocator, &o));
+    const elapsed_ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 20_000);
+    const d = @import("../engine/diag.zig").last;
+    try testing.expect(std.mem.indexOf(u8, d, "127.0.0.1") != null);
+    try testing.expect(std.mem.indexOf(u8, d, "TLS") != null);
+}
+
+test "pull: a TLS timeout does not leak the pooled connection" {
+    // A request that times out mid-connect leaves its Connection in the http pool's
+    // `used` list; it must be destroyed on the leak check (SafeAllocator), and a
+    // second pull through the same Client must not spin or reuse a dead socket.
+    const fetch = @import("fetch.zig");
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    // Silent TLS peer: TCP accepts, ClientHello is never answered.
+    e.srv.hang_once.store(10, .release);
+    var cl = fetch.Client.init(testing.allocator, io, .{ .tls_s = 1, .connect_s = 5, .stall_s = 1 });
+    defer cl.deinit();
+    const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/", .{e.srv.port});
+    try testing.expectError(error.TlsTimedOut, fetch.small(&cl, a, url, 1 << 20));
+    // Second request through the same client: the timed-out attempt above must not
+    // have left a live entry in the pool that the next request spins on.
+    try testing.expectError(error.TlsTimedOut, fetch.small(&cl, a, url, 1 << 20));
+}
+
+test "pull: an exhausted connect timeout still names the host" {
+    // After the last retry, pull.zig overwrites the fetch diag with its own
+    // "shard X: ConnectTimedOut after N retries" line; the host-naming diag from
+    // failTimedOut (fetch.zig) must survive at the point the failure is reported.
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    e.srv.hang_once.store(10_000, .release);
+    var o = try e.opts("dl");
+    o.jobs = 1;
+    o.retries = 1;
+    o.fetch.connect_s = 1;
+    o.fetch.stall_s = 1;
+    const io = testing.io;
+    try testing.expectError(error.ConnectTimedOut, pull.run(io, testing.allocator, &o));
+    const d = @import("../engine/diag.zig").last;
+    try testing.expect(std.mem.indexOf(u8, d, "127.0.0.1") != null);
+}
+
+test "pull: an HTTPS request does not probe with a second TCP connect" {
+    // The TLS naming probe in boundedRequest opens its own TCP connection and
+    // closes it, then http.request opens another. One request must be one
+    // accepted connection: the probe doubles handshakes (and DNS) per hop, and
+    // on a metered or firewalled link it also trips connection-rate limits.
+    const fetch = @import("fetch.zig");
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    var cl = fetch.Client.init(testing.allocator, io, .{ .tls_s = 5, .connect_s = 5, .stall_s = 5 });
+    defer cl.deinit();
+    const before = e.srv.accepted.load(.acquire);
+    const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/manifest.json", .{e.srv.port});
+    // Plain-HTTP server: the TLS handshake fails (not by timeout). Any
+    // non-timeout error (or a timeout, if cancellation is slow) is fine here;
+    // what matters is how many TCP connections were accepted for one request.
+    _ = fetch.small(&cl, a, url, 1 << 20) catch {};
+    // settle: server threads increment `accepted` on accept, before any reply
+    std.Io.sleep(io, .fromMilliseconds(200), .awake) catch {};
+    const after = e.srv.accepted.load(.acquire);
+    try testing.expectEqual(@as(u32, 1), after - before);
+}
+
+test "pull: a connect timeout is retried and then succeeds" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    // one silent shard reply; the shard retry path must recover within the same run
+    e.srv.hang_shards.store(1, .release);
+    var o = try e.opts("dl");
+    o.jobs = 1;
+    o.retries = 1;
+    o.fetch.connect_s = 1;
+    o.fetch.stall_s = 1;
+    const io = testing.io;
+    _ = try pull.run(io, testing.allocator, &o);
+    try loads(&e, "dl");
+}
+
 test "pull: a slow but moving shard is not cut by the stall watch" {
     var e = try env();
     defer e.f.deinit();

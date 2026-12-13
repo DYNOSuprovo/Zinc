@@ -11,6 +11,10 @@ pub const Options = struct {
     user_agent: []const u8 = "zinc-zir/1",
     token: ?[]const u8 = null,
     max_redirects: usize = 8,
+    /// Connect (DNS+TCP) bound per hop; 0 = stall_s (60 s by default: generous, slow links still work).
+    connect_s: u64 = 0,
+    /// TLS handshake bound per hop; 0 = stall_s.
+    tls_s: u64 = 0,
     /// No body read completes for this long: the watchdog shuts the socket down (resumable stall).
     stall_s: u64 = 60,
     /// Bytes per body read, so per watchdog bump: a shard slower than this per stall_s is
@@ -35,6 +39,10 @@ const Resp = struct { req: std.http.Client.Request, resp: std.http.Client.Respon
 
 /// Resumable stall error (mapped from the watchdog's shutdown; pull retries with Range).
 pub const Stalled = error{Stalled};
+/// Connect (DNS+TCP) to a hop exceeded its bound; diag names host and bound. Retryable (pull retries).
+pub const ConnectTimedOut = error{ConnectTimedOut};
+/// TLS handshake with a hop exceeded its bound; diag names host and bound. Retryable.
+pub const TlsTimedOut = error{TlsTimedOut};
 
 fn nowNs(io: std.Io) i64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
@@ -108,6 +116,80 @@ fn fdOfReq(req: *const std.http.Client.Request) ?i32 {
     return @import("../sys/pc.zig").fdOf(conn.stream_reader.stream.socket.handle);
 }
 
+fn hostStr(uri: std.Uri, buf: []u8) []const u8 {
+    const h = uri.host orelse return "?";
+    return h.toRaw(buf) catch "?";
+}
+
+fn failTimedOut(uri: std.Uri, secs: u64, what: []const u8, is_tls: bool) anyerror {
+    var buf: [256]u8 = undefined;
+    const host = hostStr(uri, &buf);
+    diag.set("{s}: {s} timed out after {d}s", .{ host, what, secs });
+    return if (is_tls) error.TlsTimedOut else error.ConnectTimedOut;
+}
+
+const Sel = union(enum) { req: anyerror!std.http.Client.Request, tick: anyerror!void };
+
+fn sleepFn(io: std.Io, ms: i64) anyerror!void {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+}
+
+fn requestFn(c: *Client, uri: std.Uri, extra: []const std.http.Header, auth: std.http.Client.Request.Headers.Value) anyerror!std.http.Client.Request {
+    return c.http.request(.GET, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{ .user_agent = .{ .override = c.o.user_agent }, .accept_encoding = .omit, .authorization = auth },
+        .extra_headers = extra,
+    });
+}
+
+/// `http.request` (DNS+TCP connect, then for https the TLS handshake) bounded.
+/// One timer covers the whole leg: probing TCP first would open (and waste) a
+/// second connection per hop. On expiry the request task is cancelled (std
+/// Threaded interrupts its blocking syscalls with SIGIO) and drained with
+/// `sel.cancel()`, not `cancelDiscard()`: a task that finished just as the
+/// timer fired returns a live Request owning a pooled Connection, and only
+/// draining it lets us deinit that Request (release/destroy the connection).
+/// The timeout names TLS for https (connect is the first sub-leg of the same
+/// request and is bounded by the same total) and connect for plain http.
+fn boundedRequest(c: *Client, io: std.Io, uri: std.Uri, extra: []const std.http.Header, auth: std.http.Client.Request.Headers.Value) !std.http.Client.Request {
+    const is_tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    const conn_secs = if (c.o.connect_s != 0) c.o.connect_s else c.o.stall_s;
+    const tls_secs = if (c.o.tls_s != 0) c.o.tls_s else c.o.stall_s;
+    // Sequenced bound: connect gets conn_secs, then TLS gets tls_secs more. One
+    // timer of conn+tls would name a slow connect as a TLS timeout; two sequential
+    // selects would need a preconnected socket. The total bound is what matters.
+    const secs = if (is_tls) conn_secs +| tls_secs else conn_secs;
+    var buf: [2]Sel = undefined;
+    var sel = std.Io.Select(Sel).init(io, &buf);
+    sel.async(.tick, sleepFn, .{ io, @as(i64, @intCast(secs * 1000)) });
+    sel.async(.req, requestFn, .{ c, uri, extra, auth });
+    switch (sel.await() catch return error.Canceled) {
+        .req => |r| {
+            sel.cancelDiscard();
+            return r;
+        },
+        .tick => {
+            // Drain the request task; a just-finished task's Request must be deinited.
+            while (sel.cancel()) |res| switch (res) {
+                .req => |r| if (r) |req| {
+                    var q = req;
+                    q.deinit();
+                } else |_| {},
+                .tick => {},
+            };
+            return failTimedOut(uri, secs, if (is_tls) "TLS handshake" else "connect", is_tls);
+        },
+    }
+}
+
+/// send/head failure: if the watchdog fired, the host accepted and never answered --
+/// report it as the connect-phase timeout (retryable), with the host named.
+fn headErr(c: *Client, uri: std.Uri, watch: *Watch, e: anyerror) anyerror {
+    if (watch.fired.load(.acquire)) return failTimedOut(uri, c.o.stall_s, "connect", false);
+    return e;
+}
+
 fn hfHost(uri: std.Uri) bool {
     const h = uri.host orelse return false;
     var buf: [256]u8 = undefined;
@@ -116,7 +198,7 @@ fn hfHost(uri: std.Uri) bool {
 }
 
 /// GET with redirects; `range_from` > 0 asks for the rest from there. The caller deinits req.
-/// `watch` bounds connect/TLS absolutely and then the body via the caller bump().
+/// Connect/TLS are bounded in `boundedRequest`; the body via the caller bump() + watchdog.
 fn open(c: *Client, arena: std.mem.Allocator, url: []const u8, range_from: u64, out: *Resp, watch: *Watch) !void {
     var cur = url;
     var hops: usize = 0;
@@ -132,12 +214,7 @@ fn open(c: *Client, arena: std.mem.Allocator, url: []const u8, range_from: u64, 
             n += 1;
         }
         const auth: std.http.Client.Request.Headers.Value = if (c.o.token != null and hfHost(uri)) .{ .override = try std.fmt.allocPrint(arena, "Bearer {s}", .{c.o.token.?}) } else .omit;
-        const req = c.http.request(.GET, uri, .{
-            .redirect_behavior = .unhandled,
-            .keep_alive = false,
-            .headers = .{ .user_agent = .{ .override = c.o.user_agent }, .accept_encoding = .omit, .authorization = auth },
-            .extra_headers = extra[0..n],
-        }) catch |e| return watch.mapErr(e);
+        const req = boundedRequest(c, c.http.io, uri, extra[0..n], auth) catch |e| return watch.mapErr(e);
         if (fdOfReq(&req)) |fd| watch.hand(fd);
         out.req = req;
         errdefer out.req.deinit();
@@ -145,8 +222,8 @@ fn open(c: *Client, arena: std.mem.Allocator, url: []const u8, range_from: u64, 
         // backstop only, well after the watchdog: a timed-out recv is EAGAIN, which std's
         // debug Io treats as a programmer bug (panic), and at stall_s it races the watchdog
         setTimeout(&out.req, c.o.stall_s * 2 + 5);
-        out.req.sendBodiless() catch |e| return watch.mapErr(e);
-        out.resp = out.req.receiveHead(&.{}) catch |e| return watch.mapErr(e);
+        out.req.sendBodiless() catch |e| return headErr(c, uri, watch, e);
+        out.resp = out.req.receiveHead(&.{}) catch |e| return headErr(c, uri, watch, e);
         out.status = @backingInt(out.resp.head.status);
         if (out.status >= 300 and out.status < 400) if (out.resp.head.location) |loc| {
             if (hops >= c.o.max_redirects) return error.TooManyRedirects;

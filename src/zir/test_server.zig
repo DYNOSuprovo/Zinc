@@ -25,6 +25,11 @@ pub const Server = struct {
     slow: ?[]const u8 = null,
     slow_piece: usize = 4096,
     slow_ms: u64 = 100,
+    /// Fault: accept but never answer (hold the accepted fd open until peer closes).
+    hang_once: std.atomic.Value(u32) = .init(0),
+    /// Fault: stay silent on the next `hang_shards` shard requests (after reading the head).
+    hang_shards: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
 
     pub fn start(s: *Server) !void {
         s.sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
@@ -64,6 +69,17 @@ pub const Server = struct {
 
     fn answer(s: *Server, fd: std.c.fd_t) void {
         defer _ = std.c.close(fd);
+        _ = s.accepted.fetchAdd(1, .monotonic);
+        // hang_all: accept and stay silent (used before the request line exists, e.g. TLS)
+        if (s.hang_once.load(.acquire) > 0) {
+            var c = s.hang_once.load(.acquire);
+            while (c > 0) : (c = s.hang_once.load(.acquire)) {
+                if (s.hang_once.cmpxchgWeak(c, c - 1, .acq_rel, .acquire) == null) {
+                    holdOpen(fd);
+                    return;
+                }
+            }
+        }
         _ = s.requests.fetchAdd(1, .monotonic);
         var buf: [4096]u8 = undefined;
         var n: usize = 0;
@@ -81,6 +97,16 @@ pub const Server = struct {
         while (lines.next()) |l| {
             if (l.len > 13 and std.ascii.eqlIgnoreCase(l[0..13], "range: bytes=")) {
                 from = std.fmt.parseInt(usize, std.mem.trimEnd(u8, l[13..], "-"), 10) catch 0;
+            }
+        }
+        // hang_shards: consume one token per silent shard reply (retry-path tests)
+        if (std.mem.indexOf(u8, target, "/shards/") != null and s.hang_shards.load(.acquire) > 0) {
+            var c = s.hang_shards.load(.acquire);
+            while (c > 0) : (c = s.hang_shards.load(.acquire)) {
+                if (s.hang_shards.cmpxchgWeak(c, c - 1, .acq_rel, .acquire) == null) {
+                    holdOpen(fd);
+                    return;
+                }
             }
         }
         if (std.mem.indexOf(u8, target, "..") != null) return write(fd, "HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n");
@@ -133,6 +159,11 @@ pub const Server = struct {
             return;
         };
         write(fd, body);
+    }
+
+    fn holdOpen(fd: std.c.fd_t) void {
+        var sink: [64]u8 = undefined;
+        while (std.c.recv(fd, sink[0..].ptr, sink.len, 0) > 0) {}
     }
 
     fn sendAll(fd: std.c.fd_t, data: []const u8) bool {
