@@ -105,9 +105,10 @@ pub fn q4Role(model: *const Model, m: Mat) bool {
 /// Tests: the tiny model has no descriptor and no model widths; q6Role skips those two checks.
 pub var q6_test_any = false;
 
-/// Whether ZINC_TRUNK_Q4=1 packs hyper/gdn_ab as q6 instead of leaving them q8 (ZINC_TRUNK_Q4_HYP=0 disables).
+/// Whether ZINC_TRUNK_Q4=1 also packs hyper/gdn_ab/mixer.up as q6 (opt-in via ZINC_TRUNK_Q4_HYP=1;
+/// default off keeps hyper/GDN gates at q8 to preserve 32K multi-hop recall).
 pub fn trunkQ4HypOn() bool {
-    return if (libc.getenv("ZINC_TRUNK_Q4_HYP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    return if (libc.getenv("ZINC_TRUNK_Q4_HYP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
 /// Whether `m` is one of the precision-sensitive hyper/gdn_ab/mixer.up matrices that
