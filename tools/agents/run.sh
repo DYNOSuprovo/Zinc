@@ -109,15 +109,42 @@ inwt() {
     done
 }
 # a hung command once held a job idle for 4 h (2026-12-09): stop pi when its session has not grown for
-# AGENT_STALL seconds and no zbuild (which waits for a slot, then has its own timeout) is running
+# AGENT_STALL seconds and no young zbuild (which waits for a slot, then has its own timeout) is running.
+# On a stall, log the last tool name (names only) and the newest zbuild's age, split queue/build via
+# zbuild's queue ticket (zbuild itself logs no such split).
 stall_watch() {
+    hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
     while kill -0 "$1" 2>/dev/null; do
         sleep 60
-        last=$(find "$traces" -maxdepth 1 -name '*.jsonl' -printf '%T@\n' | sort -n | tail -1)
-        [ -n "$last" ] || continue
-        [ $(( $(date +%s) - ${last%.*} )) -gt "${AGENT_STALL:-3000}" ] || continue
-        for p in $(inwt); do [ "$(cat "/proc/$p/comm" 2>/dev/null)" = zbuild ] && continue 2; done
-        echo "STALLED: no agent activity for $(( ${AGENT_STALL:-3000} / 60 )) min; stopping pi ($1)"
+        line=$(find "$traces" -maxdepth 1 -name '*.jsonl' -printf '%T@\t%p\n' | sort -n | tail -1)
+        [ -n "$line" ] || continue
+        now=$(date +%s)
+        [ $(( now - ${line%%.*} )) -gt "${AGENT_STALL:-3000}" ] || continue
+        zb_pid= zb_age=                       # newest (youngest) zbuild under the worktree
+        for p in $(inwt); do
+            iszb=0; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = zbuild ] && iszb=1
+            # subshell+||true: a pid that exits mid-scan must not kill the watchdog (set -e, bg subshell)
+            [ "$({ while IFS= read -r -d '' a; do case "$a" in */zbuild | zbuild) echo 1; break ;; esac; done 2>/dev/null <"/proc/$p/cmdline"; } 2>/dev/null || true)" = 1 ] && iszb=1
+            [ "$iszb" = 1 ] || continue
+            st=$(awk '{print $22}' "/proc/$p/stat" 2>/dev/null) || continue
+            age=$(( $(awk '{print int($1)}' /proc/uptime) - st / hz ))
+            { [ -z "$zb_age" ] || [ "$age" -lt "$zb_age" ]; } && { zb_age=$age; zb_pid=$p; }
+        done
+        [ -n "$zb_age" ] && [ "$zb_age" -le "${AGENT_STALL:-3000}" ] && continue
+        sess=${line#*$'\t'}
+        tool=$(tail -n 2000 "$sess" 2>/dev/null | grep -oE '"type":"toolCall","id":"[^"]*","name":"[^"]+"' | tail -1 | sed 's/.*"name":"//;s/"$//' || true)
+        [ -n "$tool" ] || tool=$(tail -n 2000 "$sess" 2>/dev/null | tr -d ' \n' | grep -oE '"type":"toolCall","id":"[^"]*","name":"[^"]+"' | tail -1 | sed 's/.*"name":"//;s/"$//' || true)
+        [ -n "$tool" ] || tool=$(tail -n 2000 "$sess" 2>/dev/null | grep -oE '"toolName":"[^"]+"' | tail -1 | sed 's/.*"toolName":"//;s/"$//' || true)
+        zb=none
+        if [ -n "$zb_age" ]; then             # ticket present = still queued, gone = building
+            q=
+            for t in "$scratch"/locks/queue/*.$zb_pid; do
+                [ -e "$t" ] || continue
+                e=$(basename "$t" | cut -d. -f2); q=$(( now - ${e:0:10} ))
+            done
+            if [ -n "$q" ]; then zb="queued ${q}s, building 0s (pid $zb_pid)"; else zb="queued 0s, building ${zb_age}s (pid $zb_pid)"; fi
+        fi
+        echo "STALLED: no agent activity for $(( ${AGENT_STALL:-3000} / 60 )) min; stopping pi ($1); last tool: ${tool:-unknown}; newest zbuild age: $zb"
         kill -TERM "$1" 2>/dev/null
         return
     done
@@ -147,6 +174,13 @@ run() {
     kill "$sw" 2>/dev/null || true
     echo "job time: $(( $(date +%s) - start )) s"
     reap
+    # timed out with a dirty tree: keep the evidence next to run.log for a continuation job
+    if [ "${rc:-}" = 124 ] && [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+        git -C "$wt" status --porcelain >"$traces/timeout-git-status.txt" 2>/dev/null || true
+        git -C "$wt" diff --stat HEAD >"$traces/timeout-git-diffstat.txt" 2>/dev/null || true
+        : >"$traces/TIMEOUT_DIRTY"
+        echo "timeout: worktree kept for a continuation (TIMEOUT_DIRTY in $traces)"
+    fi
     # free-tier quota (1,000 requests a day): say so plainly, so the job can move to another lane
     [ -n "${rc:-}" ] && tail -n 40 "$traces/run.log" 2>/dev/null | grep -qiE "\b429\b|rate.?limit|too many requests|quota exceeded" && echo "EMBER_QUOTA_HIT"
     [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null || true
@@ -161,7 +195,12 @@ run() {
         git -C "$wt" -c user.name=bybrooklyn -c user.email="$(git -C "$root" config user.email)" \
             commit -q -s -F "$logs/$job.commit" && echo "committed: $(git -C "$wt" log --oneline -1)"
     else
-        echo "nothing committed (no message at $logs/$job.commit, or no change)"
+        n=$(git -C "$wt" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+        if [ "${n:-0}" -gt 0 ]; then
+            echo "AGENT_COMMITTED: $n commits already on agent/$job"
+        else
+            echo "nothing committed (no message at $logs/$job.commit, or no change)"
+        fi
     fi
     git -C "$wt" diff origin/main...HEAD --stat >"$traces/diffstat.txt" 2>/dev/null || true
     # the build cache is 2-5 GB a job and /home filled twice (12-11, 12-12): drop it once the job is done
