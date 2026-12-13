@@ -71,6 +71,7 @@ const gpu = [_][]const u8{
     "unplanned plan (no room)",
     "PTX twin",
     "engine.fused_q_test.",
+    "engine.parity_gpu_test.",
     "engine.q6_kernel_test.",
     "engine.q6_dispatch_test.",
     "gpu.vulkan.",

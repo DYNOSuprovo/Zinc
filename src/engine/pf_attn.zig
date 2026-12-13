@@ -484,7 +484,9 @@ pub const PfAttn = struct {
     }
 
     fn ensureNv4Buf(x: *PfAttn, rows: usize, rb: usize) !void {
-        const cap = @min(rows, 4096);
+        // cap chunk rows so decodeNv4Chunk's 1D grid stays within Vulkan's 65535 workgroup minimum
+        const max_grid_rows = @max(1, (65535 * 256) / @max(1, @as(usize, x.nkv) * (x.hd / 2)));
+        const cap = @min(rows, 4096, max_grid_rows);
         if (x.nv4_cap >= cap and x.nv4_buf != 0) return;
         B.free(x.nv4_buf);
         x.nv4_buf = 0;

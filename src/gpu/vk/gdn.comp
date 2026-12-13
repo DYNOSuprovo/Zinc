@@ -165,16 +165,16 @@ void main() {
     if (ch >= cd) return;
     F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist), qkv = F32(p.qkv);
     for (uint t = 0; t < p.n; t++) {
-        float acc = w.v[K - 1] * raw.v[t * cd + ch];
-        for (uint k = 0; k + 1 < K; k++) {
-            int j = int(t) - int(K - 1) + int(k);
+        precise float acc = w.v[K - 1u] * raw.v[t * cd + ch];
+        for (uint k = 0; k + 1u < K; k++) {
+            int j = int(t) - int(K - 1u) + int(k);
             float xv = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
-            acc += w.v[k] * xv;
+            acc = fma(w.v[k], xv, acc);
         }
         qkv.v[t * cd + ch] = siluf(acc);
     }
-    for (uint k = 0; k + 1 < K; k++) {
-        int j = int(p.n) - int(K - 1) + int(k);
+    for (uint k = 0; k + 1u < K; k++) {
+        int j = int(p.n) - int(K - 1u) + int(k);
         hist.v[k * cd + ch] = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
     }
 }
@@ -196,7 +196,10 @@ void main() {
         float r2 = j2 >= 0 ? raw.v[uint(j2) * cd + ch] : hist.v[uint(3 + j2) * cd + ch];
         for (uint t = t0; t < t1; t++) {
             float r3 = raw.v[t * cd + ch];
-            float acc = fma(w2, r2, fma(w1, r1, fma(w0, r0, w3 * r3)));
+            precise float acc = w3 * r3;
+            acc = fma(w0, r0, acc);
+            acc = fma(w1, r1, acc);
+            acc = fma(w2, r2, acc);
             qkv.v[t * cd + ch] = siluf(acc);
             r0 = r1;
             r1 = r2;
@@ -205,11 +208,11 @@ void main() {
         return;
     }
     for (uint t = t0; t < t1; t++) {
-        float acc = w.v[K - 1u] * raw.v[t * cd + ch];
+        precise float acc = w.v[K - 1u] * raw.v[t * cd + ch];
         for (uint k = 0; k + 1u < K; k++) {
             int j = int(t) - int(K - 1u) + int(k);
             float xv = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
-            acc += w.v[k] * xv;
+            acc = fma(w.v[k], xv, acc);
         }
         qkv.v[t * cd + ch] = siluf(acc);
     }

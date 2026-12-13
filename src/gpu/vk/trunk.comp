@@ -361,11 +361,12 @@ void main() {
 #ifdef K_k_inject_rms_q
 PC { ptr streams, y, shy, scale, inj, w, out_, xq, xs; uint group; float eps; uint hc; } p;
 void main() {
-    uint b = BID.x, t = b / p.hc, s = b % p.hc, o = b * p.group;
-    F32 g = F32(p.streams + uint64_t(o) * 4);
-    F32 yt = F32(p.y + uint64_t(t) * p.group * 4);
+    uint b = BID.x, t = b / p.hc, s = b % p.hc;
+    uint64_t o = uint64_t(b) * uint64_t(p.group);
+    F32 g = F32(p.streams + o * 4ul);
+    F32 yt = F32(p.y + uint64_t(t) * p.group * 4ul);
     bool sh = p.shy != 0;
-    F32 shyt = F32(sh ? p.shy + uint64_t(t) * p.group * 4 : 0ul);
+    F32 shyt = F32(sh ? p.shy + uint64_t(t) * p.group * 4ul : 0ul);
     float f = F32(p.inj).v[b], sg = sh ? sigm(F32(p.scale).v[t]) : 0.f;
     if (p.group == 2048u) {
         uint wp = TID.x >> 5, ln = TID.x & 31u;
@@ -375,8 +376,8 @@ void main() {
         g.v[i0] = v0;
         g.v[i1] = v1;
         float inv = inversesqrt(blockSum(v0 * v0 + v1 * v1) / 2048.f + p.eps);
-        F32 ww = F32(p.w + uint64_t(s) * 2048ul * 4);
-        put64q(p.out_, p.xq, p.xs, o + wp * 64u, ln, v0 * inv * ww.v[i0], v1 * inv * ww.v[i1]);
+        F32 ww = F32(p.w + uint64_t(s) * 2048ul * 4ul);
+        put64q(p.out_ + o * 4ul, p.xq + o, p.xs + (o / 64ul) * 4ul, wp * 64u, ln, v0 * inv * ww.v[i0], v1 * inv * ww.v[i1]);
         return;
     }
     float ss = 0.f;
@@ -387,7 +388,7 @@ void main() {
     }
     memoryBarrierBuffer();
     float inv = inversesqrt(blockSum(ss) / float(p.group) + p.eps);
-    normQ(g, F32(p.w + uint64_t(s) * p.group * 4), p.out_, p.xq, p.xs, o, p.group, inv);
+    normQ(g, F32(p.w + uint64_t(s) * p.group * 4ul), p.out_ + o * 4ul, p.xq + o, p.xs + (o / 64ul) * 4ul, 0u, p.group, inv);
 }
 #endif
 
@@ -435,8 +436,8 @@ void main() {
         F32x4(p.out_ + (o + b1) * 4).v[0] = a1;
         float m0 = subgroupClusteredMax(max(max(abs(a0.x), abs(a0.y)), max(abs(a0.z), abs(a0.w))), 16u);
         float m1 = subgroupClusteredMax(max(max(abs(a1.x), abs(a1.y)), max(abs(a1.z), abs(a1.w))), 16u);
-        float iv0 = m0 > 0.f ? divRn(127.f, m0) : 0.f;
-        float iv1 = m1 > 0.f ? divRn(127.f, m1) : 0.f;
+        float iv0 = (m0 > 0.f && !isinf(m0) && !isnan(m0)) ? divRn(127.f, m0) : 0.f;
+        float iv1 = (m1 > 0.f && !isinf(m1) && !isnan(m1)) ? divRn(127.f, m1) : 0.f;
         U32(p.xq + o + b0).v[0] = pack4q(a0, iv0);
         U32(p.xq + o + b1).v[0] = pack4q(a1, iv1);
         if ((ln & 15u) == 0u) {

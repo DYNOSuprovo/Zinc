@@ -668,15 +668,15 @@ void xeRowsGrp(uint F, uint P, ptr tiles, ptr scales, uint pc, uint rows, uint c
                 }
                 if (act) xe_t[wb + r * 33u + s] = term;
             }
-            memoryBarrierShared();
-            barrier();
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
             if (live && ln < 4u)
                 for (uint j = 0; j < min(L, nt - t0); j += 2u) {
                     acc0[u] = acc0[u] + xe_t[wb + ln * 33u + j];
                     acc1[u] = acc1[u] + xe_t[wb + ln * 33u + j + 1u];
                 }
-            memoryBarrierShared();
-            barrier();
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
         }
     }
     if (live && ln < 4u)

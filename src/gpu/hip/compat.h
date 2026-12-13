@@ -17,7 +17,7 @@
 #define __shfl_xor_sync(m, ...) __shfl_xor(__VA_ARGS__)
 #define __shfl_sync(m, ...) __shfl(__VA_ARGS__)
 #define __ballot_sync(m, p) ((unsigned)__ballot(p))
-#define __syncwarp() ((void)0)
+#define __syncwarp() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront"); __builtin_amdgcn_wave_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront"); } while (0)
 #define zdp4a_port(a, b, c) zdp4a_generic(a, b, c)
 #endif
 

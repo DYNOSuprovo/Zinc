@@ -2678,6 +2678,32 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     }
 }
 
+test "every local header included by matvec.cu under ZINC_HIP is in hip_headers" {
+    const Sources = struct {
+        fn hasHeader(name: []const u8) bool {
+            for (hip_headers) |h| if (std.mem.eql(u8, h.name, name)) return true;
+            return false;
+        }
+        fn checkText(text: []const u8) !void {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                const t = std.mem.trim(u8, line, " \t\r");
+                if (!std.mem.startsWith(u8, t, "#include \"")) continue;
+                const rest = t["#include \"".len..];
+                const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+                const inc = rest[0..end];
+                if (std.mem.eql(u8, inc, "vision.cu")) continue; // guarded by #ifndef ZINC_HIP
+                if (!hasHeader(inc)) {
+                    std.debug.print("HIP header missing from gpu.zig hip_headers: {s}\n", .{inc});
+                    return error.MissingHipHeader;
+                }
+            }
+        }
+    };
+    try Sources.checkText(hip_src);
+    for (hip_headers) |h| try Sources.checkText(h.text);
+}
+
 test "graph records read a u32 as 4 bytes and hash pointers in full" {
     var ps: Params = .{ .n = 2 };
     ps.size[0] = 8;

@@ -9,6 +9,29 @@ uint ad_bf16(float f) {
     uint b = floatBitsToUint(f);
     return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
 }
+float sat16(float v) {
+    if (isnan(v)) return -65504.f;
+    return v < -65504.f ? -65504.f : (v > 65504.f ? 65504.f : v);
+}
+// IEEE 754 f32 -> f16 round-to-nearest-even, preserving denormals (after sat16, |v| <= 65504)
+uint ad_f16(float v) {
+    uint u = floatBitsToUint(sat16(v));
+    uint s = (u >> 16) & 0x8000u;
+    uint e = (u >> 23) & 0xffu;
+    uint m = u & 0x7fffffu;
+    if (e > 112u) {
+        uint r = m + 0xfffu + ((m >> 13) & 1u);
+        return s | (((e - 112u) << 10) + (r >> 13));
+    }
+    if (e < 102u) return s;
+    uint sh = 126u - e;
+    uint sig = 0x800000u | m;
+    uint half_bit = 1u << (sh - 1u);
+    uint q = sig >> sh;
+    uint rem = sig & ((1u << sh) - 1u);
+    if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) q++;
+    return s | q;
+}
 float ad_e4m3f(uint b) {
     uint e = (b >> 3) & 15, m = b & 7;
     if (e == 15 && m == 7) return uintBitsToFloat(0x7fc00000u);
@@ -73,32 +96,46 @@ void normRope(F32 x, F32 w, uint n, uint rot, float eps, F32 cs, F32 sn) {
     barrier();
 }
 
-// nvfp4.encodeRow of x[0..n) (in y if x is 0) into dst, a thread a 16-value block
+// nvfp4.encodeRow of x[0..n) (in y if x is 0) into dst (or shared sr when dst is 0)
+#ifdef K_k_pf_kvprep
+shared uint sr[160];
+#endif
 float xv(uint64_t x, uint i) { return x == 0 ? y[i] : F32(x).v[i]; }
+void nv4Put(uint64_t dst, uint idx, uint val) {
+#ifdef K_k_pf_kvprep
+    if (dst == 0ul) { sr[idx] = val; return; }
+#endif
+    U8(dst).v[idx] = uint8_t(val);
+}
 void nv4Row(uint64_t x, uint n, uint64_t dst) {
-    if (TID.x == 0) {
+    uint half_n = n >> 1, nblk = n >> 4;
+    if (TID.x == 0u) {
         float m = 0.f;
-        for (uint i = 0; i < n; i++)
-            if (!isinf(xv(x, i)) && !isnan(xv(x, i))) m = max(m, abs(xv(x, i)));
+        for (uint i = 0; i < n; i++) {
+            float v = xv(x, i);
+            if (!isinf(v) && !isnan(v)) m = max(m, abs(v));
+        }
         s_g = divRn(m, 2688.f);
-        put32(dst + n / 2 + n / 16, s_g);
+        uint gu = floatBitsToUint(s_g);
+        for (uint k = 0; k < 4u; k++) nv4Put(dst, half_n + nblk + k, (gu >> (8u * k)) & 0xffu);
     }
     barrier();
     float g = s_g;
-    U8 o = U8(dst);
-    for (uint b = TID.x; b < n / 16; b += BDIM.x) {
+    for (uint b = TID.x; b < nblk; b += BDIM.x) {
         float bm = 0.f;
-        for (uint i = 0; i < 16; i++)
-            if (!isnan(xv(x, b * 16 + i))) bm = max(bm, abs(xv(x, b * 16 + i)));
-        precise float g6 = 6.f * g;
-        uint sb = g > 0.f ? ad_e4m3(divRn(bm, g6)) : 0;
-        precise float ds = ad_e4m3f(sb) * g;
-        for (uint j = 0; j < 8; j++) {
-            uint lo = ds > 0.f ? ad_e2m1(divRn(xv(x, b * 16 + 2 * j), ds)) : 0;
-            uint hi = ds > 0.f ? ad_e2m1(divRn(xv(x, b * 16 + 2 * j + 1), ds)) : 0;
-            o.v[b * 8 + j] = uint8_t(lo | hi << 4);
+        for (uint i = 0; i < 16u; i++) {
+            float v = xv(x, b * 16u + i);
+            if (!isnan(v)) bm = max(bm, abs(v));
         }
-        o.v[n / 2 + b] = uint8_t(sb);
+        precise float g6 = 6.f * g;
+        uint sb = g > 0.f ? ad_e4m3(divRn(bm, g6)) : 0u;
+        precise float ds = ad_e4m3f(sb) * g;
+        for (uint j = 0; j < 8u; j++) {
+            uint lo = ds > 0.f ? ad_e2m1(divRn(xv(x, b * 16u + 2u * j), ds)) : 0u;
+            uint hi = ds > 0.f ? ad_e2m1(divRn(xv(x, b * 16u + 2u * j + 1u), ds)) : 0u;
+            nv4Put(dst, b * 8u + j, lo | (hi << 4));
+        }
+        nv4Put(dst, half_n + b, sb);
     }
     barrier();
 }
@@ -210,22 +247,24 @@ void main() { nv4Row(p.src + uint64_t(BID.x) * p.n * 4, p.n, p.dst + uint64_t(BI
 #ifdef K_k_nv4_to_16
 PC { ptr src, dst; uint64_t n_rows; uint hd, to_f16; } p;
 void main() {
-    uint64_t idx = uint64_t(BID.x) * BDIM.x + TID.x;
     uint half_hd = p.hd >> 1;
-    if (idx >= p.n_rows * uint64_t(half_hd)) return;
-    uint64_t r = idx / uint64_t(half_hd);
-    uint j = uint(idx - r * uint64_t(half_hd));
     uint rb = half_hd + (p.hd >> 4) + 4u;
-    uint64_t row = p.src + r * uint64_t(rb);
-    float sc = ad_e4m3f(uint(U8(row + half_hd + (j >> 3)).v[0])) * get32(row + half_hd + (p.hd >> 4));
-    uint b = uint(U8(row + j).v[0]);
-    float v0 = ad_e2m1f(b & 0xFu) * sc;
-    float v1 = ad_e2m1f(b >> 4) * sc;
-    uint64_t o = p.dst + (r * uint64_t(p.hd) + uint64_t(j) * 2ul) * 2ul;
-    if (p.to_f16 != 0u) {
-        U32(o).v[0] = packHalf2x16(vec2(clamp(v0, -65504.f, 65504.f), clamp(v1, -65504.f, 65504.f)));
-    } else {
-        U32(o).v[0] = ad_bf16(v0) | (ad_bf16(v1) << 16);
+    uint64_t total = p.n_rows * uint64_t(half_hd);
+    uint64_t stride = uint64_t(GDIM.x) * uint64_t(BDIM.x);
+    for (uint64_t idx = uint64_t(BID.x) * BDIM.x + TID.x; idx < total; idx += stride) {
+        uint64_t r = idx / uint64_t(half_hd);
+        uint j = uint(idx - r * uint64_t(half_hd));
+        uint64_t row = p.src + r * uint64_t(rb);
+        float sc = ad_e4m3f(uint(U8(row + half_hd + (j >> 3)).v[0])) * get32(row + half_hd + (p.hd >> 4));
+        uint b = uint(U8(row + j).v[0]);
+        float v0 = ad_e2m1f(b & 0xFu) * sc;
+        float v1 = ad_e2m1f(b >> 4) * sc;
+        uint64_t o = p.dst + (r * uint64_t(p.hd) + uint64_t(j) * 2ul) * 2ul;
+        if (p.to_f16 != 0u) {
+            U32(o).v[0] = ad_f16(v0) | (ad_f16(v1) << 16);
+        } else {
+            U32(o).v[0] = ad_bf16(v0) | (ad_bf16(v1) << 16);
+        }
     }
 }
 #endif
@@ -234,38 +273,10 @@ void main() {
 // and compact host staging (BF16 or NVFP4), matching attn.chunkPrep + kvUp bit-for-bit.
 #ifdef K_k_pf_kvprep
 PC { ptr kk, vv, tab, knorm, Kdev, Vdev, Khost, Vhost; uint nkv, hd, rot; float eps; uint flags; } p;
-shared uint sr[160];
 void doNv4(uint64_t src, uint64_t dst16, uint64_t dsth, uint hd, bool to_f16) {
     uint half_hd = hd >> 1, nblk = hd >> 4, rb = half_hd + nblk + 4u;
-    if (TID.x == 0u) {
-        float m = 0.f;
-        for (uint i = 0; i < hd; i++) {
-            float v = xv(src, i);
-            if (!isinf(v) && !isnan(v)) m = max(m, abs(v));
-        }
-        s_g = divRn(m, 2688.f);
-        uint gu = floatBitsToUint(s_g);
-        for (uint k = 0; k < 4u; k++) sr[half_hd + nblk + k] = (gu >> (8u * k)) & 0xffu;
-    }
-    barrier();
+    nv4Row(src, hd, 0ul);
     float g = s_g;
-    for (uint b = TID.x; b < nblk; b += BDIM.x) {
-        float bm = 0.f;
-        for (uint i = 0; i < 16u; i++) {
-            float v = xv(src, b * 16u + i);
-            if (!isnan(v)) bm = max(bm, abs(v));
-        }
-        precise float g6 = 6.f * g;
-        uint sb = g > 0.f ? ad_e4m3(divRn(bm, g6)) : 0u;
-        precise float ds = ad_e4m3f(sb) * g;
-        for (uint j = 0; j < 8u; j++) {
-            uint lo = ds > 0.f ? ad_e2m1(divRn(xv(src, b * 16u + 2u * j), ds)) : 0u;
-            uint hi = ds > 0.f ? ad_e2m1(divRn(xv(src, b * 16u + 2u * j + 1u), ds)) : 0u;
-            sr[b * 8u + j] = lo | (hi << 4);
-        }
-        sr[half_hd + b] = sb;
-    }
-    barrier();
     U8 oh = U8(dsth);
     for (uint i = TID.x; i < rb; i += BDIM.x) oh.v[i] = uint8_t(sr[i]);
     for (uint j = TID.x; j < half_hd; j += BDIM.x) {
@@ -275,7 +286,7 @@ void doNv4(uint64_t src, uint64_t dst16, uint64_t dsth, uint hd, bool to_f16) {
         float v1 = ad_e2m1f(b >> 4) * sc;
         uint64_t o = dst16 + uint64_t(j) * 4ul;
         if (to_f16) {
-            U32(o).v[0] = packHalf2x16(vec2(clamp(v0, -65504.f, 65504.f), clamp(v1, -65504.f, 65504.f)));
+            U32(o).v[0] = ad_f16(v0) | (ad_f16(v1) << 16);
         } else {
             U32(o).v[0] = ad_bf16(v0) | (ad_bf16(v1) << 16);
         }
@@ -299,8 +310,8 @@ void main() {
             kh.v[i] = uint16_t(kb);
             vh.v[i] = uint16_t(vb);
             if (to_f16) {
-                kdu.v[i] = uint16_t(packHalf2x16(vec2(clamp(bf(kb), -65504.f, 65504.f), 0.f)) & 0xffffu);
-                vdu.v[i] = uint16_t(packHalf2x16(vec2(clamp(bf(vb), -65504.f, 65504.f), 0.f)) & 0xffffu);
+                kdu.v[i] = uint16_t(ad_f16(bf(kb)));
+                vdu.v[i] = uint16_t(ad_f16(bf(vb)));
             } else {
                 kdu.v[i] = uint16_t(kb);
                 vdu.v[i] = uint16_t(vb);

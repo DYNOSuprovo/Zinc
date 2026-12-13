@@ -224,7 +224,7 @@ pub const XCache = struct {
             x.pin = r;
             break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];
         } else |_| try gpa.alloc(u8, nb);
-        x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows"), if (hal.metal) null else try gpu.func("k_route_rows") };
+        x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows"), if (hal.metal) null else gpu.func("k_route_rows") catch null };
         if (!hal.metal) {
             x.kb = .{
                 gpu.func("k_xe_group_rows") catch null,
