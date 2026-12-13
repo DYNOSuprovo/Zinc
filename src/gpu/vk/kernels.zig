@@ -50,11 +50,15 @@ pub const list = [_]Kernel{
     .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
+    .{ .name = "k_xpf_gu_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES" }, .dot = true },
+    .{ .name = "k_xpf_dn_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DRES" }, .dot = true },
     .{ .name = "k_xe_mv", .src = "moe", .dot = true },
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
     .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
+    .{ .name = "k_xpf_gu_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DCOOP" } },
+    .{ .name = "k_xpf_dn_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DRES", "-DCOOP" } },
 };
 
 /// Kernels of one source with no extra defines.

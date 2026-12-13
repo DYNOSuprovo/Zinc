@@ -308,7 +308,7 @@ pub const XPf = struct {
         @memset(x.res_elig, false);
         x.res_seeds = try gpa.alloc(?[2]u32, layers.len);
         @memset(x.res_seeds, null);
-        const can_res = res != null and !hal.metal and !hal.vulkan();
+        const can_res = res != null and !hal.metal;
         var n: usize = 0;
         for (layers, x.lix, 0..) |l, *ix, li| {
             ix.* = -1;

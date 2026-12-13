@@ -20,8 +20,10 @@ const hip_src: [:0]const u8 = @embedFile("../gpu/matvec.cu");
 const hip_headers = [_]hal.Header{
     .{ .name = "zinc_hip_compat.h", .text = @embedFile("../gpu/hip/compat.h") },
     .{ .name = "mv_spec.cuh", .text = @embedFile("../gpu/mv_spec.cuh") },
+    .{ .name = "mv_spec_instances.inc", .text = @embedFile("../gpu/mv_spec_instances.inc") },
     .{ .name = "mm_skinny.cuh", .text = @embedFile("../gpu/mm_skinny.cuh") },
     .{ .name = "gdn_tree.cuh", .text = @embedFile("../gpu/gdn_tree.cuh") },
+    .{ .name = "xexact.cuh", .text = @embedFile("../gpu/xexact.cuh") },
 };
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;

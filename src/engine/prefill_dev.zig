@@ -1085,7 +1085,7 @@ const lend_ms_per_gb: f64 = 200;
 /// its largest chunk; the least modelled time wins. ZINC_PF_LEND=0|1 and ZINC_XPF=0 pin
 /// those choices. `head`: bytes the lm_head would lend (0: none).
 fn resCount(m: *const Model, d: *const Dev) usize {
-    if (hal.metal or hal.vulkan()) return 0;
+    if (hal.metal) return 0;
     const xc_ = d.xc orelse return 0;
     const c = &m.cfg;
     var n: usize = 0;
