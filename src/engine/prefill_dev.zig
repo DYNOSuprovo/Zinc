@@ -315,7 +315,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const t_setup = ttft.now();
     split_off = if (libc.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     route_off = if (libc.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-    inj_rms4_off = if (libc.getenv("ZINC_INJ_RMS4")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    inj_rms4_off = if (libc.getenv("ZINC_INJ_RMS4")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
     embed_gpu_off = if (libc.getenv("ZINC_PF_EMBED_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
@@ -889,8 +889,9 @@ pub var lend_min: usize = 1024;
 var split_off = false;
 /// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
 var route_off = false;
-/// ZINC_INJ_RMS4=0: disable 4-stream fused inject-RMS (A/B).
-var inj_rms4_off = false;
+/// 4-stream fused inject-RMS: opt-in ZINC_INJ_RMS4=1 (default off: its RMS reduction and
+/// per-128 quant groups differ from k_inject_rms_q's, so default numerics stay put).
+var inj_rms4_off = true;
 /// ZINC_PF_EMBED_GPU=0: disable compact GPU embed expand (A/B).
 var embed_gpu_off = false;
 
