@@ -245,8 +245,8 @@ test "kv share: a reply cut beside a peer runs on once the peer ends (review-b11
     try rig.init(gpa, false);
     defer rig.deinit();
     // a's prompt and window (44) leave b room to start (16), not its next window beside a's
-    // pages: b is cut at its first token, a ends (4 tokens; b decodes in step with it) and
-    // b's check at its cut point (8) finds the room back
+    // pages: b pauses at its first token instead of being cut (e-pause-1), a ends (4 tokens;
+    // b decodes in step with it) and b resumes whole
     const env = Env.set(&rig.model, 61);
     defer env.restore();
     var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
@@ -259,8 +259,9 @@ test "kv share: a reply cut beside a peer runs on once the peer ends (review-b11
     var cs = [_]Client{ greedy(ids(&pa, 14), 4), greedy(ids(&pb, 15), 48) };
     defer for (&cs) |*c| c.got.deinit(gpa);
     try st.runAll(s, &rig.model, &cs);
-    try testing.expect(s.mem_cuts >= 1); // b was cut beside a
-    try expectAlone(&rig, &cs); // and runs whole: the cut was for now, not for good
+    try testing.expect(s.mem_pauses >= 1); // b paused beside a (e-pause-1: not cut)
+    try testing.expectEqual(@as(u64, 0), s.mem_cuts);
+    try expectAlone(&rig, &cs); // and runs whole
     try testing.expectEqual(@as(u64, 0), s.mem_waits);
 }
 
@@ -300,6 +301,250 @@ test "kv share: on the GPU, three long replies over the share: the oldest is nev
             try testing.expect(c.got.items.len <= want.len); // a pause changes no token
             try testing.expectEqualSlices(u32, want[0..c.got.items.len], c.got.items);
         }
+    }
+}
+
+test "kv share: three long replies over a small share all finish whole: the youngest pauses, never cut (e-pause-1)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    // equal prompts: a finished peer's history (24) is under any window total, so it is
+    // droppable; each whole is 40 in all; two fit, three do not whole (alone, one whole
+    // reply fits the share with room: 40 of 112)
+    const env = Env.set(&rig.model, 112);
+    defer env.restore();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+    defer s.destroy();
+    try s.start();
+    var pa: [16]u32 = undefined;
+    var pb: [16]u32 = undefined;
+    var pc: [16]u32 = undefined;
+    var cs = [_]Client{ greedy(ids(&pa, 21), 24), greedy(ids(&pb, 22), 24), greedy(ids(&pc, 23), 24) };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try st.runAll(s, &rig.model, &cs);
+    try expectAlone(&rig, &cs); // whole: no finish length for the youngest (or any)
+    try testing.expectEqual(@as(u64, 0), s.mem_waits);
+    try testing.expect(s.mem_pauses >= 1); // the youngest paused instead of being cut
+    try testing.expectEqual(@as(u64, 0), s.mem_cuts);
+}
+
+// e-pause-2: both replies paused for want of room; before, the oldest was cut where
+// it stopped (19 of 24 at share 68) or at the held cut. Now the oldest runs on past
+// the share within one reply window and finishes whole; the younger resumes as room
+// returns and finishes whole; the high-water is over the share by at most one window.
+test "kv share: when every reply is paused the oldest runs on one window past the share, all finish whole (e-pause-2)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, 68);
+    defer env.restore();
+    const base = pages.live_bytes.load(.monotonic);
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+    defer s.destroy();
+    try s.start();
+    var pa: [20]u32 = undefined;
+    var pb: [20]u32 = undefined;
+    var cs = [_]Client{ greedy(ids(&pa, 31), 24), greedy(ids(&pb, 32), 24) };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try st.runAll(s, &rig.model, &cs);
+    const high = s.kv_high; // before the alone runs: live_bytes is the process's
+    try expectAlone(&rig, &cs); // whole: the oldest not cut, the younger resumed whole
+    try testing.expect(s.mem_pauses >= 1);
+    try testing.expect(s.mem_overruns >= 1); // the oldest progressed past the share
+    try testing.expectEqual(@as(u64, 0), s.mem_waits);
+    try testing.expectEqual(@as(u64, 0), s.mem_cuts);
+    // at most one window over the share: whole totals (88) plus the rounding of the
+    // 4-row pages the share is counted in (a token is a share token only in count)
+    try testing.expect(high - base <= 88 * env.per + 8 * env.per);
+}
+
+test "kv share: a subagent-sized request beside a long main turn finishes whole (e-pause-1)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, 88);
+    defer env.restore();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+    defer s.destroy();
+    try s.start();
+    var pm: [16]u32 = undefined;
+    var ps: [16]u32 = undefined;
+    var cs = [_]Client{ greedy(ids(&pm, 24), 40), greedy(ids(&ps, 25), 24) };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try st.runAll(s, &rig.model, &cs);
+    try expectAlone(&rig, &cs);
+    try testing.expectEqual(@as(u64, 0), s.mem_waits);
+    try testing.expect(s.mem_pauses >= 1);
+    try testing.expectEqual(@as(u64, 0), s.mem_cuts);
+}
+
+// Review r-pause-12: the .reach-shrink defer in resumeOne ran before the
+// e-pause-2 overrun grant, so when free RAM (not the share) made reach shrink
+// while every reply was paused, the oldest deferred forever. The e-pause-2
+// test above covers the share-held path only. Deterministic: hold the
+// scheduler, admit both on a huge share, drop free RAM to zero, then tick
+// by hand with a bound (a deadlock shows as the bound expiring, not a hang).
+test "kv share: all paused and free RAM shrinks reach: oldest runs on, all finish whole (review)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const S = struct {
+        var free: ?u64 = std.math.maxInt(u64) - 1;
+        fn avail() ?u64 {
+            return free;
+        }
+    };
+    const saved_avail = kv_room.avail;
+    defer kv_room.avail = saved_avail;
+    const env = Env.set(&rig.model, 10_000); // huge share: windows are .reach, not .held
+    defer env.restore();
+    kv_room.avail = S.avail;
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+    defer s.destroy();
+    try s.start();
+    var pa: [20]u32 = undefined;
+    var pb: [20]u32 = undefined;
+    var cs = [_]Client{ greedy(ids(&pa, 31), 24), greedy(ids(&pb, 32), 24) };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    var ts: [2]std.Thread = undefined;
+    s.hold.store(true, .release);
+    s.pause();
+    s.unpause();
+    for (&cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, &rig.model });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
+    // admit both and produce one token each, then stop the world
+    var both_out = false;
+    for (0..20_000) |_| {
+        _ = s.tick();
+        var out: usize = 0;
+        for (s.active.items) |t| if (t.produced > 0) {
+            out += 1;
+        };
+        if (out == 2) {
+            both_out = true;
+            break;
+        }
+    }
+    try testing.expect(both_out);
+    S.free = 0; // free RAM now binds reach below produced+floor for both
+    // keep ticking (resumePaused retries each second); bound the wait
+    var finished = false;
+    const t_end = std.Io.Timestamp.now(testing.io, .awake).nanoseconds + @as(i64, 30 * std.time.ns_per_s);
+    while (std.Io.Timestamp.now(testing.io, .awake).nanoseconds < t_end) {
+        _ = s.tick();
+        if (s.active.items.len == 0) {
+            finished = true;
+            break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(2), .awake) catch {};
+    }
+    S.free = std.math.maxInt(u64) - 1; // restore RAM so clients drain even when stuck
+    s.hold.store(false, .release); // let the client threads drain their replies
+    for (ts) |t| t.join();
+    try testing.expect(finished); // before the fix: both stay paused here forever
+    // free RAM is truly 0, so neither reply can finish whole: each ends at
+    // today's alone count after its one overrun window (no hang, no cut
+    // while a pause would do). Both produced something.
+    for (&cs) |*c| try testing.expect(c.got.items.len > 0);
+    try testing.expect(s.mem_overruns >= 1);
+}
+
+test "kv share: /health kv_share counts overruns next to the other counters (review)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    s.mem_overruns = 7;
+    const r = try s.report(gpa);
+    defer gpa.free(r);
+    try testing.expect(std.mem.indexOf(u8, r, "\"overruns\":7") != null);
+}
+
+// Review r-pause-12: a client that leaves while its reply is paused must
+// free its pages: the paused youngest fails its keep-alive ping, tick
+// finishes it, and the oldest then finishes whole (no hang, slot freed).
+// Driven by hand like the free-RAM test: once both are paused, cancel the
+// youngest directly (its lane hook would fail the ping the same way) and
+// keep ticking with a bound.
+test "kv share: a paused reply whose client leaves frees its pages; the oldest finishes whole (review)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, 68); // the e-pause-2 shape: both pause
+    defer env.restore();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .mem_ping_ms = 0 });
+    defer s.destroy();
+    try s.start();
+    var pa: [20]u32 = undefined;
+    var pb: [20]u32 = undefined;
+    var cs = [_]Client{ greedy(ids(&pa, 31), 24), greedy(ids(&pb, 32), 24) };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    var ts: [2]std.Thread = undefined;
+    s.hold.store(true, .release);
+    s.pause();
+    s.unpause();
+    for (&cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, &rig.model });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
+    // tick until a reply is paused (share 68: the e-pause-2 shape; both may
+    // pause only for an instant before the oldest's overrun grant, so one is
+    // enough to set up the cancelled-youngest interleave)
+    var both_paused = false;
+    const t_end = std.Io.Timestamp.now(testing.io, .awake).nanoseconds + @as(i64, 30 * std.time.ns_per_s);
+    while (std.Io.Timestamp.now(testing.io, .awake).nanoseconds < t_end) {
+        _ = s.tick();
+        var n: usize = 0;
+        for (s.active.items) |t| if (t.mem_paused) {
+            n += 1;
+        };
+        if (n >= 1) {
+            both_paused = true;
+            break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(2), .awake) catch {};
+    }
+    try testing.expect(both_paused); // at least the youngest paused
+    // the youngest's client leaves: cancel set, as its failed ping would
+    if (s.active.items.len > 1) s.active.items[1].cancel.store(true, .release);
+    var finished = false;
+    while (std.Io.Timestamp.now(testing.io, .awake).nanoseconds < t_end + @as(i64, 30 * std.time.ns_per_s)) {
+        _ = s.tick();
+        if (s.active.items.len == 0) {
+            finished = true;
+            break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(2), .awake) catch {};
+    }
+    s.hold.store(false, .release);
+    for (ts) |t| t.join();
+    try testing.expect(finished); // the paused replies drain, the slot frees
+    try testing.expect(s.mem_pauses >= 1);
+    try expectAlone(&rig, cs[0..1]); // the oldest runs whole once freed
+    // both slots back to idle: the paused reply's pages were freed
+    for (slots.busy, 0..) |b, i| {
+        if (i < 2) try testing.expect(!b);
     }
 }
 

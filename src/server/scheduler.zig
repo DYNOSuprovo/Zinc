@@ -91,6 +91,7 @@ pub const Scheduler = struct {
     mem_timeouts: u64 = 0, // and gave up
     mem_pauses: u64 = 0, // replies paused for a window younger requests held
     mem_cuts: u64 = 0, // replies cut beside requests in flight (for now: they may recover)
+    mem_overruns: u64 = 0, // oldest-paused windows granted past the share (e-pause-2)
     reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
     kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
     // serve's system prompt prefix (warm): pending (under `lock`), then the last result
@@ -779,14 +780,28 @@ pub const Scheduler = struct {
     /// saved, as for a prompt; issue #73). At the first token, then every replyFloor()
     /// tokens; budget never drops below produced. The next window is the reply's KV
     /// reserved against the others (kv_share.charge); short of it, idle holders go first,
-    /// and a request alone is counted as today. When requests in flight hold it, the reply
-    /// pauses while a younger one runs (resumePaused), else (the youngest) it is cut where
-    /// it fits beside them.
+    /// and a request alone is counted as today. When requests in flight hold its window,
+    /// the reply pauses instead of being cut (owner decision 12-12, e-pause-1): an older
+    /// request has priority whatever its state, and a progressing peer may free room by
+    /// ending. It resumes in resumePaused; the cut in setWindow's `.held` is only the
+    /// fallback when nothing else can progress (lane e-pause-2).
     fn recheck(s: *Scheduler, t: *Ticket) void {
         s.makeRoomFor(t);
         const n = kv_share.next(s, t, s.windowEnd(t));
-        if (n == .held and kv_share.younger(s, t)) return s.pauseFor(t);
+        if (n == .reach and rShrinks(s, t, n)) return s.pauseFor(t);
+        if (n == .held and kv_share.othersActive(s, t.slot)) return s.pauseFor(t); // any peer may free room; cut only alone
         s.setWindow(t, n);
+    }
+
+    /// Whether a `.reach` window would shrink t's alone budget below what it already
+    /// produced a window for, while a peer still holds a slot (or its finished KV is
+    /// still live in the share): pause instead (e-pause-1). Alone with nothing left to
+    /// free, today's count applies.
+    fn rShrinks(s: *Scheduler, t: *const Ticket, n: kv_share.Next) bool {
+        return switch (n) {
+            .reach => |r| r -| t.prompt.len < t.budget and kv_share.peersLive(s, t.slot),
+            .held => false,
+        };
     }
 
     /// The slots' own budget: idle conversations make room for t's next stretch (#73).
@@ -802,15 +817,18 @@ pub const Scheduler = struct {
     }
 
     /// After a check. `.reach`, today's count (alone): the budget follows it, and a cut
-    /// beside others before is undone. `.held` (the youngest; requests in flight hold its
-    /// window): cut where it fits beside them for now, and checked again at that point, so it
-    /// runs on if room has come back by then (review-b11 F3). Never below what it produced.
+    /// beside others before is undone. `.held` (requests in flight hold its window; only
+    /// resumePaused's fallback reaches it now): cut where it fits beside them for now, and
+    /// checked again at that point, so it runs on if room has come back by then
+    /// (review-b11 F3). Never below what it produced.
     fn setWindow(s: *Scheduler, t: *Ticket, n: kv_share.Next) void {
         const floor = @max(1, engine.kv_room.replyFloor());
         const was = t.budget;
         t.mem_paused = false;
         switch (n) {
             .reach => |r| {
+                // a reply never loses its alone budget to a peer's held KV: pause (the
+                // caller decides) rather than shrink; alone, today's count applies.
                 t.mem_alone = @max(t.produced, @min(t.mem_alone, r -| t.prompt.len));
                 t.budget = t.mem_alone;
                 t.checked = t.produced +| floor;
@@ -833,9 +851,8 @@ pub const Scheduler = struct {
         t.mem_ping = at;
     }
 
-    /// Paused replies (recheck), oldest first: on again once their window is had, or cut
-    /// where they fit when no younger request runs any more. Looked at when a request has
-    /// ended (or each second); their clients get keep-alives meanwhile.
+    /// Paused replies (recheck), oldest first: on again once their window is had. Looked
+    /// at when a request has ended (or each second); their clients get keep-alives meanwhile.
     fn resumePaused(s: *Scheduler) void {
         var i: usize = 0;
         while (i < s.active.items.len) {
@@ -853,7 +870,48 @@ pub const Scheduler = struct {
         t.mem_tried = at;
         s.makeRoomFor(t);
         const n = kv_share.next(s, t, s.windowEnd(t));
-        if (n == .held and kv_share.younger(s, t)) return false;
+        // paused peers hold no forward window (kv_share.charge skips them), so a paused
+        // reply beside only paused peers reaches as today's count; any progressing peer
+        // may free room, so t waits for its end (bumping `ended`) rather than being cut.
+        if (n == .held and kv_share.peerProgressing(s, t)) return false; // a peer may free room by ending
+        if (n == .held and kv_share.older(s, t)) return false; // an older paused reply resumes first
+        // rShrinks defers only while a peer can progress and free room; when all
+        // are paused nothing frees it, so the oldest must run on (e-pause-2
+        // below) instead of deferring forever (review r-pause-12).
+        if (n == .reach and rShrinks(s, t, n) and !kv_share.allPaused(s)) return false;
+        // e-pause-2: every running request paused. The oldest progresses even past
+        // the share, at most one reply window in all (never cut while a pause would
+        // do); the others resume as room returns when it ends. Logged once a window.
+        if (kv_share.allPaused(s) and !kv_share.older(s, t)) {
+            const floor = @max(1, engine.kv_room.replyFloor());
+            const want = @min(t.mem_alone, t.produced +| floor - t.mem_over);
+            if (want > t.produced) {
+                const over = @min(floor - t.mem_over, want - t.produced);
+                s.mem_overruns += 1;
+                if (!builtin.is_test) std.debug.print("zn serve: every reply paused for memory: the oldest (slot {d}, {d} tokens in) runs on {d} tokens past the KV share; the others stay paused\n", .{ t.slot, t.produced, over });
+                t.mem_over += over;
+                t.budget = want;
+                t.checked = want;
+                t.mem_paused = false;
+                s.ended +%= 1;
+                return false;
+            }
+            // window overrun spent: cut the youngest paused peer (its pages free
+            // room for the oldest to run on whole, as before e-pause-1/2 the
+            // youngest was the one cut); with no younger paused peer, fall
+            // through to the held cut (nothing can progress). Only t is cut
+            // here, so a sole paused request still ends as today's alone count.
+            if (kv_share.youngestPausedAfter(s, t)) |y| {
+                y.mem_paused = false;
+                y.budget = y.produced;
+                y.checked = y.produced;
+                if (y.budget < y.mem_alone) s.mem_cuts += 1;
+                y.truncated = true;
+                s.finish(y);
+                s.ended +%= 1; // a paused peer may pass again now
+                return false;
+            }
+        }
         s.ended +%= 1; // a waiting request may pass again
         s.setWindow(t, n);
         if (t.produced < t.budget) return false;
@@ -1267,7 +1325,7 @@ pub const Scheduler = struct {
         defer alloc.free(pc);
         const w = s.lastWarm();
         const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
-        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.reclaimed, pc });
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"overruns\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.mem_overruns, s.reclaimed, pc });
     }
 };
 

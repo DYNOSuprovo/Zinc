@@ -28,7 +28,7 @@ pub fn charge(s: *Scheduler, slot: usize, own: ?*const Ticket) u64 {
     };
     var res: u64 = 0;
     for (s.active.items) |t| {
-        if (t.spec or t.slot_released or t.slot == slot) continue; // own: on `slot`, or not in yet
+        if (t.spec or t.slot_released or t.slot == slot or t.mem_paused) continue; // own, or paused: it holds no forward window
         const ss = &(s.slots.sessions[t.slot] orelse continue);
         // to its next check, at least the first window (it was admitted with; checked is 1
         // until its first token's recheck)
@@ -41,6 +41,41 @@ pub fn charge(s: *Scheduler, slot: usize, own: ?*const Ticket) u64 {
 /// Whether another request holds a slot (decoding or prefilling): its end frees room.
 pub fn othersActive(s: *Scheduler, slot: usize) bool {
     for (s.active.items) |t| if (!t.spec and !t.slot_released and t.slot != slot) return true;
+    return false;
+}
+
+/// Whether any other slot still holds KV pages in the share (a peer decoding, paused,
+/// or finished but not yet dropped): live_bytes counts it, so a `.reach` shrink can
+/// still be a peer's doing, not today's alone count (e-pause-1).
+pub fn peersLive(s: *Scheduler, slot: usize) bool {
+    for (s.slots.sessions, 0..) |*x, i| {
+        if (i == slot) continue;
+        const ss = if (x.*) |*v| v else continue;
+        if (ownPages(ss, null) > 0) return true;
+    }
+    return false;
+}
+
+/// Whether some other request is progressing (decoding or prefilling, not paused): its
+/// end or its growth coming due frees room, so t pauses rather than being cut (e-pause-1).
+/// Excluding t itself keeps the sole request (every peer paused) running rather than all
+/// paused forever: its own growth drives the freeing check it faces.
+pub fn peerProgressing(s: *Scheduler, t: *const Ticket) bool {
+    for (s.active.items) |x| {
+        if (x == t or x.spec or x.slot_released or x.mem_paused or x.cancel.load(.acquire)) continue;
+        if (x.fed < x.prompt.len or x.grow_mode and x.growPending()) return true;
+        if (!x.grow_mode or x.ended) return true;
+    }
+    return false;
+}
+
+/// Whether an older request (admitted before t) still holds its slot: t may pause for it
+/// even while it is itself paused, so the oldest is never cut beside a paused younger one.
+pub fn older(s: *Scheduler, t: *const Ticket) bool {
+    for (s.active.items) |x| {
+        if (x == t) return false;
+        if (!x.spec and !x.slot_released) return true;
+    }
     return false;
 }
 
@@ -99,8 +134,8 @@ pub fn next(s: *Scheduler, t: *const Ticket, want: usize) Next {
 }
 
 /// A request admitted after t still holds its slot (decodes, prefills, or is paused
-/// itself): t may pause for it. Only the youngest is ever cut, so a paused younger one
-/// counts too: t stays paused, and the youngest goes on or is cut first.
+/// itself): t may pause for it. A paused younger one counts too: t stays paused, and
+/// the youngest goes on or is cut first.
 pub fn younger(s: *Scheduler, t: *const Ticket) bool {
     var after = false;
     for (s.active.items) |x| {
@@ -112,6 +147,37 @@ pub fn younger(s: *Scheduler, t: *const Ticket) bool {
 fn anyPaused(s: *Scheduler) bool {
     for (s.active.items) |t| if (t.mem_paused) return true;
     return false;
+}
+
+/// Whether every running (slot-holding, non-cancelled) request is paused for want of
+/// room: nothing can free it except progress, so the oldest must run past the share
+/// by at most one window (Scheduler.resumeOne, e-pause-2). A progressing peer frees
+/// room by ending instead, so this is false then; cancelled tickets are tick's to finish.
+pub fn allPaused(s: *Scheduler) bool {
+    var any = false;
+    for (s.active.items) |t| {
+        if (t.spec or t.slot_released or t.cancel.load(.acquire)) continue;
+        any = true;
+        if (!t.mem_paused) return false;
+    }
+    return any;
+}
+
+/// The youngest paused, slot-holding, non-cancelled request after `t` (or null): when
+/// the oldest's one overrun window is spent and every peer is paused, cutting the
+/// youngest frees its pages so the oldest can run on whole, as before e-pause-1/2
+/// the youngest was the one cut (review r-pause-12: GPU oldest cut at 25/40).
+pub fn youngestPausedAfter(s: *Scheduler, t: *const Ticket) ?*Ticket {
+    var after = false;
+    var best: ?*Ticket = null;
+    for (s.active.items) |x| {
+        if (x == t) {
+            after = true;
+        } else if (after and !x.spec and !x.slot_released and !x.cancel.load(.acquire) and x.mem_paused) {
+            best = x;
+        }
+    }
+    return best;
 }
 
 pub const Freed = enum { saved, entry, idle };
