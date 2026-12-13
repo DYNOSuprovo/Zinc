@@ -133,7 +133,7 @@ pub const Agent = struct {
         const tok: *const bpe.Tokenizer = if (a.eng_is_stub) undefined else a.eng.tok;
         // A harness path (local zn chat -p): the doom guard and the session
         // repeat guard are on, as for every other harness turn.
-        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps, .doom_guard = true };
+        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps, .doom_guard = true, .harness = true };
     }
 
     /// `max_steps` 0: the registry's default (8).
@@ -291,6 +291,7 @@ const Gen = struct {
             .reasoning = live.reasoning,
             .calls = out_calls,
             .truncated = cut or live.dec.cut_tool,
+            .dropped_call = live.dec.tool_in_think,
             .reused = s.reused_tokens,
             .prompt_ns = usage.prompt_ns,
             .work_ns = usage.work_ns,

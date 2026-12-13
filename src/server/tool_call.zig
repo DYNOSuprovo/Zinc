@@ -16,6 +16,16 @@ pub const Parsed = struct {
     }
 };
 
+/// Why a parse fell short (tool_fail.zig), or null for a clean call. Set only
+/// on the failure paths; the name/arguments are what the old parser produced.
+pub const Fault = struct {
+    kind: @import("tool_fail.zig").Kind,
+    detail: []const u8 = "",
+};
+
+/// Parse result plus its fault, when any.
+pub const Check = struct { call: Parsed, fault: ?Fault = null };
+
 fn field(v: ?Value, key: []const u8) ?Value {
     const val = v orelse return null;
     return if (val == .object) val.object.get(key) else null;
@@ -136,19 +146,29 @@ fn paramEnd(s: []const u8) ?usize {
 }
 
 pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed {
-    if (std.mem.indexOf(u8, body, "<function=") == null) if (try parseJson(alloc, body)) |j| return j;
+    return (try check(alloc, body, tools)).call;
+}
+
+/// `parse`, plus the failure kind when the body is unparseable or a parameter
+/// was dropped (unterminated). Still never rejects: the result is the old one.
+pub fn check(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Check {
+    if (std.mem.indexOf(u8, body, "<function=") == null) if (try parseJson(alloc, body)) |j| return .{ .call = j };
     var args: std.ArrayList(u8) = .empty;
     errdefer args.deinit(alloc);
     try args.append(alloc, '{');
+    var fault: ?Fault = null;
 
     const open = "<function=";
     const fpos = std.mem.indexOf(u8, body, open) orelse {
         try args.append(alloc, '}');
-        return .{ .name = "unknown_tool", .arguments = try args.toOwnedSlice(alloc) };
+        const t = std.mem.trim(u8, body, " \t\r\n");
+        @import("tool_fail.zig").note(.unparseable, if (t.len > 0) t[0..@min(t.len, 48)] else "empty tool call");
+        return .{ .call = .{ .name = "unknown_tool", .arguments = try args.toOwnedSlice(alloc) }, .fault = .{ .kind = .unparseable } };
     };
     const after = body[fpos + open.len ..];
     const gt = std.mem.indexOfScalar(u8, after, '>') orelse after.len;
     const name = std.mem.trim(u8, after[0..gt], " \t\r\n");
+    if (gt == after.len) fault = .{ .kind = .unparseable, .detail = "unterminated <function=" };
 
     // (key, rendered value) in first-seen order; a repeated key overwrites in
     // place, keeping its first position (the reference's `args[key] = ...`).
@@ -159,10 +179,16 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed 
     while (true) {
         const ppos = paramStart(rest, 0) orelse break;
         const p = rest[ppos + "<parameter=".len ..];
-        const pgt = std.mem.indexOfScalar(u8, p, '>') orelse break;
+        const pgt = std.mem.indexOfScalar(u8, p, '>') orelse {
+            fault = .{ .kind = .unparseable, .detail = "unterminated <parameter=" };
+            break;
+        };
         const key = std.mem.trim(u8, p[0..pgt], " \t\r\n");
         const tail = p[pgt + 1 ..];
-        const end = paramEnd(tail) orelse break;
+        const end = paramEnd(tail) orelse {
+            fault = .{ .kind = .unparseable, .detail = key };
+            break;
+        };
         const value = inner(tail[0..end]);
         rest = tail[end + "</parameter>".len ..];
 
@@ -185,7 +211,10 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed 
     }
     for (seen.values()) |v| alloc.free(v);
     try args.append(alloc, '}');
-    return .{ .name = name, .arguments = try args.toOwnedSlice(alloc) };
+    if (fault) |f| {
+        @import("tool_fail.zig").note(f.kind, if (f.detail.len > 0) f.detail else name);
+    }
+    return .{ .call = .{ .name = name, .arguments = try args.toOwnedSlice(alloc) }, .fault = fault };
 }
 
 test "values are typed by the schema and stay strings otherwise" {
@@ -288,4 +317,21 @@ test "the JSON form parses to its tool" {
     defer b.deinit(alloc);
     try std.testing.expectEqualStrings("f", b.name);
     try std.testing.expectEqualStrings("{\"x\":1}", b.arguments);
+}
+
+test "check: dropped parameter and garbage count as unparseable, a clean call does not" {
+    const alloc = std.testing.allocator;
+    const c0 = @import("tool_fail.zig").counts()[0];
+    const a = try check(alloc, "<function=f>\n<parameter=x>\n1\n</parameter>\n<parameter=y>\n2\n</function>", null);
+    defer a.call.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"x\": \"1\"}", a.call.arguments);
+    try std.testing.expectEqual(@as(usize, @intCast(c0 + 1)), @as(usize, @intCast(@import("tool_fail.zig").counts()[0])));
+    const b = try check(alloc, "garbage", null);
+    defer b.call.deinit(alloc);
+    try std.testing.expectEqualStrings("unknown_tool", b.call.name);
+    try std.testing.expectEqual(@as(usize, @intCast(c0 + 2)), @as(usize, @intCast(@import("tool_fail.zig").counts()[0])));
+    const c = try check(alloc, "<function=f>\n<parameter=x>\n1\n</parameter>\n</function>", null);
+    defer c.call.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, @intCast(c0 + 2)), @as(usize, @intCast(@import("tool_fail.zig").counts()[0])));
+    try std.testing.expect(c.fault == null);
 }

@@ -242,6 +242,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
             .last = timing,
             .round = round,
             .warm_shells = eng.warm_shells,
+            .tool_failures = toolFailures(),
         },
     }, .{ .emit_null_optional_fields = false });
 }
@@ -290,6 +291,14 @@ pub fn readyTable(planned: ledger.Planned, out: *std.Io.Writer) !void {
 }
 
 const CacheOut = struct { hits: u64, lookups: u64, fills: u64, hit_rate: ?f64, uses: u64, served: u64, served_rate: ?f64 };
+
+/// Dropped/failed tool calls by kind (tool_fail.zig counters), for /zinc/stats.
+const ToolFailures = struct { unparseable: u64, unknown_tool: u64, schema_mismatch: u64, truncated: u64, in_thinking: u64 };
+
+fn toolFailures() ToolFailures {
+    const c = @import("tool_fail.zig").counts();
+    return .{ .unparseable = c[0], .unknown_tool = c[1], .schema_mismatch = c[2], .truncated = c[3], .in_thinking = c[4] };
+}
 
 test "parse /proc/stat and meminfo fields" {
     var cpus: [4]Cpu = undefined;
@@ -351,6 +360,8 @@ test "stats JSON: cpu on the second call, last timings, nulls left out" {
     try std.testing.expectEqual(@as(f64, 2000), num(e.get("last").?.object.get("prefill_tok_s").?));
     try std.testing.expectEqual(@as(f64, 50), num(e.get("last").?.object.get("decode_tok_s").?));
     try std.testing.expectEqual(@as(f64, 61.5), num(e.get("last").?.object.get("ttft_ms").?));
+    const tf = e.get("tool_failures").?.object;
+    try std.testing.expect(tf.get("unparseable") != null and tf.get("unknown_tool") != null and tf.get("schema_mismatch") != null and tf.get("truncated") != null and tf.get("in_thinking") != null);
     try std.testing.expect(e.get("experts") == null);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"experts\":\"locked\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"context\":{\"used\":5,\"limit\":64}") != null);

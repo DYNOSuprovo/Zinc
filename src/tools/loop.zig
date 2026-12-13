@@ -97,6 +97,9 @@ pub const StepOut = struct {
     /// so its calls (none can follow </think> in that reply) are not run.
     answered_now: bool = false,
     stop: ?[]const u8 = null, // the request stop string that ended the reply
+    /// A call the decoder dropped this step ("truncated"/"in_thinking", stream_decoder);
+    /// the harness loop feeds it back as a tool error instead of ending silently.
+    dropped_call: []const u8 = "",
     reused: usize = 0, // prompt tokens the session already had
     prompt_ns: u64 = 0,
     work_ns: u64 = 0,
@@ -155,6 +158,10 @@ pub const Env = struct {
     /// Harness callers only (zn chat / agent loop): stop a doom-looping turn.
     /// A plain /v1 caller never gets its reply cut or altered for repetition.
     doom_guard: bool = false,
+    /// Harness turn: an unknown/out-of-schema call is fed back as a tool error
+    /// (counted + logged) instead of ending the turn as a client call. Set from
+    /// turn_mode.features().harness; API turns keep routing to the client.
+    harness: bool = false,
 };
 
 pub const Turn = struct {
@@ -445,7 +452,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
         // a stop in the generation ended it at a token: its calls are cancelled below
         if (sink.isStopped()) o.stopped = true;
-        if (r.calls.len == 0) {
+        const dropped = if (env.harness and !o.stopped) r.dropped_call else ""; // API turns: counted+logged in the decoder, reply ends as before
+        if (r.calls.len == 0 and dropped.len == 0) {
             // the turn ends on this reply with no call to run: one it left open (a cut) or that
             // the generator dropped (a stop string, a server stop) is not in its ids, which end
             // before it, so no call is replayed without a result
@@ -457,6 +465,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             if (r.reasoning >= r.ids.len) o.ids = try closeThink(a, env.tok, turn.thinking, o.ids);
             break;
         }
+
         // a truncated generation that already completed calls still runs them (below),
         // then ends: dropping completed calls would lose their tool_start/tool_end.
         // "Answer now" while this step generated: its calls are cancelled (pairing kept
@@ -485,8 +494,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
         } else |_| {}
         for (r.calls) |raw| {
-            // (the last step was not asked for calls: one it wrote anyway may not parse)
-            const p = tool_call.parse(a, raw, offered_tools) catch |e| if (cut == .limit or cut == .stop) tool_call.Parsed{ .name = "unknown_tool", .arguments = try a.dupe(u8, "{}") } else return e;
+            // (the last step was not asked for calls: one it wrote anyway may not parse;
+            // check() never rejects a body, only on allocation, as parse did)
+            const chk: tool_call.Check = tool_call.check(a, raw, offered_tools) catch |e| if (cut == .limit or cut == .stop) .{ .call = .{ .name = "unknown_tool", .arguments = try a.dupe(u8, "{}") } } else return e;
+            const p = chk.call;
             // truncated: a looping generation repeats one call; run each distinct (name+args) once
             if (r.truncated) {
                 var dup = false;
@@ -506,8 +517,25 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 if (dup) continue;
             }
             // only built-ins this turn offered: without the grammar a page could name any
-            // (the step limit's calls all stay here, as steps that did not run)
-            if (cut == .limit or cut == .stop or (env.reg.find(p.name) != null and offered(offered_tools, p.name))) {
+            const is_builtin = env.reg.find(p.name) != null and offered(offered_tools, p.name);
+            if (env.harness and chk.fault != null and cut == null) {
+                // An unparseable body (dropped parameter) or an unknown name is a
+                // failure the model can fix in a harness turn, not a run/client
+                // call: one counted line (tool_call.check) + tool error fed back.
+                const names = try availableNames(a, env, offered_tools);
+                try client.append(a, .{ .name = "__tool_error__", .arguments = try @import("../server/tool_fail.zig").message(a, .unparseable, p.name, chk.fault.?.detail, names) });
+                continue;
+            }
+            if (!is_builtin and env.harness and !listed(offered_tools, p.name) and (cut == null or cut == .limit)) {
+                // on a harness turn a limit-cut unknown call keeps its failure
+                // text (counted once) in the closing ids instead of a NoSuchTool step
+                @import("../server/tool_fail.zig").note(.unknown_tool, p.name);
+                const names = try availableNames(a, env, offered_tools);
+                try client.append(a, .{ .name = "__tool_error__", .arguments = try @import("../server/tool_fail.zig").message(a, .unknown_tool, p.name, "", names) });
+                continue;
+            }
+            // (the step limit's/stop's calls all stay here, as steps that did not run)
+            if (cut == .limit or cut == .stop or is_builtin) {
                 try builtin.append(a, p);
                 try repeat.append(a, false);
             } else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
@@ -518,9 +546,89 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             o.round.decode_ns += d;
             o.round.decode_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
         }
+        // A completed call beside a dropped one still runs; the error rides
+        // along as a client entry and is fed back with the tool results below.
+        if (dropped.len > 0 and builtin.items.len == 0 and client.items.len == 0) {
+            const kind: @import("../server/tool_fail.zig").Kind = if (std.mem.eql(u8, dropped, "in_thinking")) .in_thinking else .truncated;
+            const names = try availableNames(a, env, offered_tools);
+            try client.append(a, .{ .name = "__tool_error__", .arguments = try @import("../server/tool_fail.zig").message(a, kind, "", "", names) });
+        }
+        // A dropped call beside completed builtins: its error is appended
+        // after their results (below) so the model sees every failure.
+        var dropped_text: ?[]const u8 = null;
+        if (dropped.len > 0 and builtin.items.len > 0) {
+            const kind: @import("../server/tool_fail.zig").Kind = if (std.mem.eql(u8, dropped, "in_thinking")) .in_thinking else .truncated;
+            const names = try availableNames(a, env, offered_tools);
+            dropped_text = try @import("../server/tool_fail.zig").message(a, kind, "", "", names);
+        }
         if (client.items.len > 0) { // the client's tools: back to it (built-ins beside them wait)
-            for (client.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
-            o.client_calls = client.items;
+            // Harness tool errors (__tool_error__) are fed back in this turn's history
+            // as tool results and the loop continues; a real client call ends it.
+            // The pseudo-call never reaches the client: beside a real call it is
+            // answered (with its dropped sibling) in the stored ids instead.
+            var real_client = false;
+            for (client.items) |c| if (!std.mem.eql(u8, c.name, "__tool_error__")) {
+                real_client = true;
+            };
+            if (!real_client) {
+                var segs0: std.ArrayList(Seg) = .empty;
+                try segs0.append(a, .{ .text = "<|im_end|>\n", .special = true });
+                for (client.items) |c| {
+                    try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs0.append(a, .{ .text = c.arguments, .special = false });
+                    try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                }
+                try segs0.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+                // Nothing can answer them after this step (the limit, a truncated
+                // reply, answer-now): close the turn with the errors in the ids,
+                // as the below path does for calls that ran. No client call goes out.
+                if (cut != null or r.truncated) {
+                    o.ids_steps = true;
+                    const keep = beforeOpenCall(env.tok, r);
+                    o.kv_ahead = true; // the stored ids end in the error tail, not the session's: prime back next turn
+                    const tail0 = try env.tok.encodeSegments(a, segs0.items);
+                    o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail0 }));
+                    if (cut == .limit) o.truncated = true;
+                    break;
+                }
+                const tail0 = try env.tok.encodeSegments(a, segs0.items);
+                o.ids_steps = true;
+                ids = try std.mem.concat(a, u32, &.{ history, tail0 });
+                continue;
+            }
+            if (dropped_text == null and std.mem.indexOf(u8, dropped, "__none__") == null) {
+                for (client.items) |c| if (std.mem.eql(u8, c.name, "__tool_error__")) {
+                    dropped_text = c.arguments;
+                };
+            }
+            var real: std.ArrayList(Call) = .empty;
+            for (client.items) |c| if (!std.mem.eql(u8, c.name, "__tool_error__")) try real.append(a, c);
+            for (real.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
+            o.client_calls = real.items;
+            // The ids answer every call they hold plus any dropped error; a real
+            // client call beside built-ins waits (as before), but its error text
+            // and a dropped sibling ride the stored ids, never a pseudo-call event.
+            if (dropped_text != null or builtin.items.len > 0) {
+                var segs0: std.ArrayList(Seg) = .empty;
+                try segs0.append(a, .{ .text = "<|im_end|>\n", .special = true });
+                for (builtin.items) |p| {
+                    try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs0.append(a, .{ .text = Cut.limit.text(), .special = false });
+                    try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                    _ = p;
+                }
+                if (dropped_text) |dt| {
+                    try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs0.append(a, .{ .text = dt, .special = false });
+                    try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                }
+                try segs0.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+                o.ids_steps = true;
+                const keep = beforeOpenCall(env.tok, r);
+                o.kv_ahead = keep < r.ids.len;
+                const tail0 = try env.tok.encodeSegments(a, segs0.items);
+                o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail0 }));
+            }
             break;
         }
         const t_execute = nowNs();
@@ -630,6 +738,11 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             const d = nowNs() - t_execute;
             o.round.execute_ns += d;
             o.round.execute_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
+        }
+        if (dropped_text) |dt| {
+            try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+            try segs.append(a, .{ .text = dt, .special = false });
+            try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
         }
         const t_prefill = nowNs();
         try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
@@ -904,6 +1017,133 @@ pub const Seg = struct { text: []const u8, special: bool };
 
 /// `name` is among the turn's tools (OpenAI {function:{name}}, or Anthropic/Responses
 /// with a top-level name); no list: every built-in.
+/// A schema mismatch for `name`: required property missing, a declared
+/// property of the wrong JSON type, or (closed schema) an undeclared key.
+/// Returns an owned detail string the model can act on, or null when it fits.
+/// The schema comes from the registry tool (its real schema), so deferred
+/// stubs (additionalProperties) never mismatch.
+fn schemaProblem(a: std.mem.Allocator, env: Env, name: []const u8, args: Value) !?[]u8 {
+    const t = env.reg.find(name) orelse return null;
+    if (t.deferred and !t.loaded) return null; // unloaded stubs are open schemas
+    var schema = std.json.parseFromSlice(Value, a, if (t.loaded and t.full_schema.len > 0) t.full_schema else t.schema, .{}) catch return null;
+    defer schema.deinit();
+    const root = schema.value;
+    const props = if (root == .object) root.object.get("properties") orelse return null else return null;
+    if (props != .object or args != .object) return null;
+    if (root.object.get("required")) |req| {
+        if (req == .array) {
+            for (req.array.items) |r| {
+                if (r != .string) continue;
+                if (!args.object.contains(r.string)) return try std.fmt.allocPrint(a, "missing required argument '{s}'", .{r.string});
+            }
+        }
+    }
+    var it = args.object.iterator();
+    while (it.next()) |kv| {
+        const spec = props.object.get(kv.key_ptr.*);
+        if (spec == null) {
+            const closed = if (root.object.get("additionalProperties")) |ap| ap == .bool and !ap.bool else false;
+            if (closed) return try std.fmt.allocPrint(a, "unknown argument '{s}' for {s}", .{ kv.key_ptr.*, name });
+            continue;
+        }
+        if (typeMismatch(spec.?, kv.value_ptr.*)) return try std.fmt.allocPrint(a, "argument '{s}' has the wrong type (expected {s})", .{ kv.key_ptr.*, typeName(spec.?) });
+    }
+    return null;
+}
+
+/// The declared types of a property ("null" allowed, unions split), empty
+/// when it declares none (any value fits).
+fn typeNames(spec: Value, out: *[2][]const u8) []const []const u8 {
+    if (spec != .object) return &.{};
+    const ty = spec.object.get("type") orelse return &.{};
+    if (ty == .string) {
+        out[0] = ty.string;
+        return out[0..1];
+    }
+    if (ty == .array) {
+        var n: usize = 0;
+        for (ty.array.items) |alt| {
+            if (alt != .string) continue;
+            if (n < 2) {
+                out[n] = alt.string;
+                n += 1;
+            } else return &.{}; // 3+ alternatives: any mismatched reading is ours to get wrong; let it run
+        }
+        return out[0..n];
+    }
+    return &.{};
+}
+
+fn typeMismatch(spec: Value, v: Value) bool {
+    var buf: [2][]const u8 = undefined;
+    const wants = typeNames(spec, &buf);
+    if (wants.len == 0) return false;
+    for (wants) |want| {
+        const ok = switch (v) {
+            .null => std.mem.eql(u8, want, "null"),
+            .string => std.mem.eql(u8, want, "string"),
+            .integer => std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "number"),
+            .float => std.mem.eql(u8, want, "number"),
+            .bool => std.mem.eql(u8, want, "boolean"),
+            .array => std.mem.eql(u8, want, "array"),
+            .object => std.mem.eql(u8, want, "object"),
+            else => false,
+        };
+        if (ok) return false;
+    }
+    return true;
+}
+
+fn typeName(spec: Value) []const u8 {
+    var buf: [2][]const u8 = undefined;
+    for (typeNames(spec, &buf)) |t| if (!std.mem.eql(u8, t, "null")) return t;
+    return "string";
+}
+
+/// The error text + Step for a call that never ran (schema mismatch): the
+/// model sees it as a tool result and the turn continues.
+fn schemaStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u8, problem: []const u8, available: []const []const u8) !Called {
+    const a = o.arena.allocator();
+    @import("../server/tool_fail.zig").note(.schema_mismatch, name);
+    const text = try @import("../server/tool_fail.zig").message(a, .schema_mismatch, name, problem, available);
+    var idb: [approvals.id_len]u8 = undefined;
+    const id = try a.dupe(u8, approvals.nextId(&idb));
+    const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = "Arguments do not match the schema", .ms = 0, .preview = try tool.clip(a, text, 300), .text = text };
+    try sendEnd(a, sink, step);
+    return .{ .step = step, .text = text };
+}
+
+/// Strictly listed in the turn's tools (a null list lists nothing, unlike
+/// `offered` where null means unrestricted).
+fn listed(tools: ?Value, name: []const u8) bool {
+    const t = tools orelse return false;
+    if (t != .array) return false;
+    return offered(tools, name);
+}
+
+fn availableNames(a: std.mem.Allocator, env: Env, tools: ?Value) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    const seen = tools orelse .null;
+    if (seen == .array) {
+        for (seen.array.items) |x| {
+            if (x != .object) continue;
+            const holder = if (x.object.get("function")) |f| f else x;
+            const n = if (holder == .object) holder.object.get("name") orelse continue else continue;
+            if (n == .string) try names.append(a, n.string);
+        }
+    }
+    for (env.reg.list.items) |t| {
+        var dup = false;
+        for (names.items) |n| if (std.mem.eql(u8, n, t.name)) {
+            dup = true;
+            break;
+        };
+        if (!dup) try names.append(a, t.name);
+    }
+    return names.items;
+}
+
 fn offered(tools: ?Value, name: []const u8) bool {
     const t = tools orelse return true;
     if (t != .array) return true;
@@ -1059,9 +1299,15 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
             continue;
         }
         const t = env.reg.find(p.name) orelse return error.NoSuchTool;
+        const args0: Value = std.json.parseFromSliceLeaky(Value, a, p.arguments, .{}) catch .{ .object = .empty };
+        if (env.harness) if (try schemaProblem(a, env, p.name, args0)) |problem| {
+            const names = try availableNames(a, env, null);
+            sk.* = try schemaStep(o, sink, p.name, p.arguments, problem, names);
+            continue;
+        };
         var idb: [approvals.id_len]u8 = undefined;
         const id = try a.dupe(u8, approvals.nextId(&idb));
-        const args: Value = std.json.parseFromSliceLeaky(Value, a, p.arguments, .{}) catch .{ .object = .empty };
+        const args: Value = args0;
         const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
         e.t = t;
         e.obj = obj;
@@ -1271,9 +1517,14 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     if (cut) |why| return cancelledStep(o, sink, null, name, arguments, why);
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
+    const args0: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    if (env.harness) if (try schemaProblem(a, env, name, args0)) |problem| {
+        const names = try availableNames(a, env, null);
+        return schemaStep(o, sink, name, arguments, problem, names);
+    };
     var idb: [approvals.id_len]u8 = undefined;
     const id = try a.dupe(u8, approvals.nextId(&idb));
-    const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    const args: Value = args0;
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
 

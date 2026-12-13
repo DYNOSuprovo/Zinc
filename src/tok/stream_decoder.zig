@@ -30,6 +30,8 @@ pub const StreamDecoder = struct {
     tool_buf: std.ArrayList(u8) = .empty,
     fix: std.ArrayList(u8) = .empty, // clean()'s copy
     cut_tool: bool = false, // flush found an unfinished <tool_call>
+    tool_in_think: []const u8 = "", // a call kind seen this step (truncated/in_thinking): fed back by the harness loop (StepOut), counted in tool_fail
+    tool_in_think_counted: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator) StreamDecoder {
@@ -148,7 +150,7 @@ pub const StreamDecoder = struct {
                     }
                 },
                 .thinking => {
-                    const tags = [_][]const u8{ close_think, stop_im_end, stop_eot };
+                    const tags = [_][]const u8{ close_think, stop_im_end, stop_eot, open_tool };
                     var pos: usize = buf.len;
                     var next_tag: usize = 0;
                     for (tags, 0..) |tag, i| {
@@ -159,12 +161,22 @@ pub const StreamDecoder = struct {
                             }
                         }
                     }
+                    // a <tool_call> inside <think>: it is reasoning, never a call.
+                    // Count it once per decoder and keep the tag text in the
+                    // reasoning, so clients see exactly what the model wrote.
+                    if (next_tag == 3 and pos < buf.len) {
+                        if (!self.tool_in_think_counted) @import("../server/tool_fail.zig").note(.in_thinking, "<tool_call> inside <think>");
+                        self.tool_in_think_counted = true;
+                        self.tool_in_think = "in_thinking";
+                    }
                     if (pos < buf.len) {
-                        if (pos > 0) try on_event(ctx, .{ .kind = .thinking, .data = try self.clean(buf[0..pos]) });
+                        // emit through the <tool_call> tag itself: it stays reasoning text
+                        const emit_to = if (next_tag == 3) pos + tags[next_tag].len else pos;
+                        if (emit_to > 0) try on_event(ctx, .{ .kind = .thinking, .data = try self.clean(buf[0..emit_to]) });
                         const skip = pos + tags[next_tag].len;
                         std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
                         self.pending.items.len -= skip;
-                        self.mode = if (next_tag == 0) .text else .stopped;
+                        self.mode = if (next_tag == 0) .text else if (next_tag == 3) .thinking else .stopped;
                         if (self.mode == .stopped) try on_event(ctx, .{ .kind = .stop, .data = "" });
                     } else {
                         const keep = partialTagSuffix(buf, &tags);
@@ -202,8 +214,11 @@ pub const StreamDecoder = struct {
 
     pub fn flush(self: *StreamDecoder, ctx: anytype, comptime on_event: fn (@TypeOf(ctx), Event) anyerror!void) !void {
         if (self.mode == .tool_call) { // cut inside a call: no call, and the caller says "length"
+            if (!self.cut_tool) @import("../server/tool_fail.zig").note(.truncated, "cut inside <tool_call>");
+            self.tool_in_think = "truncated";
             self.cut_tool = true;
             self.pending.clearRetainingCapacity();
+            self.tool_buf.clearRetainingCapacity();
             return;
         }
         if (self.mode == .stopped or self.pending.items.len == 0) return;
@@ -355,6 +370,52 @@ test "StreamDecoder: tag text written as ordinary tokens stays text; only contro
     try eventsAtEverySplit(ctl.marked("r<tool_call><think>s</think>t"), true, "[t:r<tool_call><think>s][x:t]");
     // a bare mark (a stop string cut right after it) adds no empty event
     try eventsAtEverySplit("ok" ++ ctl.mark, false, "[x:ok]");
+}
+
+test "StreamDecoder: a cut call counts truncated once; a call in thinking counts in_thinking once" {
+    const alloc = std.testing.allocator;
+    const tf = @import("../server/tool_fail.zig");
+    const C = struct {
+        text: std.ArrayList(u8) = .empty,
+        think: std.ArrayList(u8) = .empty,
+        tools: usize = 0,
+        fn cb(self: *@This(), ev: Event) !void {
+            switch (ev.kind) {
+                .text => try self.text.appendSlice(alloc, ev.data),
+                .thinking => try self.think.appendSlice(alloc, ev.data),
+                .tool_call => self.tools += 1,
+                .stop => {},
+            }
+        }
+    };
+    {
+        var c: C = .{};
+        defer c.text.deinit(alloc);
+        defer c.think.deinit(alloc);
+        var d = StreamDecoder.init(alloc);
+        defer d.deinit();
+        const before = tf.counts()[3];
+        try d.feed(ctl.marked("<tool_call>\n{\"name\":\"read_fi"), &c, C.cb);
+        try d.flush(&c, C.cb);
+        try d.flush(&c, C.cb);
+        try std.testing.expectEqual(@as(usize, 0), c.tools);
+        try std.testing.expectEqual(@as(u64, before + 1), tf.counts()[3]);
+    }
+    {
+        var c: C = .{};
+        defer c.text.deinit(alloc);
+        defer c.think.deinit(alloc);
+        var d = StreamDecoder.init(alloc);
+        defer d.deinit();
+        const before = tf.counts()[4];
+        try d.feed(ctl.marked("<think>plan <tool_call>x</tool_call> then stop</think>answer"), &c, C.cb);
+        try d.flush(&c, C.cb);
+        try std.testing.expectEqualStrings("plan <tool_call>x</tool_call> then stop", c.think.items);
+        try std.testing.expectEqualStrings("answer", c.text.items);
+        try std.testing.expectEqual(@as(usize, 0), c.tools);
+        try std.testing.expectEqualStrings("in_thinking", d.tool_in_think);
+        try std.testing.expectEqual(@as(u64, before + 1), tf.counts()[4]);
+    }
 }
 
 test "StreamDecoder: a reply cut inside a character flushes U+FFFD, not raw bytes" {

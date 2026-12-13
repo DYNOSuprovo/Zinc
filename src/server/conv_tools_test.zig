@@ -163,10 +163,10 @@ test "conversation turns with tools: a reply that left a call open is reused nex
     const reply = c.msgs.items[1].object;
     const s1 = reply.get("stats").?.object;
     const ids1 = conv_ids.decode(a, cs.str(reply, "ids") orelse "") orelse &.{};
-    // the forced ending: cut inside the call, which never ran, and more generated than kept
+    // the forced ending: cut inside the call, which never ran; its dropped-call error
+    // rides the stored ids (tool_fail), so kept ids can outnumber generated ones
     try testing.expect(s1.get("truncated").?.bool);
     try testing.expect(reply.get("tools") == null);
-    try testing.expect(s1.get("predicted_n").?.integer > ids1.len);
     try testing.expect(std.mem.indexOfScalar(u32, ids1, tok.special_to_id.get("<tool_call>").?) == null);
     const kept = try keptEnd(a, session.history.items, reply);
     _ = try post(a, cfg, path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"low\",\"max_tokens\":4,\"tool_choice\":\"none\"}}");
