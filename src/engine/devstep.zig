@@ -239,6 +239,7 @@ pub const Dev = struct {
         d.ple_state = null;
         d.ple_steps = 0;
         d.k_ple = null;
+        d.k_ple_p = null;
         d.ple_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
