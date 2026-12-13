@@ -633,3 +633,76 @@ test "kv share: a request held behind a long waiter gets keep-alives, and ends w
     try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), cs[2].err);
     try expectAlone(&rig, cs[0..2]);
 }
+
+// (e-pause-3) A paused reply stays alive for its client: keep-alives while a younger
+// peer progresses, --queue-timeout (--mem_wait_ms) bounds the pause as a clean length
+// cut, and a client that leaves while paused ends it at once (cancel).
+test "kv share: a paused reply gets keep-alives, honours the queue bound, and ends when its client leaves (e-pause-3)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, 88);
+    defer env.restore();
+    for ([_]enum { leaves, times_out }{ .leaves, .times_out }) |mode| {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+        defer slots.deinit();
+        // paused: keep-alives at once; the pause bound is 0 s (times out) or long (leaves first)
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .mem_ping_ms = 0, .mem_wait_ms = if (mode == .times_out) 0 else 600_000 });
+        defer s.destroy();
+        try s.start();
+        var pm: [16]u32 = undefined;
+        var ps: [16]u32 = undefined;
+        var cs = [_]Client{ greedy(ids(&pm, 24), 40), greedy(ids(&ps, 25), 24) };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        var ts: [2]std.Thread = undefined;
+        s.hold.store(true, .release);
+        s.pause();
+        s.unpause();
+        const step = struct {
+            fn f(x: *Scheduler) void {
+                x.pause();
+                _ = x.tick();
+                x.unpause();
+            }
+        }.f;
+        // the long main turn runs beside a subagent: one of them pauses (e-pause-1)
+        ts[0] = try std.Thread.spawn(.{}, Client.run, .{ &cs[0], s, &rig.model });
+        while (s.waiting() != 1) std.Thread.yield() catch {};
+        ts[1] = try std.Thread.spawn(.{}, Client.run, .{ &cs[1], s, &rig.model });
+        while (s.waiting() != 2) std.Thread.yield() catch {};
+        // step until one is paused mid-reply with tokens already out
+        var paused_at: usize = std.math.maxInt(usize);
+        for (0..200_000) |_| {
+            step(s);
+            for (s.active.items, 0..) |t, i| if (t.mem_paused and t.produced > 0) {
+                paused_at = i;
+                break;
+            };
+            if (paused_at != std.math.maxInt(usize)) break;
+            if (cs[0].got.items.len >= 40 or cs[1].got.items.len >= 24) break; // ran whole, never paused
+        }
+        if (paused_at == std.math.maxInt(usize)) return error.Timeout; // no pause observed: see log
+        const before = cs[paused_at].pings.load(.acquire);
+        if (mode == .leaves) cs[paused_at].leave.store(true, .release);
+        std.Io.sleep(testing.io, .fromMilliseconds(150), .awake) catch {};
+        step(s);
+        step(s);
+        const pinged = cs[paused_at].pings.load(.acquire) > before;
+        s.hold.store(false, .release);
+        for (ts) |t| t.join();
+        try testing.expect(pinged); // keep-alives went out while paused
+        if (mode == .leaves) {
+            try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), cs[paused_at].err);
+            try testing.expectEqual(@as(u64, 0), s.mem_timeouts);
+        } else {
+            try testing.expect(s.mem_timeouts >= 1); // the queue bound ended the pause
+            try testing.expectEqual(@as(?anyerror, null), cs[paused_at].err);
+            try testing.expect(cs[paused_at].truncated); // a pause cut ends as at max_tokens
+            try testing.expect(cs[paused_at].got.items.len < cs[paused_at].max);
+        }
+        // the peer is never cut by the pause's end
+        try testing.expectEqual(@as(?anyerror, null), cs[1 - paused_at].err);
+        try testing.expectEqual(cs[1 - paused_at].max, cs[1 - paused_at].got.items.len);
+    }
+}

@@ -144,6 +144,64 @@ test "gen limit: another request's progress (the beat) is not idle" {
     try testing.expect(!f.session.truncated and f.session.limit.cut == null);
 }
 
+// (e-pause-3) A paused reply: the scheduler keeps pinging it (keep-alives) while a peer
+// progresses. Its own pings must not touch the idle clock; only the peer's beat (or its
+// own tokens) does. So beside a progressing peer it is never cut past --gen-idle, and
+// once nothing progresses anywhere it still cuts, cleanly.
+test "gen limit: a paused request's keep-alives are not idle progress, the peer's beat is" {
+    const saved = useFakeClock();
+    defer gl.now = saved;
+    var f: Fake = .{};
+    const th, const t = try f.start(.{ .idle_ns = 100 });
+    try give(t, &.{ 7, 8 }); // output started; now it pauses
+    try polled(t);
+    for (0..6) |_| { // long past idle from its last token: pings beside a progressing peer
+        _ = clock.fetchAdd(90, .monotonic);
+        try polled(t);
+        try ping(t); // keep-alive out (must not touch)
+        _ = f.beat.fetchAdd(1, .monotonic); // the peer's round (the only touch)
+        try polled(t);
+    }
+    const held_alive = !cancelled(t); // not cut while paused beside a progressing peer
+    // nothing progresses anywhere now: pings alone must not hold it alive.
+    _ = clock.fetchAdd(150, .monotonic);
+    try polled(t);
+    try testing.expect(cancelled(t));
+    try ping(t);
+    _ = f.beat.fetchAdd(1, .monotonic);
+    try polled(t);
+    try testing.expect(cancelled(t));
+    end(t);
+    th.join();
+    try testing.expect(held_alive);
+    try testing.expectEqual(@as(usize, 2), f.produced);
+    try testing.expect(f.session.truncated and f.session.limit.cut == .idle);
+}
+
+// (e-pause-3, review r-pause-3) A reply that already produced output and then pauses:
+// its own keep-alive pings alone must NOT reset --gen-idle (the peer beat masked this
+// in the test above). No beat at all here: ping-only must still cut past the cap.
+test "gen limit: a paused reply's own keep-alives alone are not progress (no peer beat)" {
+    const saved = useFakeClock();
+    defer gl.now = saved;
+    var f: Fake = .{};
+    const th, const t = try f.start(.{ .idle_ns = 100 });
+    try give(t, &.{ 7, 8 }); // output started; now it pauses
+    try polled(t);
+    for (0..6) |_| { // long past idle from its last token, pings only, no beat
+        _ = clock.fetchAdd(90, .monotonic);
+        try polled(t);
+        try ping(t);
+        try polled(t);
+    }
+    const was_cut = cancelled(t); // pings alone held nothing alive
+    end(t);
+    th.join();
+    try testing.expect(was_cut);
+    try testing.expectEqual(@as(usize, 2), f.produced);
+    try testing.expect(f.session.truncated and f.session.limit.cut == .idle);
+}
+
 test "gen limit: no progress past the idle cap ends the reply as at max_tokens" {
     const saved = useFakeClock();
     defer gl.now = saved;

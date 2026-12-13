@@ -50,6 +50,8 @@ pub const Client = struct {
     seed: u64 = 1,
     cancel_after: ?usize = null,
     fail_ping: bool = false, // its keep-alive fails: it left during prefill
+    leave: std.atomic.Value(bool) = .init(false), // set later: its next keep-alive fails (left while paused)
+    limit: engine.gen_limit.Limit = .{},
     images: []const Image = &.{},
     stops: @FieldType(Session, "stops") = .{}, // its stop strings, as serve's filter sees them
     watch: @import("stops.zig").Watch = .{},
@@ -60,6 +62,8 @@ pub const Client = struct {
     truncated: bool = false,
     reused: usize = 0,
     looping: bool = false,
+    pings: std.atomic.Value(u64) = .init(0), // keep-alives lane.run handed its hook
+    cut: ?engine.gen_limit.Why = null,
 
     fn onToken(c: *Client, id: u32) !void {
         if (c.cancel_after) |k| if (c.got.items.len == k) return error.ClientDisconnected;
@@ -78,17 +82,21 @@ pub const Client = struct {
         f.guard_repeat = c.guard_repeat;
         c.watch = .{ .tok = c.stops.tok, .filt = .{ .stops = c.stops.list } };
         defer c.watch.deinit(testing.allocator);
+        f.limit = c.limit;
         const Gone = struct {
-            fn hook(_: *anyopaque) anyerror!void {
-                return error.SocketWriteFailed;
+            fn hook(ctx: *anyopaque) anyerror!void {
+                const x: *Client = @ptrCast(@alignCast(ctx));
+                _ = x.pings.fetchAdd(1, .monotonic);
+                if (x.fail_ping or x.leave.load(.acquire)) return error.SocketWriteFailed;
             }
         };
-        if (c.fail_ping) f.st.chunk_hook = .{ .ctx = c, .f = Gone.hook };
+        f.st.chunk_hook = .{ .ctx = c, .f = Gone.hook };
         _ = f.generateStream(testing.allocator, c.prompt, c.max, null, c.params, c, onToken) catch |e| {
             c.err = e;
         };
         c.truncated = f.truncated;
         c.looping = f.looping;
+        c.cut = f.limit.cut;
         c.reused = f.reused_tokens;
     }
 };

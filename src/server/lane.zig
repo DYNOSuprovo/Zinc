@@ -89,6 +89,7 @@ pub const Ticket = struct {
     mem_tried: u64 = 0, // when it last tried
     mem_ping: u64 = 0, // when its client last got a keep-alive
     mem_paused: bool = false, // mid-reply, its next window held by younger requests: no rounds
+    mem_pause_since: u64 = 0, // when this pause began (0: not paused): --queue-timeout bounds the pause (e-pause-3)
     mem_alone: usize = 0, // the reply's budget counted alone (today's); a cut beside others is `budget`'s only
     mem_over: usize = 0, // reply tokens already granted past the share (e-pause-2: one window max)
 
@@ -177,9 +178,13 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
             }
             if (failure != null) t.cancel.store(true, .release);
         }
-        // the time caps (Session.limit): a cut cancels, and the reply ends as at max_tokens
+        // the time caps (Session.limit): a cut cancels, and the reply ends as at max_tokens.
+        // A token touches; a prefill chunk before any output touches; the scheduler's beat
+        // (any request's chunk or round) touches. Keep-alive pings alone never touch:
+        // a paused reply is kept alive by another's progress, not by its own pings
+        // (e-pause-3); with no progress anywhere it still cuts past --gen-idle.
         const b = if (q.beat) |x| x.load(.monotonic) else beat;
-        if (got.items.len > 0) s.limit.token() else if (pings > 0 or b != beat) s.limit.touch();
+        if (got.items.len > 0) s.limit.token() else if (b != beat or pings > 0 and produced == 0) s.limit.touch();
         beat = b;
         if (!done and failure == null and s.limit.over()) t.cancel.store(true, .release);
         got.clearRetainingCapacity();

@@ -825,6 +825,7 @@ pub const Scheduler = struct {
         const floor = @max(1, engine.kv_room.replyFloor());
         const was = t.budget;
         t.mem_paused = false;
+        t.mem_pause_since = 0;
         switch (n) {
             .reach => |r| {
                 // a reply never loses its alone budget to a peer's held KV: pause (the
@@ -844,7 +845,10 @@ pub const Scheduler = struct {
 
     fn pauseFor(s: *Scheduler, t: *Ticket) void {
         const at = now(s.io);
-        if (!t.mem_paused) s.mem_pauses += 1;
+        if (!t.mem_paused) {
+            s.mem_pauses += 1;
+            t.mem_pause_since = at;
+        }
         t.mem_paused = true;
         t.mem_epoch = s.ended;
         t.mem_tried = at;
@@ -860,11 +864,22 @@ pub const Scheduler = struct {
         }
     }
 
-    /// resumePaused for t; true when it ended (cut where it stopped).
+    /// resumePaused for t; true when it ended (cut where it stopped). A pause past
+    /// --queue-timeout (mem_wait_ms) ends cleanly as at max_tokens (e-pause-3): the
+    /// client has had keep-alives throughout, and a peer may now take the share.
     fn resumeOne(s: *Scheduler, t: *Ticket) bool {
         if (!t.mem_paused or t.cancel.load(.acquire)) return false; // tick finishes a cancelled one
         const at = now(s.io);
         s.memPing(t, at);
+        if (t.mem_pause_since != 0 and at -| t.mem_pause_since > s.opts.mem_wait_ms *| std.time.ns_per_ms) {
+            s.mem_timeouts += 1;
+            if (!builtin.is_test) std.debug.print("zn serve: a paused reply waited {d} s for memory: ended at {d} tokens, finish length\n", .{ (at -| t.mem_pause_since) / std.time.ns_per_s, t.produced });
+            t.mem_paused = false;
+            t.mem_pause_since = 0;
+            t.truncated = true;
+            s.finish(t);
+            return true;
+        }
         if (t.mem_epoch == s.ended and at -| t.mem_tried < std.time.ns_per_s) return false;
         t.mem_epoch = s.ended;
         t.mem_tried = at;
@@ -893,6 +908,7 @@ pub const Scheduler = struct {
                 t.budget = want;
                 t.checked = want;
                 t.mem_paused = false;
+                t.mem_pause_since = 0;
                 s.ended +%= 1;
                 return false;
             }

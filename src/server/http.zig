@@ -298,12 +298,15 @@ fn gpuOf(cfg: ServerConfig) ?*engine.Gpu {
 /// event for minutes (comments do not count for all of them), and a write that fails means
 /// the client left, so the work stops.
 /// resp_id and seq: the Responses stream's id and sequence_number counter.
-pub const KeepAlive = struct { fd: libc.fd_t, api: chat.Api, resp_id: u64 = 0, seq: ?*usize = null };
+pub const KeepAlive = struct { fd: libc.fd_t, api: chat.Api, resp_id: u64 = 0, seq: ?*usize = null, out_started: ?*const std.atomic.Value(bool) = null };
 
 fn keepAlive(ctx: *anyopaque) anyerror!void {
     const k: *const KeepAlive = @ptrCast(@alignCast(ctx));
     if (shutdown.requested()) return error.ShuttingDown;
     try checkConnection(k.fd);
+    // F5 (review-b12): once output has started, an in_progress with "output":[] would
+    // reset a rebuilding client; a comment is safe on every shape then.
+    if (k.out_started != null and k.out_started.?.load(.acquire)) return writeAll(k.fd, ": keep-alive\n\n");
     if (k.api == .responses and k.resp_id != 0) {
         var buf: [320]u8 = undefined;
         const n = if (k.seq) |p| p.* else 0;
@@ -2080,7 +2083,9 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
         end_think: ?u32 = null,
         reasoning: usize = 0,
         ended: bool = false, // single_call: a second call arrived; end there
+        out_started: std.atomic.Value(bool) = .init(false), // an output item has begun (F5)
         fn onEvent(self: *@This(), ev: stream_decoder.Event) !void {
+            self.out_started.store(true, .release);
             if (ev.kind == .tool_call) {
                 if (self.em.pol.no_tools) return;
                 if (self.em.pol.single_call and self.em.calls > 0) {
@@ -2116,7 +2121,7 @@ fn streamLiveResponses(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
     defer live.dec.deinit();
     defer live.filt.deinit(alloc);
     defer live.safe.deinit(alloc);
-    const ka: KeepAlive = .{ .fd = fd, .api = .responses, .resp_id = live.em.id, .seq = &live.em.seq };
+    const ka: KeepAlive = .{ .fd = fd, .api = .responses, .resp_id = live.em.id, .seq = &live.em.seq, .out_started = &live.out_started };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
     try live.em.begin();
@@ -5236,4 +5241,42 @@ test "live emitters: tool_choice none drops the call, single_call ends at the se
         defer alloc.free(resp_auto);
         try std.testing.expect(std.mem.count(u8, resp_auto, "\"type\":\"response.function_call_arguments.done\"") <= 1);
     }
+}
+
+// (e-pause-3, F5) A paused Responses stream: before output it may say in_progress;
+// after output started that would carry an empty output list, so it gets a comment.
+test "keep-alive: Responses is in_progress before output, a comment after (F5)" {
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
+    defer _ = libc.close(fds[1]);
+    const testing = std.testing;
+    var started = std.atomic.Value(bool).init(false);
+    var seq: usize = 0;
+    const ka: KeepAlive = .{ .fd = fds[0], .api = .responses, .resp_id = 0x1234, .seq = &seq, .out_started = &started };
+    // Read one frame, bounded by poll: never block forever on a length guess.
+    const drain = struct {
+        fn read(fd: libc.fd_t) ![]u8 {
+            const buf = try testing.allocator.alloc(u8, 512);
+            var got: usize = 0;
+            while (!std.mem.endsWith(u8, buf[0..got], "\n\n")) {
+                var pfd = [_]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+                if (libc.poll(&pfd, 1, 2000) <= 0) return error.Timeout;
+                const r = libc.read(fd, buf.ptr + got, buf.len - got);
+                if (r <= 0) return error.Closed;
+                got += @intCast(r);
+            }
+            return buf[0..got];
+        }
+    }.read;
+    try keepAlive(@ptrCast(@constCast(&ka)));
+    const a = try drain(fds[1]);
+    defer testing.allocator.free(a.ptr[0..512]);
+    try testing.expect(std.mem.indexOf(u8, a, "response.in_progress") != null);
+    try testing.expect(std.mem.endsWith(u8, a, "\"output\":[]}}\n\n"));
+    started.store(true, .release);
+    try keepAlive(@ptrCast(@constCast(&ka)));
+    const b = try drain(fds[1]);
+    defer testing.allocator.free(b.ptr[0..512]);
+    try testing.expectEqualStrings(": keep-alive\n\n", b);
 }
