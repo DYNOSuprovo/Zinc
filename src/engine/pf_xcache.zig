@@ -108,6 +108,7 @@ pub fn run(d: *Dev, c: *const Config, st: *State, mo: anytype, li: usize, n: usi
         rx: *round_x.Scratch,
         bp: bpx.Layer,
         H: usize,
+        pub const prequant = true;
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
         }

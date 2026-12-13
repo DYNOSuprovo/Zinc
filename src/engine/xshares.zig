@@ -8,6 +8,8 @@ const Slots = @import("xslots.zig").Slots;
 pub var floor: usize = 2;
 /// Marginal score ratio required before stealing a warm slot from another layer (ZINC_XCACHE_REBAL_MARGIN).
 pub var margin: f32 = 1.25;
+/// Minimum slot moves required before rewriting quotas (avoids one-slot churn).
+pub const min_moves: usize = 2;
 
 /// Rebalance s now (between tokens, nothing pending); returns resize's map, or null if
 /// nothing moved. The caller frees it.
@@ -15,7 +17,7 @@ pub fn rebalance(gpa: std.mem.Allocator, s: *Slots) !?[]i32 {
     const q = try gpa.alloc(usize, s.layers);
     defer gpa.free(q);
     const moved = try sharesHyst(gpa, s, floor, margin, 0, q);
-    if (moved == 0) return null;
+    if (moved < min_moves) return null;
     return try s.resize(gpa, q);
 }
 

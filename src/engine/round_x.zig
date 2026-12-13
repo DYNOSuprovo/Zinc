@@ -150,6 +150,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         rx: *Scratch,
         bp: bpx.Layer,
         H: usize,
+        pub const prequant = true;
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
         }
@@ -206,29 +207,22 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     var batched = false;
     if (n >= 2 and rx.b_cap >= 2 and x.canBatchRows(bp.rot != null)) {
         const dn_seed: ?u32 = if (bp.rot) |rt| rt.dn_seed else null;
-        if (bp.rot) |rt| {
-            // callers with contiguous device x (round_x.end: d.pf.x; batch_round: off(d.pf.x, r0*H))
-            // only batch rotated rows when xr exposes a contiguous base via x_in
-            if (@hasDecl(@TypeOf(xr), "xIn")) {
-                const x_in = xr.xIn();
-                batched = true;
-                var r0: usize = 0;
-                while (r0 < n) : (r0 += rx.b_cap) {
-                    const cnt = @min(rx.b_cap, n - r0);
-                    try x.quantRows(off(x_in, r0 * H), rx.xq, rx.xs, cnt, rt.gu_seed);
-                    try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), dn_seed);
-                }
+        if (bp.rot == null and @hasDecl(@TypeOf(xr), "prequant") and @TypeOf(xr).prequant) {
+            batched = true;
+            var r0: usize = 0;
+            while (r0 < n) : (r0 += rx.b_cap) {
+                const cnt = @min(rx.b_cap, n - r0);
+                try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, rx.xq + r0 * H, off(rx.xs, r0 * H / 64), rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), null);
             }
-        } else {
-            const q0 = try xr.row(0);
-            const q1 = try xr.row(1);
-            if (q1[0] == q0[0] + H and q1[1] == off(q0[1], H / 64)) {
-                batched = true;
-                var r0: usize = 0;
-                while (r0 < n) : (r0 += rx.b_cap) {
-                    const cnt = @min(rx.b_cap, n - r0);
-                    try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, q0[0] + r0 * H, off(q0[1], r0 * H / 64), rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), null);
-                }
+        } else if (@hasDecl(@TypeOf(xr), "xIn")) {
+            const gu_seed: ?u32 = if (bp.rot) |rt| rt.gu_seed else null;
+            const x_in = xr.xIn();
+            batched = true;
+            var r0: usize = 0;
+            while (r0 < n) : (r0 += rx.b_cap) {
+                const cnt = @min(rx.b_cap, n - r0);
+                try x.quantRows(off(x_in, r0 * H), rx.xq, rx.xs, cnt, gu_seed);
+                try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), dn_seed);
             }
         }
     }

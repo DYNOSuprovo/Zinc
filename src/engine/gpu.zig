@@ -39,6 +39,10 @@ pub var tc80_calls: usize = 0;
 pub var bf80_calls: usize = 0; // bf16 weights on the tensor cores (mm_bf16_tc80)
 /// ZINC_BF16_TC=0: bf16 GEMMs on mm_bf16 (F32 activations, CUDA cores), not the tensor cores.
 pub var bf_tc_off = false;
+/// ZINC_MM_Q4TC=0: disable direct q4g x q8 SM80 TC GEMM (A/B).
+var q4tc_off = false;
+/// ZINC_HC_PF=0: disable fused prefill hyper-up mix TC kernel (A/B).
+var hcpf_off = false;
 /// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
 /// batched ones (A/B).
 pub const skinny_max = 16;
@@ -162,10 +166,13 @@ pub const Gpu = struct {
     kt_dirty: bool = false,
     gemm80s: std.HashMapUnmanaged(ktune.Key, u1, ktune.KeyCtx, 80) = .empty, // mm_q8q8_tc80/80s choice per (rows, cols, n); 1 = the 64-row tile
     hcum_off: bool = false,
+    hcum_q6_off: bool = false,
     siluq: ?hal.Func = null, // k_mv_silu_q8_512, likewise
     siluq_q4: ?hal.Func = null, // k_mv_silu_q4_512_r2
     siluq_q6: ?hal.Func = null, // k_mv_silu_q6_512_r2
     siluq_off: bool = false,
+    siluq_q4_off: bool = false,
+    siluq_q6_off: bool = false,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
     k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
@@ -181,7 +188,9 @@ pub const Gpu = struct {
     k_q6: ?[2]hal.Func = null, // k_q6_unpack, k_rows_scatter
     k_q4_unpack: ?hal.Func = null,
     k_q4_80: ?[2]hal.Func = null, // mm_q4q8_tc80, mm_q4q8_tc80s (direct q4x8 TC GEMM)
+    k_q4_80_off: bool = false,
     k_hcpf: ?hal.Func = null, // mm_hc_up_mix_tc80 (fused prefill hyper-up+mix)
+    k_hcpf_off: bool = false,
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -209,6 +218,8 @@ pub const Gpu = struct {
         }
         tc_off = libc.getenv("ZINC_NO_TC") != null;
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         if (!B.init(ordinal)) {
             if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else if (ordinal == hal.auto_ordinal) diag.set("no capable GPU (need compute 6.1+; see zn doctor)", .{}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
             return error.NoGpu;
@@ -1615,12 +1626,11 @@ pub const Gpu = struct {
             return self.skinny(w, enc, rows_n, cols_n, n, x, y, keep);
         }
         // direct q4g x q8 SM80 Tensor Core GEMM: skips k_q4_unpack, q6w/q6y scratch, and halves weight bandwidth
-        const q4tc_on = if (libc.getenv("ZINC_MM_Q4TC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        if (w.q4 and q4tc_on and self.act8 and cols_n % 64 == 0 and n >= 64 and !tc_off and !gemm_off and self.mod80 != null) {
+        if (w.q4 and !q4tc_off and !self.k_q4_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and !tc_off and !gemm_off and self.mod80 != null) {
             if (self.k_q4_80 == null) {
-                if (try self.func80("mm_q4q8_tc80")) |f0| if (try self.func80("mm_q4q8_tc80s")) |f1| {
-                    self.k_q4_80 = .{ f0, f1 };
-                };
+                const f0 = try self.func80("mm_q4q8_tc80");
+                const f1 = try self.func80("mm_q4q8_tc80s");
+                if (f0 != null and f1 != null) self.k_q4_80 = .{ f0.?, f1.? } else self.k_q4_80_off = true;
             }
             if (self.k_q4_80) |k| {
                 const keep = self.takeKeep(x, cols_n, n);
@@ -2024,7 +2034,11 @@ pub const Gpu = struct {
         const sl = (try self.slotFor(out, H)) orelse return false;
         const ng = H / 64;
         const kf = if (w.q6) blk: {
-            if (self.hcum_q6 == null) self.hcum_q6 = self.func("k_hc_up_mix4_q6") catch return false;
+            if (self.hcum_q6_off) return false;
+            if (self.hcum_q6 == null) self.hcum_q6 = self.func("k_hc_up_mix4_q6") catch {
+                self.hcum_q6_off = true;
+                return false;
+            };
             break :blk self.hcum_q6.?;
         } else blk: {
             if (self.hcum == null) self.hcum = self.func("k_hc_up_mix4") catch {
@@ -2055,12 +2069,17 @@ pub const Gpu = struct {
     /// Fused prefill hyper-connection: silu(rank * inv_hc) quant + up GEMM (q8 or q6) + sigmoid mix
     /// + optional int8 quant of out, skipping the b.gate intermediate and k_mix_qn launch.
     pub fn hcUpMixPrefill(self: *Gpu, up: Mat, n: usize, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, with_q: bool, hc: usize, inv_hc: f32) !bool {
-        const on = if (libc.getenv("ZINC_HC_PF")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        if (!on or hal.metal or hal.vulkan() or hal.hip or !self.act8 or tc_off or gemm_off or self.mod80 == null or hc != 4 or up.cols != 256 or n < 64 or up.rows % (4 * 64) != 0) return false;
+        if (hcpf_off or self.k_hcpf_off or hal.metal or hal.vulkan() or hal.hip or !self.act8 or tc_off or gemm_off or self.mod80 == null or hc != 4 or up.cols != 256 or n < 64 or up.rows % (4 * 64) != 0) return false;
         const w = self.findHit(up) orelse return false;
         if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
-        if (self.k_hcpf == null) self.k_hcpf = try self.func80("mm_hc_up_mix_tc80");
-        const kf = self.k_hcpf orelse return false;
+        if (self.k_hcpf == null) {
+            self.k_hcpf = try self.func80("mm_hc_up_mix_tc80");
+            if (self.k_hcpf == null) {
+                self.k_hcpf_off = true;
+                return false;
+            }
+        }
+        const kf = self.k_hcpf.?;
         const H = up.rows / 4;
         var pw = w.dev;
         if (w.q6) {
@@ -2106,10 +2125,18 @@ pub const Gpu = struct {
         const pk = (try self.specFor(fmt, down.rows, 512)) orelse return false;
         if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
         const kf = if (w.q4) blk: {
-            if (self.siluq_q4 == null) self.siluq_q4 = self.func("k_mv_silu_q4_512_r2") catch return false;
+            if (self.siluq_q4_off) return false;
+            if (self.siluq_q4 == null) self.siluq_q4 = self.func("k_mv_silu_q4_512_r2") catch {
+                self.siluq_q4_off = true;
+                return false;
+            };
             break :blk self.siluq_q4.?;
         } else if (w.q6) blk: {
-            if (self.siluq_q6 == null) self.siluq_q6 = self.func("k_mv_silu_q6_512_r2") catch return false;
+            if (self.siluq_q6_off) return false;
+            if (self.siluq_q6 == null) self.siluq_q6 = self.func("k_mv_silu_q6_512_r2") catch {
+                self.siluq_q6_off = true;
+                return false;
+            };
             break :blk self.siluq_q6.?;
         } else blk: {
             if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512_r2") catch {

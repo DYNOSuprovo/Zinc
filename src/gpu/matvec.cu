@@ -617,7 +617,7 @@ extern "C" __global__ void __launch_bounds__(256) k_gdn_conv_n2d(const float *ra
         float r0 = tap((int)t0 - 3), r1 = tap((int)t0 - 2), r2 = tap((int)t0 - 1);
         for (unsigned t = t0; t < t1; t++) {
             float r3 = raw[(size_t)t * cd + ch];
-            float acc = w3 * r3 + w0 * r0 + w1 * r1 + w2 * r2;
+            float acc = __fmaf_rn(w2, r2, __fmaf_rn(w1, r1, __fmaf_rn(w0, r0, w3 * r3)));
             qkv[(size_t)t * cd + ch] = siluf(acc);
             r0 = r1;
             r1 = r2;
@@ -1426,9 +1426,26 @@ extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x,
                                                                  unsigned group, float eps, unsigned wmod) {
     size_t o = (size_t)blockIdx.x * group;
     const float *g = x + o;
+    const float *ww = w + (size_t)(blockIdx.x % wmod) * group;
+    if (group == 2048) {
+        unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
+        float v0 = g[i0], v1 = g[i1];
+        float inv = rsqrtf(blockSum(v0 * v0 + v1 * v1) / 2048.f + eps);
+        float a = v0 * inv * ww[i0], b = v1 * inv * ww[i1];
+        out[o + i0] = a;
+        out[o + i1] = b;
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        xq[o + i0] = (signed char)__float2int_rn(a * iv);
+        xq[o + i1] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) xs[o / 64 + wp] = m / 127.f;
+        return;
+    }
     float ss = 0.f;
     for (unsigned i = threadIdx.x; i < group; i += blockDim.x) ss += g[i] * g[i];
-    normQ(g, w + (size_t)(blockIdx.x % wmod) * group, out, xq, xs, o, group, rsqrtf(blockSum(ss) / group + eps));
+    normQ(g, ww, out, xq, xs, o, group, rsqrtf(blockSum(ss) / group + eps));
 }
 
 // k_moe_out (shy not null) or k_inject_raw, then k_group_rms_q of the new streams (a group
@@ -1511,7 +1528,7 @@ extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams
 }
 
 // One-CTA-per-token fused inject + RMSNorm + int8 quant for hc = 4, group = 2048: reads y/shy once across all 4 streams.
-// grid = (n, 1, 1), block = (1024, 1, 1).
+// grid = (n, 1, 1), block = (256, 1, 1).
 extern "C" __global__ void __launch_bounds__(256) k_inject_rms_q4(float *streams, const float *y, const float *shy, const float *scale,
                                                                   const float *inj, const float *w, float *out, signed char *xq,
                                                                   float *xs, float eps) {

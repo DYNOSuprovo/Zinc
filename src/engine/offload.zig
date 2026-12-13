@@ -78,7 +78,7 @@ pub fn classSizes(model: *const Model) [n_classes]prec.Sizes {
     collect(std.heap.page_allocator, &list, model, false) catch return out;
     for (list.items) |m| {
         const c = prec.classOf(model, m) orelse continue;
-        const pack: prec.Pack = if (prec.trunk_q4 and prec.q4Role(model, m)) .q4 else if ((prec.trunk_q6 or (prec.trunk_q4 and prec.trunkQ4HypOn())) and prec.q6Role(model, m)) .q6 else .q8;
+        const pack: prec.Pack = if (prec.trunk_q4 and prec.q4Role(model, m)) .q4 else if ((prec.trunk_q6 and prec.q6Role(model, m)) or (prec.trunk_q4 and prec.q6FallbackRole(model, m))) .q6 else .q8;
         const z = prec.sizesForPack(m, pack);
         const o = &out[@backingInt(c)];
         o.q8 += z.q8;
@@ -175,7 +175,7 @@ fn cached(gpu: *const Gpu, ms: []const Mat, k: Kind) bool {
 fn kindOf(model: *const Model, opts: Options, m: Mat) Kind {
     const k = kindOf8(model, opts, m);
     if (k == .q8 and opts.q4 and prec.q4Role(model, m)) return .q4;
-    return if (k == .q8 and (opts.q6 or (opts.q4 and prec.trunkQ4HypOn())) and prec.q6Role(model, m)) .q6 else k;
+    return if (k == .q8 and ((opts.q6 and prec.q6Role(model, m)) or (opts.q4 and prec.q6FallbackRole(model, m)))) .q6 else k;
 }
 
 fn kindOf8(model: *const Model, opts: Options, m: Mat) Kind {

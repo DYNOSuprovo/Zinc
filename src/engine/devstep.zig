@@ -151,6 +151,11 @@ pub const Dev = struct {
     k_gdn_conv2d: ?[2]hal.Func = null, // k_gdn_conv_n2d, k_gdn_hist_n
     k_inj_rms_q4: ?hal.Func = null,
     k_embed_pf: ?[2]hal.Func = null, // k_embed_bf16_expand, k_embed_f32_expand
+    k_ple_pf_off: bool = false,
+    k_gdn_conv2d_off: bool = false,
+    k_inj_rms_q4_off: bool = false,
+    k_embed_pf_off: bool = false,
+    gdn_conv2d_on: bool = true,
     ple_off: bool = false, // refused once: not asked again
 
     /// The GPU failed (sticky fault or a failed step): leave the device path for good.
@@ -248,6 +253,11 @@ pub const Dev = struct {
         d.k_gdn_conv2d = null;
         d.k_inj_rms_q4 = null;
         d.k_embed_pf = null;
+        d.k_ple_pf_off = false;
+        d.k_gdn_conv2d_off = false;
+        d.k_inj_rms_q4_off = false;
+        d.k_embed_pf_off = false;
+        d.gdn_conv2d_on = if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         d.ple_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
@@ -530,6 +540,27 @@ pub const Dev = struct {
         }
     }
 
+    /// Pull only layer li's resident PLE ring back to host while keeping d.ple_state intact,
+    /// so a single CPU fallback layer stays O(1) without invalidating other GPU PLE layers.
+    pub fn plePullLayer(d: *Dev, st: *State, li: usize) !bool {
+        const cur = d.ple_state orelse return false;
+        if (!pleIs(cur, st)) return false;
+        const pd = d.pledev[li] orelse return false;
+        if (st.layers[li].ple) |*ps| {
+            try d.gpu.get(ps.ring, pd.ring);
+            return true;
+        }
+        return false;
+    }
+
+    /// Push layer li's updated host PLE ring back to its resident VRAM ring.
+    pub fn plePushLayer(d: *Dev, st: *State, li: usize) !void {
+        const cur = d.ple_state orelse return;
+        if (!pleIs(cur, st)) return;
+        const pd = d.pledev[li] orelse return;
+        if (st.layers[li].ple) |*ps| try d.gpu.put(pd.ring, ps.ring);
+    }
+
     /// Drop st's claim on the resident rings without copying: the host was just rewritten
     /// (a reset, a snapshot restore), so the device rings are stale.
     pub fn pleInvalidate(d: *Dev, st: *State) void {
@@ -757,13 +788,11 @@ pub const Dev = struct {
         var cdu: u32 = @intCast(cd);
         var K: u32 = @intCast(c.conv_kernel);
         var nn: u32 = @intCast(n);
-        const conv2d_on = n > 64 and !hal.metal and !hal.vulkan() and !hal.hip and (if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true);
-        if (conv2d_on) {
-            if (d.k_gdn_conv2d == null) {
-                const f0 = d.gpu.func("k_gdn_conv_n2d") catch null;
-                const f1 = d.gpu.func("k_gdn_hist_n") catch null;
-                if (f0 != null and f1 != null) d.k_gdn_conv2d = .{ f0.?, f1.? };
-            }
+        const conv2d_on = n > 64 and !hal.metal and !hal.vulkan() and !hal.hip and d.gdn_conv2d_on and !d.k_gdn_conv2d_off;
+        if (conv2d_on and d.k_gdn_conv2d == null) {
+            const f0 = d.gpu.func("k_gdn_conv_n2d") catch null;
+            const f1 = d.gpu.func("k_gdn_hist_n") catch null;
+            if (f0 != null and f1 != null) d.k_gdn_conv2d = .{ f0.?, f1.? } else d.k_gdn_conv2d_off = true;
         }
         if (conv2d_on and d.k_gdn_conv2d != null) {
             const c2 = d.k_gdn_conv2d.?;

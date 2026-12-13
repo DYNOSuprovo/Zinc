@@ -157,9 +157,11 @@ fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, w
         var xs = q.xs;
         if (pending) |pj| {
             if (!hal.vulkan() and !hal.metal and !hal.hip) {
-                const use4 = H == 2048 and hc == 4 and (if (libc.getenv("ZINC_INJ_RMS4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true);
-                if (use4) {
-                    if (d.k_inj_rms_q4 == null) d.k_inj_rms_q4 = gpu.func("k_inject_rms_q4") catch null;
+                if (H == 2048 and hc == 4 and !inj_rms4_off and !d.k_inj_rms_q4_off) {
+                    if (d.k_inj_rms_q4 == null) {
+                        d.k_inj_rms_q4 = gpu.func("k_inject_rms_q4") catch null;
+                        if (d.k_inj_rms_q4 == null) d.k_inj_rms_q4_off = true;
+                    }
                     if (d.k_inj_rms_q4) |kf4| {
                         var py = pj.y;
                         var pshy = pj.shy;
@@ -293,6 +295,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const t_setup = ttft.now();
     split_off = if (libc.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     route_off = if (libc.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    inj_rms4_off = if (libc.getenv("ZINC_INJ_RMS4")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    embed_gpu_off = if (libc.getenv("ZINC_PF_EMBED_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();
@@ -397,8 +401,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer st.streams = own;
     // the GDN state goes up once and comes back once (was 4 MB a layer a chunk); on an error
     // too, so a disconnect between chunks keeps a consistent state to resume from.
-    // PLE rings stay resident in VRAM across chunks on CUDA and are pulled once on exit/error.
-    if (hal.metal or hal.vulkan() or hal.hip) try d.plePull(st);
+    // pull any decode-resident PLE rings before d.push invalidates d.ple_state; during prefill
+    // PLE rings stay resident in VRAM across chunks and are pulled once on exit/error.
+    try d.plePull(st);
     try d.push(st);
     pp.begin(gpu.stream);
     defer pp.report(tokens.len);
@@ -655,9 +660,10 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, l
     const n = chunk.len;
     const gpu = d.gpu;
     if (E > H or gpu.find(p.key) == null or gpu.find(p.value) == null) {
-        try d.plePull(st);
+        const synced = try d.plePullLayer(st, li);
         try gpu.get(ch.streams[0 .. n * H4], b.streams);
         prefill.plePart(c, st, p, ps, ch, chunk);
+        if (synced) try d.plePushLayer(st, li);
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         return;
     }
@@ -666,14 +672,14 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, l
     @import("ple.zig").gatherChunk(c, st, p, ps, chunk, ch.emb[0 .. n * E]);
     try gpu.put(b.x, ch.emb[0 .. n * E]);
     try gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
-    if (!hal.metal and !hal.vulkan() and !hal.hip and p.kernel <= 16) {
+    if (!hal.metal and !hal.vulkan() and !hal.hip and p.kernel <= 16 and !d.k_ple_pf_off) {
         const fresh = d.pledev[li] == null;
         if (d.pleLayer(c, p, ps, li)) |pd| {
             if (d.k_ple_pf == null) {
                 const k0 = gpu.func("k_ple_norms_n") catch null;
                 const k1 = gpu.func("k_ple_conv_n") catch null;
                 const k2 = gpu.func("k_ple_ring_n") catch null;
-                if (k0 != null and k1 != null and k2 != null) d.k_ple_pf = .{ k0.?, k1.?, k2.? };
+                if (k0 != null and k1 != null and k2 != null) d.k_ple_pf = .{ k0.?, k1.?, k2.? } else d.k_ple_pf_off = true;
             }
             if (d.k_ple_pf) |kp| {
                 try d.pleClaim(st, pd, ps, fresh);
@@ -710,11 +716,12 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, l
             }
         } else |_| {}
     }
-    try d.plePull(st);
+    const synced = try d.plePullLayer(st, li);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
     try gpu.get(ch.pkey[0 .. n * H4], b.normed);
     try gpu.get(ch.pval[0 .. n * H], b.y);
     @import("ple.zig").coreChunk(c, p, ps, st.pool, ch.streams[0 .. n * H4], ch.pkey[0 .. n * H4], ch.pval[0 .. n * H], n, ch.gate[0 .. n * H4]);
+    if (synced) try d.plePushLayer(st, li);
     try gpu.put(b.streams, ch.streams[0 .. n * H4]);
 }
 
@@ -723,12 +730,12 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, l
 fn embedToGpu(d: *Dev, st: *const State, table: @import("mat.zig").Mat, chunk: []const u32, p0: usize, scratch: []f32, bx: Ptr, bstreams: Ptr, H: usize, hc: usize) !void {
     const gpu = d.gpu;
     const n = chunk.len;
-    const gpu_on = !hal.metal and !hal.vulkan() and !hal.hip and (if (libc.getenv("ZINC_PF_EMBED_GPU")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true);
+    const gpu_on = !hal.metal and !hal.vulkan() and !hal.hip and !embed_gpu_off and !d.k_embed_pf_off and n <= 65535;
     if (gpu_on) {
         if (d.k_embed_pf == null) {
             const k0 = gpu.func("k_embed_bf16_expand") catch null;
             const k1 = gpu.func("k_embed_f32_expand") catch null;
-            if (k0 != null and k1 != null) d.k_embed_pf = .{ k0.?, k1.? };
+            if (k0 != null and k1 != null) d.k_embed_pf = .{ k0.?, k1.? } else d.k_embed_pf_off = true;
         }
         if (d.k_embed_pf) |ke| {
             const per_task = 16;
@@ -862,6 +869,10 @@ pub var lend_min: usize = 1024;
 var split_off = false;
 /// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
 var route_off = false;
+/// ZINC_INJ_RMS4=0: disable 4-stream fused inject-RMS (A/B).
+var inj_rms4_off = false;
+/// ZINC_PF_EMBED_GPU=0: disable compact GPU embed expand (A/B).
+var embed_gpu_off = false;
 
 /// attn.chunkBy's picker at long context: the GPU's groups (pf_sel), then attention over
 /// gathered K/V (pf_attn's gather mode) when their union fits.
@@ -1158,7 +1169,7 @@ fn streamDriverBytesRes(c: anytype, n: usize, lent: usize, with_ring: bool, with
     const act = n * (H + H / 16 + c.top_k * (gu_b + I + I / 16 + 4 * H + 16));
     const res: u64 = if (with_reserve) (300 << 20) else 0;
     if (ring + act + 8 * 256 <= lent) return 0;
-    if (with_ring and (ring <= lent or ring / 2 <= lent)) return act + res;
+    if (with_ring and ring / 2 <= lent) return act + res;
     return ring + act + res;
 }
 
@@ -1279,8 +1290,10 @@ test "the plan's yardstick at the real shape: streaming pays at any chunk; a len
     // 11K tokens: 4 chunks of 3072 streamed beat 11 of 1024, and the CPU's experts at 4096
     try testing.expect(promptMs(null, c, 11089, 3072, 40, true) < promptMs(null, c, 11089, 1024, 40, true));
     try testing.expect(promptMs(null, c, 11089, 1024, 40, true) < promptMs(null, c, 11089, 4096, 40, false));
-    // the bf16 lm_head (1017 MB) holds a layer's ring and its buffers at 2048; int8's the ring
+    // the bf16 lm_head (1017 MB) holds a layer's ring and its buffers at 2048; with gu aliased
+    // into yk, int8's 500 MB holds both at 2048 and holds the ring at 4096
     try testing.expectEqual(@as(u64, 0), streamDriverBytes(c, 2048, 1017 << 20));
+    try testing.expectEqual(@as(u64, 0), streamDriverBytes(c, 2048, 500 << 20));
     const ring = 256 * expertBytes(c);
-    try testing.expectEqual(streamDriverBytes(c, 2048, 0) - ring, streamDriverBytes(c, 2048, 500 << 20));
+    try testing.expectEqual(streamDriverBytes(c, 4096, 0) - ring, streamDriverBytes(c, 4096, 500 << 20));
 }

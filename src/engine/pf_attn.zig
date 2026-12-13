@@ -716,7 +716,7 @@ pub const PfAttn = struct {
         var kb = x.kb;
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.hd)));
         var toff = toff_;
-        const tc2s_on = if (libc.getenv("ZINC_PF_TC2S")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const tc2s_on = tc2sOn();
         // dense prefix: tokens with p < kb * gsz see every prior token directly (2-token MMA)
         const dense_end = @as(usize, x.kb) * x.gsz;
         if (x.ftc2) |f2| if (toff_ == 0 and p0 < dense_end) {
@@ -746,6 +746,12 @@ pub const PfAttn = struct {
         var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
         if (x.ftc) |f| return x.gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
         try x.gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
+    }
+
+    var tc2s_cached: ?bool = null;
+    fn tc2sOn() bool {
+        if (tc2s_cached == null) tc2s_cached = if (libc.getenv("ZINC_PF_TC2S")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        return tc2s_cached.?;
     }
 
     /// Whether attend may take the tensor cores (ZINC_PF_TC=0 or ZINC_NO_TC=1: F32 dots).

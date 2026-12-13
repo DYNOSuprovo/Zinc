@@ -280,7 +280,7 @@ extern "C" __global__ void __launch_bounds__(256) mm_q4q8_tc80s(const unsigned c
 }
 
 // ---- fused prefill hyper-connection up GEMM + sigmoid mix + optional int8 quant ----
-__device__ __forceinline__ float siluf80(float x) { return x / (1.f + __expf(-x)); }
+__device__ __forceinline__ float siluf80(float x) { return x * (1.f / (1.f + __expf(-x))); }
 
 // Block owns 64 output channels j0..j0+63 x 64 tokens t0..t0+63 across all 4 hyper streams
 // (hc = 4, cols = 256): rank is activated+quantized once into sX and reused across 4 streams,
@@ -878,20 +878,21 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const f
     __syncthreads();
     for (unsigned i = tid; i < ns0; i += 128) {
         unsigned gr = st0[i];
-        atomicOr(bits0 + (gr >> 5), 1u << (gr & 31));
+        if (gr < ng0) atomicOr(bits0 + (gr >> 5), 1u << (gr & 31));
     }
     if (has1) {
         for (unsigned i = tid; i < ns1; i += 128) {
             unsigned gr = st1[i];
-            atomicOr(bits1 + (gr >> 5), 1u << (gr & 31));
+            if (gr < ng1) atomicOr(bits1 + (gr >> 5), 1u << (gr & 31));
         }
     }
     __syncthreads();
     for (unsigned i = tid; i < ns0; i += 128) {
         unsigned gr = st0[i];
-        su_grp[i] = gr;
-        unsigned m = 1u;
-        if (has1 && ((bits1[gr >> 5] >> (gr & 31)) & 1u)) m |= 2u;
+        bool valid = gr < ng0;
+        su_grp[i] = valid ? gr : 0u;
+        unsigned m = valid ? 1u : 0u;
+        if (valid && has1 && gr < ng1 && ((bits1[gr >> 5] >> (gr & 31)) & 1u)) m |= 2u;
         su_msk[i] = (unsigned char)m;
     }
     if (has1 && w == 0) {
@@ -899,7 +900,7 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const f
         for (unsigned base = 0; base < ns1; base += 32) {
             unsigned idx = base + lane;
             unsigned gr = idx < ns1 ? st1[idx] : 0u;
-            bool only1 = idx < ns1 && (((bits0[gr >> 5] >> (gr & 31)) & 1u) == 0u);
+            bool only1 = idx < ns1 && gr < ng1 && (gr >= ng0 || (((bits0[gr >> 5] >> (gr & 31)) & 1u) == 0u));
             unsigned mask = __ballot_sync(0xffffffffu, only1);
             if (only1) {
                 unsigned pos = nu + __popc(mask & ((1u << lane) - 1u));
@@ -974,6 +975,7 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const f
         for (int e = 0; e < 4; e++) ss[w][lane][e] = sp[0][e], ss[w][lane][4 + e] = sp[1][e];
         __syncthreads();
         bool is_tail = i >= sel_tiles;
+        bool ok0[4], ok1[4];
         float sc0[4], sc1[4], p0v[4], p1v[4], ps0 = 0.f, ps1 = 0.f;
 #pragma unroll
         for (int e = 0; e < 4; e++) {
@@ -982,19 +984,18 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const f
             unsigned kr = 8 * (e >> 1) + 2 * c + (e & 1);
             float v0 = ss[0][lane][x0] + ss[1][lane][x0] + ss[2][lane][x0] + ss[3][lane][x0];
             float v1 = ss[0][lane][x1] + ss[1][lane][x1] + ss[2][lane][x1] + ss[3][lane][x1];
-            bool ok0, ok1;
             if (!is_tail) {
                 unsigned u = i * gpt + (kr / gsz);
                 unsigned char msk = u < nu ? su_msk[u] : 0u;
-                ok0 = (msk & 1u) != 0;
-                ok1 = (msk & 2u) != 0;
+                ok0[e] = (msk & 1u) != 0;
+                ok1[e] = (msk & 2u) != 0;
             } else {
                 unsigned pos = ts0 + kr;
-                ok0 = pos >= ts0 && pos < n_tok0;
-                ok1 = has1 && pos >= ts1 && pos < n_tok1;
+                ok0[e] = pos >= ts0 && pos < n_tok0;
+                ok1[e] = has1 && pos >= ts1 && pos < n_tok1;
             }
-            sc0[e] = ok0 ? v0 : -INFINITY;
-            sc1[e] = ok1 ? v1 : -INFINITY;
+            sc0[e] = ok0[e] ? v0 : -INFINITY;
+            sc1[e] = ok1[e] ? v1 : -INFINITY;
         }
         float mt0 = fmaxf(fmaxf(sc0[0], sc0[1]), fmaxf(sc0[2], sc0[3]));
         mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 1));
@@ -1003,7 +1004,7 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const f
         float cr0 = (m0 > -INFINITY) ? exp2f(m0 - mn0) : 1.f;
 #pragma unroll
         for (int e = 0; e < 4; e++) {
-            p0v[e] = (sc0[e] > -INFINITY) ? exp2f(sc0[e] - mn0) : 0.f;
+            p0v[e] = ok0[e] ? exp2f(sc0[e] - mn0) : 0.f;
             ps0 += p0v[e];
         }
         ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
@@ -1018,7 +1019,7 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc2_sparse(const f
         float cr1 = (m1 > -INFINITY) ? exp2f(m1 - mn1) : 1.f;
 #pragma unroll
         for (int e = 0; e < 4; e++) {
-            p1v[e] = (sc1[e] > -INFINITY) ? exp2f(sc1[e] - mn1) : 0.f;
+            p1v[e] = ok1[e] ? exp2f(sc1[e] - mn1) : 0.f;
             ps1 += p1v[e];
         }
         ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);

@@ -545,7 +545,7 @@ pub const XCache = struct {
         const q = x.gpa.alloc(usize, x.layers) catch return;
         defer x.gpa.free(q);
         const moved = xshares.sharesHyst(x.gpa, &x.s, xshares.floor, xshares.margin, 0, q) catch return;
-        if (moved >= 2) x.setQuotas(q, x.quota) catch {};
+        if (moved >= xshares.min_moves) x.setQuotas(q, x.quota) catch {};
     }
 
     /// Copy one expert into b and upload it to dst.
@@ -730,8 +730,10 @@ pub const XCache = struct {
     }
 
     /// Whether multi-row grouped verify/serving expert batching is enabled (ZINC_ROUND_BATCH=0 disables).
+    var batch_cached: ?bool = null;
     pub fn batchOn() bool {
-        return if (libc.getenv("ZINC_ROUND_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        if (batch_cached == null) batch_cached = if (libc.getenv("ZINC_ROUND_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        return batch_cached.?;
     }
 
     pub fn canBatchRows(x: *const XCache, rotated: bool) bool {

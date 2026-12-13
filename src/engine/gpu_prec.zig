@@ -110,6 +110,14 @@ pub fn trunkQ4HypOn() bool {
     return if (libc.getenv("ZINC_TRUNK_Q4_HYP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
 }
 
+/// Whether `m` is one of the precision-sensitive hyper/gdn_ab/mixer.up matrices that
+/// ZINC_TRUNK_Q4=1 packs as q6 instead of q4 (rather than upgrading arbitrary non-q4 widths).
+pub fn q6FallbackRole(model: *const Model, m: Mat) bool {
+    if (!trunkQ4HypOn() or !q6Role(model, m)) return false;
+    const c = classOf(model, m) orelse return false;
+    return c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab or m.data.ptr == model.mixer.up.data.ptr;
+}
+
 /// Matrices excluded from 6-bit trunk: routers (bf16) and those outside the plan's classes.
 pub fn q6Excluded(model: *const Model, m: Mat) bool {
     const c = classOf(model, m) orelse return true;
