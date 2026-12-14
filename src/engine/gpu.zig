@@ -91,7 +91,7 @@ fn ptxParams(src: []const u8, name: []const u8) ?Params {
 
 /// ptxParams, or on Metal and Vulkan what the HAL read from the kernel.
 fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
-    if (!hal.metal and !hal.vulkan()) return if (hal.hip) .{} else ptxParams(src, name); // HIP: no graphs, sizes unused
+    if (!hal.metal and !hal.vulkan()) return ptxParams(if (hal.hip) ptx else src, name);
     var sz: [24]u8 = undefined;
     const n = B.paramSizes(f, &sz) orelse return null;
     if (n > Gpu.max_params) return null;
@@ -259,7 +259,8 @@ pub const Gpu = struct {
         self.mod80 = load80(self);
         self.mod120 = load120(self);
         if (B.memInfo()) |m| mem.kernels.store(free0 -| m.free, .monotonic); // (the ledger's row)
-        self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
+        const has_mma = if (B.info()) |d| d.has_fp16_mma else false;
+        self.coop = if (hal.vulkan()) has_mma else if (hal.hip) has_mma and (B.getFunc(self.mod, "mm_q8q8_tc") catch null) != null else false;
         errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
         errdefer if (self.mod120 != null) B.unloadModule(self.mod120);
         errdefer if (self.src80_owned) gpa.free(self.src80);

@@ -2713,6 +2713,100 @@ extern "C" __global__ void __launch_bounds__(128) mm_q8q8_tc(const unsigned char
             }
 }
 
+#elif defined(ZHIP_WMMA)
+// mm_q8q8 on AMD RDNA3/4 matrix cores (v_wmma_i32_16x16x16_iu8, wave32): 64 rows x 64
+// tokens, 4 waves of 32 x 32. A = X (tokens), B^T = W (weight rows) so col = lane & 15
+// is weight row (coalesced stores, one sws per lane) and row is token.
+extern "C" __global__ void __launch_bounds__(128) mm_q8q8_tc(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                                             unsigned rows, unsigned cols, unsigned n) {
+    __shared__ __align__(16) signed char sW[2][64 * MM_S];
+    __shared__ __align__(16) signed char sX[2][64 * MM_S];
+    __shared__ float sws[2][64], sxs[2][64];
+    unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    unsigned r0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    unsigned wr = (wp & 1) * 32, wt = (wp >> 1) * 32;
+    size_t rb = q8RowBytes(cols);
+    unsigned ng = cols / 64;
+    unsigned lr = tid >> 2, lc = (tid & 3) * 16;
+    int4 vw[2], vx[2];
+    float vs;
+    auto fetch = [&](unsigned g) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            unsigned r = r0 + lr + 32 * i, t = t0 + lr + 32 * i;
+            vw[i] = r < rows ? *(const int4 *)(w + (size_t)r * rb + g * 64 + lc) : make_int4(0, 0, 0, 0);
+            vx[i] = t < n ? *(const int4 *)(xq + (size_t)t * cols + g * 64 + lc) : make_int4(0, 0, 0, 0);
+        }
+        unsigned k = tid & 63;
+        if (tid < 64) vs = r0 + k < rows ? __half2float(((const __half *)(w + (size_t)(r0 + k) * rb + cols))[g]) : 0.f;
+        else vs = t0 + k < n ? xs[(size_t)(t0 + k) * ng + g] : 0.f;
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            *(int4 *)(sW[b] + (lr + 32 * i) * MM_S + lc) = vw[i];
+            *(int4 *)(sX[b] + (lr + 32 * i) * MM_S + lc) = vx[i];
+        }
+        if (tid < 64) sws[b][tid] = vs;
+        else sxs[b][tid - 64] = vs;
+    };
+    float acc[2][2][8];
+#pragma unroll
+    for (int it = 0; it < 2; it++)
+#pragma unroll
+        for (int ir = 0; ir < 2; ir++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[it][ir][e] = 0.f;
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    for (unsigned g = 0; g < ng; g++) {
+        int b = g & 1;
+        if (g + 1 < ng) fetch(g + 1);
+        zhip_i32x8 ci[2][2];
+#pragma unroll
+        for (int it = 0; it < 2; it++)
+#pragma unroll
+            for (int ir = 0; ir < 2; ir++) ci[it][ir] = (zhip_i32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            zhip_wmma_frag fa[2], fb[2];
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                fa[i] = zhip_wmma_load(sX[b] + (wt + 16 * i) * MM_S, MM_S, lane, k * 16);
+                fb[i] = zhip_wmma_load(sW[b] + (wr + 16 * i) * MM_S, MM_S, lane, k * 16);
+            }
+#pragma unroll
+            for (int it = 0; it < 2; it++)
+#pragma unroll
+                for (int ir = 0; ir < 2; ir++) ci[it][ir] = zhip_wmma_s8(fa[it], fb[ir], ci[it][ir]);
+        }
+#pragma unroll
+        for (int ir = 0; ir < 2; ir++) {
+            float sw = sws[b][wr + 16 * ir + (lane & 15)];
+#pragma unroll
+            for (int it = 0; it < 2; it++)
+#pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    acc[it][ir][e] += (float)ci[it][ir][e] * sw * sxs[b][wt + 16 * it + ZHIP_WMMA_ROW(e, lane)];
+                }
+        }
+        if (g + 1 < ng) stash(b ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int it = 0; it < 2; it++)
+#pragma unroll
+        for (int ir = 0; ir < 2; ir++) {
+            unsigned row = r0 + wr + 16 * ir + (lane & 15);
+            if (row >= rows) continue;
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                unsigned t = t0 + wt + 16 * it + ZHIP_WMMA_ROW(e, lane);
+                if (t < n) y[(size_t)t * rows + row] = acc[it][ir][e];
+            }
+        }
+}
 #endif
 
 // End of a decode MoE block in one launch (k_add_scaled_sig then k_inject_raw):
@@ -3759,8 +3853,13 @@ template <int S> __device__ __forceinline__ unsigned nib4(unsigned b, int h) {
 
 #if !defined(ZINC_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 #define XP_MMA 1
+#define XP_WMMA 0
+#elif defined(ZHIP_WMMA)
+#define XP_MMA 0
+#define XP_WMMA 1
 #else
 #define XP_MMA 0
+#define XP_WMMA 0
 #endif
 
 // TC: the tensor cores (mma m8n8k16, sm_75+), warp w on rows 16 (w % 4), slots 16 (w / 4);
@@ -3855,6 +3954,27 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
             __syncthreads();
             continue;
         }
+#elif XP_WMMA
+        if (TC) {
+            unsigned lane = tid & 31, wr = (tt & 3) * 16, wt = (tt >> 2) * 16;
+            float sw = sws[wr + (lane & 15)];
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                zhip_i32x8 ci = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (unsigned q = 0; q < 4; q++) {
+                    zhip_wmma_frag fa = zhip_wmma_load(sX + wt * XP_S + h * 64, XP_S, lane, q * 16);
+                    zhip_wmma_frag fb = zhip_wmma_load(sW + wr * XP_S + h * 64, XP_S, lane, q * 16);
+                    ci = zhip_wmma_s8(fa, fb, ci);
+                }
+#pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    acc[e >> 2][e & 3] += (float)ci[e] * sw * sxs[(wt + ZHIP_WMMA_ROW(e, lane)) * 2 + h];
+                }
+            }
+            __syncthreads();
+            continue;
+        }
 #endif
 #pragma unroll
         for (int h = 0; h < 2; h++) {
@@ -3893,6 +4013,16 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
             }
         return;
     }
+#elif XP_WMMA
+    if (TC) {
+        unsigned lane = tid & 31, row = blockIdx.x * 64 + (tt & 3) * 16 + (lane & 15);
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            unsigned t = (tt >> 2) * 16 + ZHIP_WMMA_ROW(e, lane);
+            if (t < it.z) out[(size_t)(it.y + t) * rows + row] = acc[e >> 2][e & 3];
+        }
+        return;
+    }
 #endif
 #pragma unroll
     for (int r = 0; r < 2; r++)
@@ -3928,7 +4058,7 @@ extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_res(const unsigned ch
     xpTile<false, false, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols, (size_t)slot_stride);
 }
 
-#if XP_MMA
+#if XP_MMA || XP_WMMA
 extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                               const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
     xpTile<true, true>(w, sc, work, xq, xs, order, k, out, rows, cols);
@@ -4118,7 +4248,7 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, co
         acc[e] = 0.f;
     }
     for (unsigned base = 0; base < nvis; base += PF_T) {
-        unsigned cnt = min(PF_T, nvis - base);
+        unsigned cnt = min((unsigned)PF_T, nvis - base);
         for (unsigned i = threadIdx.x; i < cnt; i += blockDim.x) {
             unsigned j = base + i;
             rows[i] = j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg + toff;
