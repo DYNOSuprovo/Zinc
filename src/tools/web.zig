@@ -64,8 +64,9 @@ pub fn getFlag(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options
     var done: std.atomic.Value(bool) = .init(false);
     var head_at: std.atomic.Value(i64) = .init(-1);
     var fut = io.concurrent(worker, .{ arena, io, url, o, &done, &head_at }) catch return fetch(arena, io, url, o, null);
-    var waited: u64 = 0;
-    while (!done.load(.acquire)) : (waited += 5) {
+    const t0 = nowMs();
+    while (!done.load(.acquire)) {
+        const waited = nowMs() -| t0;
         if (abandoned) |ab| if (ab.load(.acquire)) {
             _ = fut.cancel(io) catch {};
             return error.Canceled;

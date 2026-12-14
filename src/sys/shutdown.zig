@@ -199,7 +199,11 @@ fn setHandler(h: ?c.Sigaction.handler_fn) void {
 fn drain(rfd: c.fd_t) void {
     if (rfd < 0) return;
     var buf: [256]u8 = undefined;
-    while (c.read(rfd, &buf, buf.len) > 0) {}
+    // poll before reading so a blocking Windows socketpair never hangs once drained
+    var p = [_]c.pollfd{.{ .fd = rfd, .events = c.POLL.IN, .revents = 0 }};
+    while (c.poll(&p, 1, 0) > 0 and (p[0].revents & c.POLL.IN) != 0) {
+        if (c.read(rfd, &buf, buf.len) <= 0) break;
+    }
 }
 
 fn onCtrl() void {

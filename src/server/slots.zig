@@ -513,8 +513,11 @@ pub fn knownRam(io: std.Io) ?u64 {
     return if (r == std.math.maxInt(usize)) null else r;
 }
 
-/// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be).
+/// Available RAM in bytes (Windows/macOS via os.macMem, Linux via /proc/meminfo; unknown: maxInt).
 pub fn availableRam(io: std.Io) usize {
+    if (@import("../sys/os.zig").macMem()) |m| {
+        return @as(usize, @intCast(@min(m.avail, std.math.maxInt(usize)))) -| @import("../engine/warm.zig").pendingBytes();
+    }
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return std.math.maxInt(usize);
     var lines = std.mem.splitScalar(u8, raw, '\n');
