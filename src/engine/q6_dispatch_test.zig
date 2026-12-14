@@ -44,7 +44,7 @@ fn makePair(a: std.mem.Allocator, rnd: std.Random, rows: usize, cols: usize) !Pa
 }
 
 fn setup(gpu: *Gpu) !void {
-    if (hal.vulkan() or hal.metal or hal.hip) return @import("../testkit.zig").skip("CUDA only (mvs_q6q8)", .{});
+    if (hal.metal or hal.hip) return @import("../testkit.zig").skip("CUDA and Vulkan only (q4/q6 kernels)", .{});
     gpu.act8 = true;
     gpu.spec.model = &descr.qwen4_35b_a3b;
 }
@@ -340,10 +340,11 @@ test "q6 weights: no int8 activations or kernel falls back for that matrix, not 
     defer gpu.freeDev(dy);
     try testing.expectError(error.Q6NeedsAct8, gpu.mvDev(p.m6, dx, dy));
     try testing.expectError(error.Q6NeedsAct8, gpu.mmDev(p.m6, 3, dx, dy));
-    // and a missing specialized kernel is the same kind of fallback, not a dead GPU
+    // and a missing specialized kernel is the same kind of fallback on CUDA, not a dead GPU
+    // (Vulkan's packed matvec is generic across widths, so it still runs on the GPU)
     gpu.act8 = true;
     gpu.spec.model = null;
-    try testing.expect(!gpu.matvec(p.m6, x, y));
+    try testing.expectEqual(hal.vulkan(), gpu.matvec(p.m6, x, y));
     try testing.expect(!gpu.failed);
     gpu.spec.model = &descr.qwen4_35b_a3b;
     try testing.expect(gpu.matvec(p.m6, x, y)); // later calls still use the GPU
@@ -477,8 +478,8 @@ test "q4 weights: n = 1, skinny, unpack, and upload roles match int8 of the same
         defer gpu.drop(m8);
         try testing.expect(gpu.residentQ4(m4));
 
-        // n = 1 (RW=1 and RW=2), skinny n = 4, and GEMM n = 20
-        for ([_]usize{ 1, 4, 20 }) |n| {
+        // n = 1 (RW=1 and RW=2), skinny n = 4, GEMM n = 20, and coop/TC GEMM n = 70
+        for ([_]usize{ 1, 4, 20, 70 }) |n| {
             const xh = try a.alloc(f32, n * cols);
             for (xh) |*v| v.* = rnd.floatNorm(f32);
             const dx = try gpu.allocF32(n * cols);

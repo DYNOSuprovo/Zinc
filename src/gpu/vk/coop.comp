@@ -4,6 +4,9 @@
 // Per 64-column group each subgroup's int32 sums go to shared memory and take the scales as
 // mm_q8q8 does (same products, same order: same floats).
 #include "common.glsl"
+#if defined(Q4) || defined(Q6)
+#include "packed.glsl"
+#endif
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
@@ -38,26 +41,48 @@ uvec4 vw, vx[2];
 float vs;
 
 void fetch(uint g) {
+#if defined(Q4)
+    uint64_t wgo = uint64_t(g) * 32ul + uint64_t(lc) * 8ul;
+    uint64_t wso = uint64_t(p.cols >> 1);
+#elif defined(Q6)
+    uint64_t wgo = uint64_t(g) * 48ul + uint64_t(lc) * 12ul;
+    uint64_t wso = uint64_t((p.cols >> 2) * 3u);
+#else
+    uint64_t wgo = uint64_t(g) * 64ul + uint64_t(lc) * 16ul;
+    uint64_t wso = uint64_t(p.cols);
+#endif
 #ifdef K_mm_q8q8_tc64
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         uint r = r0 + lr + 32u * i;
-        vw[i] = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + g * 64u + lc * 16u).v[0] : uvec4(0u);
+#if defined(Q4)
+        vw[i] = r < p.rows ? uvec4(q4Unpack16(p.w + uint64_t(r) * rb + wgo)) : uvec4(0u);
+#elif defined(Q6)
+        vw[i] = r < p.rows ? uvec4(q6Unpack16(p.w + uint64_t(r) * rb + wgo)) : uvec4(0u);
+#else
+        vw[i] = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + wgo).v[0] : uvec4(0u);
+#endif
         uint t = t0 + lr + 32u * i;
         vx[i] = t < p.n ? U32x4(p.xq + uint64_t(t) * p.cols + g * 64u + lc * 16u).v[0] : uvec4(0u);
     }
-    if (tid < 64u) vs = r0 + tid < p.rows ? float(F16(p.w + uint64_t(r0 + tid) * rb + p.cols).v[g]) : 0.f;
+    if (tid < 64u) vs = r0 + tid < p.rows ? float(F16(p.w + uint64_t(r0 + tid) * rb + wso).v[g]) : 0.f;
     else {
         uint k = tid - 64u;
         vs = t0 + k < p.n ? F32(p.xs + (uint64_t(t0 + k) * ng + g) * 4ul).v[0] : 0.f;
     }
 #else
     uint r = r0 + lr;
-    vw = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + g * 64u + lc * 16u).v[0] : uvec4(0u);
+#if defined(Q4)
+    vw = r < p.rows ? uvec4(q4Unpack16(p.w + uint64_t(r) * rb + wgo)) : uvec4(0u);
+#elif defined(Q6)
+    vw = r < p.rows ? uvec4(q6Unpack16(p.w + uint64_t(r) * rb + wgo)) : uvec4(0u);
+#else
+    vw = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + wgo).v[0] : uvec4(0u);
+#endif
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         uint t = t0 + lr + 64u * i;
         vx[i] = t < p.n ? U32x4(p.xq + uint64_t(t) * p.cols + g * 64u + lc * 16u).v[0] : uvec4(0u);
     }
-    if (tid < 64u) vs = r0 + tid < p.rows ? float(F16(p.w + uint64_t(r0 + tid) * rb + p.cols).v[g]) : 0.f;
+    if (tid < 64u) vs = r0 + tid < p.rows ? float(F16(p.w + uint64_t(r0 + tid) * rb + wso).v[g]) : 0.f;
     else if (tid < 192u) {
         uint k = tid - 64u;
         vs = t0 + k < p.n ? F32(p.xs + (uint64_t(t0 + k) * ng + g) * 4ul).v[0] : 0.f;
@@ -91,7 +116,13 @@ void main() {
     uint grp = pid / (8u * nt), fr = grp * 8u, gs = min(8u, nr - fr), in_ = pid - grp * 8u * nt;
     r0 = (fr + in_ % gs) * 64u;
     t0 = (in_ / gs) * TN_Q8;
+#if defined(Q4)
+    rb = q4gRowBytes(p.cols);
+#elif defined(Q6)
+    rb = q6gRowBytes(p.cols);
+#else
     rb = (uint64_t(p.cols) + p.cols / 32u + 15ul) & ~uint64_t(15);
+#endif
     uint lane = tid & 31u, sg = tid >> 5, wr = (sg & 1u) * 32u, wt = (sg >> 1) * 32u, cb = sg * 512u;
     float a0[16], a1[16];
     [[unroll]] for (int j = 0; j < 16; j++) a0[j] = 0.f, a1[j] = 0.f;

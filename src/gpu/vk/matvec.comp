@@ -314,5 +314,8 @@ void main() {
 #endif
 
 #ifdef SKINNY
+#if defined(Q4Q8) || defined(Q6Q8)
+#include "packed.glsl"
+#endif
 #include "skinny.glsl"
 #endif
