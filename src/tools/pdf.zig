@@ -16,8 +16,13 @@ const CMap = struct { width: usize = 1, map: std.AutoHashMapUnmanaged(u32, []con
 const Fonts = struct { read: std.AutoHashMapUnmanaged(u32, void) = .empty, maps: std.AutoHashMapUnmanaged(u32, *CMap) = .empty, work: usize = 0 };
 
 pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
+    return textLimited(a, data, max_total);
+}
+
+pub fn textLimited(a: std.mem.Allocator, data: []const u8, limit: usize) ![]const u8 {
+    const strict = limit < max_total;
     var objs: std.AutoHashMapUnmanaged(u32, Obj) = .empty;
-    try readObjects(a, data, &objs);
+    try readObjects(a, data, &objs, @min(max_total, limit), strict);
     // fonts by resource name -> their ToUnicode map
     var cmaps: std.StringHashMapUnmanaged(*CMap) = .empty;
     var fonts: Fonts = .{};
@@ -27,6 +32,7 @@ pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
     var pages: std.ArrayList(u32) = .empty;
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     if (rootPages(&objs)) |root| try kids(a, &objs, root, &pages, &seen, 0);
+    const content_cap = @min(max_content, limit);
     var spent: usize = 0; // one stream listed many times was parsed each time
     for (pages.items) |p| {
         const d = (objs.get(p) orelse continue).dict;
@@ -35,18 +41,19 @@ pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
         try parseRefs(a, d[at + 9 ..], &refs, true);
         for (refs.items) |r| if (objs.get(r)) |o| if (o.stream) |s| {
             spent += s.len;
-            if (spent > max_content) return out.items;
-            try content(a, s, &cmaps, &out);
+            if (spent > content_cap) return if (strict) error.TooLarge else out.items;
+            try content(a, s, &cmaps, &out, if (strict) limit else max_total);
         };
         try newline(a, &out);
         try out.appendSlice(a, "\n");
+        if (strict and out.items.len > limit) return error.TooLarge;
     }
     return out.items;
 }
 
-fn readObjects(a: std.mem.Allocator, data: []const u8, objs: *std.AutoHashMapUnmanaged(u32, Obj)) !void {
+fn readObjects(a: std.mem.Allocator, data: []const u8, objs: *std.AutoHashMapUnmanaged(u32, Obj), total_cap: usize, strict: bool) !void {
     var i: usize = 0;
-    var budget: usize = max_total;
+    var budget: usize = total_cap;
     while (std.mem.indexOfPos(u8, data, i, " obj")) |at| {
         i = at + 4;
         const num = numBefore(data, at) orelse continue;
@@ -59,7 +66,7 @@ fn readObjects(a: std.mem.Allocator, data: []const u8, objs: *std.AutoHashMapUnm
             if (b < body.len and body[b] == '\r') b += 1;
             if (b < body.len and body[b] == '\n') b += 1;
             o.dict = body[0..s];
-            o.stream = decode(a, o.dict, body[b..e], &budget);
+            o.stream = try decode(a, o.dict, body[b..e], &budget, strict);
         };
         if (o.stream) |s| if (has(o.dict, "/ObjStm")) {
             try objStream(o.dict, s, objs, a);
@@ -85,11 +92,14 @@ fn has(d: []const u8, s: []const u8) bool {
     return std.mem.indexOf(u8, d, s) != null;
 }
 
-fn decode(a: std.mem.Allocator, dict: []const u8, raw: []const u8, budget: *usize) ?[]const u8 {
+fn decode(a: std.mem.Allocator, dict: []const u8, raw: []const u8, budget: *usize, strict: bool) !?[]const u8 {
     const raw2 = std.mem.trimEnd(u8, raw, "\r\n");
     if (!has(dict, "/Filter")) return raw2;
     if (!has(dict, "/FlateDecode") or has(dict, "/DecodeParms")) return null; // predictors: images, xref streams
-    const out = zipr.inflate(a, raw2, .zlib, @min(max_stream, budget.*)) catch return null;
+    const out = zipr.inflate(a, raw2, .zlib, @min(max_stream, budget.*)) catch |e| {
+        if (strict and e == error.TooLarge) return error.TooLarge;
+        return null;
+    };
     budget.* -= out.len;
     return out;
 }
@@ -368,7 +378,7 @@ fn literal(a: std.mem.Allocator, s: []const u8, i: *usize) ![]const u8 {
     return out.items;
 }
 
-fn content(a: std.mem.Allocator, s: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap), out: *std.ArrayList(u8)) !void {
+fn content(a: std.mem.Allocator, s: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap), out: *std.ArrayList(u8), out_limit: usize) !void {
     var stack: std.ArrayList(Op) = .empty;
     var marks: std.ArrayList(usize) = .empty;
     const max_ops = 1 << 16;
@@ -427,6 +437,7 @@ fn content(a: std.mem.Allocator, s: []const u8, cmaps: *std.StringHashMapUnmanag
                     continue;
                 } else |_| {}
                 try operator(a, w, stack.items, cmaps, &font, out);
+                if (out.items.len > out_limit) return error.TooLarge;
                 if (std.mem.eql(u8, w, "BI")) i = (std.mem.indexOfPos(u8, s, i, "EI") orelse s.len) + 1;
                 stack.clearRetainingCapacity();
                 marks.clearRetainingCapacity();
@@ -504,7 +515,7 @@ test "hostile PDFs: a content stream with no operators does not grow the operand
     const stream = try rep(a, "0 ", 2 << 20); // 4 MiB
     var cmaps: std.StringHashMapUnmanaged(*CMap) = .empty;
     var out: std.ArrayList(u8) = .empty;
-    try content(a, stream, &cmaps, &out);
+    try content(a, stream, &cmaps, &out, max_total);
 }
 
 test "hostile PDFs: one big CMap named by many fonts is parsed once" {

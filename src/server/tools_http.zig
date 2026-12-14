@@ -181,17 +181,27 @@ fn ragSearch(alloc: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8)
         const store = (cfg.tools orelse return err(alloc, "503 Service Unavailable", "tools are off")).env.store orelse
             return err(alloc, "503 Service Unavailable", "no file store");
         for (file_ids.items) |fid| {
-            if (budget.exhausted(rag_opts)) break;
+            if (budget.exhausted(rag_opts)) {
+                budget.truncated = true;
+                break;
+            }
             const info = store.info(a, fid) catch return err(alloc, "404 Not Found", "file not found");
-            const room = budget.remaining(rag_opts);
-            if (info.bytes > room) return err(alloc, "413 Payload Too Large", "file exceeds RAG request byte budget");
             if (std.ascii.endsWithIgnoreCase(info.name, ".zip")) {
-                const raw = store.read(a, fid) catch return err(alloc, "404 Not Found", "file not found");
-                budget.bytes_seen +|= raw.len;
+                const zip_room = budget.remainingTotal(rag_opts);
+                if (info.bytes > zip_room) return err(alloc, "413 Payload Too Large", "file exceeds RAG request byte budget");
+                const raw = store.readLimited(a, fid, zip_room) catch |e| switch (e) {
+                    error.TooLarge => return err(alloc, "413 Payload Too Large", "file exceeds RAG request byte budget"),
+                    else => return err(alloc, "404 Not Found", "file not found"),
+                };
                 tools.rag.indexZipBudget(a, store.io, raw, "", rag_opts, &budget, &chunks) catch
                     return err(alloc, "400 Bad Request", "invalid zip archive");
             } else {
-                const txt = store.text(a, fid) catch "";
+                const room = budget.remaining(rag_opts);
+                if (info.bytes > room) return err(alloc, "413 Payload Too Large", "file exceeds RAG request byte budget");
+                const txt = store.textLimited(a, fid, room) catch |e| switch (e) {
+                    error.TooLarge => return err(alloc, "413 Payload Too Large", "extracted file text exceeds RAG byte budget"),
+                    else => "",
+                };
                 budget.files_seen += 1;
                 budget.bytes_seen +|= @max(info.bytes, txt.len);
                 if (txt.len > 0) try tools.rag.chunkLines(a, info.name, txt, rag_opts.chunk_bytes, &chunks);
@@ -207,18 +217,64 @@ fn ragSearch(alloc: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8)
         const ws = store.workspacePath(a, cv.string) catch return err(alloc, "400 Bad Request", "invalid conversation id");
         var attached_names: std.ArrayList([]const u8) = .empty;
         for (store.attached(a, cv.string) catch &.{}) |f| {
-            if (budget.exhausted(rag_opts)) break;
+            if (budget.exhausted(rag_opts)) {
+                budget.truncated = true;
+                break;
+            }
             try attached_names.append(a, f.name);
+            if (std.ascii.endsWithIgnoreCase(f.name, ".zip")) {
+                const zip_room = budget.remainingTotal(rag_opts);
+                if (zip_room == 0) {
+                    budget.truncated = true;
+                    break;
+                }
+                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                const raw = (if (store.isUnedited(scratch.allocator(), cv.string, f.id, f.name))
+                    store.readLimited(scratch.allocator(), f.id, zip_room)
+                else
+                    store.readWorkspace(scratch.allocator(), cv.string, f.name, zip_room)) catch {
+                    budget.bytes_seen +|= zip_room;
+                    budget.truncated = true;
+                    continue;
+                };
+                tools.rag.indexZipBudget(a, store.io, raw, f.name, rag_opts, &budget, &chunks) catch {
+                    budget.bytes_seen +|= raw.len;
+                };
+                continue;
+            }
             const room = budget.remaining(rag_opts);
-            const txt = if (store.isUnedited(a, cv.string, f.id, f.name))
-                (store.text(a, f.id) catch "")
+            if (room == 0) {
+                budget.truncated = true;
+                break;
+            }
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const sa = scratch.allocator();
+            var too_large = false;
+            const txt: []const u8 = if (store.isUnedited(sa, cv.string, f.id, f.name))
+                store.textLimited(sa, f.id, room) catch |e| blk: {
+                    if (e == error.TooLarge) too_large = true;
+                    break :blk "";
+                }
             else blk: {
-                const raw = store.readWorkspace(a, cv.string, f.name, room) catch break :blk store.text(a, f.id) catch "";
-                break :blk tools.extract.text(a, store.io, f.name, raw, null) catch "";
+                const raw = store.readWorkspace(sa, cv.string, f.name, room) catch |e| {
+                    if (e == error.TooLarge) too_large = true;
+                    break :blk "";
+                };
+                break :blk tools.extract.textLimited(sa, store.io, f.name, raw, null, room) catch |e| {
+                    if (e == error.TooLarge) too_large = true;
+                    break :blk "";
+                };
             };
             budget.files_seen += 1;
+            if (too_large) {
+                budget.bytes_seen +|= room;
+                budget.truncated = true;
+                continue;
+            }
             budget.bytes_seen +|= txt.len;
-            if (txt.len > 0 and txt.len <= room) try tools.rag.chunkLines(a, f.name, txt, rag_opts.chunk_bytes, &chunks);
+            if (txt.len > 0) try tools.rag.chunkLines(a, f.name, try a.dupe(u8, txt), rag_opts.chunk_bytes, &chunks);
         }
         tools.rag.indexDirSubBudget(a, store.io, ws, "", attached_names.items, rag_opts, &budget, &chunks) catch {};
     }
@@ -268,6 +324,7 @@ fn ragSearch(alloc: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8)
     const resp_body = try std.json.Stringify.valueAlloc(a, .{
         .query = query,
         .mode = @tagName(res.mode),
+        .truncated = budget.truncated,
         .hits = hits_json,
     }, .{});
     return reply(alloc, "200 OK", "application/json", resp_body);
@@ -419,6 +476,17 @@ test "POST /zinc/rag/search indexes uploaded zip archive and rag_dir with exact 
     try t.expectEqualStrings("200 OK", r_zip.status);
     try t.expect(std.mem.indexOf(u8, r_zip.body, "\"citation\":\"notes/arch.md:1-4\"") != null);
     try t.expect(std.mem.indexOf(u8, r_zip.body, "\"mode\":\"bm25\"") != null);
+    try t.expect(std.mem.indexOf(u8, r_zip.body, "\"truncated\":false") != null);
+
+    // oversized extracted text (even if compressed upload info.bytes is small) is rejected with 413
+    const small_doc = try store.save(a, "bigtext.txt", "small");
+    const big_txt = try a.alloc(u8, (4 << 20) + 128);
+    @memset(big_txt, 'a');
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/store/files/{s}/text.txt", .{ root, small_doc.id }), .data = big_txt });
+    const req_big = try std.fmt.allocPrint(a, "POST /zinc/rag/search HTTP/1.1\r\nHost: localhost\r\n\r\n{{\"query\":\"aaa\",\"file_id\":\"{s}\"}}", .{small_doc.id});
+    const r_big = (try route(t.allocator, cfg, req_big)).?;
+    defer t.allocator.free(r_big.body);
+    try t.expectEqualStrings("413 Payload Too Large", r_big.status);
 
     const r_dir = (try route(t.allocator, cfg, "POST /zinc/rag/search HTTP/1.1\r\nHost: localhost\r\n\r\n{\"query\":\"mtp heads\",\"subdir\":\"sub\"}")).?;
     defer t.allocator.free(r_dir.body);

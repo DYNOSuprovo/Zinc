@@ -129,6 +129,12 @@ test "serve: X-Request-Id cancel stops an active stream, and /v1/embeddings + zi
     }
     try std.testing.expect(std.mem.indexOf(u8, got.items, "X-Request-Id: live-cancel-99\r\n") != null);
 
+    // 1b. Duplicate X-Request-Id from the same peer returns 409 Conflict and echoes X-Request-Id
+    const dup_resp = try sendAndRead(gpa, port, chat_req);
+    defer gpa.free(dup_resp);
+    try std.testing.expect(std.mem.startsWith(u8, dup_resp, "HTTP/1.1 409 Conflict"));
+    try std.testing.expect(std.mem.indexOf(u8, dup_resp, "X-Request-Id: live-cancel-99\r\n") != null);
+
     // 2. Cancel it on a second connection while streaming
     const cancel_resp = try sendAndRead(gpa, port, "POST /v1/requests/live-cancel-99/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
     defer gpa.free(cancel_resp);

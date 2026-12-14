@@ -40,6 +40,34 @@ pub fn text(a: std.mem.Allocator, io: ?std.Io, name: []const u8, data: []const u
     return utf8(a, data);
 }
 
+/// Bounded text extraction for RAG and untrusted files: never inflates PDF/DOCX streams or
+/// returns extracted text beyond `limit` bytes.
+pub fn textLimited(a: std.mem.Allocator, io: ?std.Io, name: []const u8, data: []const u8, path: ?[]const u8, limit: usize) ![]const u8 {
+    switch (kindOf(name)) {
+        .image, .archive => return "",
+        else => {},
+    }
+    if (std.ascii.endsWithIgnoreCase(name, ".pdf") or std.mem.startsWith(u8, data, "%PDF")) {
+        const t = try pdf.textLimited(a, data, limit);
+        if (readable(t)) return t;
+        if (io != null and path != null) if (pdftotextLimited(a, io.?, path.?, limit)) |x| return x else |_| {};
+        return t;
+    }
+    if (std.ascii.endsWithIgnoreCase(name, ".docx")) {
+        const t = try docxLimited(a, data, limit);
+        if (t.len > limit) return error.TooLarge;
+        return t;
+    }
+    if (std.ascii.endsWithIgnoreCase(name, ".html") or std.ascii.endsWithIgnoreCase(name, ".htm")) {
+        const t = try html.text(a, data);
+        if (t.len > limit) return error.TooLarge;
+        return t;
+    }
+    const t = try utf8(a, data);
+    if (t.len > limit) return error.TooLarge;
+    return t;
+}
+
 /// Mostly letters and spaces: the extractor understood the file.
 fn readable(t: []const u8) bool {
     if (t.len < 16) return false;
@@ -49,7 +77,11 @@ fn readable(t: []const u8) bool {
 }
 
 fn pdftotext(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
-    const r = try std.process.run(a, io, .{ .argv = &.{ "pdftotext", "-layout", path, "-" }, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(1 << 16) });
+    return pdftotextLimited(a, io, path, 64 << 20);
+}
+
+fn pdftotextLimited(a: std.mem.Allocator, io: std.Io, path: []const u8, limit: usize) ![]const u8 {
+    const r = try std.process.run(a, io, .{ .argv = &.{ "pdftotext", "-layout", path, "-" }, .stdout_limit = .limited(limit), .stderr_limit = .limited(1 << 16) });
     if (r.term != .exited or r.term.exited != 0) return error.PdftotextFailed;
     return r.stdout;
 }

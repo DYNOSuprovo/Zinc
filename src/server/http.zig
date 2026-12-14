@@ -103,6 +103,8 @@ pub const ServerConfig = struct {
     extra_host: ?[4]u8 = null,
     /// The peer class every request gets (tests); null: from the socket.
     test_peer: ?access.Peer = null,
+    /// Optional peer address bytes for tests distinguishing two Tailscale/remote peers.
+    test_peer_addr: ?[16]u8 = null,
     port: u16 = 8080,
     /// Chat UI files: a directory (`--ui`) wins over a bundle compiled in; neither, the built-in page.
     ui_dir: ?std.Io.Dir = null,
@@ -295,6 +297,12 @@ pub fn doneWith(cfg: ServerConfig) void {
         active_session_depth -= 1;
         active_sessions[active_session_depth].cancel = null;
     }
+    doneUntracked(cfg);
+}
+
+/// Release a session slot that was NOT acquired through `sessionFor` (e.g. `agent.Gen.pickFree`)
+/// without popping `active_sessions`.
+pub fn doneUntracked(cfg: ServerConfig) void {
     if (cfg.scheduler != null) return;
     if (cfg.slots) |sl| sl.finish();
 }
@@ -366,6 +374,17 @@ fn verdict(cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) access.Verdict {
 
 fn peerOf(cfg: ServerConfig, fd: ?libc.fd_t) access.Peer {
     return cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
+}
+
+fn ownerOf(cfg: ServerConfig, req: []const u8, fd: ?libc.fd_t) access.Owner {
+    const addr = cfg.test_peer_addr orelse if (fd) |f| access.addrOfFd(f) else @as([16]u8, @splat(0));
+    return access.owner(cfg.api_key, peerOf(cfg, fd), addr, req);
+}
+
+fn isEmbedPost(req: []const u8) bool {
+    const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
+    const req_line = req[0..line_end];
+    return std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/v1/embeddings");
 }
 
 const no_key_body = "{\"error\":{\"type\":\"no_api_key\",\"message\":\"this needs an API key (MCP edits, restarts, and from a Tailscale device anything but chat), and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}";
@@ -1777,6 +1796,62 @@ test "a failed Responses stream: response.error is {code, message}" {
     try std.testing.expect(e.get("message") != null and e.get("error") == null);
 }
 
+test "RequestCancelled formats Anthropic and Responses streaming and buffered replies" {
+    // Anthropic streaming cancel -> event: error with type "cancelled"
+    {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        reportChatFailure(fds[0], .anthropic, error.RequestCancelled, true, null);
+        _ = std.c.close(fds[0]);
+        var buf: [1024]u8 = undefined;
+        const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "event: error\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"type\":\"cancelled\"") != null);
+    }
+    // Responses streaming cancel -> event: response.failed with code "cancelled"
+    {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        reportChatFailure(fds[0], .responses, error.RequestCancelled, true, null);
+        _ = std.c.close(fds[0]);
+        var buf: [1024]u8 = undefined;
+        const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "event: response.failed\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"code\":\"cancelled\"") != null);
+    }
+    // Buffered cancel for both Anthropic and Responses -> 499 Client Closed Request
+    for ([_]chat.Api{ .anthropic, .responses }) |api| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        reportChatFailure(fds[0], api, error.RequestCancelled, false, null);
+        _ = std.c.close(fds[0]);
+        var buf: [1024]u8 = undefined;
+        const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 499 Client Closed Request"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"cancelled\"") != null);
+    }
+}
+
+test "doneUntracked does not pop an active sessionFor cancel pointer" {
+    var dummy: engine.Session = undefined;
+    dummy.cancel = null;
+    dummy.images = &.{};
+    const cfg: ServerConfig = .{ .loaded_model = &dummy };
+    const g = try request_cancel.begin(.{ .peer = .loopback }, "stack-guard-1");
+    defer g.end();
+
+    const lm = try sessionFor(cfg, &.{}, &.{});
+    try std.testing.expect(lm.cancel != null);
+    doneUntracked(cfg);
+    // doneUntracked must leave the tracked session's cancel flag intact
+    try std.testing.expect(lm.cancel != null);
+    doneWith(cfg);
+    try std.testing.expect(lm.cancel == null);
+}
+
 test "a request that waited past the bound for memory: 503, 529 to Anthropic, Retry-After" {
     for ([_]chat.Api{ .openai, .anthropic }) |api| {
         var fds: [2]std.c.fd_t = undefined;
@@ -1858,7 +1933,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     }
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/v1/embeddings")) return embed_http.handleEmbeddings(alloc, cfg, req);
-    if (std.mem.startsWith(u8, req_line, "POST ")) if (try embed_http.handleCancel(alloc, requestPath(req_line))) |r| return r;
+    if (std.mem.startsWith(u8, req_line, "POST ")) if (try embed_http.handleCancel(alloc, requestPath(req_line), ownerOf(cfg, req, fd))) |r| return r;
     if (try tools_http.route(alloc, cfg, req)) |r| return r;
 
     if (getRoute(req_line, "/health")) {
@@ -2699,16 +2774,28 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
     var expected_total: usize = 0;
     var cl_given = false; // a Content-Length header framed the body (B9 cuts the surplus only then)
     var saw_eof = false;
+    var cancel_guard: ?request_cancel.Guard = null;
+    defer if (cancel_guard) |g| g.end();
     // a client that drips bytes passes the per-read timeout; this bounds the whole read
     const deadline = nowMs() + cfg.read_timeout_ms;
 
     while (req_buf.items.len < max_req_bytes) {
+        if (request_cancel.isCancelled()) {
+            sendHttp(cfd, "499 Client Closed Request", "application/json", "{\"error\":{\"type\":\"cancelled\",\"message\":\"request cancelled\"}}");
+            return;
+        }
         const left = deadline - nowMs();
         var pfd = [_]libc.pollfd{ .{ .fd = cfd, .events = libc.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 } };
-        const ready = if (left > 0) libc.poll(&pfd, pfd.len, @intCast(@min(left, 30_000))) else 0;
+        const poll_cap: i64 = if (cancel_guard != null) 50 else 30_000;
+        const ready = if (left > 0) libc.poll(&pfd, pfd.len, @intCast(@min(left, poll_cap))) else 0;
         if (ready < 0 and libc.errno(ready) == .INTR) continue;
         if (shutdown.requested()) return sendShuttingDown(cfd, chatApi(req_buf.items) orelse .openai);
+        if (request_cancel.isCancelled()) {
+            sendHttp(cfd, "499 Client Closed Request", "application/json", "{\"error\":{\"type\":\"cancelled\",\"message\":\"request cancelled\"}}");
+            return;
+        }
         if (ready == 0) {
+            if (deadline - nowMs() > 0) continue;
             sendHttp(cfd, "408 Request Timeout", "application/json", "{\"error\":{\"message\":\"request not received in time\"}}");
             return;
         }
@@ -2746,6 +2833,28 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
                     sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
                     return;
                 }
+                // register X-Request-Id right after headers pass auth so cancel works even during slow body upload
+                const hdr_slice = req_buf.items[0..hdr_end.?];
+                if (chatApi(hdr_slice) != null or isEmbedPost(hdr_slice)) {
+                    const raw_rid = headerValue(req_buf.items[0..p], "X-Request-Id");
+                    cancel_guard = request_cancel.begin(ownerOf(cfg, hdr_slice, cfd), raw_rid) catch |err| {
+                        var extra_buf: [200]u8 = undefined;
+                        const trimmed_rid = if (raw_rid) |r| std.mem.trim(u8, r, " \t") else "";
+                        const rid_hdr = if (request_cancel.isValidId(trimmed_rid))
+                            (std.fmt.bufPrint(&extra_buf, "X-Request-Id: {s}\r\n", .{trimmed_rid}) catch "")
+                        else
+                            "";
+                        switch (err) {
+                            error.DuplicateRequestId => sendHttpWith(cfd, "409 Conflict", "application/json", rid_hdr, "{\"error\":{\"type\":\"conflict\",\"message\":\"request id is already active\"}}"),
+                            error.RegistryFull => {
+                                var full_buf: [240]u8 = undefined;
+                                const extra = std.fmt.bufPrint(&full_buf, "{s}Retry-After: 1\r\n", .{rid_hdr}) catch "Retry-After: 1\r\n";
+                                sendHttpWith(cfd, "503 Service Unavailable", "application/json", extra, "{\"error\":{\"type\":\"overloaded\",\"message\":\"too many active tracked requests\"}}");
+                            },
+                        }
+                        return;
+                    };
+                }
                 // B10: a client waiting on Expect: 100-continue must not stall; refusals
                 // above have already returned, so they never get this interim reply
                 if (std.mem.endsWith(u8, std.mem.sliceTo(req_buf.items[0..p], '\r'), "HTTP/1.1") and
@@ -2780,11 +2889,6 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
     defer eof_means_gone = false;
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
-    const cancel_guard: ?request_cancel.Guard = if (api != null) request_cancel.begin(headerValue(req_buf.items[0..hdr_end.?], "X-Request-Id")) catch {
-        sendHttp(cfd, "409 Conflict", "application/json", "{\"error\":{\"type\":\"conflict\",\"message\":\"request id is already active\"}}");
-        return;
-    } else null;
-    defer if (cancel_guard) |g| g.end();
     const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null);
     if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},

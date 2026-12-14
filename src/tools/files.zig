@@ -55,15 +55,27 @@ pub const Store = struct {
     }
 
     pub fn read(s: *const Store, a: std.mem.Allocator, id: []const u8) ![]const u8 {
+        return s.readLimited(a, id, 1 << 30);
+    }
+
+    pub fn readLimited(s: *const Store, a: std.mem.Allocator, id: []const u8, limit: usize) ![]const u8 {
         if (data_reads) |p| p.* += 1;
         try checkId(id);
-        return cwd().readFileAlloc(s.io, try s.path(a, &.{ "files", id, "data" }), a, .limited(1 << 30));
+        return cwd().readFileAlloc(s.io, try s.path(a, &.{ "files", id, "data" }), a, .limited(limit)) catch |e| switch (e) {
+            error.StreamTooLong => error.TooLarge,
+            else => e,
+        };
     }
 
     pub fn text(s: *const Store, a: std.mem.Allocator, id: []const u8) ![]const u8 {
+        return s.textLimited(a, id, 1 << 30);
+    }
+
+    pub fn textLimited(s: *const Store, a: std.mem.Allocator, id: []const u8, limit: usize) ![]const u8 {
         try checkId(id);
-        return cwd().readFileAlloc(s.io, try s.path(a, &.{ "files", id, "text.txt" }), a, .limited(1 << 30)) catch |e| switch (e) {
+        return cwd().readFileAlloc(s.io, try s.path(a, &.{ "files", id, "text.txt" }), a, .limited(limit)) catch |e| switch (e) {
             error.FileNotFound => "",
+            error.StreamTooLong => error.TooLarge,
             else => e,
         };
     }

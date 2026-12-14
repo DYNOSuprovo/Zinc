@@ -4,11 +4,19 @@
 const std = @import("std");
 const Checkpoint = @import("../engine/checkpoint.zig").Checkpoint;
 const Mat = @import("../engine/mat.zig").Mat;
+const qmat = @import("../engine/qmat.zig");
 const mm = @import("../engine/matmat.zig");
 const Pool = @import("../engine/pool.zig").Pool;
 const vattn = @import("../engine/vision_attn.zig");
 const safetensors = @import("../pack/safetensors.zig");
 const WordPiece = @import("wordpiece.zig").Tokenizer;
+
+pub const max_hidden_size: usize = 4096;
+pub const max_intermediate_size: usize = qmat.max_cols;
+pub const max_num_layers: usize = 48;
+pub const max_position_embeddings: usize = 8192;
+pub const max_vocab_size: usize = 1_000_000;
+pub const max_type_vocab_size: usize = 16;
 
 pub const Pooling = enum { mean, cls };
 pub const Act = enum { gelu, gelu_tanh };
@@ -41,32 +49,50 @@ pub const Config = struct {
 
         if (hidden == 0 or layers == 0 or heads == 0 or inter == 0 or vocab == 0 or max_pos < 2) return error.InvalidEmbedConfig;
         if (hidden % heads != 0 or hidden / heads > vattn.max_hd) return error.InvalidEmbedConfig;
-        if (hidden > 8192 or inter > 32768 or layers > 64) return error.InvalidEmbedConfig;
+        if (hidden > max_hidden_size or inter > max_intermediate_size or layers > max_num_layers) return error.InvalidEmbedConfig;
+        if (std.mem.alignForward(usize, hidden, 16) > qmat.max_cols or std.mem.alignForward(usize, inter, 16) > qmat.max_cols) return error.InvalidEmbedConfig;
+        if (max_pos > max_position_embeddings or vocab > max_vocab_size or type_vocab > max_type_vocab_size) return error.InvalidEmbedConfig;
 
         var eps: f32 = 1e-12;
         if (o.get("layer_norm_eps")) |v| switch (v) {
-            .float => |f| if (f > 0) {
+            .float => |f| {
+                if (!std.math.isFinite(f) or f <= 0) return error.InvalidEmbedConfig;
                 eps = @floatCast(f);
             },
-            else => {},
+            .integer => |iv| {
+                if (iv <= 0) return error.InvalidEmbedConfig;
+                eps = @floatFromInt(iv);
+            },
+            else => return error.InvalidEmbedConfig,
         };
 
         var act: Act = .gelu;
-        if (o.get("hidden_act")) |v| if (v == .string) {
-            if (std.mem.eql(u8, v.string, "gelu_new") or std.mem.eql(u8, v.string, "gelu_fast")) act = .gelu_tanh;
-        };
+        if (o.get("hidden_act")) |v| {
+            if (v != .string) return error.UnsupportedActivation;
+            if (std.mem.eql(u8, v.string, "gelu") or std.mem.eql(u8, v.string, "gelu_accurate")) {
+                act = .gelu;
+            } else if (std.mem.eql(u8, v.string, "gelu_new") or std.mem.eql(u8, v.string, "gelu_fast") or std.mem.eql(u8, v.string, "gelu_pytorch_tanh")) {
+                act = .gelu_tanh;
+            } else {
+                return error.UnsupportedActivation;
+            }
+        }
 
         var pooling: Pooling = .mean;
         if (pooling_json) |pj| {
-            if (std.json.parseFromSlice(std.json.Value, a, pj, .{})) |pp| {
-                defer pp.deinit();
-                if (pp.value == .object) {
-                    const po = pp.value.object;
-                    const cls_on = if (po.get("pooling_mode_cls_token")) |v| (v == .bool and v.bool) else false;
-                    const mean_on = if (po.get("pooling_mode_mean_tokens")) |v| (v == .bool and v.bool) else false;
-                    if (cls_on and !mean_on) pooling = .cls else if (mean_on) pooling = .mean;
-                }
-            } else |_| {}
+            var pp = std.json.parseFromSlice(std.json.Value, a, pj, .{}) catch return error.InvalidEmbedConfig;
+            defer pp.deinit();
+            if (pp.value != .object) return error.InvalidEmbedConfig;
+            const po = pp.value.object;
+            const cls_on = try optBool(po, "pooling_mode_cls_token");
+            const mean_on = try optBool(po, "pooling_mode_mean_tokens");
+            const max_on = try optBool(po, "pooling_mode_max_tokens");
+            const sqrt_on = try optBool(po, "pooling_mode_mean_sqrt_len_tokens");
+            const weighted_on = try optBool(po, "pooling_mode_weightedmean_tokens");
+            const last_on = try optBool(po, "pooling_mode_lasttoken");
+            if (max_on or sqrt_on or weighted_on or last_on) return error.UnsupportedPooling;
+            if (cls_on == mean_on) return error.UnsupportedPooling;
+            pooling = if (cls_on) .cls else .mean;
         }
 
         return .{
@@ -96,6 +122,30 @@ fn optUsize(o: std.json.ObjectMap, k: []const u8, def: usize) ?usize {
     return @intCast(v.integer);
 }
 
+fn optBool(o: std.json.ObjectMap, k: []const u8) !bool {
+    const v = o.get(k) orelse return false;
+    if (v != .bool) return error.InvalidEmbedConfig;
+    return v.bool;
+}
+
+fn validateModules(a: std.mem.Allocator, modules_json: []const u8) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, a, modules_json, .{}) catch return error.InvalidEmbedConfig;
+    defer parsed.deinit();
+    if (parsed.value != .array) return error.InvalidEmbedConfig;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) return error.InvalidEmbedConfig;
+        const tv = item.object.get("type") orelse return error.InvalidEmbedConfig;
+        if (tv != .string) return error.InvalidEmbedConfig;
+        const ok = std.mem.endsWith(u8, tv.string, ".Transformer") or
+            std.mem.endsWith(u8, tv.string, ".Pooling") or
+            std.mem.endsWith(u8, tv.string, ".Normalize") or
+            std.mem.eql(u8, tv.string, "Transformer") or
+            std.mem.eql(u8, tv.string, "Pooling") or
+            std.mem.eql(u8, tv.string, "Normalize");
+        if (!ok) return error.UnsupportedEmbedModule;
+    }
+}
+
 const Layer = struct {
     q_w: Mat,
     q_b: []f32,
@@ -122,6 +172,7 @@ pub const EncodeResult = struct {
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     arena: std.heap.ArenaAllocator,
     ckpt: Checkpoint,
     tok: WordPiece,
@@ -134,7 +185,7 @@ pub const Model = struct {
     emb_ln_b: []f32,
     layers: []Layer,
     pool: ?*Pool = null,
-    pool_lock: *std.atomic.Mutex = undefined,
+    run_lock: *std.atomic.Mutex = undefined,
 
     pub fn deinit(self: *Model) void {
         if (self.pool) |p| p.destroy();
@@ -148,9 +199,26 @@ pub const Model = struct {
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
         defer dir.close(io);
 
+        if (dir.readFileAlloc(io, "modules.json", gpa, .limited(1 << 20))) |mj| {
+            defer gpa.free(mj);
+            try validateModules(gpa, mj);
+        } else |e| switch (e) {
+            error.FileNotFound => {},
+            else => return e,
+        }
+        if (dir.statFile(io, "2_Dense/config.json", .{})) |_| {
+            return error.UnsupportedEmbedModule;
+        } else |e| switch (e) {
+            error.FileNotFound, error.NotDir => {},
+            else => return e,
+        }
+
         const cfg_json = try dir.readFileAlloc(io, "config.json", gpa, .limited(4 << 20));
         defer gpa.free(cfg_json);
-        const pool_json = dir.readFileAlloc(io, "1_Pooling/config.json", gpa, .limited(1 << 20)) catch null;
+        const pool_json: ?[]u8 = dir.readFileAlloc(io, "1_Pooling/config.json", gpa, .limited(1 << 20)) catch |e| switch (e) {
+            error.FileNotFound, error.NotDir => null,
+            else => return e,
+        };
         defer if (pool_json) |p| gpa.free(p);
 
         const cfg = try Config.parse(gpa, cfg_json, pool_json);
@@ -171,6 +239,7 @@ pub const Model = struct {
     pub fn initFromParts(gpa: std.mem.Allocator, io: std.Io, ckpt: Checkpoint, tok: WordPiece, cfg: Config, name: []const u8, threads: usize) !Model {
         var m: Model = .{
             .gpa = gpa,
+            .io = io,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .ckpt = ckpt,
             .tok = tok,
@@ -189,8 +258,8 @@ pub const Model = struct {
         }
         const a = m.arena.allocator();
         m.name = try a.dupe(u8, name);
-        m.pool_lock = try a.create(std.atomic.Mutex);
-        m.pool_lock.* = .unlocked;
+        m.run_lock = try a.create(std.atomic.Mutex);
+        m.run_lock.* = .unlocked;
 
         const H = cfg.hidden_size;
         const I = cfg.intermediate_size;
@@ -199,7 +268,11 @@ pub const Model = struct {
         m.word_emb = try loadMat(&m.ckpt, prefix, "embeddings.word_embeddings.weight", &.{ cfg.vocab_size, H });
         m.pos_emb = try loadMat(&m.ckpt, prefix, "embeddings.position_embeddings.weight", &.{ cfg.max_position_embeddings, H });
         if (cfg.type_vocab_size > 0) {
-            m.type_emb = loadMat(&m.ckpt, prefix, "embeddings.token_type_embeddings.weight", &.{ cfg.type_vocab_size, H }) catch null;
+            var tt_buf: [160]u8 = undefined;
+            const tt_name = try std.fmt.bufPrint(&tt_buf, "{s}embeddings.token_type_embeddings.weight", .{prefix});
+            if (m.ckpt.map.contains(tt_name)) {
+                m.type_emb = try m.ckpt.mat(tt_name, &.{ cfg.type_vocab_size, H });
+            }
         }
         m.emb_ln_w = try loadNormVec(a, &m.ckpt, prefix, "embeddings.LayerNorm", true, H);
         m.emb_ln_b = try loadNormVec(a, &m.ckpt, prefix, "embeddings.LayerNorm", false, H);
@@ -234,58 +307,61 @@ pub const Model = struct {
     }
 
     /// Encode a single text into an L2-normalized embedding vector (optional `dims` truncation).
-    /// Scratch buffers use the model's gpa so arena callers only retain the returned vector.
     pub fn embedText(self: *const Model, out_alloc: std.mem.Allocator, text: []const u8, dims: ?usize) !EncodeResult {
+        return self.embedTextWithCancel(out_alloc, text, dims, null);
+    }
+
+    pub fn embedTextWithCancel(self: *const Model, out_alloc: std.mem.Allocator, text: []const u8, dims: ?usize, cancel: ?*const std.atomic.Value(bool)) !EncodeResult {
         const out_dim = dims orelse self.cfg.hidden_size;
         if (out_dim == 0 or out_dim > self.cfg.hidden_size) return error.InvalidDimensions;
+        if (cancel) |cf| if (cf.load(.acquire)) return error.RequestCancelled;
 
-        const ids = try self.tok.encode(self.gpa, text, self.cfg.max_position_embeddings);
-        defer self.gpa.free(ids);
+        // isolated per-call scratch arena so concurrent callers never race on self.gpa
+        var tok_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer tok_arena.deinit();
+        const ids = try self.tok.encode(tok_arena.allocator(), text, self.cfg.max_position_embeddings);
 
-        const vec = try self.embedIds(out_alloc, ids, out_dim);
+        const vec = try self.embedIdsWithCancel(out_alloc, ids, out_dim, cancel);
         return .{ .vec = vec, .tokens = ids.len };
     }
 
     pub fn embedIds(self: *const Model, out_alloc: std.mem.Allocator, ids: []const u32, out_dim: usize) ![]f32 {
+        return self.embedIdsWithCancel(out_alloc, ids, out_dim, null);
+    }
+
+    pub fn embedIdsWithCancel(self: *const Model, out_alloc: std.mem.Allocator, ids: []const u32, out_dim: usize, cancel: ?*const std.atomic.Value(bool)) ![]f32 {
         const c = self.cfg;
         const H = c.hidden_size;
         const I = c.intermediate_size;
         const N = ids.len;
         if (N == 0 or N > c.max_position_embeddings) return error.InvalidSequenceLength;
+        if (out_dim == 0 or out_dim > H) return error.InvalidDimensions;
 
-        // pool.run is not reentrant, so concurrent requests either borrow the pool or run single-threaded
-        var pool: ?*Pool = null;
-        var locked_pool = false;
-        if (self.pool) |p| {
-            if (self.pool_lock.tryLock()) {
-                pool = p;
-                locked_pool = true;
-            }
+        // serialize forwards so concurrent HTTP threads share the thread pool cleanly,
+        // keep peak scratch RAM bounded to one forward, and never race on scratch state
+        while (!self.run_lock.tryLock()) {
+            if (cancel) |cf| if (cf.load(.acquire)) return error.RequestCancelled;
+            std.Io.sleep(self.io, .fromMilliseconds(2), .awake) catch std.atomic.spinLoopHint();
         }
-        defer if (locked_pool) self.pool_lock.unlock();
+        defer self.run_lock.unlock();
+        if (cancel) |cf| if (cf.load(.acquire)) return error.RequestCancelled;
 
-        const scratch = self.gpa;
+        const pool = self.pool;
+        var scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
+
         const x = try scratch.alloc(f32, N * H);
-        defer scratch.free(x);
         const q = try scratch.alloc(f32, N * H);
-        defer scratch.free(q);
         const k = try scratch.alloc(f32, N * H);
-        defer scratch.free(k);
         const v = try scratch.alloc(f32, N * H);
-        defer scratch.free(v);
         const qkv = try scratch.alloc(f32, N * 3 * H);
-        defer scratch.free(qkv);
         const attn_out = try scratch.alloc(f32, N * H);
-        defer scratch.free(attn_out);
         const proj = try scratch.alloc(f32, N * H);
-        defer scratch.free(proj);
         const inter = try scratch.alloc(f32, N * I);
-        defer scratch.free(inter);
         const row_tmp = try scratch.alloc(f32, H);
-        defer scratch.free(row_tmp);
 
         var type0: ?[]f32 = null;
-        defer if (type0) |t0| scratch.free(t0);
         if (self.type_emb) |te| {
             type0 = try scratch.alloc(f32, H);
             te.row(0, type0.?);
@@ -304,6 +380,7 @@ pub const Model = struct {
         layerNormInPlace(x, self.emb_ln_w, self.emb_ln_b, H, c.layer_norm_eps);
 
         for (self.layers) |*l| {
+            if (cancel) |cf| if (cf.load(.acquire)) return error.RequestCancelled;
             mm.run(pool, .{ .m = l.q_w }, N, x, q);
             addBias(q, l.q_b);
             mm.run(pool, .{ .m = l.k_w }, N, x, k);
@@ -550,4 +627,97 @@ test "bert synthetic checkpoint encodes L2-normalized embeddings and respects di
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cosine(r_trunc.vec, r_trunc.vec), 1e-5);
     try std.testing.expectError(error.InvalidDimensions, model.embedText(a, "cat", 0));
     try std.testing.expectError(error.InvalidDimensions, model.embedText(a, "cat", 9));
+}
+
+test "bert config rejects oversized dims, unknown activations, unsupported pooling, and Dense modules" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // intermediate_size > qmat.max_cols (8192) would overflow matmat stack buffers
+    try std.testing.expectError(error.InvalidEmbedConfig, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":16384,"vocab_size":100,"max_position_embeddings":512}
+    , null));
+    try std.testing.expectError(error.InvalidEmbedConfig, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":128,"vocab_size":100,"max_position_embeddings":100000}
+    , null));
+    try std.testing.expectError(error.InvalidEmbedConfig, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":128,"vocab_size":2000000,"max_position_embeddings":512}
+    , null));
+    try std.testing.expectError(error.InvalidEmbedConfig, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":128,"vocab_size":100,"type_vocab_size":64}
+    , null));
+    try std.testing.expectError(error.UnsupportedActivation, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":128,"vocab_size":100,"hidden_act":"relu"}
+    , null));
+    try std.testing.expectError(error.UnsupportedPooling, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":128,"vocab_size":100}
+    ,
+        \\{"pooling_mode_max_tokens":true}
+    ));
+    try std.testing.expectError(error.InvalidEmbedConfig, Config.parse(a,
+        \\{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":128,"vocab_size":100}
+    , "{bad json"));
+
+    // Dense projection module in modules.json fails loudly instead of returning unprojected vectors
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSyntheticDir(io, a, tmp.dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "modules.json", .data =
+        \\[{"idx":0,"type":"sentence_transformers.models.Transformer"},{"idx":1,"type":"sentence_transformers.models.Pooling"},{"idx":2,"type":"sentence_transformers.models.Dense"}]
+    });
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try std.testing.expectError(error.UnsupportedEmbedModule, Model.loadDir(a, io, root, 1));
+}
+
+test "bert rejects wrong-shape token_type_embeddings and supports concurrent embedText" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // wrong-shape token_type_embeddings must error instead of silently dropping
+    var tmp_bad = std.testing.tmpDir(.{});
+    defer tmp_bad.cleanup();
+    try writeSyntheticDir(io, a, tmp_bad.dir);
+    try tmp_bad.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":16,"vocab_size":12,"max_position_embeddings":16,"type_vocab_size":4,"layer_norm_eps":1e-12,"hidden_act":"gelu"}
+    });
+    var pbuf1: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bad_root = pbuf1[0..try tmp_bad.dir.realPath(io, &pbuf1)];
+    try std.testing.expectError(error.ShapeMismatch, Model.loadDir(a, io, bad_root, 1));
+
+    // concurrent embedText calls produce identical vectors without racing on scratch memory
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSyntheticDir(io, a, tmp.dir);
+    var pbuf2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = pbuf2[0..try tmp.dir.realPath(io, &pbuf2)];
+    var model = try Model.loadDir(a, io, root, 2);
+    defer model.deinit();
+
+    const ref = try model.embedText(a, "cat feline", null);
+    defer a.free(ref.vec);
+
+    const Worker = struct {
+        m: *const Model,
+        ref: []const f32,
+        ok: bool = false,
+        fn run(w: *@This()) void {
+            var local = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer local.deinit();
+            for (0..8) |_| {
+                const r = w.m.embedText(local.allocator(), "cat feline", null) catch return;
+                if (r.vec.len != w.ref.len) return;
+                for (r.vec, w.ref) |x, y| if (@abs(x - y) > 1e-5) return;
+            }
+            w.ok = true;
+        }
+    };
+    var ws: [4]Worker = undefined;
+    var ths: [4]std.Thread = undefined;
+    for (&ws, &ths) |*w, *t| {
+        w.* = .{ .m = &model, .ref = ref.vec };
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    }
+    for (&ths) |*t| t.join();
+    for (ws) |w| try std.testing.expect(w.ok);
 }

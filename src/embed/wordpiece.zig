@@ -80,11 +80,15 @@ pub const Tokenizer = struct {
 
         const vocab_v = model.get("vocab") orelse return error.InvalidTokenizer;
         if (vocab_v != .object) return error.InvalidTokenizer;
+        const max_vocab_entries: usize = 1 << 21;
+        if (vocab_v.object.count() > max_vocab_entries) return error.InvalidTokenizer;
         try tok.vocab.ensureTotalCapacity(a, @intCast(vocab_v.object.count()));
         var it = vocab_v.object.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.* != .integer or kv.value_ptr.integer < 0) continue;
-            const id: u32 = @intCast(kv.value_ptr.integer);
+            if (kv.value_ptr.* != .integer) return error.InvalidTokenizer;
+            const raw_id = kv.value_ptr.integer;
+            if (raw_id < 0 or raw_id > std.math.maxInt(u32)) return error.InvalidTokenizer;
+            const id: u32 = @intCast(raw_id);
             try tok.vocab.put(a, try a.dupe(u8, kv.key_ptr.*), id);
         }
 
@@ -93,7 +97,8 @@ pub const Tokenizer = struct {
                 if (item != .object) continue;
                 const content = item.object.get("content") orelse continue;
                 const id_v = item.object.get("id") orelse continue;
-                if (content != .string or id_v != .integer or id_v.integer < 0) continue;
+                if (content != .string or id_v != .integer) return error.InvalidTokenizer;
+                if (id_v.integer < 0 or id_v.integer > std.math.maxInt(u32)) return error.InvalidTokenizer;
                 try tok.vocab.put(a, try a.dupe(u8, content.string), @intCast(id_v.integer));
             }
         };
@@ -113,10 +118,12 @@ pub const Tokenizer = struct {
         const a = tok.arena.allocator();
 
         var id: u32 = 0;
+        const max_vocab_entries: u32 = 1 << 21;
         var it = std.mem.splitScalar(u8, raw, '\n');
         while (it.next()) |line_raw| {
             const line = std.mem.trimEnd(u8, line_raw, "\r");
             if (line.len == 0 and it.peek() == null) break;
+            if (id >= max_vocab_entries) return error.InvalidTokenizer;
             try tok.vocab.put(a, try a.dupe(u8, line), id);
             id += 1;
         }
@@ -373,4 +380,22 @@ test "wordpiece strips accents, format chars, and splits CJK and Unicode punctua
     const ids = try tok.encode(a, "\xe2\x80\x9cCaf\xc3\xa9\xe2\x80\x9d\xe2\x80\x8b r\xc3\xa9sum\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac", 32);
     defer a.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 2, 8, 4, 9, 5, 6, 7, 3 }, ids);
+}
+
+test "wordpiece rejects overflowing or negative vocab ids" {
+    const a = std.testing.allocator;
+    const overflow_vocab =
+        \\{"model":{"vocab":{"[UNK]":1,"bad":4294967296}}}
+    ;
+    try std.testing.expectError(error.InvalidTokenizer, Tokenizer.fromTokenizerJson(a, overflow_vocab));
+
+    const neg_vocab =
+        \\{"model":{"vocab":{"[UNK]":1,"bad":-5}}}
+    ;
+    try std.testing.expectError(error.InvalidTokenizer, Tokenizer.fromTokenizerJson(a, neg_vocab));
+
+    const overflow_added =
+        \\{"model":{"vocab":{"[UNK]":1}},"added_tokens":[{"content":"[X]","id":5000000000}]}
+    ;
+    try std.testing.expectError(error.InvalidTokenizer, Tokenizer.fromTokenizerJson(a, overflow_added));
 }

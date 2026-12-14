@@ -40,6 +40,7 @@ pub const Budget = struct {
     files_seen: usize = 0,
     entries_tried: usize = 0,
     bytes_seen: usize = 0,
+    truncated: bool = false,
 
     pub fn exhausted(self: Budget, opts: Opts) bool {
         return self.files_seen >= opts.max_files or
@@ -50,6 +51,12 @@ pub const Budget = struct {
     pub fn remaining(self: Budget, opts: Opts) usize {
         if (self.exhausted(opts)) return 0;
         return @min(opts.max_file_bytes, opts.max_total_bytes - self.bytes_seen);
+    }
+
+    /// Remaining total bytes for a container (e.g. `.zip`) that may exceed a single file's cap.
+    pub fn remainingTotal(self: Budget, opts: Opts) usize {
+        if (self.exhausted(opts)) return 0;
+        return opts.max_total_bytes - self.bytes_seen;
     }
 };
 
@@ -90,15 +97,22 @@ pub fn indexZip(a: std.mem.Allocator, io: ?std.Io, zip_bytes: []const u8, prefix
 
 pub fn indexZipBudget(a: std.mem.Allocator, io: ?std.Io, zip_bytes: []const u8, prefix: []const u8, opts: Opts, budget: *Budget, out: *std.ArrayList(Chunk)) !void {
     const z = try zipr.Zip.open(a, zip_bytes);
+    const bytes_before = budget.bytes_seen;
     for (z.entries) |e| {
-        if (budget.exhausted(opts)) break;
+        if (budget.exhausted(opts)) {
+            budget.truncated = true;
+            break;
+        }
         budget.entries_tried += 1;
         if (e.name.len == 0 or e.name[e.name.len - 1] == '/') continue;
         const clean = files.cleanPath(a, e.name) catch continue;
         if (shouldSkipPath(clean) or isBinaryExt(clean)) continue;
 
         const room = budget.remaining(opts);
-        if (room == 0) break;
+        if (room == 0) {
+            budget.truncated = true;
+            break;
+        }
 
         // scratch arena per entry so failed/oversized inflates do not accumulate in `a`
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -107,18 +121,25 @@ pub fn indexZipBudget(a: std.mem.Allocator, io: ?std.Io, zip_bytes: []const u8, 
 
         const raw = z.read(sa, e, room) catch {
             budget.bytes_seen +|= room;
+            budget.truncated = true;
             continue;
         };
         budget.files_seen += 1;
 
-        const text = extractTextSafe(sa, io, clean, raw, room) orelse {
-            budget.bytes_seen +|= raw.len;
+        var too_large = false;
+        const text = extractTextSafe(sa, io, clean, raw, room, &too_large) orelse {
+            budget.bytes_seen +|= if (too_large) room else raw.len;
+            if (too_large) budget.truncated = true;
             continue;
         };
         budget.bytes_seen +|= @max(raw.len, text.len);
         const kept = try a.dupe(u8, text);
         const disp = if (prefix.len > 0) try std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, clean }) else clean;
         try chunkLines(a, disp, kept, opts.chunk_bytes, out);
+    }
+    // an empty or binary-only zip still consumes its compressed size so it cannot bypass the budget
+    if (budget.bytes_seen == bytes_before and zip_bytes.len > 0) {
+        budget.bytes_seen +|= @min(zip_bytes.len, budget.remainingTotal(opts));
     }
 }
 
@@ -193,10 +214,20 @@ fn walkDir(
     budget: *Budget,
     out: *std.ArrayList(Chunk),
 ) !void {
-    if (depth > opts.max_depth or budget.exhausted(opts)) return;
+    if (depth > opts.max_depth) {
+        budget.truncated = true;
+        return;
+    }
+    if (budget.exhausted(opts)) {
+        budget.truncated = true;
+        return;
+    }
     var it = cur.iterate();
     while (try it.next(io)) |entry| {
-        if (budget.exhausted(opts)) break;
+        if (budget.exhausted(opts)) {
+            budget.truncated = true;
+            break;
+        }
         budget.entries_tried += 1;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         var kind = entry.kind;
@@ -218,21 +249,31 @@ fn walkDir(
         const rel = if (rel_prefix.len > 0) try std.fmt.allocPrint(a, "{s}/{s}", .{ rel_prefix, entry.name }) else try a.dupe(u8, entry.name);
         if (inList(skip_paths, rel)) continue;
 
-        const room = budget.remaining(opts);
-        if (room == 0) break;
-
         if (std.ascii.endsWithIgnoreCase(entry.name, ".zip")) {
+            const zip_room = budget.remainingTotal(opts);
+            if (zip_room == 0) {
+                budget.truncated = true;
+                break;
+            }
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
-            const raw = readBeneath(scratch.allocator(), io, root, rel, room) catch {
-                budget.bytes_seen +|= room;
+            const raw = readBeneath(scratch.allocator(), io, root, rel, zip_room) catch {
+                budget.bytes_seen +|= zip_room;
+                budget.truncated = true;
                 continue;
             };
-            budget.bytes_seen +|= raw.len;
-            indexZipBudget(a, io, raw, rel, opts, budget, out) catch {};
+            indexZipBudget(a, io, raw, rel, opts, budget, out) catch {
+                budget.bytes_seen +|= raw.len;
+            };
             continue;
         }
         if (isBinaryExt(entry.name)) continue;
+
+        const room = budget.remaining(opts);
+        if (room == 0) {
+            budget.truncated = true;
+            break;
+        }
 
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
@@ -240,12 +281,15 @@ fn walkDir(
 
         const raw = readBeneath(sa, io, root, rel, room) catch {
             budget.bytes_seen +|= room;
+            budget.truncated = true;
             continue;
         };
         budget.files_seen += 1;
 
-        const text = extractTextSafe(sa, io, rel, raw, room) orelse {
-            budget.bytes_seen +|= raw.len;
+        var too_large = false;
+        const text = extractTextSafe(sa, io, rel, raw, room, &too_large) orelse {
+            budget.bytes_seen +|= if (too_large) room else raw.len;
+            if (too_large) budget.truncated = true;
             continue;
         };
         budget.bytes_seen +|= @max(raw.len, text.len);
@@ -265,16 +309,20 @@ fn readBeneath(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, rel: []const 
     };
 }
 
-fn extractTextSafe(a: std.mem.Allocator, io: ?std.Io, name: []const u8, raw: []const u8, room: usize) ?[]const u8 {
+fn extractTextSafe(a: std.mem.Allocator, io: ?std.Io, name: []const u8, raw: []const u8, room: usize, too_large: *bool) ?[]const u8 {
     if (raw.len == 0) return null;
-    if (std.ascii.endsWithIgnoreCase(name, ".docx")) {
-        const text = extract.docxLimited(a, raw, room) catch return null;
-        return if (text.len > 0) text else null;
+    const is_docx = std.ascii.endsWithIgnoreCase(name, ".docx");
+    const is_pdf = std.ascii.endsWithIgnoreCase(name, ".pdf") or std.mem.startsWith(u8, raw, "%PDF");
+    if (!is_docx and !is_pdf and std.mem.indexOfScalar(u8, raw[0..@min(raw.len, 8192)], 0) != null) return null;
+    const text = extract.textLimited(a, io, name, raw, null, room) catch |e| {
+        if (e == error.TooLarge) too_large.* = true;
+        return null;
+    };
+    if (text.len == 0) return null;
+    if (text.len > room) {
+        too_large.* = true;
+        return null;
     }
-    const is_pdf = std.ascii.endsWithIgnoreCase(name, ".pdf");
-    if (!is_pdf and std.mem.indexOfScalar(u8, raw[0..@min(raw.len, 8192)], 0) != null) return null;
-    const text = extract.text(a, io, name, raw, null) catch return null;
-    if (text.len == 0 or text.len > room) return null;
     return text;
 }
 
@@ -309,16 +357,29 @@ fn isBinaryExt(name: []const u8) bool {
     return false;
 }
 
-fn words(a: std.mem.Allocator, s: []const u8) ![][]const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
+const max_query_terms: usize = 64;
+
+fn isWordByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c >= 0x80;
+}
+
+/// Extract up to `max_query_terms` unique lowercased query terms and their index map.
+fn queryTerms(a: std.mem.Allocator, s: []const u8, map: *std.StringHashMapUnmanaged(usize)) !usize {
+    var count: usize = 0;
     var i: usize = 0;
-    while (i < s.len) {
-        while (i < s.len and !std.ascii.isAlphanumeric(s[i]) and s[i] < 0x80) i += 1;
+    while (i < s.len and count < max_query_terms) {
+        while (i < s.len and !isWordByte(s[i])) i += 1;
         const b = i;
-        while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] >= 0x80)) i += 1;
-        if (i > b) try out.append(a, try std.ascii.allocLowerString(a, s[b..i]));
+        while (i < s.len and isWordByte(s[i])) i += 1;
+        if (i == b) break;
+        const low = try std.ascii.allocLowerString(a, s[b..i]);
+        const gop = try map.getOrPut(a, low);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = count;
+            count += 1;
+        }
     }
-    return out.items;
+    return count;
 }
 
 // Bounded, thread-safe embedding cache keyed by (model ptr, content hash, dim) so repeated
@@ -377,34 +438,60 @@ fn embedChunkCached(a: std.mem.Allocator, model: *const embed.Model, text: []con
 /// cached hybrid BM25 + dense cosine (RRF) when `embed_model` is provided.
 pub fn search(a: std.mem.Allocator, list: []Chunk, query: []const u8, k: usize, embed_model: ?*const embed.Model) !SearchResult {
     if (list.len == 0 or k == 0) return .{ .hits = &.{}, .mode = .bm25 };
-    const q = try words(a, query);
+    var q_map: std.StringHashMapUnmanaged(usize) = .empty;
+    const nq = try queryTerms(a, query, &q_map);
 
     const bm_scores = try a.alloc(f32, list.len);
     @memset(bm_scores, 0);
-    if (q.len > 0) {
-        const toks = try a.alloc([][]const u8, list.len);
+    if (nq > 0) {
+        // single streaming pass per chunk with stack lowercasing avoids per-word heap allocations
+        // and keeps BM25 O(corpus_bytes) regardless of query length
+        const doc_lens = try a.alloc(usize, list.len);
+        const df = try a.alloc(u32, nq);
+        @memset(df, 0);
+        const tfs = try a.alloc(u32, list.len * nq);
+        @memset(tfs, 0);
+
         var total: usize = 0;
-        for (list, toks) |c, *t| {
-            t.* = try words(a, c.text);
-            total += t.len;
+        var low_buf: [128]u8 = undefined;
+        for (list, 0..) |c, ci| {
+            const row_tf = tfs[ci * nq ..][0..nq];
+            var dl: usize = 0;
+            var i: usize = 0;
+            while (i < c.text.len) {
+                while (i < c.text.len and !isWordByte(c.text[i])) i += 1;
+                const b = i;
+                while (i < c.text.len and isWordByte(c.text[i])) i += 1;
+                if (i == b) break;
+                dl += 1;
+                const w = c.text[b..i];
+                const ti_opt: ?usize = if (w.len <= low_buf.len) blk: {
+                    for (w, 0..) |ch, wi| low_buf[wi] = std.ascii.toLower(ch);
+                    break :blk q_map.get(low_buf[0..w.len]);
+                } else blk: {
+                    const tmp = try std.ascii.allocLowerString(a, w);
+                    break :blk q_map.get(tmp);
+                };
+                if (ti_opt) |ti| {
+                    if (row_tf[ti] == 0) df[ti] += 1;
+                    row_tf[ti] +|= 1;
+                }
+            }
+            doc_lens[ci] = dl;
+            total += dl;
         }
         const avg = @as(f32, @floatFromInt(total)) / @as(f32, @floatFromInt(list.len));
         const n: f32 = @floatFromInt(list.len);
-        for (q) |term| {
-            var df: f32 = 0;
-            for (toks) |t| {
-                for (t) |w| if (std.mem.eql(u8, w, term)) {
-                    df += 1;
-                    break;
-                };
-            }
-            if (df == 0) continue;
-            const idf = @log(1 + (n - df + 0.5) / (df + 0.5));
-            for (bm_scores, toks) |*sc, t| {
-                var tf: f32 = 0;
-                for (t) |w| tf += @floatFromInt(@intFromBool(std.mem.eql(u8, w, term)));
-                const len: f32 = @floatFromInt(t.len);
-                sc.* += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / @max(avg, 1)));
+        for (0..nq) |ti| {
+            if (df[ti] == 0) continue;
+            const df_f: f32 = @floatFromInt(df[ti]);
+            const idf = @log(1 + (n - df_f + 0.5) / (df_f + 0.5));
+            for (0..list.len) |ci| {
+                const tf_u = tfs[ci * nq + ti];
+                if (tf_u == 0) continue;
+                const tf: f32 = @floatFromInt(tf_u);
+                const len: f32 = @floatFromInt(doc_lens[ci]);
+                bm_scores[ci] += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / @max(avg, 1)));
             }
         }
     }
@@ -630,6 +717,54 @@ test "rag rejects Windows drive/ADS/device names and bounds failing zip entries"
     try indexZipBudget(a, std.testing.io, zip_bytes, "", .{ .max_file_bytes = 64, .max_total_bytes = 128 }, &budget, &chunks);
     try std.testing.expectEqual(@as(usize, 2), budget.entries_tried);
     try std.testing.expectEqual(@as(usize, 0), chunks.items.len);
+    try std.testing.expect(budget.truncated);
+}
+
+test "rag enforces size budget during PDF extraction and deduplicates/caps query terms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    // craft a tiny valid PDF whose extracted text exceeds the tight 64-byte RAG budget
+    const big_text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+    const pdf_bytes = try std.fmt.allocPrint(
+        a,
+        "%PDF-1.4\n" ++
+            "4 0 obj << /Type /Catalog /Pages 1 0 R >> endobj\n" ++
+            "1 0 obj << /Type /Pages /Kids [2 0 R] /Count 1 >> endobj\n" ++
+            "2 0 obj << /Type /Page /Parent 1 0 R /Contents 3 0 R >> endobj\n" ++
+            "3 0 obj << /Length {d} >>\nstream\nBT ({s}) Tj ET\nendstream\nendobj\n",
+        .{ big_text.len + 12, big_text },
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.pdf", .data = pdf_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.txt", .data = "small needle\n" });
+
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var budget: Budget = .{};
+    var chunks: std.ArrayList(Chunk) = .empty;
+    try indexDirSubBudget(a, io, root, "", &.{}, .{ .max_file_bytes = 64, .max_total_bytes = 256 }, &budget, &chunks);
+    try std.testing.expect(budget.truncated);
+    for (chunks.items) |ch| try std.testing.expect(!std.mem.eql(u8, ch.path, "big.pdf"));
+
+    // direct PDF extraction budget: parses cleanly at 4096B, rejects at 64B
+    const pdf_mod = @import("pdf.zig");
+    const parsed_pdf = try pdf_mod.textLimited(a, pdf_bytes, 4096);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_pdf, "alpha beta") != null);
+    try std.testing.expectError(error.TooLarge, pdf_mod.textLimited(a, pdf_bytes, 64));
+
+    // query with 200 repeated/distinct terms stays bounded and deduplicated
+    var long_q: std.ArrayList(u8) = .empty;
+    for (0..200) |i| try long_q.print(a, "term{d} needle ", .{i});
+    var list: std.ArrayList(Chunk) = .empty;
+    try chunkLines(a, "ok.txt", "small needle\n", 128, &list);
+    const r = try search(a, list.items, long_q.items, 3, null);
+    try std.testing.expectEqual(@as(usize, 1), r.hits.len);
 }
 
 test "rag indexes local folder, ignores symlinks, and hybrid mode finds semantic matches" {

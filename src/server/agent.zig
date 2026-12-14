@@ -286,10 +286,11 @@ const Gen = struct {
 
     fn doneHeld(g: *Gen) void {
         const ss = g.held_ss orelse return;
+        ss.cancel = null;
         if (ss.stream.active) ss.rollbackStream();
         if (g.held_slot) |i| {
             if (g.cfg.slots) |sl| sl.release(i);
-        } else http.doneWith(g.cfg);
+        } else http.doneUntracked(g.cfg);
         g.held_ss = null;
         g.held_slot = null;
     }
@@ -561,9 +562,12 @@ const Gen = struct {
             g.held_ss.?.images = g.images;
             break :b g.held_ss.?;
         };
-        defer if (fresh) http.doneWith(g.cfg);
+        defer if (fresh) http.doneWith(g.cfg) else {
+            lm.cancel = null;
+        };
         defer lm.images = &.{};
         lm.limit = g.cfg.gen_limit; // a held session too (sessionFor sets a fresh one's)
+        lm.cancel = http.request_cancel.currentFlag();
         lm.prng = .init(g.seed +% g.n);
         g.n += 1;
         var root = try g.root.clone(a);

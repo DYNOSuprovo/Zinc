@@ -81,25 +81,87 @@ fn searchFiles(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const a = c.arena;
     const store = c.env.store orelse return error.NoFileStore;
     const q = try need(args, "query");
+    const rag_opts: rag.Opts = .{ .chunk_bytes = 1500 };
+    var budget: rag.Budget = .{};
     var list: std.ArrayList(rag.Chunk) = .empty;
     var attached_names: std.ArrayList([]const u8) = .empty;
     for (try store.attached(a, c.conversation)) |f| {
+        if (budget.exhausted(rag_opts)) {
+            budget.truncated = true;
+            break;
+        }
         try attached_names.append(a, f.name);
-        try rag.chunkLines(a, f.name, try attachedText(c, store, f), 1500, &list);
+        if (std.ascii.endsWithIgnoreCase(f.name, ".zip")) {
+            const zip_room = budget.remainingTotal(rag_opts);
+            if (zip_room == 0) {
+                budget.truncated = true;
+                break;
+            }
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const raw = (if (store.isUnedited(scratch.allocator(), c.conversation, f.id, f.name))
+                store.readLimited(scratch.allocator(), f.id, zip_room)
+            else
+                store.readWorkspace(scratch.allocator(), c.conversation, f.name, zip_room)) catch {
+                budget.bytes_seen +|= zip_room;
+                budget.truncated = true;
+                continue;
+            };
+            rag.indexZipBudget(a, store.io, raw, f.name, rag_opts, &budget, &list) catch {
+                budget.bytes_seen +|= raw.len;
+            };
+            continue;
+        }
+        const room = budget.remaining(rag_opts);
+        if (room == 0) {
+            budget.truncated = true;
+            break;
+        }
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var too_large = false;
+        const txt: []const u8 = if (store.isUnedited(sa, c.conversation, f.id, f.name))
+            store.textLimited(sa, f.id, room) catch |e| blk: {
+                if (e == error.TooLarge) too_large = true;
+                break :blk "";
+            }
+        else blk: {
+            const raw = store.readWorkspace(sa, c.conversation, f.name, room) catch |e| {
+                if (e == error.TooLarge) too_large = true;
+                break :blk "";
+            };
+            break :blk extract.textLimited(sa, store.io, f.name, raw, null, room) catch |e| {
+                if (e == error.TooLarge) too_large = true;
+                break :blk "";
+            };
+        };
+        budget.files_seen += 1;
+        if (too_large) {
+            budget.bytes_seen +|= room;
+            budget.truncated = true;
+            continue;
+        }
+        budget.bytes_seen +|= txt.len;
+        if (txt.len > 0) try rag.chunkLines(a, f.name, try a.dupe(u8, txt), rag_opts.chunk_bytes, &list);
     }
     if (c.conversation.len > 0) {
         if (store.workspacePath(a, c.conversation)) |ws| {
-            rag.indexDir(a, store.io, ws, attached_names.items, .{ .chunk_bytes = 1500 }, &list) catch {};
+            rag.indexDirSubBudget(a, store.io, ws, "", attached_names.items, rag_opts, &budget, &list) catch {};
         } else |_| {}
     }
     const embed_model = c.env.embed_model orelse if (c.env.embed_lazy) |l| l.get() else null;
     const res = try rag.search(a, list.items, q, 5, embed_model);
-    if (res.hits.len == 0) return .{ .text = "No passages match.", .summary = "No matches" };
+    if (res.hits.len == 0) return .{
+        .text = if (budget.truncated) "No passages match (corpus truncated at size budget)." else "No passages match.",
+        .summary = "No matches",
+    };
     var out: std.ArrayList(u8) = .empty;
     for (res.hits) |h| {
         const cite = try h.citation(a);
         try out.print(a, "[{s}]\n{s}\n\n", .{ cite, h.text });
     }
+    if (budget.truncated) try out.appendSlice(a, "(Note: some files were skipped because the search size budget was reached.)\n");
     return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "{d} passages", .{res.hits.len}) };
 }
 
