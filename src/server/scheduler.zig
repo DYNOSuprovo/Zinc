@@ -349,7 +349,9 @@ pub const Scheduler = struct {
         for (s.active.items) |t| {
             if (t.parkedGrow()) continue; // slot released for the tool run (item 6)
             if (!t.spec) real += 1;
-            if (t.fed < t.prompt.len or (t.grow_mode and t.growPending())) {
+            if (t.fed < t.prompt.len or (t.grow_mode and t.growPending()) or (t.exact and !t.ended)) {
+                // an exact retry has fed == prompt.len but still needs its first
+                // chunk (the head over the restored state) before it can decode
                 if (pre == null) pre = t;
             } else if ((!t.grow_mode or t.ended) and !t.mem_paused) decoding += 1;
         }
@@ -595,6 +597,7 @@ pub const Scheduler = struct {
         t.slot = slot;
         t.start = r.start;
         t.fed = r.start;
+        t.exact = r.hit;
         t.reused = r.start;
         t.restored = ss.restored_tokens;
         t.src = ss.reuse_src;
@@ -700,7 +703,13 @@ pub const Scheduler = struct {
         const saved = s.drafts.enter(t.slot);
         ss.st.pf_ahead = t.prompt.len - end;
         const t_pf = now(s.io);
-        const fed = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
+        // an exact retry (fed == the whole prompt): the head over the restored state
+        // samples the first token; no prefill runs and no chunk mark is left
+        const fed: @TypeOf(s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink)) =
+            if (t.exact and t.fed == t.prompt.len)
+                s.model.headLogits(&ss.st, null)
+            else
+                s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
         if (alone) s.cache.cost.noteTps(end - t.fed, now(s.io) -% t_pf);
         ss.st.pf_ahead = 0;
         s.drafts.leave(t.slot, saved);
@@ -1198,6 +1207,7 @@ pub const Scheduler = struct {
         }
         t.slot = slot;
         t.start = r.start;
+        t.exact = r.hit;
         t.reused = r.start;
         t.take();
         t.parked = false;

@@ -31,6 +31,11 @@ pub const Snapshot = struct {
     copy_bytes: usize,
     /// The GDN state too (a round without it leaves that to gdn_round).
     gdn: bool = true,
+    /// The final hidden state and HC streams at `pos` (an exact-retry reuse samples
+    /// the head over them; empty in a gdn-less round and in the prefix cache's
+    /// entries, where a restore always feeds at least one more token).
+    x: []f32 = &.{},
+    streams: []f32 = &.{},
 
     /// Buffers shaped like `st`'s; `save` fills them.
     pub fn init(gpa: std.mem.Allocator, st: *const State) !Snapshot {
@@ -62,9 +67,14 @@ pub const Snapshot = struct {
                 std.mem.sliceAsBytes(l.tail).len + std.mem.sliceAsBytes(l.ple_hist).len +
                 std.mem.sliceAsBytes(l.ple_ring).len;
         }
+        const x: []f32 = if (gdn) try a.alloc(f32, st.x.len) else &.{};
+        const streams: []f32 = if (gdn) try a.alloc(f32, st.streams.len) else &.{};
+        // x/streams ride in the arena but are not counted in copy_bytes: the
+        // prefix cache's bytesFor does not count them either, and an entry's
+        // bytes are asserted equal either way
         const held = arena.queryCapacity();
         mem.ram.getPtr(.states).take(held);
-        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn, .ledgered = held };
+        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn, .x = x, .streams = streams, .ledgered = held };
     }
 
     pub fn deinit(self: *Snapshot) void {
@@ -72,6 +82,19 @@ pub const Snapshot = struct {
         mem.ram.getPtr(.states).give(self.ledgered);
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// True when the saved KV is still held (a released snapshot truncates its rows).
+    /// Only the saved codec's K/V tables hold one row per token; the other codecs'
+    /// tables and the index groups hold fewer.
+    pub fn intact(self: *const Snapshot) bool {
+        const base: usize = if (self.kv_f32) 2 else switch (self.codec) {
+            .bf16 => 0,
+            .nvfp4 => 4,
+            .int8 => 6,
+        };
+        for (self.layers) |l| if (l.kv) |kv| for (kv[base..][0..2]) |r| if (r.len != self.pos) return false;
+        return true;
     }
 
     /// Drop the pages held (the snapshot can no longer be restored).
@@ -94,6 +117,8 @@ pub const Snapshot = struct {
         while (self.spans_len < st.spans.items.len and st.spans.items[self.spans_len].start < st.pos) self.spans_len += 1;
         self.codec = st.kv_codec;
         self.kv_f32 = st.kv_f32;
+        if (self.x.len == st.x.len) @memcpy(self.x, st.x);
+        if (self.streams.len == st.streams.len) @memcpy(self.streams, st.streams);
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |g| if (self.gdn) {
                 @memcpy(l.gdn_s, g.s);
@@ -138,10 +163,12 @@ pub const Snapshot = struct {
                 }
             }
         }
+        const x = try a.dupe(f32, self.x);
+        const streams = try a.dupe(f32, self.streams);
         // the copies in the ledger's states, as init's (a queued spill holds them)
         const held = arena.queryCapacity();
         mem.ram.getPtr(.states).take(held);
-        return .{ .arena = arena, .gpa = gpa, .ledgered = held, .pos = self.pos, .spans_len = self.spans_len, .codec = self.codec, .kv_f32 = self.kv_f32, .layers = layers, .copy_bytes = self.copy_bytes, .gdn = self.gdn };
+        return .{ .arena = arena, .gpa = gpa, .ledgered = held, .pos = self.pos, .spans_len = self.spans_len, .codec = self.codec, .kv_f32 = self.kv_f32, .layers = layers, .copy_bytes = self.copy_bytes, .gdn = self.gdn, .x = x, .streams = streams };
     }
 
     /// Put `st` back where it was at `save`: its KV and index key tables become forks of
@@ -152,6 +179,8 @@ pub const Snapshot = struct {
         };
         st.pos = self.pos;
         st.kv_codec = self.codec;
+        if (self.x.len == st.x.len) @memcpy(st.x, self.x);
+        if (self.streams.len == st.streams.len) @memcpy(st.streams, self.streams);
         st.truncateSpans(self.spans_len);
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |*g| if (self.gdn) {

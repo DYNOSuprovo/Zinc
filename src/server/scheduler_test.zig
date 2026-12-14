@@ -850,6 +850,34 @@ test "scheduler: the same on the GPU trunk (batch_dev)" {
     try check(true);
 }
 
+test "scheduler: an exact retry reuses the whole prompt instead of re-prefilling it" {
+    // A client that resends the identical request (timeout, dropped stream) must
+    // reuse every token: the first token then comes only from the head over the
+    // restored snapshot, and the reply matches a fresh session's.
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 64, .prefix_every = 0 });
+    defer s.destroy();
+    try s.start();
+    defer s.hold.store(false, .release);
+    defer s.stop();
+    var retry = [_]Client{.{ .prompt = &long, .max = 6 }};
+    defer retry[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &retry);
+    const want = try alone(gpa, &rig, &retry[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, retry[0].got.items);
+    var again = [_]Client{.{ .prompt = &long, .max = 6 }};
+    defer again[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &again);
+    try testing.expectEqual(@as(usize, long.len), again[0].reused);
+    try testing.expectEqualSlices(u32, want, again[0].got.items);
+}
+
 test "scheduler: a small prefix budget evicts and stays bounded" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;

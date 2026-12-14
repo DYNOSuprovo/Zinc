@@ -58,6 +58,7 @@ pub const Ticket = struct {
     start: usize = 0, // prompt tokens reused
     fed: usize = 0, // prompt tokens in the state
     ended: bool = false, // the prompt is in the history (Session.endPrompt)
+    exact: bool = false, // an exact retry: the prompt is already in the state, nothing to feed
     produced: usize = 0,
     budget: usize = 0,
     checked: usize = 0, // reply tokens RAM was last checked for (Scheduler.recheck)

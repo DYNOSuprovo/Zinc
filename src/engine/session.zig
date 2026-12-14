@@ -277,15 +277,15 @@ pub const Session = struct {
     /// Where `prompt` starts after reusing this state, its snapshot, the shared prefix
     /// cache or the disk cache (the rest is to prefill); the prompt's new images go into
     /// the state. kept: the state is the last one, or the snapshot's (not rebuilt).
-    pub fn reuse(self: *Session, prompt: []const u32) !struct { start: usize, kept: bool } {
+    pub fn reuse(self: *Session, prompt: []const u32) !struct { start: usize, kept: bool, hit: bool = false } {
         const images = self.images;
         var start: usize = 0;
         var kept = true;
         var src: prefix_cache.Source = .slot;
-        var own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
+        var own = if ((extends(self.history.items, prompt) or (prompt.len > 0 and std.mem.eql(u32, self.history.items, prompt))) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
         // not one a switched conversation left (kv_room): this one starts in its own codec
         const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
-        var snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
+        var snap_len = if (self.snap != null and self.snap.?.intact() and (extends(self.snap_tokens.items, prompt) or (prompt.len > 0 and std.mem.eql(u32, self.snap_tokens.items, prompt)))) self.snap_tokens.items.len else 0;
         self.restored_tokens = 0;
         self.restore_ns = 0;
         self.reuse_src = null;
@@ -341,7 +341,10 @@ pub const Session = struct {
             try self.st.addImage(img.start, img.h, img.w, img.emb);
             try self.img_hashes.append(self.gpa, img.hash);
         }
-        return .{ .start = start, .kept = kept };
+        // an exact retry: the state already holds every token, so the first token
+        // comes from the head over its last hidden state (nothing new to feed).
+        // hit is set by the callers that prefill; the serial path reads it here.
+        return .{ .start = start, .kept = kept, .hit = start == prompt.len and prompt.len > 0 };
     }
 
     /// Prefill prompt[start..], leaving prefix-cache entries at its marks and every
@@ -758,7 +761,8 @@ pub const Session = struct {
         ttft.add(.lookup, lookup_start);
         ttft.note(prompt.len - start, start, 0, "");
         const prompt_start = self.usageNow();
-        var logits = (self.prefillMarked(prompt, start, part, sink) catch |e| {
+        // exact retry: nothing to feed, the head over the restored state samples
+        var logits: []const f32 = if (r.hit) self.model.headLogits(&self.st, self.output) else (self.prefillMarked(prompt, start, part, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
                 // (agents retry long requests) resumes instead of starting over
@@ -1688,6 +1692,87 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
         s.max_context = 8;
         break :blk s.generate(gpa, &longer, 4, null, .{});
     });
+    s.max_context = 1 << 20;
+    // an exact retry of the last prompt (an agent resending after a timeout or a
+    // dropped connection) reuses the snapshot whole instead of re-prefilling it;
+    // the reply is the one a fresh session gives
+    const r = try s.generate(gpa, &next, 4, null, .{});
+    defer gpa.free(r);
+    try testing.expectEqual(@as(usize, next.len), s.reused_tokens);
+    try testing.expectEqualSlices(u32, e, r);
+}
+
+test "Session: an exact retry with a qch head does not apply the correction twice" {
+    // headLogits applies qch in place on st.x; the snapshot saved at endPrompt holds the
+    // raw x, so a retry that restores it and samples the head must give the fresh reply.
+    // Without the guard the restored x is corrected again and the reply can drift.
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    const r = 4;
+    const ab = try gpa.alloc(f32, 2 * r * H);
+    defer gpa.free(ab);
+    for (ab, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.03 - 0.09;
+    model.qch = .{ .H = H, .r = r, .act = false, .a = ab[0 .. r * H], .b = ab[r * H ..] };
+    defer model.qch = null;
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 7, 99, 3, 141, 59, 26, 5, 35, 89, 79, 250, 17 };
+    var s = try tinySession(gpa, &model);
+    defer s.deinit();
+    const want = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(want);
+    // exact retry: the state is restored from the snapshot (it holds the raw x)
+    const got = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, prompt.len), s.reused_tokens);
+    try testing.expectEqualSlices(u32, want, got);
+    // and a third retry: each head call must still see the raw x
+    const got2 = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(got2);
+    try testing.expectEqualSlices(u32, want, got2);
+    // logits level: the head over the snapshot-restored x equals the fresh prefill's
+    var fresh = try model_zig.State.init(gpa, &model);
+    defer fresh.deinit();
+    const want_logits = (try model.prefill(&fresh, &prompt, true, null)).?;
+    const saved = try gpa.alloc(f32, want_logits.len);
+    defer gpa.free(saved);
+    @memcpy(saved, want_logits);
+    var st2 = try model_zig.State.init(gpa, &model);
+    defer st2.deinit();
+    // as in a real turn: the head runs (correcting st.x in place), then endPrompt saves
+    _ = try model.prefill(&st2, &prompt, true, null);
+    var snap = try Snapshot.init(gpa, &st2);
+    defer snap.deinit();
+    try snap.save(&st2);
+    try snap.restore(&st2);
+    try testing.expectEqualSlices(f32, saved, model.headLogits(&st2, null));
+    // restoring again must still give the same row (no compounding correction)
+    try snap.restore(&st2);
+    try testing.expectEqualSlices(f32, saved, model.headLogits(&st2, null));
+}
+
+test "Session: a released snapshot is not reused whole" {
+    // toNvfp4Now/forget release the snapshot's KV pages but keep snap_tokens;
+    // an exact retry must not trust that husk (its x no longer matches pos).
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var s = try tinySession(gpa, &model);
+    defer s.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 7, 99, 3 };
+    const want = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(want);
+    try testing.expect(s.snap != null);
+    s.snap.?.release(); // as toNvfp4Now does, leaving snap_tokens behind
+    const got = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, want, got);
 }
 
 test "Session: forgetting a conversation frees its KV pages, the snapshot's too" {

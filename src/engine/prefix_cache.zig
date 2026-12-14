@@ -415,6 +415,8 @@ fn soleHolder(s: *const Snapshot) bool {
 
 /// bytesOf a snapshot of `st`, without making it.
 fn bytesFor(st: *State) usize {
+    // x/streams ride in a snapshot's arena but are not counted either way: the
+    // entry's bytes are asserted equal to this estimate
     var n: usize = 0;
     for (st.layers) |*ls| {
         if (ls.gdn) |g| n += std.mem.sliceAsBytes(g.s).len + std.mem.sliceAsBytes(g.hist).len;
