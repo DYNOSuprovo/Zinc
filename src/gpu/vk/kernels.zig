@@ -50,8 +50,9 @@ pub const list = [_]Kernel{
     "k_attn_score",     "k_attn_score8",     "k_attn_score_n",     "k_attn_topk",         "k_attn_topk_n",        "k_attn_attend",
     "k_attn_attend4",   "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_combine",
     "k_attn_combine_q", "k_attn_combine_n",  "k_pf_topk",          "k_pf_qprep",          "k_pf_kvprep",          "k_pf_idxprep",
-    "k_pf_grp",         "k_pf_score",        "k_pf_attend",
+    "k_pf_grp",         "k_pf_score",        "k_pf_attend",        "k_bf16_f16",
 }) ++ each("gdn_tree", &.{ "k_gdn_conv_t", "k_gdn_head_t", "k_gdn_head_t128" }) ++ each("dflash", &.{ "k_df_conv", "k_df_rope", "k_df_ring", "k_df_attn", "k_df_topk" }) ++ each("prefill", &.{"k_xpf_sum"}) ++ each("gdnc", &.{ "k_gdn_prep", "k_gdn_state", "k_gdn_out" }) ++ [_]Kernel{
+    .{ .name = "k_hc_up_mix4", .src = "trunk", .dot = true },
     .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
     .{ .name = "mm_hc_up_mix", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
@@ -63,6 +64,11 @@ pub const list = [_]Kernel{
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
     .{ .name = "mm_hc_up_mix_tc", .src = "coop" },
+    .{ .name = "k_pf_attend_tc", .src = "coop" },
+    .{ .name = "k_pf_attend_tc2", .src = "coop" },
+    .{ .name = "k_pf_attend_tc4", .src = "coop" },
+    .{ .name = "k_pf_attend_tc2_sparse", .src = "coop" },
+    .{ .name = "k_pf_attend_tc4_sparse", .src = "coop" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
     .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
     .{ .name = "k_xpf_gu_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DCOOP" } },

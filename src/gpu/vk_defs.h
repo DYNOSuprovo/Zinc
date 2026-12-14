@@ -40,7 +40,7 @@ typedef struct { HDR; VkBool32 f[15]; } VkPhysicalDeviceVulkan13Features;
 enum { F13_subgroupSizeControl = 7, F13_computeFullSubgroups = 8, F13_shaderIntegerDotProduct = 13 };
 typedef struct { HDR; VkBool32 f[2]; } VkPhysicalDeviceCooperativeMatrixFeaturesKHR;
 typedef struct { HDR; uint32_t MSize, NSize, KSize, AType, BType, CType, ResultType; VkBool32 saturatingAccumulation; uint32_t scope; } VkCooperativeMatrixPropertiesKHR;
-enum { COMPONENT_SINT8 = 3, COMPONENT_SINT32 = 5, SCOPE_SUBGROUP = 3 };
+enum { COMPONENT_FLOAT16 = 0, COMPONENT_FLOAT32 = 1, COMPONENT_SINT8 = 3, COMPONENT_SINT32 = 5, SCOPE_SUBGROUP = 3 };
 
 typedef struct { uint32_t propertyFlags, heapIndex; } VkMemoryType;
 typedef struct { uint64_t size; uint32_t flags; } VkMemoryHeap;
@@ -106,7 +106,7 @@ enum { /* sType */
 
 enum {
     MEM_DEVICE_LOCAL = 1, MEM_HOST_VISIBLE = 2, MEM_HOST_COHERENT = 4, MEM_HOST_CACHED = 8, HEAP_DEVICE_LOCAL = 1,
-    QUEUE_GRAPHICS = 1, QUEUE_COMPUTE = 2, USAGE_TRANSFER_SRC = 1, USAGE_TRANSFER_DST = 2, USAGE_STORAGE = 0x20,
+    QUEUE_GRAPHICS = 1, QUEUE_COMPUTE = 2, QUEUE_TRANSFER = 4, USAGE_TRANSFER_SRC = 1, USAGE_TRANSFER_DST = 2, USAGE_STORAGE = 0x20,
     USAGE_DEVICE_ADDRESS = 0x20000, ALLOC_DEVICE_ADDRESS = 2, HOST_ALLOCATION_HANDLE = 0x80,
     STAGE_COMPUTE_SHADER = 0x800, STAGE_TRANSFER = 0x1000, STAGE_BOTTOM = 0x2000, STAGE_HOST = 0x4000, STAGE_ALL = 0x10000,
     ACCESS_SHADER_READ = 0x20, ACCESS_SHADER_WRITE = 0x40, ACCESS_TRANSFER_READ = 0x800, ACCESS_TRANSFER_WRITE = 0x1000,

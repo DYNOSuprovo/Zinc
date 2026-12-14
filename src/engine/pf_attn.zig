@@ -136,14 +136,25 @@ pub const PfAttn = struct {
         x.qd = try B.allocFor(.prefill, n * 8 * c.num_heads * c.head_dim);
         x.sd = try B.allocFor(.prefill, n * 4 * x.kb);
         x.f = try gpu.func("k_pf_attend");
-        if (rep == 8 and c.head_dim == 256 and tcOn()) if (try gpu.func80("k_pf_attend_tc")) |f| {
-            x.ftc = f;
-            x.ftc2 = (try gpu.func80("k_pf_attend_tc2")) orelse null;
-            x.ftc4 = (try gpu.func80("k_pf_attend_tc4")) orelse null;
-            x.ftc2s = (try gpu.func80("k_pf_attend_tc2_sparse")) orelse null;
-            x.ftc4s = (try gpu.func80("k_pf_attend_tc4_sparse")) orelse null;
-            x.cvt = (try gpu.func80("k_bf16_f16")).?;
-        };
+        if (rep == 8 and c.head_dim == 256 and tcOn()) {
+            if (try gpu.func80("k_pf_attend_tc")) |f| {
+                x.ftc = f;
+                x.ftc2 = (try gpu.func80("k_pf_attend_tc2")) orelse null;
+                x.ftc4 = (try gpu.func80("k_pf_attend_tc4")) orelse null;
+                x.ftc2s = (try gpu.func80("k_pf_attend_tc2_sparse")) orelse null;
+                x.ftc4s = (try gpu.func80("k_pf_attend_tc4_sparse")) orelse null;
+                x.cvt = (try gpu.func80("k_bf16_f16")).?;
+            } else if (hal.vulkan()) {
+                if (gpu.func("k_pf_attend_tc") catch null) |f| {
+                    x.ftc = f;
+                    x.ftc2 = gpu.func("k_pf_attend_tc2") catch null;
+                    x.ftc4 = gpu.func("k_pf_attend_tc4") catch null;
+                    x.ftc2s = gpu.func("k_pf_attend_tc2_sparse") catch null;
+                    x.ftc4s = gpu.func("k_pf_attend_tc4_sparse") catch null;
+                    x.cvt = try gpu.func("k_bf16_f16");
+                }
+            }
+        }
         x.fq = try gpu.func("k_pf_qprep");
         x.fkv = gpu.func("k_pf_kvprep") catch null;
         x.fnv4 = gpu.func("k_nv4_to_16") catch null;
@@ -480,7 +491,8 @@ pub const PfAttn = struct {
             var p = d + from * as.k.row_bytes;
             var cnt: u64 = (p0 + n - from) * as.k.row_bytes / 2;
             var pa = [_]?*anyopaque{ &p, &cnt };
-            try x.gpu.launch(x.cvt, .{ @intCast((cnt + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+            const gx: u32 = if (hal.vulkan()) @intCast(@min((cnt + 2047) / 2048, 65535)) else @intCast((cnt + 255) / 256);
+            try x.gpu.launch(x.cvt, .{ @max(1, gx), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
         };
         const rb = as.k.row_bytes;
         @memcpy(x.last[2 * ix * rb ..][0..rb], as.k.row(p0 + n - 1));

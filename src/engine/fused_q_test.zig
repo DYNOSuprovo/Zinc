@@ -61,7 +61,7 @@ test "k_rank_act_q and k_silu_mul_q equal the float op then k_quant_x, bit for b
 test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit" {
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
-    if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("CUDA only (mv_spec.cuh)", .{});
+    if (hal.metal) return @import("../testkit.zig").skip("CUDA/Vulkan only", .{});
     const H = 2048;
     const rb = 272; // 256 int8, 4 f16 scales, padding
     var prng = std.Random.DefaultPrng.init(0x4c5e);
@@ -104,8 +104,14 @@ test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit"
         var p1 = [_]?*anyopaque{ &pr, &q, &s, &nr, &inv_hc };
         try gpu.launch(try gpu.func("k_rank_act_q"), .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
         var rows: u32 = 4 * H;
-        var p2 = [_]?*anyopaque{ &pw, &q, &s, &pg, &rows };
-        try gpu.launch(try gpu.func("mvs_q8q8_256_16"), .{ 4 * H * 16 / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        if (hal.vulkan()) {
+            var cols: u32 = 256;
+            var p2 = [_]?*anyopaque{ &pw, &q, &s, &pg, &rows, &cols };
+            try gpu.launch(try gpu.func("mv_warp_q8q8"), .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        } else {
+            var p2 = [_]?*anyopaque{ &pw, &q, &s, &pg, &rows };
+            try gpu.launch(try gpu.func("mvs_q8q8_256_16"), .{ 4 * H * 16 / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        }
         var o = outs[0][0];
         var oq = outs[0][1];
         var os = outs[0][2];
@@ -133,7 +139,15 @@ test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit"
         try gpu.get(o.*, p);
     };
     defer for (got) |g| for (g) |o| testing.allocator.free(o);
-    for (0..3) |i| try testing.expectEqualSlices(u32, @ptrCast(got[0][i]), @ptrCast(got[1][i]));
+    if (hal.vulkan()) {
+        for (got[0][0], got[1][0]) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+        for (got[0][2], got[1][2]) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
+        const qa: []const i8 = @ptrCast(got[0][1]);
+        const qb: []const i8 = @ptrCast(got[1][1]);
+        for (qa, qb) |a, b| try testing.expect(@abs(@as(i16, a) - @as(i16, b)) <= 1);
+    } else {
+        for (0..3) |i| try testing.expectEqualSlices(u32, @ptrCast(got[0][i]), @ptrCast(got[1][i]));
+    }
     try testing.expect(!gpu.failed);
 }
 

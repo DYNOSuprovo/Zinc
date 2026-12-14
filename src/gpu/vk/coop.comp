@@ -6,80 +6,106 @@
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
 
+#if defined(K_mm_q8q8_tc) || defined(K_mm_hc_up_mix_tc)
 layout(constant_id = 4) const uint CK = 32; // the device's int8 K (the HAL sets it)
+#endif
 
+// 64 rows x 128 tokens, 256 threads (8 subgroups of 32 x 32), 8-row L2 grid swizzle.
 #ifdef K_mm_q8q8_tc
 PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
 #define S 20 // words a row (80 bytes)
-shared uint sW[2 * 64 * S], sX[2 * 64 * S];
-shared float sws[2 * 64], sxs[2 * 64];
-shared int sC[4 * 32 * 32]; // each subgroup's sums, [token][row]
+shared uint sW[2 * 64 * S], sX[2 * 128 * S];
+shared float sws[2 * 64], sxs[2 * 128];
+shared int sC[8 * 32 * 16]; // per-subgroup 32 rows x 16 tokens int32 sums, [token][row]
 
 uint tid, r0, t0, lr, lc, ng;
 uint64_t rb;
-uvec4 vw[2], vx[2];
+uvec4 vw, vx[2];
 float vs;
 
-// group g into registers (rows and tokens lr, lr + 32; scale tid & 63), then buffer b
 void fetch(uint g) {
-    for (uint i = 0; i < 2; i++) {
-        uint r = r0 + lr + 32 * i, t = t0 + lr + 32 * i;
-        vw[i] = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + g * 64 + lc * 16).v[0] : uvec4(0);
-        vx[i] = t < p.n ? U32x4(p.xq + uint64_t(t) * p.cols + g * 64 + lc * 16).v[0] : uvec4(0);
+    uint r = r0 + lr;
+    vw = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + g * 64u + lc * 16u).v[0] : uvec4(0u);
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        uint t = t0 + lr + 64u * i;
+        vx[i] = t < p.n ? U32x4(p.xq + uint64_t(t) * p.cols + g * 64u + lc * 16u).v[0] : uvec4(0u);
     }
-    uint k = tid & 63;
-    if (tid < 64) vs = r0 + k < p.rows ? float(F16(p.w + uint64_t(r0 + k) * rb + p.cols).v[g]) : 0.f;
-    else vs = t0 + k < p.n ? F32(p.xs + (uint64_t(t0 + k) * ng + g) * 4).v[0] : 0.f;
+    if (tid < 64u) vs = r0 + tid < p.rows ? float(F16(p.w + uint64_t(r0 + tid) * rb + p.cols).v[g]) : 0.f;
+    else if (tid < 192u) {
+        uint k = tid - 64u;
+        vs = t0 + k < p.n ? F32(p.xs + (uint64_t(t0 + k) * ng + g) * 4ul).v[0] : 0.f;
+    }
 }
 void stash(uint b) {
-    for (uint i = 0; i < 2; i++) {
-        uint o = b * 64 * S + (lr + 32 * i) * S + lc * 4;
-        sW[o] = vw[i].x, sW[o + 1] = vw[i].y, sW[o + 2] = vw[i].z, sW[o + 3] = vw[i].w;
-        sX[o] = vx[i].x, sX[o + 1] = vx[i].y, sX[o + 2] = vx[i].z, sX[o + 3] = vx[i].w;
+    uint ow = b * 64u * S + lr * S + lc * 4u;
+    sW[ow] = vw.x, sW[ow + 1u] = vw.y, sW[ow + 2u] = vw.z, sW[ow + 3u] = vw.w;
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        uint ox = b * 128u * S + (lr + 64u * i) * S + lc * 4u;
+        sX[ox] = vx[i].x, sX[ox + 1u] = vx[i].y, sX[ox + 2u] = vx[i].z, sX[ox + 3u] = vx[i].w;
     }
-    if (tid < 64) sws[b * 64 + tid] = vs;
-    else sxs[b * 64 + tid - 64] = vs;
+    if (tid < 64u) sws[b * 64u + tid] = vs;
+    else if (tid < 192u) sxs[b * 128u + tid - 64u] = vs;
 }
 
 void main() {
-    tid = TID.x, r0 = BID.x * 64, t0 = BID.y * 64, lr = tid >> 2, lc = tid & 3, ng = p.cols / 64;
-    rb = (uint64_t(p.cols) + p.cols / 32 + 15) & ~uint64_t(15);
-    uint lane = tid & 31, sg = tid >> 5, wr = (sg & 1) * 32, wt = (sg >> 1) * 32, cb = sg * 1024;
-    float acc[32];
-    for (int j = 0; j < 32; j++) acc[j] = 0.f;
-    fetch(0);
-    stash(0);
+    tid = TID.x, lr = tid >> 2, lc = tid & 3u, ng = p.cols / 64u;
+    uint nr = (p.rows + 63u) / 64u, nt = (p.n + 127u) / 128u, pid = BID.x;
+    uint grp = pid / (8u * nt), fr = grp * 8u, gs = min(8u, nr - fr), in_ = pid - grp * 8u * nt;
+    r0 = (fr + in_ % gs) * 64u;
+    t0 = (in_ / gs) * 128u;
+    rb = (uint64_t(p.cols) + p.cols / 32u + 15ul) & ~uint64_t(15);
+    uint lane = tid & 31u, sg = tid >> 5, wr = (sg & 1u) * 32u, wt = (sg >> 1) * 32u, cb = sg * 512u;
+    float a0[16], a1[16];
+    [[unroll]] for (int j = 0; j < 16; j++) a0[j] = 0.f, a1[j] = 0.f;
+    fetch(0u);
+    stash(0u);
     barrier();
-    for (uint g = 0; g < ng; g++) {
-        uint b = g & 1;
-        if (g + 1 < ng) fetch(g + 1);
-        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2][2];
-        for (int i = 0; i < 2; i++)
-            for (int j = 0; j < 2; j++) c[i][j] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-        for (uint k = 0; k < 64; k += CK) {
-            coopmat<int8_t, gl_ScopeSubgroup, 16, CK, gl_MatrixUseA> a[2];
-            coopmat<int8_t, gl_ScopeSubgroup, CK, 16, gl_MatrixUseB> x[2];
-            for (uint i = 0; i < 2; i++) {
-                coopMatLoad(a[i], sW, b * 64 * S + (wr + 16 * i) * S + k / 4, S, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(x[i], sX, b * 64 * S + (wt + 16 * i) * S + k / 4, S, gl_CooperativeMatrixLayoutColumnMajor);
-            }
-            for (int i = 0; i < 2; i++)
-                for (int j = 0; j < 2; j++) c[i][j] = coopMatMulAdd(a[i], x[j], c[i][j]);
+    for (uint g = 0u; g < ng; g++) {
+        uint b = g & 1u;
+        if (g + 1u < ng) fetch(g + 1u);
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        for (uint k = 0u; k < 64u; k += CK) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, CK, gl_MatrixUseA> w0, w1;
+            coopmat<int8_t, gl_ScopeSubgroup, CK, 16, gl_MatrixUseB> x0, x1;
+            coopMatLoad(w0, sW, b * 64u * S + wr * S + k / 4u, S, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(w1, sW, b * 64u * S + (wr + 16u) * S + k / 4u, S, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x0, sX, b * 128u * S + wt * S + k / 4u, S, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(x1, sX, b * 128u * S + (wt + 16u) * S + k / 4u, S, gl_CooperativeMatrixLayoutColumnMajor);
+            c00 = coopMatMulAdd(w0, x0, c00);
+            c01 = coopMatMulAdd(w0, x1, c01);
+            c10 = coopMatMulAdd(w1, x0, c10);
+            c11 = coopMatMulAdd(w1, x1, c11);
         }
-        for (uint i = 0; i < 2; i++)
-            for (uint j = 0; j < 2; j++) coopMatStore(c[i][j], sC, cb + 16 * j * 32 + 16 * i, 32, gl_CooperativeMatrixLayoutColumnMajor);
+        float s = sws[b * 64u + wr + lane];
+        coopMatStore(c00, sC, cb, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(c10, sC, cb + 16u, 32u, gl_CooperativeMatrixLayoutColumnMajor);
         subgroupMemoryBarrierShared();
         subgroupBarrier();
-        float s = sws[b * 64 + wr + lane]; // lane: row wr + lane
-        for (uint j = 0; j < 32; j++) acc[j] += float(sC[cb + j * 32 + lane]) * s * sxs[b * 64 + wt + j];
-        if (g + 1 < ng) stash(b ^ 1);
+        [[unroll]] for (uint j = 0u; j < 16u; j++) a0[j] += float(sC[cb + j * 32u + lane]) * s * sxs[b * 128u + wt + j];
+        subgroupBarrier();
+        coopMatStore(c01, sC, cb, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(c11, sC, cb + 16u, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint j = 0u; j < 16u; j++) a1[j] += float(sC[cb + j * 32u + lane]) * s * sxs[b * 128u + wt + 16u + j];
+        if (g + 1u < ng) stash(b ^ 1u);
         barrier();
     }
     uint row = r0 + wr + lane;
-    for (uint j = 0; j < 32; j++) {
-        uint t = t0 + wt + j;
-        if (row < p.rows && t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4).v[0] = acc[j];
+    if (row < p.rows) {
+        [[unroll]] for (uint j = 0u; j < 16u; j++) {
+            uint t = t0 + wt + j;
+            if (t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4ul).v[0] = a0[j];
+        }
+        [[unroll]] for (uint j = 0u; j < 16u; j++) {
+            uint t = t0 + wt + 16u + j;
+            if (t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4ul).v[0] = a1[j];
+        }
     }
 }
 #endif
@@ -191,6 +217,439 @@ void main() {
                 uint64_t dst = uint64_t(t) * p.H + j0;
                 U32(p.xq + dst + sub * 4u).v[0] = pack4q(v, iv);
                 if (sub == 0u) F32(p.xs + (uint64_t(t) * (p.H / 64u) + (j0 / 64u)) * 4).v[0] = m / 127.f;
+            }
+        }
+    }
+}
+#endif
+
+// Prefill attention on FP16 cooperative matrices (16x16x16 -> F32, rep = 8, hd = 256):
+// tc/tc2/tc2_sparse: 128 threads (1 token-pair = 4 subgroups of 64 dims each).
+// tc4/tc4_sparse: 256 threads (2 token-pairs sharing sK/sV in smem, cutting K/V loads 2x).
+#if defined(K_k_pf_attend_tc) || defined(K_k_pf_attend_tc2) || defined(K_k_pf_attend_tc2_sparse) || defined(K_k_pf_attend_tc4) || defined(K_k_pf_attend_tc4_sparse)
+#ifdef K_k_pf_attend_tc
+PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; uint toff; } p;
+#elif defined(K_k_pf_attend_tc2) || defined(K_k_pf_attend_tc4)
+PC { ptr q, gate, K, V, out_; uint p0, n, nh, nkv, hd; float scale; uint toff; } p;
+#else
+PC { ptr q, gate, K, V, sel, out_; uint p0, n, nh, nkv, hd, gsz, kb; float scale; uint toff; } p;
+#endif
+
+#if defined(K_k_pf_attend_tc4) || defined(K_k_pf_attend_tc4_sparse)
+#define PA_PAIRS 2u
+#define PA_TH 256u
+#else
+#define PA_PAIRS 1u
+#define PA_TH 128u
+#endif
+
+#define PA_S 132u // uints per 256-half row (264 halves = 528 bytes, avoids bank conflicts)
+shared uint sK[16u * PA_S];
+shared uint sV[16u * PA_S];
+shared float sS[PA_PAIRS * 4u * 256u];
+shared uint sP[PA_PAIRS * 16u * 8u];
+shared float sM[PA_PAIRS * 16u], sL[PA_PAIRS * 16u], sCR[PA_PAIRS * 16u];
+#ifdef K_k_pf_attend_tc
+shared uint s_rows[16u];
+#endif
+#ifdef K_k_pf_attend_tc2_sparse
+shared uint su_grp[1024u];
+shared uint8_t su_msk[1024u];
+shared uint s_nu;
+#endif
+#ifdef K_k_pf_attend_tc4_sparse
+shared uint16_t su_grp[2048u];
+shared uint8_t su_msk[2048u];
+shared uint s_nu;
+#endif
+
+void main() {
+    uint tid = TID.x, sg = tid >> 5, pair = tid >> 7, w = sg & 3u, lane = tid & 31u, g = BID.y;
+    uint kvd = p.nkv * 256u;
+#ifdef K_k_pf_attend_tc
+    uint t0 = BID.x, t1 = t0;
+    bool has0 = true, has1 = false;
+    uint n_tok0 = p.p0 + t0 + 1u, ng0 = n_tok0 / p.gsz, ns0 = min(ng0, p.kb), ts0 = ng0 * p.gsz, nsg0 = ns0 * p.gsz;
+    uint nvis0 = nsg0 + n_tok0 - ts0;
+    uint tiles = (nvis0 + 15u) / 16u;
+    U32 st0 = U32(p.sel + uint64_t(t0) * p.kb * 4ul);
+#elif defined(K_k_pf_attend_tc2)
+    uint t0 = BID.x * 2u, t1 = t0 + 1u;
+    bool has0 = true, has1 = t1 < p.n;
+    uint nvis0 = p.p0 + t0 + 1u, nvis1 = has1 ? (p.p0 + t1 + 1u) : nvis0;
+    uint nvis_max = nvis1;
+    uint tiles = (nvis_max + 15u) / 16u;
+#elif defined(K_k_pf_attend_tc4)
+    uint tb = BID.x * 4u, t0 = tb + pair * 2u, t1 = t0 + 1u;
+    bool has0 = t0 < p.n, has1 = t1 < p.n;
+    uint t_last = min(tb + 3u, p.n - 1u);
+    uint nvis_max = p.p0 + t_last + 1u;
+    uint tiles = (nvis_max + 15u) / 16u;
+#elif defined(K_k_pf_attend_tc2_sparse)
+    uint t0 = BID.x * 2u, t1 = t0 + 1u;
+    bool has0 = true, has1 = t1 < p.n;
+    uint n_tok0 = p.p0 + t0 + 1u, n_tok1 = has1 ? (p.p0 + t1 + 1u) : n_tok0;
+    uint ng0 = n_tok0 / p.gsz, ns0 = min(ng0, p.kb), ts0 = ng0 * p.gsz;
+    uint ng1 = n_tok1 / p.gsz, ns1 = min(ng1, p.kb), ts1 = ng1 * p.gsz;
+    U32 st0 = U32(p.sel + uint64_t(t0) * p.kb * 4ul);
+    U32 st1 = U32(p.sel + uint64_t(has1 ? t1 : t0) * p.kb * 4ul);
+    uint max_words = (ng1 + 31u) >> 5;
+    // Reuse sK and sV as bits0[2048] and bits1[2048] before staging Q
+    for (uint i = tid; i < max_words; i += 128u) {
+        sK[i] = 0u;
+        sV[i] = 0u;
+    }
+    if (tid == 0u) s_nu = ns0;
+    barrier();
+    for (uint i = tid; i < ns0; i += 128u) {
+        uint gr = st0.v[i];
+        if (gr < ng0) atomicOr(sK[gr >> 5], 1u << (gr & 31u));
+    }
+    if (has1) {
+        for (uint i = tid; i < ns1; i += 128u) {
+            uint gr = st1.v[i];
+            if (gr < ng1) atomicOr(sV[gr >> 5], 1u << (gr & 31u));
+        }
+    }
+    barrier();
+    for (uint i = tid; i < ns0; i += 128u) {
+        uint gr = st0.v[i];
+        bool valid = gr < ng0;
+        su_grp[i] = valid ? gr : 0u;
+        uint m = valid ? 1u : 0u;
+        if (valid && has1 && gr < ng1 && ((sV[gr >> 5] >> (gr & 31u)) & 1u) != 0u) m |= 2u;
+        su_msk[i] = uint8_t(m);
+    }
+    if (has1 && gl_SubgroupID == 0u) {
+        uint nu_acc = ns0;
+        uint sl = gl_SubgroupInvocationID;
+        for (uint base = 0u; base < ns1; base += gl_SubgroupSize) {
+            uint idx = base + sl;
+            uint gr = idx < ns1 ? st1.v[idx] : 0u;
+            bool only1 = idx < ns1 && gr < ng1 && (gr >= ng0 || (((sK[gr >> 5] >> (gr & 31u)) & 1u) == 0u));
+            uvec4 bm = subgroupBallot(only1);
+            if (only1) {
+                uint pos = nu_acc + subgroupBallotExclusiveBitCount(bm);
+                su_grp[pos] = gr;
+                su_msk[pos] = uint8_t(2u);
+            }
+            nu_acc += subgroupBallotBitCount(bm);
+        }
+        if (sl == 0u) s_nu = nu_acc;
+    }
+    barrier();
+    uint nu = s_nu;
+    uint gpt = 16u / p.gsz;
+    uint sel_tiles = (nu + gpt - 1u) / gpt;
+    uint tail_n = n_tok1 - ts0;
+    uint tiles = sel_tiles + (tail_n > 0u ? 1u : 0u);
+#else // K_k_pf_attend_tc4_sparse
+    uint tb = BID.x * 4u, t0 = tb + pair * 2u, t1 = t0 + 1u;
+    bool has0 = t0 < p.n, has1 = t1 < p.n;
+    uint t_last = min(tb + 3u, p.n - 1u);
+    uint n_tok_first = p.p0 + tb + 1u;
+    uint n_tok_last = p.p0 + t_last + 1u;
+    uint ng_first = n_tok_first / p.gsz, ns_first = min(ng_first, p.kb), ts_base = ng_first * p.gsz;
+    uint ng_last = n_tok_last / p.gsz;
+    uint max_words = (ng_last + 7u) >> 3;
+    // Reuse sK[0..2047] and sV[0..2047] as gmask[4096] (4 bits/group, up to 32768 groups)
+    for (uint i = tid; i < max_words; i += 256u) {
+        if (i < 2048u) sK[i] = 0u;
+        else sV[i - 2048u] = 0u;
+    }
+    if (tid == 0u) s_nu = ns_first;
+    barrier();
+    for (uint tk_off = 0u; tk_off < 4u; tk_off++) {
+        uint tk = tb + tk_off;
+        if (tk < p.n) {
+            uint ngk = (p.p0 + tk + 1u) / p.gsz, nsk = min(ngk, p.kb);
+            U32 stk = U32(p.sel + uint64_t(tk) * p.kb * 4ul);
+            for (uint i = tid; i < nsk; i += 256u) {
+                uint gr = stk.v[i];
+                if (gr < ngk) {
+                    uint wi = gr >> 3, bit = (1u << tk_off) << ((gr & 7u) * 4u);
+                    if (wi < 2048u) atomicOr(sK[wi], bit);
+                    else atomicOr(sV[wi - 2048u], bit);
+                }
+            }
+        }
+    }
+    barrier();
+    U32 st_first = U32(p.sel + uint64_t(tb) * p.kb * 4ul);
+    for (uint i = tid; i < ns_first; i += 256u) {
+        uint gr = st_first.v[i];
+        bool valid = gr < ng_first;
+        su_grp[i] = uint16_t(valid ? gr : 0u);
+        uint wi = gr >> 3;
+        uint gw = valid ? (wi < 2048u ? sK[wi] : sV[wi - 2048u]) : 0u;
+        su_msk[i] = uint8_t(valid ? ((gw >> ((gr & 7u) * 4u)) & 0xfu) : 0u);
+    }
+    if (gl_SubgroupID == 0u) {
+        uint nu_acc = ns_first;
+        uint sl = gl_SubgroupInvocationID;
+        for (uint tk_off = 1u; tk_off < 4u; tk_off++) {
+            uint tk = tb + tk_off;
+            if (tk < p.n) {
+                uint ngk = (p.p0 + tk + 1u) / p.gsz, nsk = min(ngk, p.kb);
+                U32 stk = U32(p.sel + uint64_t(tk) * p.kb * 4ul);
+                uint prev_bits = (1u << tk_off) - 1u;
+                for (uint base = 0u; base < nsk; base += gl_SubgroupSize) {
+                    uint idx = base + sl;
+                    uint gr = idx < nsk ? stk.v[idx] : 0u;
+                    uint wi = gr >> 3;
+                    uint gw = (idx < nsk && gr < ngk) ? (wi < 2048u ? sK[wi] : sV[wi - 2048u]) : 0u;
+                    uint m = (idx < nsk && gr < ngk) ? ((gw >> ((gr & 7u) * 4u)) & 0xfu) : 0u;
+                    bool uniq = idx < nsk && gr < ngk && ((m & prev_bits) == 0u);
+                    uvec4 bm = subgroupBallot(uniq);
+                    if (uniq) {
+                        uint pos = nu_acc + subgroupBallotExclusiveBitCount(bm);
+                        su_grp[pos] = uint16_t(gr);
+                        su_msk[pos] = uint8_t(m);
+                    }
+                    nu_acc += subgroupBallotBitCount(bm);
+                }
+            }
+        }
+        if (sl == 0u) s_nu = nu_acc;
+    }
+    barrier();
+    uint nu = s_nu;
+    uint gpt = 16u / p.gsz;
+    uint sel_tiles = (nu + gpt - 1u) / gpt;
+    uint tail_n = n_tok_last - ts_base;
+    uint tiles = sel_tiles + ((tail_n + 15u) / 16u);
+#endif
+
+    // Stage scaled Q into sK (pair 0) and sV (pair 1), load into coopmat registers, then reuse sK/sV
+    float qs = p.scale * 1.4426950408889634f;
+    uint ptid = tid & 127u;
+    for (uint e = ptid; e < 16u * 64u; e += 128u) {
+        uint rr = e >> 6, d4 = (e & 63u) * 4u;
+        vec4 v = vec4(0.f);
+        if (rr < 8u && has0) {
+            v = F32x4(p.q + ((uint64_t(t0) * p.nh + g * 8u + rr) * 256ul + d4) * 4ul).v[0] * qs;
+        } else if (rr >= 8u && has1) {
+            v = F32x4(p.q + ((uint64_t(t1) * p.nh + g * 8u + (rr - 8u)) * 256ul + d4) * 4ul).v[0] * qs;
+        }
+        uint h0 = packHalf2x16(v.xy), h1 = packHalf2x16(v.zw);
+        if (pair == 0u) {
+            sK[rr * PA_S + (d4 >> 1)] = h0;
+            sK[rr * PA_S + (d4 >> 1) + 1u] = h1;
+        } else {
+            sV[rr * PA_S + (d4 >> 1)] = h0;
+            sV[rr * PA_S + (d4 >> 1) + 1u] = h1;
+        }
+    }
+    if (tid < PA_PAIRS * 16u) {
+        sM[tid] = uintBitsToFloat(0xff800000u);
+        sL[tid] = 0.f;
+    }
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fq[4];
+    for (uint k = 0u; k < 4u; k++) {
+        if (pair == 0u) coopMatLoad(fq[k], sK, w * 32u + k * 8u, PA_S, gl_CooperativeMatrixLayoutRowMajor);
+        else coopMatLoad(fq[k], sV, w * 32u + k * 8u, PA_S, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    uint sr = tid >> 3, sc = tid & 7u;
+    uint sr_pair = sr >> 4, sr_loc = sr & 15u;
+    uint my_row = lane >> 1, col_half = (lane & 1u) * 8u;
+    float o[32];
+    for (uint e = 0u; e < 32u; e++) o[e] = 0.f;
+
+    for (uint ti = 0u; ti < tiles; ti++) {
+#ifdef K_k_pf_attend_tc
+        uint base = ti * 16u;
+        uint cnt = min(16u, nvis0 - base);
+        if (tid < 16u) {
+            uint j = base + tid;
+            s_rows[tid] = tid < cnt ? (j < nsg0 ? st0.v[j / p.gsz] * p.gsz + j % p.gsz : ts0 + j - nsg0 + p.toff) : 0u;
+        }
+        barrier();
+        for (uint e = tid; e < 16u * 32u; e += PA_TH) {
+            uint kr = e >> 5, ch = e & 31u;
+            bool ok = kr < cnt;
+            uint64_t off = (uint64_t(s_rows[kr]) * kvd + g * 256u + ch * 8u) * 2ul;
+            uvec4 kv = ok ? U32x4(p.K + off).v[0] : uvec4(0u);
+            uvec4 vv = ok ? U32x4(p.V + off).v[0] : uvec4(0u);
+            uint so = kr * PA_S + ch * 4u;
+            sK[so] = kv.x; sK[so + 1u] = kv.y; sK[so + 2u] = kv.z; sK[so + 3u] = kv.w;
+            sV[so] = vv.x; sV[so + 1u] = vv.y; sV[so + 2u] = vv.z; sV[so + 3u] = vv.w;
+        }
+#elif defined(K_k_pf_attend_tc2) || defined(K_k_pf_attend_tc4)
+        for (uint e = tid; e < 16u * 32u; e += PA_TH) {
+            uint kr = e >> 5, ch = e & 31u, j = ti * 16u + kr;
+            bool ok = j < nvis_max;
+            uint row = ok ? (j + p.toff) : 0u;
+            uint64_t off = (uint64_t(row) * kvd + g * 256u + ch * 8u) * 2ul;
+            uvec4 kv = ok ? U32x4(p.K + off).v[0] : uvec4(0u);
+            uvec4 vv = ok ? U32x4(p.V + off).v[0] : uvec4(0u);
+            uint so = kr * PA_S + ch * 4u;
+            sK[so] = kv.x; sK[so + 1u] = kv.y; sK[so + 2u] = kv.z; sK[so + 3u] = kv.w;
+            sV[so] = vv.x; sV[so + 1u] = vv.y; sV[so + 2u] = vv.z; sV[so + 3u] = vv.w;
+        }
+#elif defined(K_k_pf_attend_tc2_sparse)
+        bool is_tail = ti >= sel_tiles;
+        for (uint e = tid; e < 16u * 32u; e += PA_TH) {
+            uint kr = e >> 5, ch = e & 31u;
+            bool ok;
+            uint row = 0u;
+            if (!is_tail) {
+                uint u = ti * gpt + (kr / p.gsz);
+                ok = u < nu;
+                if (ok) row = su_grp[u] * p.gsz + (kr % p.gsz);
+            } else {
+                ok = kr < tail_n;
+                if (ok) row = ts0 + kr + p.toff;
+            }
+            uint64_t off = (uint64_t(row) * kvd + g * 256u + ch * 8u) * 2ul;
+            uvec4 kv = ok ? U32x4(p.K + off).v[0] : uvec4(0u);
+            uvec4 vv = ok ? U32x4(p.V + off).v[0] : uvec4(0u);
+            uint so = kr * PA_S + ch * 4u;
+            sK[so] = kv.x; sK[so + 1u] = kv.y; sK[so + 2u] = kv.z; sK[so + 3u] = kv.w;
+            sV[so] = vv.x; sV[so + 1u] = vv.y; sV[so + 2u] = vv.z; sV[so + 3u] = vv.w;
+        }
+#else // K_k_pf_attend_tc4_sparse
+        bool is_tail = ti >= sel_tiles;
+        for (uint e = tid; e < 16u * 32u; e += PA_TH) {
+            uint kr = e >> 5, ch = e & 31u;
+            bool ok;
+            uint row = 0u;
+            if (!is_tail) {
+                uint u = ti * gpt + (kr / p.gsz);
+                ok = u < nu;
+                if (ok) row = uint(su_grp[u]) * p.gsz + (kr % p.gsz);
+            } else {
+                uint pos_off = (ti - sel_tiles) * 16u + kr;
+                ok = pos_off < tail_n;
+                if (ok) row = ts_base + pos_off + p.toff;
+            }
+            uint64_t off = (uint64_t(row) * kvd + g * 256u + ch * 8u) * 2ul;
+            uvec4 kv = ok ? U32x4(p.K + off).v[0] : uvec4(0u);
+            uvec4 vv = ok ? U32x4(p.V + off).v[0] : uvec4(0u);
+            uint so = kr * PA_S + ch * 4u;
+            sK[so] = kv.x; sK[so + 1u] = kv.y; sK[so + 2u] = kv.z; sK[so + 3u] = kv.w;
+            sV[so] = vv.x; sV[so + 1u] = vv.y; sV[so + 2u] = vv.z; sV[so + 3u] = vv.w;
+        }
+#endif
+        barrier();
+
+        // Q * K^T partial product for this subgroup's 64 dims
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s_acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+        for (uint k = 0u; k < 4u; k++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bk;
+            coopMatLoad(bk, sK, w * 32u + k * 8u, PA_S, gl_CooperativeMatrixLayoutColumnMajor);
+            s_acc = coopMatMulAdd(fq[k], bk, s_acc);
+        }
+        coopMatStore(s_acc, sS, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        // Reduce across 4 subgroups and run online softmax for 16*PA_PAIRS rows x 16 keys
+        uint k0 = sc * 2u, k1 = k0 + 1u;
+        uint pbase = sr_pair * 1024u + sr_loc * 16u;
+        float v0 = sS[pbase + k0] + sS[pbase + 256u + k0] + sS[pbase + 512u + k0] + sS[pbase + 768u + k0];
+        float v1 = sS[pbase + k1] + sS[pbase + 256u + k1] + sS[pbase + 512u + k1] + sS[pbase + 768u + k1];
+        bool ok0, ok1;
+#ifdef K_k_pf_attend_tc
+        ok0 = sr < 8u && k0 < cnt;
+        ok1 = sr < 8u && k1 < cnt;
+#elif defined(K_k_pf_attend_tc2)
+        uint nv_r = sr < 8u ? nvis0 : (has1 ? nvis1 : 0u);
+        ok0 = (ti * 16u + k0) < nv_r;
+        ok1 = (ti * 16u + k1) < nv_r;
+#elif defined(K_k_pf_attend_tc4)
+        uint r_tk = tb + (sr >> 3);
+        uint nv_r = r_tk < p.n ? (p.p0 + r_tk + 1u) : 0u;
+        ok0 = (ti * 16u + k0) < nv_r;
+        ok1 = (ti * 16u + k1) < nv_r;
+#elif defined(K_k_pf_attend_tc2_sparse)
+        if (!is_tail) {
+            uint u0 = ti * gpt + (k0 / p.gsz);
+            uint u1 = ti * gpt + (k1 / p.gsz);
+            uint m0 = u0 < nu ? uint(su_msk[u0]) : 0u;
+            uint m1 = u1 < nu ? uint(su_msk[u1]) : 0u;
+            uint bit = sr < 8u ? 1u : 2u;
+            ok0 = (m0 & bit) != 0u;
+            ok1 = (m1 & bit) != 0u;
+        } else {
+            uint pos0 = ts0 + k0, pos1 = ts0 + k1;
+            if (sr < 8u) {
+                ok0 = pos0 >= ts0 && pos0 < n_tok0;
+                ok1 = pos1 >= ts0 && pos1 < n_tok0;
+            } else {
+                ok0 = has1 && pos0 >= ts1 && pos0 < n_tok1;
+                ok1 = has1 && pos1 >= ts1 && pos1 < n_tok1;
+            }
+        }
+#else // K_k_pf_attend_tc4_sparse
+        uint tk_idx = sr >> 3;
+        uint r_tk = tb + tk_idx;
+        bool r_has = r_tk < p.n;
+        if (!is_tail) {
+            uint u0 = ti * gpt + (k0 / p.gsz);
+            uint u1 = ti * gpt + (k1 / p.gsz);
+            uint m0 = u0 < nu ? uint(su_msk[u0]) : 0u;
+            uint m1 = u1 < nu ? uint(su_msk[u1]) : 0u;
+            uint bit = 1u << tk_idx;
+            ok0 = r_has && ((m0 & bit) != 0u);
+            ok1 = r_has && ((m1 & bit) != 0u);
+        } else {
+            uint n_tok_r = r_has ? (p.p0 + r_tk + 1u) : 0u;
+            uint ts_r = (n_tok_r / p.gsz) * p.gsz;
+            uint pos0 = ts_base + (ti - sel_tiles) * 16u + k0;
+            uint pos1 = ts_base + (ti - sel_tiles) * 16u + k1;
+            ok0 = r_has && pos0 >= ts_r && pos0 < n_tok_r;
+            ok1 = r_has && pos1 >= ts_r && pos1 < n_tok_r;
+        }
+#endif
+        float ninf = uintBitsToFloat(0xff800000u);
+        float sc0 = ok0 ? v0 : ninf;
+        float sc1 = ok1 ? v1 : ninf;
+        float mt = subgroupClusteredMax(max(sc0, sc1), 8u);
+        float m_old = sM[sr];
+        float mn = max(m_old, mt);
+        float cr = (m_old > ninf) ? exp2(m_old - mn) : 1.f;
+        float p0v = ok0 ? exp2(sc0 - mn) : 0.f;
+        float p1v = ok1 ? exp2(sc1 - mn) : 0.f;
+        float ps = subgroupClusteredAdd(p0v + p1v, 8u);
+        sP[sr_pair * 128u + sr_loc * 8u + sc] = packHalf2x16(vec2(p0v, p1v));
+        if (sc == 0u) {
+            sM[sr] = mn;
+            sL[sr] = sL[sr] * cr + ps;
+            sCR[sr] = cr;
+        }
+        barrier();
+
+        // O = cr * O + P * V (4 chunks of 16 dims per subgroup, compact loop to keep occupancy high)
+        float cr_l = sCR[pair * 16u + my_row];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pm;
+        coopMatLoad(pm, sP, pair * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint j = 0u; j < 4u; j++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bv;
+            coopMatLoad(bv, sV, w * 32u + j * 8u, PA_S, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dv = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+            dv = coopMatMulAdd(pm, bv, dv);
+            coopMatStore(dv, sS, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint base_s = sg * 256u + my_row * 16u + col_half;
+            for (uint e = 0u; e < 8u; e++) o[j * 8u + e] = o[j * 8u + e] * cr_l + sS[base_s + e];
+            subgroupBarrier();
+        }
+        barrier();
+    }
+
+    bool row_ok = my_row < 8u ? has0 : has1;
+    if (row_ok) {
+        uint tk = my_row < 8u ? t0 : t1;
+        uint hd_idx = g * 8u + (my_row & 7u);
+        float inv_l = 1.f / sL[pair * 16u + my_row];
+        uint64_t ob = (uint64_t(tk) * p.nh + hd_idx) * 256ul + uint64_t(w * 64u);
+        for (uint j = 0u; j < 4u; j++) {
+            for (uint e = 0u; e < 8u; e++) {
+                uint64_t idx = ob + uint64_t(j * 16u + col_half + e);
+                F32(p.out_ + idx * 4ul).v[0] = o[j * 8u + e] * inv_l * sigm(F32(p.gate + idx * 4ul).v[0]);
             }
         }
     }

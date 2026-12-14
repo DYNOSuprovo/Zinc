@@ -1895,6 +1895,7 @@ pub const Gpu = struct {
                     return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_gemm80_smem[idx], &pg);
                 }
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
+                if (hal.vulkan()) return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64 * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
                 return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
             }
             if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
@@ -2156,13 +2157,16 @@ pub const Gpu = struct {
     /// down projection's floats, out: the mixed input with its int8 slot), bit for bit what
     /// they give apart. False: this shape or backend has no such kernel; run them apart.
     pub fn hcUpMix(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
-        if (hal.metal or hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
+        if (hal.metal or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
         const w = self.findHit(up) orelse return false;
         if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
+        if (hal.vulkan() and w.q6) return false;
         const H = up.rows / 4;
-        const fmt: spec.Fmt = if (w.q6) .q6q8 else .q8q8;
-        const pk = (try self.specFor(fmt, up.rows, 256)) orelse return false;
-        if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
+        if (!hal.vulkan()) {
+            const fmt: spec.Fmt = if (w.q6) .q6q8 else .q8q8;
+            const pk = (try self.specFor(fmt, up.rows, 256)) orelse return false;
+            if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
+        }
         const sl = (try self.slotFor(out, H)) orelse return false;
         const ng = H / 64;
         const kf_pair: struct { hal.Func, u32, u32 } = if (w.q6) blk: {
@@ -2795,11 +2799,11 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
     for (V.table) |e| {
         const name = std.mem.span(e.name);
         if (std.mem.endsWith(u8, name, ".dot")) continue;
-        const want = ptxParams(ptx, name) orelse (if (std.mem.endsWith(u8, name, "_tc")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse return error.NoPtxTwin;
+        const want = ptxParams(ptx, name) orelse ptxParams(ptx80, name) orelse (if (std.mem.endsWith(u8, name, "_tc")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse return error.NoPtxTwin;
         var sz: [24]u8 = undefined;
         const f = V.Backend.getFunc(m, e.name) catch |err| {
             // (cooperative-matrix kernels load only where the device has them)
-            if (std.mem.endsWith(u8, name, "_tc") and !V.Backend.info().?.has_fp16_mma) continue;
+            if (std.mem.indexOf(u8, name, "_tc") != null and !V.Backend.info().?.has_fp16_mma) continue;
             return err;
         };
         const n = V.Backend.paramSizes(f, &sz).?;

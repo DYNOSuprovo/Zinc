@@ -74,6 +74,11 @@ extern "c" fn zinc_vk_unload_module(m: Module) void;
 extern "c" fn zinc_vk_get_func(m: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_vk_param_sizes(f: Func, sizes: *[24]u8) c_int;
 extern "c" fn zinc_vk_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+extern "c" fn zinc_vk_graphs_available() bool;
+extern "c" fn zinc_vk_capture_begin(s: Stream) bool;
+extern "c" fn zinc_vk_capture_end(s: Stream, exec: *?*anyopaque) bool;
+extern "c" fn zinc_vk_graph_launch(exec: *anyopaque, s: Stream) bool;
+extern "c" fn zinc_vk_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn zinc_vk_pipe_creations() u32;
 
 pub const Backend = struct {
@@ -207,6 +212,22 @@ pub const Backend = struct {
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         if (!zinc_vk_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) return error.GpuLaunchFailed;
+    }
+    pub fn graphsAvailable() bool {
+        return zinc_vk_graphs_available();
+    }
+    pub fn captureBegin(s: Stream) bool {
+        return zinc_vk_capture_begin(s);
+    }
+    pub fn captureEnd(s: Stream) ?*anyopaque {
+        var exec: ?*anyopaque = null;
+        return if (zinc_vk_capture_end(s, &exec)) exec else null;
+    }
+    pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
+        return zinc_vk_graph_launch(exec, s);
+    }
+    pub fn graphDestroy(exec: ?*anyopaque) void {
+        zinc_vk_graph_destroy(exec);
     }
 };
 
