@@ -58,9 +58,9 @@ const State = struct {
         var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const n = f.realPath(st.io, &pb) catch return null;
         const real = pb[0..n];
-        for (st.seen.items) |s| if (std.mem.eql(u8, s, real)) return null;
+        for (st.seen.items) |s| if (samePath(s, real)) return null;
         if (exact) |e| {
-            if (!std.mem.eql(u8, e, real)) return null;
+            if (!samePath(e, real)) return null;
         } else if (allowed_root) |r| {
             if (!beneath(r, real)) return null;
         } else return null;
@@ -72,10 +72,24 @@ const State = struct {
     }
 };
 
+fn isSep(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+fn samePath(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (ca == cb) continue;
+        if (isSep(ca) and isSep(cb)) continue;
+        return false;
+    }
+    return true;
+}
+
 fn beneath(root: []const u8, path: []const u8) bool {
-    if (std.mem.eql(u8, root, path)) return true;
-    if (!std.mem.startsWith(u8, path, root)) return false;
-    return root.len == 1 or path[root.len] == '/';
+    if (samePath(root, path)) return true;
+    if (path.len <= root.len or !samePath(path[0..root.len], root)) return false;
+    return (root.len > 0 and isSep(root[root.len - 1])) or isSep(path[root.len]);
 }
 
 /// The instruction files for a session in `cwd` (absolute), oldest (farthest) first:
@@ -109,7 +123,7 @@ fn realDir(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
 }
 
 fn join(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
-    if (std.mem.endsWith(u8, dir, "/")) return std.fmt.allocPrint(a, "{s}{s}", .{ dir, name });
+    if (dir.len > 0 and isSep(dir[dir.len - 1])) return std.fmt.allocPrint(a, "{s}{s}", .{ dir, name });
     return std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
 }
 
@@ -432,4 +446,12 @@ test "nothing found: no instructions" {
     const got = try load(a, io, try std.fmt.allocPrint(a, "{s}/nohome", .{root}), root);
     try std.testing.expectEqual(@as(usize, 0), got.labels.len);
     try std.testing.expectEqualStrings("", got.text);
+}
+
+test "path helpers treat slash and backslash separators identically" {
+    try std.testing.expect(samePath("C:\\Users\\a\\.config/zinc/AGENTS.md", "C:\\Users\\a\\.config\\zinc\\AGENTS.md"));
+    try std.testing.expect(!samePath("C:\\Users\\a\\AGENTS.md", "C:\\Users\\b\\AGENTS.md"));
+    try std.testing.expect(beneath("C:\\repo", "C:\\repo\\sub\\CLAUDE.md"));
+    try std.testing.expect(beneath("C:\\", "C:\\AGENTS.md"));
+    try std.testing.expect(!beneath("C:\\repo", "C:\\repo2\\CLAUDE.md"));
 }

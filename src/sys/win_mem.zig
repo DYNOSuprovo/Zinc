@@ -31,6 +31,7 @@ const k = struct {
     extern "kernel32" fn VirtualFree(p: *anyopaque, n: usize, ty: u32) callconv(.winapi) c_int;
     extern "kernel32" fn VirtualQuery(p: ?*const anyopaque, out: *MBI, n: usize) callconv(.winapi) usize;
     extern "kernel32" fn VirtualLock(p: *anyopaque, n: usize) callconv(.winapi) c_int;
+    extern "kernel32" fn VirtualUnlock(p: *anyopaque, n: usize) callconv(.winapi) c_int;
     extern "kernel32" fn CreateFileMappingW(h: *anyopaque, sa: ?*anyopaque, prot: u32, hi: u32, lo: u32, name: ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn MapViewOfFile(m: *anyopaque, access: u32, hi: u32, lo: u32, n: usize) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn UnmapViewOfFile(p: *const anyopaque) callconv(.winapi) c_int;
@@ -104,6 +105,10 @@ pub fn zeroPrivate(p: [*]align(page) u8, len: usize) void {
     if (k.VirtualFree(p, len, MEM_DECOMMIT) != 0) _ = k.VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE);
 }
 
+var locked_mu: std.atomic.Mutex = .unlocked;
+var locked_ranges: [16][2]usize = undefined;
+var locked_n: usize = 0;
+
 /// VirtualLock, growing the working-set minimum first (Windows' memlock limit).
 pub fn lock(p: [*]u8, len: usize) bool {
     const me = k.GetCurrentProcess();
@@ -112,7 +117,39 @@ pub fn lock(p: [*]u8, len: usize) bool {
     var fl: u32 = 0;
     if (k.GetProcessWorkingSetSizeEx(me, &lo, &hi, &fl) != 0)
         _ = k.SetProcessWorkingSetSizeEx(me, lo + len, @max(hi, lo + len) + (64 << 20), fl);
-    return k.VirtualLock(p, len) != 0;
+    if (k.VirtualLock(p, len) == 0) return false;
+    while (!locked_mu.tryLock()) {}
+    defer locked_mu.unlock();
+    if (locked_n < locked_ranges.len) {
+        locked_ranges[locked_n] = .{ @intFromPtr(p), @intFromPtr(p) +| len };
+        locked_n += 1;
+    }
+    return true;
+}
+
+fn overlapsLocked(a: usize, b: usize) bool {
+    while (!locked_mu.tryLock()) {}
+    defer locked_mu.unlock();
+    for (locked_ranges[0..locked_n]) |r| {
+        if (a < r[1] and b > r[0]) return true;
+    }
+    return false;
+}
+
+/// Drop unlocked read-only file views from the working set (never touches private KV or locked ranges).
+pub fn trimViews() void {
+    var addr: usize = 0;
+    var q: MBI = undefined;
+    while (k.VirtualQuery(@ptrFromInt(addr), &q, @sizeOf(MBI)) != 0) {
+        if (q.RegionSize == 0) break;
+        const base = @intFromPtr(q.BaseAddress orelse break);
+        const end = base +| q.RegionSize;
+        if (q.State == MEM_COMMIT and q.Type == MEM_MAPPED and q.Protect == PAGE_READONLY and !overlapsLocked(base, end)) {
+            _ = k.VirtualUnlock(q.BaseAddress.?, q.RegionSize);
+        }
+        if (end <= addr) break;
+        addr = end;
+    }
 }
 
 var low: ?*anyopaque = null;

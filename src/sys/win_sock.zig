@@ -154,29 +154,35 @@ pub fn setsockopt(fd: c_int, level: c_int, name: c_int, v: ?*const anyopaque, n:
 /// WSAPoll over sockets; a non-socket entry (a CRT fd) counts as always readable.
 pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
     var buf: [16]WSAPOLLFD = undefined;
+    var map: [16]usize = undefined;
     if (n > buf.len) return -1;
     var other: c_int = 0;
-    for (fds[0..n], buf[0..n]) |*p, *q| {
+    var ns: usize = 0;
+    for (fds[0..n], 0..) |*p, i| {
         p.revents = 0;
-        const ok = isSock(p.fd);
-        if (p.fd >= 0 and !ok) {
+        if (p.fd < 0) continue; // POSIX ignores negative fds; WSAPoll returns POLLNVAL at once
+        if (isSock(p.fd)) {
+            buf[ns] = .{ .fd = s(p.fd), .events = p.events & (POLL.IN | POLL.OUT), .revents = 0 };
+            map[ns] = i;
+            ns += 1;
+        } else {
             p.revents = p.events & POLL.IN;
             if (p.revents != 0) other += 1;
         }
-        q.* = .{ .fd = if (ok) s(p.fd) else INVALID, .events = if (ok) p.events & (POLL.IN | POLL.OUT) else 0, .revents = 0 };
     }
     // WSAPoll with no sockets fails: sleep out the timeout instead
-    var live = false;
-    for (buf[0..n]) |q| live = live or q.fd != INVALID;
-    if (!live) {
+    if (ns == 0) {
         if (other == 0 and timeout > 0) api.Sleep(@intCast(timeout));
         return other;
     }
-    const r = api.WSAPoll(&buf, @intCast(n), if (other > 0) 0 else timeout);
+    const r = api.WSAPoll(&buf, @intCast(ns), if (other > 0) 0 else timeout);
     if (r < 0) return fail();
-    for (fds[0..n], buf[0..n]) |*p, q| if (q.fd != INVALID) {
-        p.revents = q.revents;
-    };
+    for (buf[0..ns], map[0..ns]) |q, idx| {
+        var rev = q.revents;
+        // WSAPoll signals POLLHUP without POLLIN on a peer FIN; report readable EOF as POSIX does
+        if ((rev & POLL.HUP) != 0 and (fds[idx].events & POLL.IN) != 0) rev |= POLL.IN;
+        fds[idx].revents = rev;
+    }
     return r + other;
 }
 

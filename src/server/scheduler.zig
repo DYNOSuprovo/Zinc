@@ -576,7 +576,7 @@ pub const Scheduler = struct {
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
         } else {
-            grant = try ss.room(t.prompt.len, t.max_tokens); // alone: today's grant and refusal
+            grant = try s.roomWithReclaim(ss, slot, t.prompt.len, t.max_tokens);
             if (kv_share.admit(s, t, slot, grant) == .wait) return error.MemoryWait;
         }
         const opts = s.drafts.options(slot, ss);
@@ -624,6 +624,27 @@ pub const Scheduler = struct {
         const mk = ss.marks(t.prompt, t.fed, part);
         if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
         t.admitted.store(true, .release);
+    }
+
+    /// Reclaim unlocked file views, drafts, prefix entries, and idle slots before refusing for RAM.
+    fn roomWithReclaim(s: *Scheduler, ss: *Session, slot: usize, prompt_len: usize, max_tokens: usize) !usize {
+        if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        if (@import("builtin").os.tag == .windows) {
+            @import("../sys/win_mem.zig").trimViews();
+            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        }
+        s.cancelSpecs();
+        if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        while (kv_share.reclaim(s, slot, std.math.maxInt(usize)) != null) {
+            s.reclaimed += 1;
+            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        }
+        if (s.cache.entries.items.len > 0) {
+            s.cache.releaseIdle();
+            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        }
+        if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimViews();
+        return ss.room(prompt_len, max_tokens);
     }
 
     /// Where prompt parts from every slot's conversation (its own included).
