@@ -341,43 +341,114 @@ void main() {
 // weights exp(l - max) over their sum (norm) or over every logit's, in the CPU's order
 #if defined(K_k_route) || defined(K_k_route_n) || defined(K_k_route_rows)
 shared uint sel[32];
+shared float s_exp[256];
 void route(F32 l, uint E, uint k, uint norm, U32 ids, F32 w) {
     uint ln = TID.x;
+    if (E <= 256u) {
+        float lv[8];
+        float mx = uintBitsToFloat(0xff800000u);
+        for (uint r = 0u; r < 8u; r++) {
+            uint e = r * 32u + ln;
+            if (e < E) {
+                float v = l.v[e];
+                lv[r] = v;
+                mx = max(mx, v);
+            }
+        }
+        mx = subgroupClusteredMax(mx, 32u);
+        uint taken = 0u;
+        for (uint i = 0u; i < k; i++) {
+            float bv = uintBitsToFloat(0xff800000u);
+            uint bi = 0xffffffffu;
+            for (uint r = 0u; r < 8u; r++) {
+                uint e = r * 32u + ln;
+                if (e < E && (taken & (1u << r)) == 0u && (bi == 0xffffffffu || lv[r] > bv)) bv = lv[r], bi = e;
+            }
+            for (uint o = 16u; o > 0u; o >>= 1) {
+                float ov = subgroupShuffleXor(bv, o);
+                uint oi = subgroupShuffleXor(bi, o);
+                if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+            }
+            if ((bi & 31u) == ln) taken |= (1u << (bi >> 5));
+            if (ln == 0u) sel[i] = bi;
+        }
+        if (norm == 0u) {
+            for (uint r = 0u; r < 8u; r++) {
+                uint e = r * 32u + ln;
+                if (e < E) s_exp[e] = expRn(lv[r] - mx);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        if (ln != 0u) return;
+        for (uint i = 1u; i < k; i++)
+            for (uint j = i; j > 0u && sel[j - 1u] > sel[j]; j--) {
+                uint t = sel[j];
+                sel[j] = sel[j - 1u];
+                sel[j - 1u] = t;
+            }
+        float v[32];
+        precise float d = 0.f;
+        if (norm != 0u) {
+            for (uint i = 0u; i < k; i++) {
+                v[i] = expRn(l.v[sel[i]] - mx);
+                d = d + v[i];
+            }
+        } else {
+            for (uint i = 0u; i < k; i++) v[i] = s_exp[sel[i]];
+            for (uint e = 0u; e < E; e++) d = d + s_exp[e];
+        }
+        for (uint i = 0u; i < k; i++) ids.v[i] = sel[i], w.v[i] = divRn(v[i], d);
+        return;
+    }
     float mx = uintBitsToFloat(0xff800000u);
-    for (uint e = ln; e < E; e += 32) mx = max(mx, l.v[e]);
-    mx = subgroupClusteredMax(mx, 32);
-    for (uint i = 0; i < k; i++) {
+    for (uint e = ln; e < E; e += 32u) mx = max(mx, l.v[e]);
+    mx = subgroupClusteredMax(mx, 32u);
+    for (uint i = 0u; i < k; i++) {
         float bv = uintBitsToFloat(0xff800000u);
         uint bi = 0xffffffffu;
-        for (uint e = ln; e < E; e += 32) {
+        for (uint e = ln; e < E; e += 32u) {
             bool taken = false;
-            for (uint j = 0; j < i; j++) taken = taken || sel[j] == e;
+            for (uint j = 0u; j < i; j++) taken = taken || sel[j] == e;
             if (!taken && (bi == 0xffffffffu || l.v[e] > bv)) bv = l.v[e], bi = e;
         }
-        for (uint o = 16; o > 0; o >>= 1) {
+        for (uint o = 16u; o > 0u; o >>= 1) {
             float ov = subgroupShuffleXor(bv, o);
             uint oi = subgroupShuffleXor(bi, o);
             if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
         }
-        if (ln == 0) sel[i] = bi;
+        if (ln == 0u) sel[i] = bi;
         subgroupMemoryBarrierShared();
         subgroupBarrier();
     }
-    if (ln != 0) return;
-    for (uint i = 1; i < k; i++)
-        for (uint j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+    precise float d = 0.f;
+    if (norm == 0u) {
+        for (uint base = 0u; base < E; base += 256u) {
+            for (uint r = 0u; r < 8u; r++) {
+                uint e = base + r * 32u + ln;
+                if (e < E) s_exp[r * 32u + ln] = expRn(l.v[e] - mx);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            if (ln == 0u) {
+                uint lim = min(256u, E - base);
+                for (uint j = 0u; j < lim; j++) d = d + s_exp[j];
+            }
+            subgroupBarrier();
+        }
+    }
+    if (ln != 0u) return;
+    for (uint i = 1u; i < k; i++)
+        for (uint j = i; j > 0u && sel[j - 1u] > sel[j]; j--) {
             uint t = sel[j];
-            sel[j] = sel[j - 1];
-            sel[j - 1] = t;
+            sel[j] = sel[j - 1u];
+            sel[j - 1u] = t;
         }
     float v[32];
-    precise float d = 0.f;
-    for (uint i = 0; i < k; i++) v[i] = expRn(l.v[sel[i]] - mx);
-    if (norm != 0)
-        for (uint i = 0; i < k; i++) d += v[i];
-    else
-        for (uint e = 0; e < E; e++) d += expRn(l.v[e] - mx);
-    for (uint i = 0; i < k; i++) ids.v[i] = sel[i], w.v[i] = divRn(v[i], d);
+    for (uint i = 0u; i < k; i++) v[i] = expRn(l.v[sel[i]] - mx);
+    if (norm != 0u)
+        for (uint i = 0u; i < k; i++) d = d + v[i];
+    for (uint i = 0u; i < k; i++) ids.v[i] = sel[i], w.v[i] = divRn(v[i], d);
 }
 #endif
 

@@ -147,6 +147,7 @@ pub const Gpu = struct {
     rerecords: u64 = 0,
     k_gemm: ?hal.Func = null, // mm_q8q8
     k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
+    k_gemm_tc64: ?hal.Func = null, // mm_q8q8_tc64 (Vulkan 64x64 small-row tile)
     coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
     k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80/tc120, mm_q8q8_tc80s/tc120s
     k_gemm80_smem: [2]u32 = .{ 0, 0 },
@@ -187,6 +188,7 @@ pub const Gpu = struct {
     siluq_q4_off: bool = false,
     siluq_q6_off: bool = false,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
+    k8_r2: ?[2]hal.Func = null, // Vulkan 2-row twins: mv_warp_q8q8_r2, mv_block_q8q8_r2
     k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
     cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
@@ -1916,7 +1918,14 @@ pub const Gpu = struct {
                     return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_gemm80_smem[idx], &pg);
                 }
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
-                if (hal.vulkan()) return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64 * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                if (hal.vulkan()) {
+                    const g128 = (rows + 63) / 64 * ((nn + 127) / 128);
+                    if (g128 < 64) {
+                        if (self.k_gemm_tc64 == null) self.k_gemm_tc64 = self.func("mm_q8q8_tc64") catch null;
+                        if (self.k_gemm_tc64) |k64| return self.launch(k64, .{ (rows + 63) / 64 * ((nn + 63) / 64), 1, 1 }, .{ 128, 1, 1 }, 0, &pg);
+                    }
+                    return self.launch(self.k_gemm_tc.?, .{ g128, 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                }
                 return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
             }
             if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
@@ -2141,6 +2150,12 @@ pub const Gpu = struct {
                 }
             }
         }
+        if (hal.vulkan()) {
+            if (self.k8_r2 == null) self.k8_r2 = .{ try self.func("mv_warp_q8q8_r2"), try self.func("mv_block_q8q8_r2") };
+            if (rows_n >= warp_rows_min) return self.launch(self.k8_r2.?[0], .{ (rows + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+            if (rows_n >= 128) return self.launch(self.k8_r2.?[1], .{ (rows + 1) / 2, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+            return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        }
         if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
@@ -2294,12 +2309,15 @@ pub const Gpu = struct {
     /// y = down (silu(g) * u): k_silu_mul_q and the down matvec (512 columns, T = 32) in one
     /// launch, bit for bit. False: no such kernel here; run them apart.
     pub fn mvSiluDown(self: *Gpu, down: Mat, g: hal.DevPtr, u: hal.DevPtr, y: hal.DevPtr) !bool {
-        if (hal.metal or hal.vulkan() or self.siluq_off or !self.act8 or down.cols != 512) return false;
+        if (hal.metal or self.siluq_off or !self.act8 or down.cols != 512) return false;
         const w = self.findHit(down) orelse return false;
         if (!w.q8 or w.fact or w.gl != 6) return false;
-        const fmt: spec.Fmt = if (w.q4) .q4q8 else if (w.q6) .q6q8 else .q8q8;
-        const pk = (try self.specFor(fmt, down.rows, 512)) orelse return false;
-        if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
+        if (hal.vulkan() and (w.q4 or w.q6)) return false;
+        if (!hal.vulkan()) {
+            const fmt: spec.Fmt = if (w.q4) .q4q8 else if (w.q6) .q6q8 else .q8q8;
+            const pk = (try self.specFor(fmt, down.rows, 512)) orelse return false;
+            if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
+        }
         const kf = if (w.q4) blk: {
             if (self.siluq_q4_off) return false;
             if (self.siluq_q4 == null) self.siluq_q4 = self.func("k_mv_silu_q4_512_r2") catch {
@@ -2820,7 +2838,11 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
     for (V.table) |e| {
         const name = std.mem.span(e.name);
         if (std.mem.endsWith(u8, name, ".dot")) continue;
-        const want = ptxParams(ptx, name) orelse ptxParams(ptx80, name) orelse (if (std.mem.endsWith(u8, name, "_tc")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse return error.NoPtxTwin;
+        const want = ptxParams(ptx, name) orelse ptxParams(ptx80, name) orelse
+            (if (std.mem.endsWith(u8, name, "_tc")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse
+            (if (std.mem.endsWith(u8, name, "_tc64")) ptxParams(ptx, name[0 .. name.len - 5]) else null) orelse
+            (if (std.mem.endsWith(u8, name, "_r2")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse
+            return error.NoPtxTwin;
         var sz: [24]u8 = undefined;
         const f = V.Backend.getFunc(m, e.name) catch |err| {
             // (cooperative-matrix kernels load only where the device has them)

@@ -22,6 +22,8 @@ pub const list = [_]Kernel{
     .{ .name = "k_quant_x", .src = "matvec" },
     .{ .name = "mv_warp_q8q8", .src = "matvec", .dot = true },
     .{ .name = "mv_block_q8q8", .src = "matvec", .dot = true },
+    .{ .name = "mv_warp_q8q8_r2", .src = "matvec", .dot = true },
+    .{ .name = "mv_block_q8q8_r2", .src = "matvec", .dot = true },
     .{ .name = "mmw_bf16", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=32", "-DE=0" } },
     .{ .name = "mmb_bf16", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=256", "-DE=0" } },
     .{ .name = "mmw_f16", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=32", "-DE=1" } },
@@ -53,6 +55,7 @@ pub const list = [_]Kernel{
     "k_pf_grp",         "k_pf_score",        "k_pf_attend",        "k_bf16_f16",
 }) ++ each("gdn_tree", &.{ "k_gdn_conv_t", "k_gdn_head_t", "k_gdn_head_t128" }) ++ each("dflash", &.{ "k_df_conv", "k_df_rope", "k_df_ring", "k_df_attn", "k_df_topk" }) ++ each("prefill", &.{"k_xpf_sum"}) ++ each("gdnc", &.{ "k_gdn_prep", "k_gdn_state", "k_gdn_out" }) ++ [_]Kernel{
     .{ .name = "k_hc_up_mix4", .src = "trunk", .dot = true },
+    .{ .name = "k_mv_silu_q8_512_r2", .src = "trunk", .dot = true },
     .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
     .{ .name = "mm_hc_up_mix", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
@@ -63,7 +66,11 @@ pub const list = [_]Kernel{
     .{ .name = "k_xe_mv_grp", .src = "moe", .dot = true },
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
+    .{ .name = "mm_q8q8_tc64", .src = "coop" },
     .{ .name = "mm_hc_up_mix_tc", .src = "coop" },
+    .{ .name = "k_gdn_prep_tc", .src = "coop" },
+    .{ .name = "k_gdn_state_tc", .src = "coop" },
+    .{ .name = "k_gdn_out_tc", .src = "coop" },
     .{ .name = "k_pf_attend_tc", .src = "coop" },
     .{ .name = "k_pf_attend_tc2", .src = "coop" },
     .{ .name = "k_pf_attend_tc4", .src = "coop" },

@@ -791,6 +791,12 @@ const GdnIn = struct {
         const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
         var st_120 = false;
         const kc = if (use_tc) blk: {
+            if (hal.vulkan()) {
+                const p = gpu.func("k_gdn_prep_tc") catch break :blk null;
+                const st_f = gpu.func("k_gdn_state_tc") catch break :blk null;
+                const o_f = gpu.func("k_gdn_out_tc") catch break :blk null;
+                break :blk [3]hal.Func{ p, st_f, o_f };
+            }
             const p = try gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
             const st120 = try gpu.func120("k_gdn_state_tc120");
             const st_f = st120 orelse (try gpu.func80("k_gdn_state_tc80") orelse break :blk null);
