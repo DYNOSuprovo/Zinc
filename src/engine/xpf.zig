@@ -258,7 +258,7 @@ pub const XPf = struct {
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
     k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
     k_sum_120: ?hal.Func = null, // k_xpf_sum_120 (256-bit streaming sum)
-    tn: usize = TN, // slots per work item (64 on sm_120 TC, 32 otherwise)
+    tn: usize = TN, // slots per work item (64 on sm_120/Vulkan TC, 32 otherwise)
     xpf_smem: u32 = 0, // dynamic smem for 3-stage sm_120 expert kernels
 
     pub const Res = struct { ptrs: []const Ptr, stride: usize, off: [4]usize };
@@ -417,6 +417,7 @@ pub const XPf = struct {
         } else if (use_tc) { // the tensor cores, same floats
             x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
             x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
+            if (hal.vulkan()) x.tn = 64;
         }
         if (gpu.mod120 != null and H % 8 == 0 and k <= 64) {
             x.k_sum_120 = try gpu.func120("k_xpf_sum_120");

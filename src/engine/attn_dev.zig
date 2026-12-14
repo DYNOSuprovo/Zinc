@@ -184,7 +184,8 @@ pub const AttnDev = struct {
         errdefer gpa.destroy(a);
         const vis = m.kb * m.gsz + m.gsz; // most tokens a query sees
         const splits = @min(32, (vis + 63) / 64);
-        const f8 = (idx_fp8 or libc.getenv("ZINC_IDX_FP8") != null) and m.D % 4 == 0;
+        const env_f8 = libc.getenv("ZINC_IDX_FP8");
+        const f8 = (if (env_f8) |v| !std.mem.eql(u8, std.mem.span(v), "0") else idx_fp8) and m.D % 4 == 0;
         a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .combine_q = undefined, .f8 = f8, .f8_cfg = f8 };
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);

@@ -385,7 +385,7 @@ pub const Dev = struct {
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
-        if (!hal.metal and !hal.vulkan() and c.hidden_size >= 64) try gpu.ensureHcumCnt(c.hidden_size / 64);
+        if (!hal.metal and c.hidden_size >= 64) try gpu.ensureHcumCnt(c.hidden_size / 64);
         if (model.qch) |*q| {
             const qd = try gpa.create(@import("qch_dev.zig").Dev);
             errdefer gpa.destroy(qd);
@@ -843,6 +843,13 @@ pub const Dev = struct {
             if (d.kc == null) {
                 const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
                 const tc = if (use_tc) blk: {
+                    if (hal.vulkan()) {
+                        const p = d.gpu.func("k_gdn_prep_tc") catch break :blk null;
+                        const st_f = d.gpu.func("k_gdn_state_tc") catch break :blk null;
+                        const o_f = d.gpu.func("k_gdn_out_tc") catch break :blk null;
+                        d.kc_st_120 = false;
+                        break :blk [3]hal.Func{ p, st_f, o_f };
+                    }
                     const p = try d.gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
                     const st120 = try d.gpu.func120("k_gdn_state_tc120");
                     const st_f = st120 orelse (try d.gpu.func80("k_gdn_state_tc80") orelse break :blk null);
@@ -1065,11 +1072,20 @@ pub const Dev = struct {
         try d.gpu.launch(try d.gpu.func("k_fetch"), grid(n), .{ 256, 1, 1 }, 0, &p);
     }
 
-    /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
-    pub fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
+    /// First half of the shared expert (reads d.xl -> writes d.sg, d.su, optional d.scale).
+    pub fn sharedIn(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
         const gpu = d.gpu;
         try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
-        if (!scale_done) try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        if (!scale_done) {
+            gpu.noBarrier();
+            try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        }
+        _ = c;
+    }
+
+    /// Second half of the shared expert (reads d.sg/d.su -> writes d.shy).
+    pub fn sharedOut(d: *Dev, c: anytype, m: anytype) !void {
+        const gpu = d.gpu;
         if (!no_fuse and c.shared_inter == 512 and try gpu.mvSiluDown(m.sh_down, d.sg, d.su, d.shy)) return;
         var sg = d.sg;
         var su = d.su;
@@ -1084,6 +1100,12 @@ pub const Dev = struct {
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
         }
         try gpu.mvDev(m.sh_down, d.sg, d.shy);
+    }
+
+    /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
+    pub fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
+        try d.sharedIn(c, m, scale_done);
+        try d.sharedOut(c, m);
     }
 
     fn gdnLayer(d: *Dev, c: anytype, g: anytype, gd: GdnDev) !void {
@@ -1328,9 +1350,11 @@ pub const Dev = struct {
                 if (res) try gpu.getWithPinned(d.host_xl[H..][0..E], off(d.xl, H), pinned_xl) else try gpu.getWithPinned(d.host_xl[0 .. H + E], d.xl, pinned_xl);
             }
             st.step_prof.wait += Gpu.now() - tw;
-            // Submit the shared work before CPU routing or expert work. Keep it in the
-            // current graph segment when routing and experts both stay on the GPU.
-            if (!serial_shared) {
+            // Submit the shared work before CPU routing or expert work. On GPU-routed resident
+            // layers overlap independent Wave 1 launches [route | shared gate/up | expert rot]
+            // and Wave 2 [shared down | routed gate/up] without inter-launch Vulkan barriers.
+            const vk_overlap = hal.vulkan() and groute and !serial_shared;
+            if (!serial_shared and !vk_overlap) {
                 try d.shared(c, m, scale_done);
                 if (!groute) try gpu.segEnd();
             }
@@ -1358,12 +1382,23 @@ pub const Dev = struct {
             if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, st.moe_sel[0..nsel]);
             if (res) {
                 const xc = d.xc.?;
-                const rin = try expertIn(xc, m, d.xl);
-                xc.setLayer(m.bp.?);
-                if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
-                    var es: [xcache.max_hits]u32 = undefined;
-                    for (sel, 0..) |e, i| es[i] = @intCast(e);
-                    try xc.runLayer(li, es[0..nsel], wts, rin[0], rin[1], d.y);
+                if (vk_overlap) {
+                    gpu.noBarrier();
+                    try d.sharedIn(c, m, scale_done);
+                    gpu.noBarrier();
+                    const rin = try expertIn(xc, m, d.xl);
+                    try d.sharedOut(c, m);
+                    xc.setLayer(m.bp.?);
+                    gpu.noBarrier();
+                    try xc.runRouted(li, rin[0], rin[1], d.y);
+                } else {
+                    const rin = try expertIn(xc, m, d.xl);
+                    xc.setLayer(m.bp.?);
+                    if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
+                        var es: [xcache.max_hits]u32 = undefined;
+                        for (sel, 0..) |e, i| es[i] = @intCast(e);
+                        try xc.runLayer(li, es[0..nsel], wts, rin[0], rin[1], d.y);
+                    }
                 }
                 // defers nothing itself, but the last layer's deferred sum lands here
                 if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], &.{}, &.{});

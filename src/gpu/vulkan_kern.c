@@ -12,7 +12,7 @@ typedef struct {
     uint8_t size[MAXP];
     Pipe pipes[MAXPIPE];
     int npipes;
-    bool coop, traced; /* uses cooperative matrices; first launch logged */
+    bool coop, coop_f16, traced; /* uses cooperative matrices (int8 / f16); first launch logged */
     char name[64];
 } Func;
 
@@ -32,16 +32,20 @@ static bool reflect(const uint32_t *w, size_t nw, Func *f) {
     uint8_t *sz = calloc(bound, 1);
     uint32_t *ptr_to = calloc(bound, 4), pc_struct = 0, *offs = calloc(MAXP, 4);
     bool *is_struct = calloc(bound, 1);
+    bool *is_f16 = calloc(bound, 1);
     uint32_t members[MAXP] = { 0 }, nm = 0, pc_ptr = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) break;
         const uint32_t *a = w + i + 1;
-        if (op == 21 || op == 22) sz[a[0]] = (uint8_t)(a[1] / 8);               /* OpTypeInt/Float */
-        else if (op == 32) sz[a[0]] = 8, ptr_to[a[0]] = a[2] | (a[1] == 9 ? 0x80000000u : 0); /* OpTypePointer */
+        if (op == 21 || op == 22) {
+            sz[a[0]] = (uint8_t)(a[1] / 8);                                       /* OpTypeInt/Float */
+            if (op == 22 && a[1] == 16) is_f16[a[0]] = true;
+        } else if (op == 32) sz[a[0]] = 8, ptr_to[a[0]] = a[2] | (a[1] == 9 ? 0x80000000u : 0); /* OpTypePointer */
         else if (op == 30) is_struct[a[0]] = true;                                /* OpTypeStruct */
         else if (op == 59 && a[2] == 9) pc_ptr = a[0];                            /* OpVariable PushConstant */
         else if (op == 17 && a[0] == 6022) f->coop = true;                        /* OpCapability CooperativeMatrixKHR */
+        else if (op == 4456 && a[1] < bound && is_f16[a[1]]) f->coop_f16 = true;  /* OpTypeCooperativeMatrixKHR(f16) */
         i += len;
     }
     if (pc_ptr) pc_struct = ptr_to[pc_ptr] & 0x7fffffff;
@@ -62,7 +66,7 @@ static bool reflect(const uint32_t *w, size_t nw, Func *f) {
         ok = ok && (f->size[k] == 4 || f->size[k] == 8) && !is_struct[members[k]];
         if (offs[k] + f->size[k] > f->push) f->push = offs[k] + f->size[k];
     }
-    free(sz), free(ptr_to), free(offs), free(is_struct);
+    free(sz), free(ptr_to), free(offs), free(is_struct), free(is_f16);
     return ok;
 }
 
@@ -84,7 +88,7 @@ void *zinc_vk_get_func(void *mp, const char *name) {
     Func *f = calloc(1, sizeof *f);
     snprintf(f->name, sizeof f->name, "%s", name);
     bool ok = reflect(w, e->len / 4, f) && f->push <= props.properties.limits.maxPushConstantsSize;
-    if (f->coop && !has_coop) return free(w), free(f), NULL; /* (no cooperative matrices here) */
+    if (f->coop && !(f->coop_f16 ? has_coop_f16 : has_coop)) return free(w), free(f), NULL; /* (no cooperative matrices here) */
     if (!ok) fprintf(stderr, "zn: Vulkan kernel %s: parameters unreadable or over %u bytes\n", name, props.properties.limits.maxPushConstantsSize);
     VkShaderModuleCreateInfo si = { ST_SHADER_MODULE_CREATE_INFO, NULL, 0, e->len, w };
     VkPushConstantRange pr = { SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u };
@@ -162,6 +166,10 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     if (bx * by * bz > l->maxComputeWorkGroupInvocations || smem > l->maxComputeSharedMemorySize || gy > l->maxComputeWorkGroupCount[1] ||
         gz > l->maxComputeWorkGroupCount[2] || gx > l->maxComputeWorkGroupCount[0]) {
         fprintf(stderr, "zn: Vulkan launch of %s over the device's limits\n", f->name);
+        lock(&mu);
+        Stream *s = st(sp);
+        if (s->cap) s->cap->failed = true;
+        unlock(&mu);
         return false;
     }
     uint8_t push[256];
@@ -169,13 +177,15 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     lock(&mu);
     Stream *s = st(sp);
     VkPipeline p = pipeline(f, bx, by, bz, smem);
-    VkCommandBuffer cb = p ? cmd(s) : NULL;
+    VkCommandBuffer cb = p ? cmd_compute(s) : NULL;
     if (cb) {
         if (!f->traced) trace(f);
         vkCmdBindPipeline(cb, BIND_COMPUTE, p);
         if (f->push) vkCmdPushConstants(cb, f->layout, SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u, push);
         vkCmdDispatch(cb, gx, gy, gz);
-        after(s);
+        after_compute(s);
+    } else if (s->cap) {
+        s->cap->failed = true;
     }
     unlock(&mu);
     return cb != NULL;
