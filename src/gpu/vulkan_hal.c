@@ -23,10 +23,13 @@ typedef const void *A; /* allocation callbacks (always NULL) */
     X(VkResult, vkEnumerateDeviceExtensionProperties, (PD, const char *, uint32_t *, VkExtensionProperties *))         \
     X(VkResult, vkEnumeratePhysicalDevices, (VkInstance, uint32_t *, PD *))                                            \
     X(VkResult, vkCreateDevice, (PD, const VkDeviceCreateInfo *, A, VkDevice *))                                       \
+    X(void, vkDestroyInstance, (VkInstance, A))                                                                        \
     X(VkResult, vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR, (PD, uint32_t *, VkCooperativeMatrixPropertiesKHR *)) \
     X(PFN_vkVoid, vkGetDeviceProcAddr, (VkDevice, const char *))
 #define DFNS(X)                                                                                                        \
     X(void, vkGetDeviceQueue, (VkDevice, uint32_t, uint32_t, VkQueue *))                                               \
+    X(VkResult, vkDeviceWaitIdle, (VkDevice))                                                                          \
+    X(void, vkDestroyDevice, (VkDevice, A))                                                                            \
     X(VkResult, vkCreateBuffer, (VkDevice, const VkBufferCreateInfo *, A, VkBuffer *))                                 \
     X(void, vkDestroyBuffer, (VkDevice, VkBuffer, A))                                                                  \
     X(void, vkGetBufferMemoryRequirements, (VkDevice, VkBuffer, VkMemoryRequirements *))                               \
@@ -324,7 +327,25 @@ static bool make_device(void) {
 #include "vulkan_kern.c"
 
 /* ---- device ---- */
+/* tear down Vulkan device and instance before libc unloads driver DSOs so background compiler threads join cleanly */
+static void vk_atexit(void) {
+    if (!dev) return;
+    lock(&mu);
+    if (dev) {
+        idle_locked();
+        if (vkDeviceWaitIdle) vkDeviceWaitIdle(dev);
+        if (vkDestroyDevice) vkDestroyDevice(dev, NULL);
+        dev = NULL;
+    }
+    if (inst && vkDestroyInstance) {
+        vkDestroyInstance(inst, NULL);
+        inst = NULL;
+    }
+    unlock(&mu);
+}
+
 bool zinc_vk_init(int ordinal) {
+    static bool exit_hooked;
     lock(&mu);
     bool ok = dev && ordinal == cur;
     if (!dev && open_instance() && ordinal >= 0 && ordinal < npd) {
@@ -350,6 +371,10 @@ bool zinc_vk_init(int ordinal) {
                 if (eager <= 0) eager = 1 << 30;
                 def = stream_new();
                 ok = def != NULL;
+                if (ok && !exit_hooked) {
+                    exit_hooked = true;
+                    atexit(vk_atexit);
+                }
             }
         }
     }
