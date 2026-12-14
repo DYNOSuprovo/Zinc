@@ -3,6 +3,7 @@
 //! per 4 tokens, 30 GDN layers): synthetic files, cold (evicted from the page cache)
 //! and warm, against re-prefill at a given rate. `zig build bench-conv -- [DIR] [TOK/S]`
 const std = @import("std");
+const libc = @import("sys/pc.zig").c;
 const conv_file = @import("engine/conv_file.zig");
 const Store = @import("engine/conv_store.zig").Store;
 const linux = std.os.linux;
@@ -67,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const dir = if (args.len > 1) args[1] else try std.fmt.allocPrint(a, "{s}/.zinc/cache/conv-bench", .{home});
     const rate: f64 = if (args.len > 2) try std.fmt.parseFloat(f64, args[2]) else 245;
     _ = Store.init(io, a, dir, 0, 0); // makes the directory, uncompressed on btrfs

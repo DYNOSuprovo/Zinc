@@ -94,7 +94,7 @@ pub const Verify = struct {
 
     pub fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
         try v.owned.ensureUnusedCapacity(d.gpa, 1);
-        const p = try d.gpu.allocF32(n);
+        const p = try d.gpu.allocFor(.scratch, n);
         v.owned.appendAssumeCapacity(p);
         return p;
     }
@@ -200,6 +200,15 @@ pub const Verify = struct {
         try gdn_tree.run(d, c, li, v.n, v.tree.?, x.raw, x.z, x.a, x.b, o, qkv, x.s);
     }
 
+    fn gdnKeep(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
+        const x = v.gdn[li].?;
+        const nv = c.num_v_heads;
+        const vd = nv * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        const r = v.seg_off[si];
+        try d.gdnKeep(c, li, &ls.gdn.?, n, off(x.raw, r * cd), off(x.z, r * vd), off(x.a, r * nv), off(x.b, r * nv), off(o, r * vd), off(qkv, r * cd));
+    }
+
     fn gdnRows(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
         const x = v.gdn[li].?;
         const nv = c.num_v_heads;
@@ -220,11 +229,24 @@ fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
     var prof: round_dev.Prof = .{};
     if (d.vf) |v| if (v.cap < n) {
         prof = v.prof;
+        // log-only (no alloc-before-free): the new set is built whole, so its
+        // buffers' pointers are captured in graphs that alloc-before-free into
+        // a live set would break; a failed grow is dropped and retried next round.
+        d.vf = Verify.init(d, m, st, n) catch |e| {
+            hal.noteGrowFail("verify_dev.ensure", n * m.cfg.vocab_size * 4);
+            return e;
+        };
+        d.vf.?.prof = prof;
         v.deinit(d);
-        d.vf = null;
+        const nv2 = d.vf.?;
+        if (gdn_round.old() or nv2.scratch) try nv2.stateBufs(d, gdn_round.old());
+        return nv2;
     };
     if (d.vf == null) {
-        d.vf = try Verify.init(d, m, st, n);
+        d.vf = Verify.init(d, m, st, n) catch |e| {
+            hal.noteGrowFail("verify_dev.ensure", n * m.cfg.vocab_size * 4);
+            return e;
+        };
         d.vf.?.prof = prof;
     }
     const v = d.vf.?;
@@ -303,7 +325,7 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
                 try v.restartGdn(d, ls, li);
                 if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
             }
-            try v.gdnRows(d, c, ls, li, si, n, b.o, b.qkv);
+            try v.gdnKeep(d, c, ls, li, si, n, b.o, b.qkv);
         }
         if (at) |x| if (v.landed) {
             const as = &ls.attn.?;
@@ -332,6 +354,10 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
         a.pos = if (si + 1 == v.n_segs) P else v.p0;
     };
     st.pos = P;
-    if (!v.landed) if (d.ad) |a| try a.sync(st);
+    // a fully kept last segment already has the exact rows and open tail in the mirror;
+    // still run syncMeta so keys-only layers clamp kg when an earlier branch ran longer
+    if (!v.landed) if (d.ad) |a| {
+        if (si + 1 == v.n_segs and n == v.seg_len[si]) try a.syncMeta(st) else try a.sync(st);
+    };
     v.n = n;
 }

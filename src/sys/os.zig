@@ -1,14 +1,17 @@
 //! What differs between Linux and macOS, kept in one place. Linux-only hints (THP, PAGEOUT)
 //! are no-ops elsewhere; clocks go through libc so both work.
 const std = @import("std");
+const vmem = @import("vmem.zig");
+const libc = @import("pc.zig").c;
 const builtin = @import("builtin");
 
 pub const linux = builtin.os.tag == .linux;
 pub const darwin = builtin.os.tag.isDarwin();
+pub const windows = builtin.os.tag == .windows;
 
-fn ns(clock: std.c.clockid_t) u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(clock, &ts);
+fn ns(clock: libc.clockid_t) u64 {
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(clock, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
@@ -25,7 +28,7 @@ pub fn realNs() u64 {
 /// madvise with a Linux-only advice by name ("HUGEPAGE", "NOHUGEPAGE", ...); else nothing.
 pub fn adviseLinux(p: [*]align(std.heap.page_size_min) u8, len: usize, comptime advice: []const u8) void {
     if (!linux) return;
-    std.posix.madvise(p, len, @field(std.posix.MADV, advice)) catch {};
+    vmem.madvise(p, len, @field(vmem.MADV, advice)) catch {};
 }
 
 pub const MacMem = extern struct {
@@ -43,8 +46,12 @@ extern "c" fn zinc_mac_mem(out: *MacMem) bool;
 extern "c" fn zinc_sysctl_str(name: [*:0]const u8, out: [*]u8, cap: usize) bool;
 extern "c" fn zinc_sysctl_int(name: [*:0]const u8) c_longlong;
 
-/// macOS memory (sysctl, host_statistics64); null elsewhere.
+/// macOS memory (sysctl, host_statistics64) or Windows' (GlobalMemoryStatusEx); null on Linux.
 pub fn macMem() ?MacMem {
+    if (builtin.os.tag == .windows) {
+        var m: MacMem = undefined;
+        return if (@import("win_mem.zig").status(&m)) m else null;
+    }
     if (!darwin) return null;
     var m: MacMem = undefined;
     return if (zinc_mac_mem(&m)) m else null;
@@ -52,7 +59,8 @@ pub fn macMem() ?MacMem {
 
 /// A TCP socket with CLOEXEC: std.c.SOCK.CLOEXEC is Linux's (on macOS it is a std.posix
 /// shim that raw socket() rejects), so elsewhere fcntl sets it.
-pub fn tcpSocket() std.c.fd_t {
+pub fn tcpSocket() libc.fd_t {
+    if (windows) return libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
     if (linux) return std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
     const s = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (s >= 0) _ = std.c.fcntl(s, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
@@ -62,6 +70,11 @@ pub fn tcpSocket() std.c.fd_t {
 /// This executable's path, NUL-terminated in buf (/proc/self/exe on Linux, which a restart
 /// can exec even after an update; _NSGetExecutablePath on macOS), or null.
 pub fn selfExe(buf: []u8) ?[:0]const u8 {
+    if (windows) {
+        if (libc.readlink("/proc/self/exe", buf.ptr, buf.len - 1) <= 0) return null;
+        const n = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+        return buf[0..n :0];
+    }
     if (darwin) {
         var n: u32 = @intCast(buf.len);
         if (std.c._NSGetExecutablePath(buf.ptr, &n) != 0) return null;
@@ -79,6 +92,9 @@ extern "c" fn _NSGetArgv() *[*][*:0]u8;
 
 /// Our argv, NUL-separated as /proc/self/cmdline has it; null if it does not fit.
 pub fn cmdline(buf: []u8) ?[]const u8 {
+    if (windows) { // no /proc/self/cmdline: the caller's buf "zn" is never consulted; null
+        return null;
+    }
     if (!darwin) {
         const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
         if (fd < 0) return null;
@@ -100,7 +116,7 @@ pub fn cmdline(buf: []u8) ?[]const u8 {
 extern "c" fn zinc_mac_proc_args(pid: c_int, out: [*]u8, cap: usize) c_long;
 
 /// macOS: pid's argv NUL-separated, as /proc/PID/cmdline (null: gone, a zombie, not ours).
-pub fn procArgs(pid: std.c.pid_t, buf: []u8) ?[]const u8 {
+pub fn procArgs(pid: libc.pid_t, buf: []u8) ?[]const u8 {
     if (!darwin) return null;
     const n = zinc_mac_proc_args(pid, buf.ptr, buf.len);
     return if (n <= 0) null else buf[0..@intCast(n)];
@@ -140,11 +156,34 @@ pub fn sysctlInt(name: [*:0]const u8) ?i64 {
     return if (v < 0) null else v;
 }
 
-/// Worker threads by default: one a core (CPUs / 2 with SMT); on Apple chips the
-/// performance cores only, as a barrier waits for the slowest thread.
+/// Worker threads by default: one a core (CPUs / 2 with SMT, all CPUs without it); on Apple
+/// chips the performance cores only, as a barrier waits for the slowest thread.
 pub fn defaultThreads() usize {
     if (darwin) if (sysctlInt("hw.perflevel0.physicalcpu")) |p| return @intCast(@max(1, p));
-    return @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const n = std.Thread.getCpuCount() catch 2;
+    return @max(1, if (linux and !smtActive()) n else n / 2);
+}
+
+/// Linux: whether SMT siblings run (/sys/devices/system/cpu/smt/active). A 4-core/4-thread
+/// CPU reports 0 and must not lose half its cores. Unknown (old kernel): assume SMT.
+fn smtActive() bool {
+    if (!linux) return true;
+    const fd = std.c.open("/sys/devices/system/cpu/smt/active", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return true;
+    defer _ = std.c.close(fd);
+    var b: [8]u8 = undefined;
+    const n = std.c.read(fd, &b, b.len);
+    return smtFromText(if (n > 0) b[0..@intCast(n)] else "");
+}
+
+fn smtFromText(t: []const u8) bool {
+    return !(t.len > 0 and t[0] == '0');
+}
+
+test "SMT off halves nothing; on or unknown halves" {
+    try std.testing.expect(!smtFromText("0\n"));
+    try std.testing.expect(smtFromText("1\n"));
+    try std.testing.expect(smtFromText(""));
 }
 
 extern "c" fn zinc_free_bytes(path: [*:0]const u8) u64;

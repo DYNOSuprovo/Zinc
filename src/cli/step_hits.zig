@@ -48,6 +48,8 @@ fn median(x: []f64) f64 {
 }
 
 pub fn run(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, spec: []const u8, reps: usize, out: *std.Io.Writer) !u8 {
+    const xr_saved = .{ xroute.on, xroute.pipe }; // run leaves the routing flags as it found them
+    defer xroute.on, xroute.pipe = xr_saved;
     const c = &model.cfg;
     const d = st.dev.?;
     const gpu = d.gpu;
@@ -168,10 +170,10 @@ fn tok(model: *const engine.Model, st: *engine.State, tr: *Trace, buf: anytype, 
 /// Mode m's GPU idle time, ms a token: its wall time less its segments' GPU time.
 fn idleOf(model: *const engine.Model, st: *engine.State, tr: *Trace, buf: anytype, p: f32, allhit: f32, m: usize, reps: usize) !f64 {
     const prof = @import("../engine/gpu_prof.zig");
+    const saved = .{ xroute.on, xroute.pipe }; // restore what was there, not "on"
+    defer xroute.on, xroute.pipe = saved;
     xroute.on = m > 0;
     xroute.pipe = m == 2;
-    defer xroute.on = true;
-    defer xroute.pipe = true;
     for (0..4) |i| _ = try tok(model, st, tr, buf, p, allhit, i);
     prof.segs = true;
     prof.reset();

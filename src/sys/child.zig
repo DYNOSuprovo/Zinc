@@ -2,6 +2,7 @@
 //! with it, even when it is SIGKILLed: the parent passes ZINC_PARENT_PID, the child asks
 //! for SIGTERM at its parent's death (Linux PR_SET_PDEATHSIG; elsewhere nothing).
 const std = @import("std");
+const libc = @import("pc.zig").c;
 const linux = @import("builtin").os.tag == .linux;
 
 pub const key = "ZINC_PARENT_PID";
@@ -13,8 +14,8 @@ extern "c" fn pause() c_int;
 pub fn dieWithParent() void {
     if (!linux) return;
     var b: [16]u8 = undefined;
-    const v = take(std.c.environ, key, &b) orelse return; // not for our children: we are their parent
-    arm(std.fmt.parseInt(std.c.pid_t, v, 10) catch return);
+    const v = take(@import("pc.zig").c.environ, key, &b) orelse return; // not for our children: we are their parent
+    arm(std.fmt.parseInt(libc.pid_t, v, 10) catch return);
 }
 
 /// `name`'s value in `env` (copied to `buf`), emptied in place. Not unsetenv: that shifts
@@ -35,7 +36,7 @@ fn take(env: [*:null]?[*:0]u8, name: []const u8, buf: []u8) ?[]const u8 {
 }
 
 /// SIGTERM when `parent` dies (a forked child calls it with getppid()).
-pub fn arm(parent: std.c.pid_t) void {
+pub fn arm(parent: libc.pid_t) void {
     if (!linux) return;
     _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_PDEATHSIG), @backingInt(std.os.linux.SIG.TERM), 0, 0, 0);
     if (std.c.getppid() != parent) std.c._exit(1);
@@ -45,7 +46,7 @@ pub fn arm(parent: std.c.pid_t) void {
 pub fn environ(a: std.mem.Allocator) !std.process.Environ.Map {
     var m = std.process.Environ.Map.init(a);
     var i: usize = 0;
-    while (std.c.environ[i]) |e| : (i += 1) {
+    while (@import("pc.zig").c.environ[i]) |e| : (i += 1) {
         const kv = std.mem.span(e);
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
         try m.put(kv[0..eq], kv[eq + 1 ..]);
@@ -57,7 +58,7 @@ pub fn environ(a: std.mem.Allocator) !std.process.Environ.Map {
 /// Set ZINC_PARENT_PID in a child's environment.
 pub fn mark(m: *std.process.Environ.Map) !void {
     var b: [16]u8 = undefined;
-    try m.put(key, try std.fmt.bufPrint(&b, "{d}", .{std.c.getpid()}));
+    try m.put(key, try std.fmt.bufPrint(&b, "{d}", .{@import("pc.zig").c.getpid()}));
 }
 
 test "the parent's pid leaves the environment without shifting it" {
@@ -79,7 +80,7 @@ test "the parent's pid leaves the environment without shifting it" {
 test "a child marked with our pid dies when we are killed" {
     if (!linux) return error.SkipZigTest;
     // a child forks a grandchild that arms it against the child; we kill the child
-    var p: [2]std.c.fd_t = undefined;
+    var p: [2]libc.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.pipe(&p));
     const mid = std.c.fork();
     if (mid == 0) {

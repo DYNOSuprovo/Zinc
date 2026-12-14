@@ -4,6 +4,7 @@
 //! With o.refine, GPTQ + refinement is a column; with `alt`, the format prototypes (docs/30):
 //! GPTQ on Lloyd-Max LUT levels and the 3-bit trellis (TCQ). o.rot_seed rotates as compile does.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const Pool = @import("pool.zig").Pool;
@@ -77,7 +78,7 @@ pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, id
     const ml = modeList(o, alt, &mbuf);
     // L=7: the trellis whose kernel decodes as fast as BP3 (docs/30); ZINC_TCQ_SF: its scale
     const cb = if (alt) tcq.Codebook.train(7, 256, 8) else tcq.Codebook{ .lbits = 7 };
-    if (std.c.getenv("ZINC_TCQ_SF")) |v| gg.tcq_sf = std.fmt.parseFloat(f32, std.mem.span(v)) catch gg.tcq_sf;
+    if (libc.getenv("ZINC_TCQ_SF")) |v| gg.tcq_sf = std.fmt.parseFloat(f32, std.mem.span(v)) catch gg.tcq_sf;
 
     // layer averages from the fitting tokens only
     var train: std.ArrayList(f32) = .empty;

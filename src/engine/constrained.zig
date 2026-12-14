@@ -53,13 +53,18 @@ pub fn run(
                 if (c.finished()) break :outer;
                 @memcpy(row, logits);
                 if (c.apply(row, ids) == 0) break :outer;
-                const index = try sampler.sample(alloc, row, params, s.prng.random());
+                // compact row: penalise by id (row is a scratch copy, no restore needed)
+                const index = if (ids) |l| blk: {
+                    if (s.counts) |cnt| sampler.applyPenaltyIds(row, l, params, cnt);
+                    break :blk try sampler.samplePenalised(alloc, row, params, s.prng.random());
+                } else try sampler.sampleC(alloc, row, params, s.counts, s.prng.random());
                 next = if (ids) |l| l[index] else index;
             }
             if (next == s.model.cfg.eos_token_id or next == stop_id) break :outer;
             c.advance(next);
             s.recordWork(work_start);
             work_start = s.usageNow();
+            if (s.counts) |ct| try ct.add(s.gpa, next);
             on_token(ctx, next) catch |e| {
                 if (e == error.StopSequence) break :outer;
                 return e;

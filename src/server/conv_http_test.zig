@@ -2,6 +2,7 @@
 //! that reuse the stored prefix, a title, reattaching to a running reply, stop keeping the
 //! partial reply, export/import, and the access rule.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const hf = @import("http_fuzz.zig");
 const cs = @import("conv_store.zig");
@@ -182,14 +183,14 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
     // the first client reads the start and hangs up; the turn goes on (held until the
     // second client is attached)
     sched.hold.store(true, .release);
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     const body = "{\"content\":\"tell me everything\",\"settings\":{\"thinking\":\"off\",\"seed\":1}}"; // the same reply every run
     try http.writeAll(fds[1], try std.fmt.allocPrint(a, "POST /zinc/conversations/{s}/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ id, body.len, body }));
     const turn = try std.Thread.spawn(.{}, http.testConnection, .{ std.testing.allocator, cfg, fds[0] });
     var buf: [256]u8 = undefined;
-    _ = std.c.read(fds[1], &buf, buf.len);
-    _ = std.c.close(fds[1]);
+    _ = libc.read(fds[1], &buf, buf.len);
+    _ = libc.close(fds[1]);
     while (!live.running(id)) std.Thread.yield() catch {};
 
     // a second client reattaches: everything from the start, then on; it shows as streaming,
@@ -197,17 +198,17 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
     // held: this thread steps it a tick at a time, so the turn cannot end before the stop.
     const Second = struct {
         fn run(fx: *Fixture, c2: http.ServerConfig, conv: []const u8, out: *std.ArrayList(u8), streaming: *bool, seen: *std.atomic.Value(u8), got: *std.atomic.Value(usize)) void {
-            var p: [2]std.c.fd_t = undefined;
-            _ = std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &p);
+            var p: [2]libc.fd_t = undefined;
+            _ = libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &p);
             var rb: [256]u8 = undefined;
             const req = std.fmt.bufPrint(&rb, "GET /zinc/conversations/{s}/stream HTTP/1.1\r\nHost: localhost\r\n\r\n", .{conv}) catch return;
             http.writeAll(p[1], req) catch return;
             const t = std.Thread.spawn(.{}, http.testConnection, .{ std.testing.allocator, c2, p[0] }) catch return;
             defer t.join();
-            defer _ = std.c.close(p[1]);
+            defer _ = libc.close(p[1]);
             var b: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(p[1], &b, b.len);
+                const n = libc.read(p[1], &b, b.len);
                 if (n <= 0) break;
                 out.appendSlice(std.testing.allocator, b[0..@intCast(n)]) catch break;
                 got.store(out.items.len, .release);
@@ -266,7 +267,10 @@ test "conversations over HTTP: the access rule" {
     const T = struct { peer: ?@import("access.zig").Peer, key: ?[]const u8, auth: []const u8, want: []const u8 };
     const cases = [_]T{
         .{ .peer = null, .key = null, .auth = "", .want = "HTTP/1.1 200" },
-        .{ .peer = .tailscale, .key = "k", .auth = "", .want = "HTTP/1.1 200" },
+        // a tailnet device chats without the key; history, admin and settings need it
+        .{ .peer = .tailscale, .key = "k", .auth = "", .want = "HTTP/1.1 401" },
+        .{ .peer = .tailscale, .key = null, .auth = "", .want = "HTTP/1.1 403" },
+        .{ .peer = .tailscale, .key = "k", .auth = "x-api-key: k\r\n", .want = "HTTP/1.1 200" },
         .{ .peer = .other, .key = null, .auth = "", .want = "HTTP/1.1 403" },
         .{ .peer = .other, .key = "k", .auth = "", .want = "HTTP/1.1 401" },
         .{ .peer = .other, .key = "k", .auth = "Authorization: Bearer k\r\n", .want = "HTTP/1.1 200" },
@@ -360,16 +364,16 @@ test "conversations over HTTP: a server stop ends a turn at its next token, part
     f.session.max_context = 1 << 20;
     const id = (try f.json("POST", "/zinc/conversations", "{}")).object.get("id").?.string;
     const a = f.arena.allocator();
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     const body = "{\"content\":\"tell me everything\",\"settings\":{\"thinking\":\"off\",\"seed\":1}}";
     try http.writeAll(fds[1], try std.fmt.allocPrint(a, "POST /zinc/conversations/{s}/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ id, body.len, body }));
     const Reader = struct {
-        fn run(fd: std.c.fd_t, out: *std.ArrayList(u8)) void {
+        fn run(fd: libc.fd_t, out: *std.ArrayList(u8)) void {
             var stopped = false;
             var b: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &b, b.len);
+                const n = libc.read(fd, &b, b.len);
                 if (n <= 0) break;
                 out.appendSlice(std.testing.allocator, b[0..@intCast(n)]) catch break;
                 if (!stopped and std.mem.indexOf(u8, out.items, "\"delta\":{\"") != null) {
@@ -384,7 +388,7 @@ test "conversations over HTTP: a server stop ends a turn at its next token, part
     const r = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &got });
     http.testConnection(std.testing.allocator, cfg, fds[0]);
     r.join();
-    _ = std.c.close(fds[1]);
+    _ = libc.close(fds[1]);
     shutdown.reset();
     try std.testing.expect(std.mem.endsWith(u8, got.items, "data: [DONE]\n\n"));
     try std.testing.expect(std.mem.indexOf(u8, got.items, "\"type\":\"title\"") == null);

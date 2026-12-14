@@ -5,6 +5,7 @@
 //! rows x distinct experts; then spec_cost's tok/s at acceptance 0.5/0.7/0.85, 40 layers.
 //! Random routers share almost no experts between rows; the model uses the paper's overlap.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const sb = @import("step_bench.zig");
 const verify_dev = @import("../engine/verify_dev.zig");
@@ -14,7 +15,7 @@ const cost = @import("../engine/spec_cost.zig");
 const Gpu = engine.Gpu;
 const Prof = @import("../engine/round_dev.zig").Prof;
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+const setenv = @import("../sys/pc.zig").setenv;
 
 const max_n = 9;
 const Med = struct { wall: f64, expert: f64, gpu: f64, trips: f64, distinct: f64, gpu_uses: f64 };
@@ -53,7 +54,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     d.greedy_rounds = true; // as greedy decoding: each row's argmax comes back
     const reps = sb.env("ZINC_BENCH_STEPS", 24);
     const fl: f64 = @floatFromInt(L);
-    try out.print("{d} layers, vocab {d}, {d} reps, expert cache {s} MB\n", .{ L, vocab, reps, std.mem.span(std.c.getenv("ZINC_XCACHE_MB").?) });
+    try out.print("{d} layers, vocab {d}, {d} reps, expert cache {s} MB\n", .{ L, vocab, reps, std.mem.span(libc.getenv("ZINC_XCACHE_MB").?) });
 
     // [n]: n = 0 plain steps, else rounds of n rows (all kept), interleaved
     var t: [max_n + 1][]Med = undefined;
@@ -94,7 +95,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         const rows: f64 = @floatFromInt(@max(n, 1));
         try out.print("{s:>4} {d:>6.2} {d:>8.2} {d:>10.2} {d:>6.0}   {d:>6.1} / {d:<6.1}  {d:>12.2}\n", .{ if (n == 0) "step" else rowName(n), m.wall, m.expert, m.gpu, m.trips, m.distinct, m.gpu_uses, m.wall / rows });
     }
-    if (std.c.getenv("ZINC_BENCH_PROF") != null) for ([_]usize{ 1, max_n }) |n| try kernels(gpa, &model, &st, d, logits, n, out);
+    if (libc.getenv("ZINC_BENCH_PROF") != null) for ([_]usize{ 1, max_n }) |n| try kernels(gpa, &model, &st, d, logits, n, out);
     try out.print("graphs: {d} replays, {d} re-records\n", .{ gpu.replays, gpu.rerecords });
     try trees(&model, &st, d, logits, reps, out);
     try gdnModes(&model, &st, d, logits, reps, out);

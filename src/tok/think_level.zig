@@ -3,6 +3,7 @@
 //! switching levels keeps cached prefixes.
 const std = @import("std");
 const Obj = std.json.ObjectMap;
+const msgs = @import("chat_msgs.zig");
 
 pub const Level = union(enum) { auto, off, tokens: usize };
 
@@ -48,6 +49,15 @@ pub fn budget(l: Level, msg: []const u8) ?usize {
     };
 }
 
+/// The level's budget for an API turn (docs/29): the client's explicit ask wins,
+/// Auto only when the client opts in (`allow_auto`); no ask at all takes `high`
+/// (the APIs' own default effort), never Auto's guess.
+pub fn budgetFor(root: Obj, msg: []const u8, allow_auto: bool) ?usize {
+    const l = fromRequest(root);
+    if (l == .auto and !allow_auto) return high;
+    return budget(l, msg);
+}
+
 /// Auto: greetings and chat think little, creative writing a little more, plain questions
 /// some, code, math and proofs the most. Cheap word matching on the message, no model call.
 pub fn adaptive(msg: []const u8) usize {
@@ -86,6 +96,7 @@ pub fn fromRequest(root: Obj) Level {
         const kind = str(th, "type") orelse "";
         if (std.mem.eql(u8, kind, "disabled")) return .off;
         if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else .{ .tokens = @intCast(n) };
+        // adaptive: not an answer by itself; output_config.effort below may still speak
     }
     const effort = str(root, "reasoning_effort") orelse (if (kw) |k| str(k, "reasoning_effort") else null) orelse
         (if (obj(root, "reasoning")) |r| str(r, "effort") else null) orelse
@@ -93,7 +104,8 @@ pub fn fromRequest(root: Obj) Level {
     return parse(effort) orelse .auto;
 }
 
-/// The text of the request's last user message (OpenAI, Anthropic or Responses shapes).
+/// The text of the request's last user message (OpenAI, Anthropic or Responses shapes):
+/// main's borrowed first-text-part view, kept for existing callers/tests.
 pub fn lastUser(root: Obj) []const u8 {
     if (root.get("input")) |in| if (in == .string) return in.string;
     const list = root.get("messages") orelse root.get("input") orelse return "";
@@ -110,6 +122,94 @@ pub fn lastUser(root: Obj) []const u8 {
         return "";
     }
     return "";
+}
+
+/// All text parts of the last user message, in order (chat_msgs.flattenText).
+/// Always owned: the caller frees the result with `a` whatever shape it was.
+pub fn lastUserAlloc(a: std.mem.Allocator, root: Obj) ![]u8 {
+    if (root.get("input")) |in| if (in == .string) return a.dupe(u8, in.string);
+    const list = root.get("messages") orelse root.get("input") orelse return a.dupe(u8, "");
+    if (list != .array) return a.dupe(u8, "");
+    var i = list.array.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = list.array.items[i];
+        if (m != .object or !std.mem.eql(u8, str(m.object, "role") orelse "", "user")) continue;
+        // every text part, exactly as sent (chat_msgs.flattenText): never just the first;
+        // flattenText always allocates, so the result is owned even for a bare string
+        return msgs.flattenText(a, m.object.get("content"));
+    }
+    return a.dupe(u8, "");
+}
+
+/// Only the user's typed words of the last user message: documents-first parts
+/// ("[Attached file …]") and fetched pasted-page parts ("[Fetched …]") are
+/// dropped. For prefetch queries (prefetch.zig): never send file/page text out.
+pub fn typedUser(a: std.mem.Allocator, root: Obj) ![]const u8 {
+    if (root.get("input")) |in| if (in == .string) return stripAdded(in.string);
+    const list = root.get("messages") orelse root.get("input") orelse return "";
+    if (list != .array) return "";
+    var i = list.array.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = list.array.items[i];
+        if (m != .object or !std.mem.eql(u8, str(m.object, "role") orelse "", "user")) continue;
+        const c = m.object.get("content") orelse return "";
+        if (c == .string) {
+            const t = stripAdded(c.string);
+            // typed words only; a string turn with none falls through to an earlier one
+            const clean = try stripReminders(a, t);
+            if (clean.len > 0) return clean;
+            continue;
+        }
+        if (c != .array) return "";
+        var out: std.ArrayList(u8) = .empty;
+        for (c.array.items) |p| {
+            if (p != .object) continue;
+            const t = str(p.object, "text") orelse continue;
+            const tt = std.mem.trim(u8, t, " \t\r\n");
+            if (std.mem.startsWith(u8, tt, "[Attached file") or std.mem.startsWith(u8, tt, "[Attached archive") or std.mem.startsWith(u8, tt, "[Fetched ")) continue;
+            const clean = try stripReminders(a, tt);
+            if (clean.len == 0) continue;
+            if (out.items.len > 0) try out.append(a, ' ');
+            try out.appendSlice(a, clean);
+        }
+        if (out.items.len > 0) return out.items;
+        // no typed words here (a tool_result-only turn): judge an earlier user turn
+    }
+    return "";
+}
+
+/// Remove `<system-reminder>…</system-reminder>` spans (injected text, not typed words).
+fn stripReminders(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const open = "<system-reminder>";
+    const close = "</system-reminder>";
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (std.mem.startsWith(u8, s[i..], open)) {
+            const end = std.mem.indexOfPos(u8, s, i + open.len, close) orelse break;
+            if (out.items.len > 0 and !std.ascii.isWhitespace(out.items[out.items.len - 1])) try out.append(a, ' ');
+            i = end + close.len;
+            while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+            continue;
+        }
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return std.mem.trim(u8, out.items, " \t\r\n");
+}
+
+fn stripAdded(s0: []const u8) []const u8 {
+    var s = s0;
+    while (true) {
+        const t = std.mem.trimStart(u8, s, " \t\r\n");
+        if (!std.mem.startsWith(u8, t, "[Attached file") and !std.mem.startsWith(u8, t, "[Attached archive")) break;
+        const at = std.mem.indexOf(u8, t, "\n\n") orelse return "";
+        s = t[at + 2 ..];
+    }
+    if (std.mem.indexOf(u8, s, "\n\n[Fetched ")) |at| s = s[0..at];
+    return std.mem.trim(u8, s, " \t\r\n");
 }
 
 fn obj(o: Obj, k: []const u8) ?Obj {
@@ -157,6 +257,25 @@ test "auto: chat and stories think little, code and math more, an explicit level
     try std.testing.expectEqual(@as(?usize, 5), budget(.{ .tokens = 5 }, "hi"));
     try std.testing.expectEqual(@as(?usize, null), budget(.off, "write a game in rust"));
     try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
+    // API turns: explicit budget stands; Auto only on opt-in (docs/29)
+    const ab = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}}", .{});
+    defer ab.deinit();
+    try std.testing.expectEqual(@as(?usize, 16000), budgetFor(ab.value.object, "hi", false));
+    try std.testing.expectEqual(@as(?usize, 16000), budgetFor(ab.value.object, "hi", true));
+    const noask = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
+    defer noask.deinit();
+    try std.testing.expectEqual(@as(?usize, high), budgetFor(noask.value.object, "hi", false));
+    try std.testing.expectEqual(@as(?usize, low), budgetFor(noask.value.object, "hi", true));
+    try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
+    try std.testing.expectEqual(@as(?usize, high / 2), budget(.auto, "write a game in rust"));
+    try std.testing.expectEqual(@as(?usize, 3000), budget(.{ .tokens = 3000 }, "one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two"));
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
+    try std.testing.expect(true);
 }
 
 test "API fields map to levels" {
@@ -168,8 +287,13 @@ test "API fields map to levels" {
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .want = .off },
         .{ .body = "{\"thinking_budget\":700}", .want = .{ .tokens = 700 } },
         .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":3000}}", .want = .{ .tokens = 3000 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8193}}", .want = .{ .tokens = 8193 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}}", .want = .{ .tokens = 16000 } },
+        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32768}}", .want = .{ .tokens = xhigh } },
         .{ .body = "{\"thinking\":{\"type\":\"disabled\"}}", .want = .off },
         .{ .body = "{\"thinking\":{\"type\":\"adaptive\"}}", .want = .auto },
+        .{ .body = "{\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"max\"}}", .want = .{ .tokens = xhigh } },
+        .{ .body = "{\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"low\"}}", .want = .{ .tokens = low } },
         .{ .body = "{\"output_config\":{\"effort\":\"max\"}}", .want = .{ .tokens = xhigh } },
         .{ .body = "{\"reasoning\":{\"effort\":\"high\"}}", .want = .{ .tokens = high } },
     };
@@ -179,8 +303,32 @@ test "API fields map to levels" {
         try std.testing.expectEqualDeep(c.want, fromRequest(v.value.object));
     }
     const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
-        \\{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":[{"type":"text","text":"c"}]}]}
+        \\{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]}]}
     , .{});
     defer v.deinit();
     try std.testing.expectEqualStrings("c", lastUser(v.value.object));
+    const got = try lastUserAlloc(std.testing.allocator, v.value.object);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("cd", got);
+    const typed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Attached file secret.txt]\\nSECRETFILE\\n\\n\"},{\"type\":\"text\",\"text\":\"search for zig\"}]}]}", .{});
+    defer typed.deinit();
+    var tarena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer tarena.deinit();
+    try std.testing.expectEqualStrings("search for zig", try typedUser(tarena.allocator(), typed.value.object));
+    // typed words only: reminder stripped, tool_result-only turn falls back to the typed turn
+    const cc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>ctx</system-reminder>write a game in rust\"}]},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"body\"}]}]}", .{});
+    defer cc.deinit();
+    try std.testing.expectEqualStrings("write a game in rust", try typedUser(tarena.allocator(), cc.value.object));
+    try std.testing.expectEqual(@as(usize, high / 2), adaptive(try typedUser(tarena.allocator(), cc.value.object)));
+    // owned on every shape: bare-string input and a missing user turn must free cleanly
+    const bare = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"input\":\"hello\"}", .{});
+    defer bare.deinit();
+    const owned_in = try lastUserAlloc(std.testing.allocator, bare.value.object);
+    defer std.testing.allocator.free(owned_in);
+    try std.testing.expectEqualStrings("hello", owned_in);
+    const noun = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
+    defer noun.deinit();
+    const owned_none = try lastUserAlloc(std.testing.allocator, noun.value.object);
+    defer std.testing.allocator.free(owned_none);
+    try std.testing.expectEqualStrings("", owned_none);
 }

@@ -3,6 +3,7 @@
 //! u16 rows, then rows x top_k (u16 expert, f16 weight); a shorter row pads with 0xffff.
 //! A step starts where the layer does not grow.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const magic = "ZRT1";
 pub const none: u16 = 0xffff;
@@ -10,15 +11,15 @@ pub const prefill_bit: u16 = 0x8000;
 
 /// Set by prefill around its layers (its records carry prefill_bit).
 pub var prefill = false;
-var file: ?*std.c.FILE = null;
+var file: ?*libc.FILE = null;
 var tried = false;
 var shape: [3]u16 = .{ 0, 0, 0 };
 
-fn open(layers: usize, experts: usize, k: usize) ?*std.c.FILE {
+fn open(layers: usize, experts: usize, k: usize) ?*libc.FILE {
     if (tried) return file;
     tried = true;
-    const path = std.c.getenv("ZINC_ROUTE_TRACE") orelse return null;
-    const f = std.c.fopen(path, "wb") orelse {
+    const path = libc.getenv("ZINC_ROUTE_TRACE") orelse return null;
+    const f = libc.fopen(path, "wb") orelse {
         std.debug.print("ZINC_ROUTE_TRACE: cannot open {s}\n", .{path});
         return null;
     };
@@ -26,13 +27,13 @@ fn open(layers: usize, experts: usize, k: usize) ?*std.c.FILE {
     var h: [12]u8 = undefined;
     @memcpy(h[0..4], magic);
     for (shape ++ [_]u16{0}, 0..) |v, i| std.mem.writeInt(u16, h[4 + 2 * i ..][0..2], v, .little);
-    _ = std.c.fwrite(&h, 1, h.len, f);
+    _ = libc.fwrite(&h, 1, h.len, f);
     file = f;
     return f;
 }
 
 pub fn on() bool {
-    return file != null or (!tried and std.c.getenv("ZINC_ROUTE_TRACE") != null);
+    return file != null or (!tried and libc.getenv("ZINC_ROUTE_TRACE") != null);
 }
 
 /// rows of choices of layer li (row r at sel[r * stride..], n used).
@@ -41,19 +42,19 @@ pub fn add(layers: usize, experts: usize, k: usize, li: usize, rows: usize, stri
     var hd: [4]u8 = undefined;
     std.mem.writeInt(u16, hd[0..2], @as(u16, @intCast(li)) | (if (prefill) prefill_bit else 0), .little);
     std.mem.writeInt(u16, hd[2..4], @intCast(rows), .little);
-    _ = std.c.fwrite(&hd, 1, 4, f);
+    _ = libc.fwrite(&hd, 1, 4, f);
     for (0..rows) |r| for (0..k) |j| {
         var b: [4]u8 = undefined;
         const e: u16 = if (j < n) @intCast(sel[r * stride + j]) else none;
         const w: f16 = if (j < n) @floatCast(wts[r * stride + j]) else 0;
         std.mem.writeInt(u16, b[0..2], e, .little);
         std.mem.writeInt(u16, b[2..4], @bitCast(w), .little);
-        _ = std.c.fwrite(&b, 1, 4, f);
+        _ = libc.fwrite(&b, 1, 4, f);
     };
 }
 
 pub fn flush() void {
-    if (file) |f| _ = std.c.fflush(f);
+    if (file) |f| _ = libc.fflush(f);
 }
 
 /// A whole trace in memory.

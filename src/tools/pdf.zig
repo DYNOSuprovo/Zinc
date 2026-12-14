@@ -2,6 +2,7 @@
 //! operators, ToUnicode CMaps found through the fonts' names. Scans, Type3 fonts and other
 //! filters give little text: the caller then tries pdftotext.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const zipr = @import("zipr.zig");
 
 const max_stream = 64 << 20;
@@ -539,8 +540,8 @@ test "hostile PDFs finish in linear time (a fetched page holds the model)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     const t0 = ts.sec;
     // many objects, none closed: each scanned to the end was quadratic
     _ = try text(a, try rep(a, "1 0 obj stream ", 60_000));
@@ -549,7 +550,7 @@ test "hostile PDFs finish in linear time (a fetched page holds the model)" {
     var w: usize = 0;
     const m = try parseCMap(a, try std.mem.concat(a, u8, &.{ "beginbfrange\n", cm, "endbfrange" }), &w);
     try std.testing.expect(m.map.count() <= 65536);
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     try std.testing.expect(ts.sec - t0 < 4);
     // one big content stream listed by many pages, and many objects naming one big font dict
     var doc: std.ArrayList(u8) = .empty;

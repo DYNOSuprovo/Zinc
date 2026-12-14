@@ -67,6 +67,7 @@ test "q8 extract: hot rows exact, the rest q8g32, cached or not; a stopped run r
     }
     // Ctrl+C: stops, keeps b.new as it was (resumable)
     shutdown.request();
+    defer shutdown.reset();
     try testing.expectError(error.Interrupted, po.toFile(testing.io, src, h, try path(a, &tmp, "b"), total, o));
     shutdown.reset();
     try testing.expect(try tmp.dir.access(testing.io, "b.new", .{}) == {});

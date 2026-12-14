@@ -1,6 +1,7 @@
 //! `zn doctor`'s machine section on macOS: the chip, the kernels it runs, unified memory,
 //! the Metal device, and the experts budget that fits (placement_mac.zig).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const os = @import("../sys/os.zig");
 const kern = @import("../cpu/kern.zig");
 const hal = @import("../gpu/hal.zig");

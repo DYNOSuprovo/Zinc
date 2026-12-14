@@ -5,6 +5,8 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 env:
   ZIG_VER: "0.17.1"
 jobs:
@@ -16,6 +18,7 @@ jobs:
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth=1 origin "${{ github.sha }}"
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
           git checkout --detach FETCH_HEAD
       - name: Zig
         run: |
@@ -30,6 +33,12 @@ jobs:
       - run: bash -n install.sh
       - run: zig build check -Dcpu=x86_64_v4+avx512vnni+gfni
       - run: zig build test-all -Dcpu=x86_64_v3 --release=fast --summary all --test-timeout 10m
+      - name: Predictor test (needs numpy; runner images no longer ship it)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy > /dev/null
+          python3 tools/predict/test_predict.py
+      - run: zig build -Dtarget=x86_64-windows -Dcpu=x86_64_v3 --release=fast # zn.exe links
+      - run: pwsh -NoProfile -Command '$null = [ScriptBlock]::Create((Get-Content -Raw install.ps1))'
   cross:
     runs-on: ubuntu-latest
     strategy:
@@ -41,6 +50,7 @@ jobs:
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth=1 origin "${{ github.sha }}"
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
           git checkout --detach FETCH_HEAD
       - name: Zig
         run: |

@@ -688,3 +688,114 @@ test "long greedy runs: speculative rounds give plain decoding's tokens, on the 
         };
     };
 }
+
+// A lookup round with no draft runs exactly plain greedy's path: the device
+// argmax step, no logits row copied down (st.logits stays the stale prefill
+// row, as under plain stepArgmax), no host sampling (sample_ns 0 with a
+// profile clock), and the same round trips a token as plain.
+test "lookup with no draft: plain greedy's device step, nothing copied down" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    var pprof: model_zig.DecodeProfile = .{};
+    plain.decode_profile = &pprof;
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    const g = rig.gpu;
+    gpa.free(try plain.generate(gpa, &prompt, 40, null, .{})); // graphs recorded
+    var t0 = g.trips;
+    gpa.free(try plain.generate(gpa, &prompt, 40, null, .{}));
+    const pt = g.trips - t0;
+    const plain_logits = try gpa.dupe(f32, plain.st.logits);
+    defer gpa.free(plain_logits);
+
+    var s = try rig.session(gpa, dev);
+    defer s.deinit();
+    var sprof: model_zig.DecodeProfile = .{};
+    s.decode_profile = &sprof;
+    s.lookup = try @import("spec.zig").Lookup.init(gpa, 4, .{}); // no match on this prompt
+    gpa.free(try s.generate(gpa, &prompt, 40, null, .{})); // warm the graphs
+    t0 = g.trips;
+    const got = try s.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, want, got);
+    std.debug.print("no-draft lookup turn: {d} trips (plain {d}); drafted {d}; no_draft sample_ns {d}; st.logits == plain's: {}\n", .{ g.trips - t0, pt, s.spec_stats.drafted, s.spec_stats.no_draft.sample_ns, std.mem.eql(f32, plain_logits, s.st.logits) });
+    // lookup drafted nothing (probes are cost-gated off, spec.zig Depth)
+    try testing.expectEqual(@as(u64, 0), s.spec_stats.drafted);
+    try testing.expectEqual(@as(u64, 0), s.spec_stats.no_draft.sample_ns);
+    try testing.expectEqualSlices(f32, plain_logits, s.st.logits); // no row copied down
+    try testing.expectEqual(pt, g.trips - t0); // same trips a token as plain
+    try testing.expect(!g.failed);
+}
+
+// A draft round does not force the plain step's graphs to re-record afterwards:
+// after a drafted turn, plain steps replay what they recorded (rerecords ~0).
+test "a draft round leaves plain steps' graphs replaying" {
+    // CUDA graphs: Vulkan and Metal record no graphs, so there is nothing to keep replaying
+    if (@import("../gpu/hal.zig").vulkan() or @import("../gpu/hal.zig").metal) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    const prompt: [60]u32 = @splat(305);
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    gpa.free(try plain.generate(gpa, &prompt, 24, null, .{})); // plain graphs recorded
+    var s = try rig.session(gpa, dev);
+    defer s.deinit();
+    s.lookup = try @import("spec.zig").Lookup.init(gpa, 4, .{});
+    gpa.free(try s.generate(gpa, &prompt, 24, null, .{}));
+    try testing.expect(s.spec_stats.drafted > 0 and s.spec_stats.accepted > 0);
+    const g = rig.gpu;
+    const rr = g.rerecords;
+    const rp = g.replays;
+    gpa.free(try plain.generate(gpa, &prompt, 24, null, .{}));
+    std.debug.print("plain after a draft round: {d} replays, {d} re-records\n", .{ g.replays - rp, g.rerecords - rr });
+    if (g.graphs_on) {
+        try testing.expect(g.rerecords - rr <= 2);
+        try testing.expect(g.replays > rp);
+    }
+    try testing.expect(!g.failed);
+}
+
+// Where the output copies the prompt (a repeat), lookup still drafts and
+// accepts, at the measured costs: the repeat prompt is the draft source.
+test "lookup on a repeat prompt still drafts and accepts at measured costs" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    // the known repeat: the tiny checkpoint continues a run of 305s with 305
+    // (verify_test's indexed-lookup test), so the output copies the prompt
+    const prompt: [60]u32 = @splat(305);
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    var s = try rig.session(gpa, dev);
+    defer s.deinit();
+    s.lookup = try @import("spec.zig").Lookup.init(gpa, 8, .{ .min_match = 1 });
+    const got = try s.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, want, got);
+    std.debug.print("repeat prompt: drafted {d}, accepted {d}, rounds {d}\n", .{ s.spec_stats.drafted, s.spec_stats.accepted, s.spec_stats.rounds });
+    try testing.expect(s.spec_stats.drafted > 0 and s.spec_stats.accepted > 0);
+    try testing.expect(s.spec_stats.tokensPerRound() > 1.0);
+    try testing.expect(!rig.gpu.failed);
+}

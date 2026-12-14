@@ -45,6 +45,202 @@ export fn zinc_test_gpu_allowed() bool {
     return tier != .unit;
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const GlobalFn = fn (i: usize, name_out: *[*:0]const u8, hash_out: *u64) callconv(.c) bool;
+fn globalsFn() ?*const GlobalFn {
+    return @extern(?*const GlobalFn, .{ .name = "zinc_test_global", .linkage = .weak });
+}
+
+const max_env = 512;
+const Snap = struct {
+    env_buf: [8192]u8 = undefined,
+    env_len: usize = 0,
+    env_ptrs: [max_env][*:0]u8 = undefined,
+    env_n: usize = 0,
+    cwd_buf: [4096]u8 = undefined,
+    cwd_len: usize = 0,
+    umask_v: std.c.mode_t = 0,
+    have_umask: bool = false,
+    rl_cur: u64 = 0,
+    rl_max: u64 = 0,
+    have_rl: bool = false,
+    sigs: [4]std.c.Sigaction = undefined,
+    have_sig: [4]bool = .{ false, false, false, false },
+    tasks_before: usize = 0,
+    leaked: bool = false,
+};
+const sigs = [_]std.c.SIG{ .INT, .TERM, .PIPE, .CHLD };
+fn isBenignSig(hp: usize) bool {
+    return hp == 0 or hp == 1 or hp == @intFromPtr(@as(?std.c.Sigaction.handler_fn, @ptrFromInt(std.math.maxInt(usize))));
+}
+
+fn envSnapshot(s: *Snap) void {
+    s.env_len = 0;
+    s.env_n = 0;
+    var i: usize = 0;
+    while (std.c.environ[i]) |e| : (i += 1) {
+        if (s.env_n >= max_env) break;
+        const str = std.mem.span(e);
+        if (s.env_len + str.len + 1 > s.env_buf.len) break;
+        @memcpy(s.env_buf[s.env_len .. s.env_len + str.len], str);
+        s.env_buf[s.env_len + str.len] = 0;
+        s.env_ptrs[s.env_n] = @ptrCast(&s.env_buf[s.env_len]);
+        s.env_n += 1;
+        s.env_len += str.len + 1;
+    }
+}
+fn envFind(s: *Snap, name: []const u8) ?[]const u8 {
+    for (s.env_ptrs[0..s.env_n]) |p| {
+        const str = std.mem.span(p);
+        const eq = std.mem.indexOfScalar(u8, str, '=') orelse continue;
+        if (std.mem.eql(u8, str[0..eq], name)) return str[eq + 1 ..];
+    }
+    return null;
+}
+fn taskCount() usize {
+    if (builtin.os.tag != .linux) return 0;
+    const d = std.c.opendir("/proc/self/task") orelse return 0;
+    defer _ = std.c.closedir(d);
+    var n: usize = 0;
+    while (std.c.readdir(d)) |e| {
+        const name = std.mem.sliceTo(&e.name, 0);
+        if (name.len == 0 or (name.len == 1 and name[0] == '.')) continue;
+        if (name.len == 2 and std.mem.eql(u8, name, "..")) continue;
+        n += 1;
+    }
+    return n;
+}
+fn snapshot(s: *Snap) void {
+    envSnapshot(s);
+    if (std.c.getcwd(&s.cwd_buf, s.cwd_buf.len)) |p| s.cwd_len = std.mem.span(@as([*:0]u8, @ptrCast(p))).len else s.cwd_len = 0;
+    s.umask_v = std.c.umask(0);
+    _ = std.c.umask(s.umask_v);
+    s.have_umask = true;
+    var r: std.c.rlimit = undefined;
+    if (std.c.getrlimit(.NOFILE, &r) == 0) {
+        s.rl_cur = r.cur;
+        s.rl_max = r.max;
+        s.have_rl = true;
+    }
+    for (sigs, 0..) |sig, i| {
+        if (std.c.sigaction(sig, null, &s.sigs[i]) == 0) s.have_sig[i] = true;
+    }
+    s.tasks_before = taskCount();
+}
+fn restoreEnv(s: *Snap) void {
+    var i: usize = 0;
+    while (std.c.environ[i]) |e| : (i += 1) {
+        const str = std.mem.span(e);
+        const eq = std.mem.indexOfScalar(u8, str, '=') orelse continue;
+        const name = str[0..eq];
+        if (envFind(s, name) == null) {
+            var nb: [256]u8 = undefined;
+            if (name.len < nb.len) {
+                @memcpy(nb[0..name.len], name);
+                nb[name.len] = 0;
+                _ = unsetenv(@ptrCast(&nb));
+            }
+        }
+    }
+    for (s.env_ptrs[0..s.env_n]) |p| {
+        const str = std.mem.span(p);
+        const eq = std.mem.indexOfScalar(u8, str, '=') orelse continue;
+        var nb: [256]u8 = undefined;
+        var vb: [4096]u8 = undefined;
+        if (eq >= nb.len or str.len - eq - 1 >= vb.len) continue;
+        @memcpy(nb[0..eq], str[0..eq]);
+        nb[eq] = 0;
+        const val = str[eq + 1 ..];
+        @memcpy(vb[0..val.len], val);
+        vb[val.len] = 0;
+        _ = setenv(@ptrCast(&nb), @ptrCast(&vb), 1);
+    }
+}
+fn checkLeaks(s: *Snap, test_name: []const u8) void {
+    var cur = Snap{};
+    envSnapshot(&cur);
+    var i: usize = 0;
+    while (std.c.environ[i]) |e| : (i += 1) {
+        const str = std.mem.span(e);
+        const eq = std.mem.indexOfScalar(u8, str, '=') orelse continue;
+        const name = str[0..eq];
+        const old = envFind(s, name);
+        const new = str[eq + 1 ..];
+        if (old == null) {
+            std.debug.print("leaked env {s}: '{s}' set by '{s}'\n", .{ name, new, test_name });
+            s.leaked = true;
+        } else if (!std.mem.eql(u8, old.?, new)) {
+            std.debug.print("leaked env {s} changed by '{s}'\n", .{ name, test_name });
+            s.leaked = true;
+        }
+    }
+    for (s.env_ptrs[0..s.env_n]) |p| {
+        const str = std.mem.span(p);
+        const eq = std.mem.indexOfScalar(u8, str, '=') orelse continue;
+        const name = str[0..eq];
+        if (envFind(&cur, name) == null) {
+            std.debug.print("leaked env {s} unset by '{s}'\n", .{ name, test_name });
+            s.leaked = true;
+        }
+    }
+    restoreEnv(s);
+    if (s.cwd_len > 0) {
+        var now_buf: [4096]u8 = undefined;
+        if (std.c.getcwd(&now_buf, now_buf.len)) |p| {
+            const now_s = std.mem.span(@as([*:0]u8, @ptrCast(p)));
+            if (!std.mem.eql(u8, now_s, s.cwd_buf[0..s.cwd_len])) {
+                std.debug.print("leaked cwd: '{s}' left by '{s}' (was '{s}')\n", .{ now_s, test_name, s.cwd_buf[0..s.cwd_len] });
+                s.leaked = true;
+                var cb: [4096]u8 = undefined;
+                @memcpy(cb[0..s.cwd_len], s.cwd_buf[0..s.cwd_len]);
+                cb[s.cwd_len] = 0;
+                _ = std.c.chdir(@ptrCast(&cb));
+            }
+        }
+    }
+    if (s.have_umask) {
+        const cur_umask = std.c.umask(0);
+        _ = std.c.umask(cur_umask);
+        if (cur_umask != s.umask_v) {
+            std.debug.print("leaked umask {o} by '{s}' (was {o})\n", .{ cur_umask, test_name, s.umask_v });
+            s.leaked = true;
+            _ = std.c.umask(s.umask_v);
+        }
+    }
+    if (s.have_rl) {
+        var r: std.c.rlimit = undefined;
+        if (std.c.getrlimit(.NOFILE, &r) == 0 and (r.cur != s.rl_cur or r.max != s.rl_max)) {
+            std.debug.print("leaked rlimit NOFILE cur={d} max={d} by '{s}' (was cur={d} max={d})\n", .{ r.cur, r.max, test_name, s.rl_cur, s.rl_max });
+            s.leaked = true;
+            var orig: std.c.rlimit = .{ .cur = @intCast(s.rl_cur), .max = @intCast(s.rl_max) };
+            _ = std.c.setrlimit(.NOFILE, &orig);
+        }
+    }
+    for (sigs, 0..) |sig, idx| {
+        if (!s.have_sig[idx]) continue;
+        var act: std.c.Sigaction = undefined;
+        if (std.c.sigaction(sig, null, &act) != 0) continue;
+        const a_hp: usize = @intFromPtr(act.handler.handler orelse @as(?std.c.Sigaction.handler_fn, @ptrFromInt(0)));
+        const b_hp: usize = @intFromPtr(s.sigs[idx].handler.handler orelse @as(?std.c.Sigaction.handler_fn, @ptrFromInt(0)));
+        if (a_hp != b_hp) {
+            // SIGPIPE ignored by the HTTP server/tests (ignoreSigpipe) is intentional:
+            // the socket tests set it for the whole process and it harms nothing else.
+            // Only a handler swapped for a different non-default one is a leak;
+            // DFL(0)/IGN(1) in the snapshot are both benign.
+            if (!isBenignSig(a_hp) and !isBenignSig(b_hp)) {
+                std.debug.print("leaked sigaction {s} handler by '{s}'\n", .{ @tagName(sig), test_name });
+                s.leaked = true;
+                _ = std.c.sigaction(sig, &s.sigs[idx], null);
+            }
+        }
+    }
+    const after = taskCount();
+    if (after > s.tasks_before)
+        std.debug.print("warning: thread growth {d}->{d} after '{s}'\n", .{ s.tasks_before, after, test_name });
+}
+
 fn env(name: [*:0]const u8) []const u8 {
     return std.mem.span(std.c.getenv(name) orelse return "");
 }
@@ -68,6 +264,13 @@ fn selected() []u32 {
     var out: std.ArrayList(u32) = .empty;
     for (builtin.test_functions, 0..) |t, i|
         if (tier == .all or tiers.of(t.name) == tier) out.append(gpa, @intCast(i)) catch @panic("oom");
+    const seed_s = env("ZINC_TEST_SHUFFLE");
+    if (seed_s.len > 0) {
+        const seed = std.fmt.parseInt(u64, seed_s, 0) catch @panic("bad ZINC_TEST_SHUFFLE");
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        rnd.shuffle(u32, out.items);
+    }
     return out.items;
 }
 
@@ -80,6 +283,22 @@ fn runOne(init: std.process.Init.Minimal, idx: u32) Status {
     cur_reason_len = 0;
     cur_gpu = false;
     cur_refused = false;
+    var snap = Snap{};
+    snapshot(&snap);
+    var g_hashes: [64]u64 = undefined;
+    var g_names: [64][*:0]const u8 = undefined;
+    var g_n: usize = 0;
+    if (globalsFn()) |gf| {
+        var gi: usize = 0;
+        while (gi < g_hashes.len) : (gi += 1) {
+            var nm: [*:0]const u8 = "";
+            var hh: u64 = 0;
+            if (!gf(gi, &nm, &hh)) break;
+            g_names[g_n] = nm;
+            g_hashes[g_n] = hh;
+            g_n += 1;
+        }
+    }
     const t = builtin.test_functions[idx];
     const t0 = now();
     var status: Status = .pass;
@@ -108,8 +327,22 @@ fn runOne(init: std.process.Init.Minimal, idx: u32) Status {
         status = .fail;
     }
     const ms = (now() - t0) / std.time.ns_per_ms;
+    checkLeaks(&snap, t.name);
+    if (globalsFn()) |gf| {
+        var gi: usize = 0;
+        while (gi < g_n) : (gi += 1) {
+            var nm: [*:0]const u8 = "";
+            var hh: u64 = 0;
+            _ = gf(gi, &nm, &hh);
+            if (hh != g_hashes[gi]) {
+                std.debug.print("leaked global {s} changed by '{s}'\n", .{ std.mem.span(g_names[gi]), t.name });
+                snap.leaked = true;
+            }
+        }
+    }
     testing.io_instance.deinit();
     last_leaks = testing.allocator_instance.deinit();
+    if (snap.leaked) status = .fail;
     if (last_leaks != 0 or log_err_count != 0) status = .fail;
     if (report >= 0) {
         var b: [1024]u8 = undefined;

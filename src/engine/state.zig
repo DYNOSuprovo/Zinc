@@ -1,4 +1,6 @@
 const std = @import("std");
+const mem = @import("../mem/mem.zig");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
@@ -27,13 +29,17 @@ pub const Collect = struct {
     expert: *const fn (ctx: *anyopaque, e: usize, slots: []const u32, xs: []const f32, act: []const f32) void,
 };
 
-pub const KvCodec = enum { bf16, nvfp4 };
+pub const KvCodec = enum { bf16, nvfp4, int8 };
 
-fn kvCodecEnv() KvCodec {
+/// The codec a fresh state starts in when --kv did not say (ZINC_KV, else BF16).
+pub fn kvCodecEnv() KvCodec {
     // tests choose their codec themselves; the environment must not change their bounds
     if (@import("builtin").is_test) return .bf16;
-    const v = std.c.getenv("ZINC_KV") orelse return .bf16;
-    return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
+    const v = libc.getenv("ZINC_KV") orelse return .bf16;
+    const s = std.mem.span(v);
+    if (std.mem.eql(u8, s, "nvfp4")) return .nvfp4;
+    if (std.mem.eql(u8, s, "int8")) return .int8;
+    return .bf16;
 }
 
 pub const Trace = struct {
@@ -92,6 +98,7 @@ pub const State = struct {
     decode_profile: ?*DecodeProfile = null,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
+    ledgered: usize = 0, // the arena's bytes in the ledger's `states` (mem.zig)
     pos: usize = 0,
     /// Images in the sequence so far, in order (M-RoPE: their tokens get 2D positions and the
     /// rope position stops being the sequence index).
@@ -128,15 +135,28 @@ pub const State = struct {
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
+    /// One layer's VRAM-resident experts for ZINC_ROUTE_BIAS (moe.routeSel): the caller
+    /// (devstep) sets route_resident+bias_li just before routing that layer; routeSel
+    /// consumes it. bias_swaps counts this state's near-tie swaps.
+    route_resident: []const bool = &.{},
+    bias_li: ?usize = null,
+    bias_swaps: u64 = 0,
     /// Count of each (layer, expert) routing choice in decode, [L][E] (zn kld --route-hist).
     route_hist: ?[]u32 = null,
     /// Each row's routed experts while a speculative loop logs them (spec_sel.zig).
     routes: ?*@import("spec_route.zig").Log = null,
+    /// ZINC_TRACE_DUMP: trace this state's decode steps (predict_trace.zig).
+    /// One global sink: only one generation traces at a time (see beginGen).
+    ptrace: bool = false,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// How the KV cache is stored when not kv_f32; set before the first token.
     /// ZINC_KV=nvfp4 picks NVFP4 at init.
     kv_codec: KvCodec = .bf16,
+    /// KV bytes of the --ram share other requests hold or have reserved: kv_room leaves
+    /// them out of this state's room. The scheduler sets it around a check (kv_share.zig);
+    /// 0 elsewhere (the serial path, the CLI).
+    charge: u64 = 0,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
     /// Prompt tokens still to come after this prefill call (the scheduler's slices): GPU
@@ -187,10 +207,13 @@ pub const State = struct {
     ple_a: []f32,
     ple_b: []f32,
 
+    pub inline fn io(self: *const State) std.Io {
+        return if (self.pool) |p| p.io else std.Io.Threaded.global_single_threaded.io();
+    }
+
     pub inline fn decodeNow(self: *const State) u64 {
         if (self.decode_profile == null) return 0;
-        const io = if (self.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();
-        return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+        return @intCast(std.Io.Timestamp.now(self.io(), .awake).nanoseconds);
     }
 
     pub inline fn timeDecode(self: *const State, comptime phase: std.meta.FieldEnum(DecodeProfile), start: u64) void {
@@ -242,7 +265,8 @@ pub const State = struct {
 
         var self: State = .{
             .allocator = gpa,
-            .kv_codec = kvCodecEnv(),
+            .kv_codec = @import("kv_room.zig").start_codec orelse kvCodecEnv(),
+            .ptrace = @import("predict_trace.zig").enabled(),
             .arena = undefined,
             .layers = layers,
             .inv_freq = model.inv_freq,
@@ -285,6 +309,8 @@ pub const State = struct {
             .ple_b = try zeroed(a, H4),
         };
         self.arena = arena; // after the last allocation, or the copy misses arena nodes
+        self.ledgered = arena.queryCapacity();
+        mem.ram.getPtr(.states).take(self.ledgered);
         return self;
     }
 
@@ -295,6 +321,7 @@ pub const State = struct {
         self.idx_scores.deinit(self.allocator);
         self.spans.deinit(self.allocator);
         self.img_emb.deinit(self.allocator);
+        mem.ram.getPtr(.states).give(self.ledgered);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -454,6 +481,29 @@ pub const State = struct {
         }
     }
 };
+
+test "rope at 1.1M positions: f32 angles as transformers computes them; drift from f64 measured" {
+    var st: State = undefined;
+    st.spans = .empty;
+    var inv: [32]f32 = undefined;
+    for (&inv, 0..) |*f, i| f.* = 1.0 / std.math.pow(f32, 1e7, @as(f32, @floatFromInt(2 * i)) / 64.0);
+    st.inv_freq = &inv;
+    var c: [32]f32 = undefined;
+    var s: [32]f32 = undefined;
+    var worst: f64 = 0;
+    for ([_]usize{ 1 << 20, 1_100_000 }) |p| {
+        st.ropeAt(st.pos3(p), &c, &s);
+        for (inv, c, s, 0..) |f, cc, ss, i| {
+            // modeling_qwen3_*: (inv_freq.float() @ position_ids.float()), then cos/sin in f32
+            const a32 = @as(f32, @floatFromInt(p)) * f;
+            try std.testing.expectEqual(@cos(a32), cc);
+            try std.testing.expectEqual(@sin(a32), ss);
+            const a64 = @as(f64, @floatFromInt(p)) / std.math.pow(f64, 1e7, @as(f64, @floatFromInt(2 * i)) / 64.0);
+            worst = @max(worst, @abs(@as(f64, cc) - @cos(a64)));
+        }
+    }
+    std.debug.print("rope at 1.1M: f32 angles (the upstream's) differ from f64 by up to {d:.3} in cos\n", .{worst});
+}
 
 test "rope positions around an image follow get_rope_index; text is plain rope" {
     var st: State = undefined;

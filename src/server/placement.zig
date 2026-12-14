@@ -83,17 +83,22 @@ pub fn format(alloc: std.mem.Allocator, model: *const engine.Model, gpu: ?*const
         const q_gate_up = if (bf16_experts) null else m.q_gate_up;
         const q_down = if (q_gate_up != null and !bf16_down) m.q_down else null;
         const routed: [3]Tensor = if (!bf16_experts and m.bp != null) blk: {
-            // The gate and up each own half of the bitplane tiles and scales.
+            // The gate and up each own half of the bitplane tiles and scales. (Per-expert
+            // files: expert 0's formats name the row; bytes average the layer's kinds.)
             var lay = layout;
             const gk = m.bp.?.gu[0].kind;
             const dk = m.bp.?.dn[0].kind;
             lay.plan.gu[li] = gk;
             lay.plan.dn[li] = dk;
-            const gu_bytes = lay.guPlanes(li) / 2 + lay.guScales();
+            var gu_sum: usize = 0;
+            var dn_sum: usize = 0;
+            for (m.bp.?.gu) |g| gu_sum += lay.guTiles() * (H / 128) * g.kind.tileBytes();
+            for (m.bp.?.dn) |d| dn_sum += lay.dnTiles() * (I / 128) * d.kind.tileBytes();
+            const gu_bytes = (gu_sum / @max(1, m.bp.?.gu.len)) / 2 + lay.guScales();
             break :blk .{
                 .{ .proj = "gate", .layout = @tagName(gk), .bits = gk.bits(), .rows = I, .cols = H, .bytes = gu_bytes },
                 .{ .proj = "up", .layout = @tagName(gk), .bits = gk.bits(), .rows = I, .cols = H, .bytes = gu_bytes },
-                .{ .proj = "down", .layout = @tagName(dk), .bits = dk.bits(), .rows = H, .cols = I, .bytes = lay.dnData(li) + 2 * lay.dnScales() },
+                .{ .proj = "down", .layout = @tagName(dk), .bits = dk.bits(), .rows = H, .cols = I, .bytes = (dn_sum / @max(1, m.bp.?.dn.len)) + 2 * lay.dnScales() },
             };
         } else .{
             if (q_gate_up) |q| .quantized("gate", q, I) else .dense("gate", m.gate_up.rowsView(0, I), null),

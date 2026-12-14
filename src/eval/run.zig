@@ -3,9 +3,12 @@ const std = @import("std");
 const client = @import("client.zig");
 const data = @import("data.zig");
 const coding = @import("coding.zig");
+const tasks = @import("tasks.zig");
 const math = @import("math.zig");
 const tools = @import("tools.zig");
 const recall = @import("recall.zig");
+const compaction = @import("compaction.zig");
+const hc = @import("../cli/hclient.zig");
 const sandbox = @import("sandbox.zig");
 const stats = @import("stats.zig");
 const Cat = @import("record.zig").Cat;
@@ -13,6 +16,7 @@ const Cat = @import("record.zig").Cat;
 pub const Opts = struct {
     data: []const u8 = "evals",
     coding: usize = 0, // items per category; 0: all
+    tasks: usize = 0,
     tools: usize = 0,
     math: usize = 0,
     recall: []const usize = &.{ 8192, 32768 }, // haystack sizes in tokens
@@ -22,6 +26,7 @@ pub const Opts = struct {
     tool_tokens: usize = 512,
     math_tokens: usize = 8192,
     think_math: bool = true, // the rest runs without thinking
+    compaction: usize = 0, // scripted sessions for the compaction probes (opt-in; see compaction.zig)
     only: []const u8 = "", // comma list of categories; "" all
 
     pub fn wants(o: Opts, name: []const u8) bool {
@@ -113,6 +118,27 @@ pub fn runCoding(x: *Ctx) !Cat {
     return t.done(x);
 }
 
+pub fn runTasks(x: *Ctx) !Cat {
+    var t = Tally.init(x, "tasks");
+    if (!sandbox.available(x.io, x.a)) {
+        t.cat.skipped = "bwrap or python3 unavailable";
+        return t.done(x);
+    }
+    const all = try data.load(tasks.Item, x.io, x.a, x.o.data, "tasks");
+    for (try data.pick(tasks.Item, x.a, all, x.o.tasks)) |it| {
+        const r = ask(x, try tasks.prompt(x.a, it), .{ .max_tokens = x.o.math_tokens }) catch |e| {
+            try t.failed(x, it.id, e);
+            continue;
+        };
+        const ok = tasks.score(x.io, x.a, it, r.content) catch |e| {
+            try t.failed(x, it.id, e);
+            continue;
+        };
+        try t.item(x, it.id, ok, r, r.content);
+    }
+    return t.done(x);
+}
+
 pub fn runMath(x: *Ctx) !Cat {
     var t = Tally.init(x, "math");
     const all = try data.load(math.Item, x.io, x.a, x.o.data, "math");
@@ -176,11 +202,53 @@ pub fn runRecall(x: *Ctx, size: usize) !Cat {
     return t.done(x);
 }
 
+const Wire = struct {
+    x: *Ctx,
+    fn post(ctx: *anyopaque, a: std.mem.Allocator, path: []const u8, body: []const u8) anyerror![]const u8 {
+        const w: *Wire = @ptrCast(@alignCast(ctx));
+        const r = try hc.fetch(a, "POST", w.x.c.port, path, w.x.c.key, body, w.x.c.timeout_s);
+        if (r.status != 200) return error.Http;
+        return r.body;
+    }
+    fn get(ctx: *anyopaque, a: std.mem.Allocator, path: []const u8) anyerror![]const u8 {
+        const w: *Wire = @ptrCast(@alignCast(ctx));
+        const r = try hc.fetch(a, "GET", w.x.c.port, path, w.x.c.key, "", 60);
+        if (r.status != 200) return error.Http;
+        return r.body;
+    }
+    fn ask(ctx: *anyopaque, a: std.mem.Allocator, msgs: []const compaction.Msg) anyerror![]const u8 {
+        const w: *Wire = @ptrCast(@alignCast(ctx));
+        const m = try a.alloc(client.Msg, msgs.len);
+        for (msgs, m) |s, *d| d.* = .{ .role = s.role, .content = s.content };
+        return (try w.x.c.chat(a, m, .{ .max_tokens = 48 })).content;
+    }
+};
+
+/// Compaction probes: summary + tail (B) against the whole history (A). One category a probe, B's score;
+/// A's pass count is its `sub`.
+pub fn runCompaction(x: *Ctx) ![]const Cat {
+    var w: Wire = .{ .x = x };
+    const link: compaction.Link = .{ .ctx = &w, .post = Wire.post, .get = Wire.get, .ask = Wire.ask };
+    const r = try compaction.run(x.a, link, x.o.compaction, 300);
+    try compaction.report(x.out, r);
+    try x.out.flush();
+    var l: std.ArrayList(Cat) = .empty;
+    inline for (.{ "user_fact", "tool_fact", "error_fact", "decision", "files" }) |k| {
+        const rate = @field(r, k);
+        const subs = try x.a.dupe(@import("record.zig").Sub, &.{.{ .name = "whole_history", .pass = rate[1].pass }});
+        const stat = stats.wilson(rate[0].pass, rate[0].n);
+        try l.append(x.a, .{ .name = "compact_" ++ k, .n = rate[0].n, .pass = rate[0].pass, .lo = stat[0], .hi = stat[1], .sub = subs });
+    }
+    return l.items;
+}
+
 pub fn every(x: *Ctx) ![]const Cat {
     var l: std.ArrayList(Cat) = .empty;
     if (x.o.wants("coding")) try l.append(x.a, try runCoding(x));
+    if (x.o.wants("tasks")) try l.append(x.a, try runTasks(x));
     if (x.o.wants("tools")) try l.append(x.a, try runTools(x));
     if (x.o.wants("recall")) for (x.o.recall) |s| try l.append(x.a, try runRecall(x, s));
     if (x.o.wants("math")) try l.append(x.a, try runMath(x));
+    if (x.o.compaction > 0 and x.o.wants("compaction")) try l.appendSlice(x.a, try runCompaction(x));
     return l.items;
 }

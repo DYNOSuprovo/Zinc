@@ -54,35 +54,14 @@ pub fn handle(a: std.mem.Allocator, cfg: http.ServerConfig, method: []const u8, 
     return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, .{ .default = sys_prompt.base, .system = p.system, .runtime = p.runtime }, .{}) };
 }
 
-/// POST /v1/chat/completions with prompt.api on: Zinc's system turns before the client's
-/// messages, the runtime block dated by day (it changes once a day, not each minute). The
-/// guard still comes from agent.zig when zn's tools run. Null: the request as it came.
+/// POST /v1/chat/completions: an API turn gets no Zinc prompt (turn_mode.zig), so this is
+/// gone from the request path (kept only for its tests). The saved `prompt.api` setting is
+/// ignored on /v1; a client that wants tools opts in per request (docs/29).
 pub fn forApi(a: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) !?[]u8 {
-    if (!std.mem.startsWith(u8, req, "POST /v1/chat/completions")) return null;
-    const s = saved(a, cfg);
-    if (!s.prompt.api or !s.prompt.enabled) return null;
-    const off = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return null;
-    const v = std.json.parseFromSliceLeaky(Value, a, req[off + 4 ..], .{}) catch return null;
-    if (v != .object) return null;
-    var root = v.object;
-    const old = root.get("messages") orelse return null;
-    if (old != .array) return null;
-    var names: std.ArrayList([]const u8) = .empty;
-    if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (toolName(x)) |n| try names.append(a, n);
-    if (agent.wants(a, cfg, req)) try names.appendSlice(a, try builtins(a, cfg));
-    const now = cs.nowMs();
-    const system = try sys_prompt.stable(a, settings_api.promptOptions(s), false);
-    const rt = try sys_prompt.runtime(a, .{ .started_ms = now, .zone = runtime_info.zone(a, now), .date_only = true, .tools = names.items, .machine = cfg.machine });
-    var list = try std.json.Array.initCapacity(a, old.array.items.len + 2);
-    for ([_][]const u8{ system, rt }) |text| {
-        var m: std.json.ObjectMap = .empty;
-        try m.put(a, "role", .{ .string = "system" });
-        try m.put(a, "content", .{ .string = text });
-        list.appendAssumeCapacity(.{ .object = m });
-    }
-    list.appendSliceAssumeCapacity(old.array.items);
-    try root.put(a, "messages", .{ .array = list });
-    return try withBody(a, req[0..off], try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{}));
+    _ = a;
+    _ = cfg;
+    _ = req;
+    return null;
 }
 
 /// A function tool's name, or a server-tool entry's type ("web_search").
@@ -106,7 +85,7 @@ fn withBody(a: std.mem.Allocator, head: []const u8, body: []const u8) ![]u8 {
     return out.items;
 }
 
-test "/v1: the prompt goes before the client's system message, only when asked" {
+test "/v1: an API turn gets no Zinc prompt, whatever the saved settings" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -115,20 +94,11 @@ test "/v1: the prompt goes before the client's system message, only when asked" 
     const a = arena.allocator();
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const cfg: http.ServerConfig = .{ .io = io, .home = home, .machine = "Test box" };
-    const body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}}]}";
+    const body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
     const req = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\ncontent-length: {d}\r\n\r\n{s}", .{ body.len, body });
-    try std.testing.expect(try forApi(a, cfg, req) == null); // off by default
-    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"api\":true}}", null);
-    const got = (try forApi(a, cfg, req)).?;
-    const off = std.mem.indexOf(u8, got, "\r\n\r\n").?;
-    try std.testing.expect(std.mem.indexOf(u8, got[0..off], try std.fmt.allocPrint(a, "Content-Length: {d}", .{got.len - off - 4})) != null);
-    const v = try std.json.parseFromSliceLeaky(Value, a, got[off + 4 ..], .{});
-    const m = v.object.get("messages").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), m.len);
-    try std.testing.expect(std.mem.startsWith(u8, m[0].object.get("content").?.string, "You are a helpful AI assistant running in Zinc."));
-    const rt = m[1].object.get("content").?.string;
-    try std.testing.expect(std.mem.indexOf(u8, rt, "\nCurrent date: ") != null and std.mem.indexOf(u8, rt, "Tools: get_time\nWeb access: off\nMachine: Test box") != null);
-    try std.testing.expectEqualStrings("Mine.", m[2].object.get("content").?.string);
+    try std.testing.expect(try forApi(a, cfg, req) == null);
+    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"api\":true}}", null, .{});
+    try std.testing.expect(try forApi(a, cfg, req) == null); // prompt.api no longer reaches /v1
     try std.testing.expect(try forApi(a, cfg, "GET /v1/models HTTP/1.1\r\n\r\n") == null);
 }
 
@@ -162,7 +132,7 @@ test "the switch: off sends no prompt and no runtime block; the tools' rules sta
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const cfg: http.ServerConfig = .{ .io = io, .home = home };
     try std.testing.expect(std.mem.indexOf(u8, (try handle(a, cfg, "GET", "/zinc/system-prompt")).?.body, "\"runtime\":\"Runtime facts") != null);
-    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":false}}", null);
+    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":false}}", null, .{});
     const got = (try handle(a, cfg, "GET", "/zinc/system-prompt")).?.body;
     try std.testing.expect(std.mem.indexOf(u8, got, "\"system\":\"\",\"runtime\":\"\"") != null);
     try std.testing.expect(try handle(a, cfg, "PUT", "/zinc/system-prompt") == null);

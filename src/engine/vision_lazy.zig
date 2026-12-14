@@ -1,5 +1,6 @@
 //! The vision encoder, loaded on the first image instead of at startup.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const vision = @import("vision.zig");
 const Checkpoint = @import("checkpoint.zig").Checkpoint;
 
@@ -31,7 +32,7 @@ pub const Lazy = struct {
 
 /// Load at startup anyway (ZINC_LAZY=0: the vision tower and MTP head before serving).
 pub fn eager() bool {
-    const v = std.c.getenv("ZINC_LAZY") orelse return false;
+    const v = libc.getenv("ZINC_LAZY") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "0");
 }
 

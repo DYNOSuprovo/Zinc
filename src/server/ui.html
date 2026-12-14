@@ -38,6 +38,9 @@
   <label for="temperature">Temperature</label><input id="temperature" type="number" min="0" max="2" step="0.1" value="1">
   <label for="top_p">Top-p</label><input id="top_p" type="number" min="0.05" max="1" step="0.05" value="0.95">
   <label for="top_k">Top-k (0 = off)</label><input id="top_k" type="number" min="0" value="20">
+  <label for="presence_penalty">Presence penalty</label><input id="presence_penalty" type="number" min="-2" max="2" step="0.1" value="1.5">
+  <label for="frequency_penalty">Frequency penalty</label><input id="frequency_penalty" type="number" min="-2" max="2" step="0.1" value="0">
+  <label for="repetition_penalty">Repetition penalty (1 = off)</label><input id="repetition_penalty" type="number" min="0" max="2" step="0.05" value="1">
   <button class="ghost" id="clear" type="button">New chat</button>
 </aside>
 <main>
@@ -49,7 +52,7 @@
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const settings = ['system', 'effort', 'max_tokens', 'temperature', 'top_p', 'top_k'];
+const settings = ['system', 'effort', 'max_tokens', 'temperature', 'top_p', 'top_k', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'];
 let messages = [], controller = null;
 
 for (const id of settings) {
@@ -92,7 +95,9 @@ async function send(text) {
   const body = {
     model: $('model').value, stream: true, messages: [],
     max_tokens: +$('max_tokens').value, temperature: +$('temperature').value,
-    top_p: +$('top_p').value, top_k: +$('top_k').value, reasoning_effort: $('effort').value,
+    top_p: +$('top_p').value, top_k: +$('top_k').value,
+    presence_penalty: +$('presence_penalty').value, frequency_penalty: +$('frequency_penalty').value,
+    repetition_penalty: +$('repetition_penalty').value, reasoning_effort: $('effort').value,
   };
   if ($('system').value.trim()) body.messages.push({ role: 'system', content: $('system').value });
   body.messages.push(...messages);

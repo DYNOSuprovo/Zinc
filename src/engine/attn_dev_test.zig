@@ -1,5 +1,6 @@
 //! The GPU attention mirror over NVFP4 KV and FP8 index keys, and what it does without room.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
 const hal = @import("../gpu/hal.zig");
@@ -12,6 +13,7 @@ const attn = @import("attn.zig");
 const indexer = @import("indexer.zig");
 const math = @import("math.zig");
 const nvfp4 = @import("../kv/nvfp4.zig");
+const int8kv = @import("../kv/int8kv.zig");
 const fp8 = @import("../kv/fp8.zig");
 const Rows = @import("../kv/pages.zig").Rows;
 const Config = @import("config.zig").Config;
@@ -35,6 +37,42 @@ fn encodeOnGpu(gpu: *Gpu, name: [*:0]const u8, x: []const f32, n: usize, rb: usi
     try B.launch(f, .{ @intCast(out.len / rb), 1, 1 }, .{ 128, 1, 1 }, 0, gpu.stream, &ps);
     try B.download(out, dst, gpu.stream);
     try B.syncStream(gpu.stream);
+}
+
+test "GPU int8 encoder writes the CPU's bytes" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest; // CUDA-only kernels
+    var prng = std.Random.DefaultPrng.init(0x18);
+    const r = prng.random();
+    inline for (.{ 256, 32 }) |n| {
+        const rows = 48;
+        const rb = comptime int8kv.rowBytes(n);
+        const x = try gpa.alloc(f32, rows * n);
+        defer gpa.free(x);
+        for (0..rows) |i| {
+            const sc = std.math.pow(f32, 10, r.float(f32) * 6 - 3);
+            for (x[i * n ..][0..n]) |*v| v.* = r.floatNorm(f32) * sc;
+        }
+        @memset(x[0..n], 0);
+        x[n] = 127; // scale 2
+        x[n + 1] = 1;
+        x[n + 2] = 3;
+        x[n + 3] = 5;
+        x[2 * n + 3] = std.math.inf(f32);
+        x[2 * n + 5] = std.math.nan(f32);
+        x[3 * n + 7] = -1e30;
+        const got = try gpa.alloc(u8, rows * rb);
+        defer gpa.free(got);
+        try encodeOnGpu(gpu, "k_i8_rows", x, n, rb, got);
+        var want: [rb]u8 = undefined;
+        for (0..rows) |i| {
+            int8kv.encodeRow(x[i * n ..][0..n], &want);
+            try testing.expectEqualSlices(u8, &want, got[i * rb ..][0..rb]);
+        }
+    }
+    try testing.expect(!gpu.failed);
 }
 
 test "GPU NVFP4 and FP8 encoders write the CPU's bytes: ties, zero rows, underflow, inf, NaN" {
@@ -116,6 +154,48 @@ const Tiny = struct {
     }
 };
 
+test "decode with int8 KV on the GPU matches the CPU int8 step on the tiny model" {
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest; // CUDA-only mirror
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const V = t.model.cfg.vocab_size;
+    const n = 86;
+    const want = try gpa.alloc(f32, n * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, n * V);
+    defer gpa.free(got);
+    var cpu = try t.run(.int8, false, want);
+    defer cpu.deinit();
+    var gst = try t.run(.int8, true, got);
+    defer gst.deinit();
+    // CUDA with a GPU: the mirror must be there (missing PTX was hidden as a skip)
+    try testing.expect(t.dev.ad != null and t.dev.ad.?.cap > 0 and t.dev.ad.?.i8);
+    const worst = worstRel(want, got);
+    std.debug.print("tiny decode, int8 KV, GPU attention vs CPU: worst logit error {e:.2}\n", .{worst});
+    try testing.expect(worst < 5e-4);
+    var first = true;
+    var diff: usize = 0;
+    var total: usize = 0;
+    for (cpu.layers, gst.layers) |*la, *lb| {
+        const x = &(la.attn orelse continue);
+        const y = &lb.attn.?;
+        try testing.expectEqual(@as(usize, n), y.k8.len);
+        try testing.expectEqual(@as(usize, 0), y.k.len);
+        for ([_]*const Rows{ &x.k8, &x.v8 }, [_]*const Rows{ &y.k8, &y.v8 }) |p, q| for (0..n) |i| {
+            if (first) try testing.expectEqualSlices(u8, p.row(i), q.row(i));
+            for (p.row(i), q.row(i)) |u, v| diff += @intFromBool(u != v);
+            total += p.row_bytes;
+        };
+        first = false;
+    }
+    std.debug.print("  int8 bytes that differ (later layers, rounding upstream): {d} of {d}\n", .{ diff, total });
+    try testing.expect(diff * 20 < total);
+    try testing.expect(!t.gpu.failed);
+}
+
 fn worstRel(a: []const f32, b: []const f32) f32 {
     var w: f32 = 0;
     for (a, b) |x, y| w = @max(w, @abs(x - y) / (1 + @abs(x)));
@@ -194,7 +274,7 @@ test "decode with NVFP4 KV on the GPU matches the CPU NVFP4 step on the tiny mod
     try testing.expect(!t.gpu.failed);
 }
 
-test "GPU attention without room: some layers on the CPU, or all, the same logits" {
+test "GPU attention without room: index keys alone, some layers on the CPU, or all, the same logits" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;
     try t.init();
@@ -212,12 +292,23 @@ test "GPU attention without room: some layers on the CPU, or all, the same logit
     // room for one layer of the first mirror (1056 tokens: the 1024 of room, aligned)
     const m = attn_dev.Dims.of(&t.model.cfg);
     attn_dev.budget = m.shape(false, false).bytes(1, 1056) + 64;
+    // keys-only layers first: both layers' keys, so no room is left for a whole one
+    @import("attn_fit.zig").prefer_keys = true;
+    defer @import("attn_fit.zig").prefer_keys = false;
+    const p0 = attn_dev.picks;
+    var ko = try t.run(.bf16, true, got);
+    defer ko.deinit();
+    var cnt = layerCount(t.dev.ad.?);
+    try testing.expect(cnt[0] + cnt[1] == 2 and cnt[1] >= 1 and attn_dev.picks > p0);
+    try testing.expect(worstRel(want, got) < 1e-4);
+    // without them (ZINC_IDX_KEYS=0): one whole layer, the other on the CPU
+    attn_dev.keys_mode = false;
+    defer attn_dev.keys_mode = true;
+    t.dev.ad.?.dropMirror();
     var one = try t.run(.bf16, true, got);
     defer one.deinit();
-    const a = t.dev.ad.?;
-    var on: usize = 0;
-    for (0..a.layers.len) |li| on += @intFromBool(a.has(li));
-    try testing.expectEqual(@as(usize, 1), on);
+    cnt = layerCount(t.dev.ad.?);
+    try testing.expect(cnt[0] == 1 and cnt[1] == 0);
     try testing.expect(worstRel(want, got) < 1e-4);
     // none fits: the CPU core for every layer
     attn_dev.budget = 0;
@@ -257,6 +348,78 @@ test "a mirror's own cap (an MTP head's) holds where max_cap allows none, the sa
     var none = try t.run(.bf16, true, got);
     defer none.deinit();
     try testing.expect(a.cap == 0 and worstRel(want, got) < 1e-4);
+}
+
+var planner_calls: usize = 0;
+fn testPlanner(min: u64, want: u64) u64 {
+    _ = min;
+    planner_calls += 1;
+    return want;
+}
+
+test "long context's mirror grant: taken through the planner past long_from, back when short, released" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const xpf = @import("xpf.zig");
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.long_on, attn_dev.plan_grant, attn_dev.max_cap, attn_dev.min_room, xpf.planner };
+    defer {
+        attn_dev.long_from = saved[0];
+        attn_dev.long_keys = saved[1];
+        attn_dev.long_on = saved[2];
+        attn_dev.plan_grant = saved[3];
+        attn_dev.max_cap = saved[4];
+        attn_dev.min_room = saved[5];
+        xpf.planner = saved[6];
+    }
+    attn_dev.long_from = 16;
+    attn_dev.long_on = true; // the opt-in the plan sets with ZINC_LONG_KEYS=1
+    attn_dev.plan_grant = 0; // the plan itself reserved none
+    attn_dev.min_room = 8;
+    attn_dev.max_cap = 24; // the short plan: room for 24 tokens
+    const m = attn_dev.Dims.of(&t.model.cfg);
+    attn_dev.long_keys = m.shape(false, false).bytes(2, 256); // the long grant: whole layers to 256
+    xpf.planner = testPlanner;
+    const V = t.model.cfg.vocab_size;
+    const n = 40;
+    const want = try gpa.alloc(f32, n * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, n * V);
+    defer gpa.free(got);
+    var cpu = try t.run(.bf16, false, want);
+    defer cpu.deinit();
+    const takes = attn_dev.AttnDev.long_takes;
+    const calls = planner_calls;
+    var long = try t.run(.bf16, true, got);
+    defer long.deinit();
+    const a = t.dev.ad.?;
+    try testing.expect(attn_dev.AttnDev.long_takes == takes + 1 and planner_calls > calls);
+    try testing.expect(a.long_held == attn_dev.long_keys and a.full());
+    try testing.expect(worstRel(want, got) < 1e-4); // the same logits across the transition
+    // a short conversation: the grant goes back, a short mirror again
+    var short = try t.run(.bf16, true, got[0 .. 8 * V]);
+    defer short.deinit();
+    try testing.expect(a.long_held == 0 and a.cap <= 64);
+    try testing.expect(worstRel(want[0 .. 8 * V], got[0 .. 8 * V]) < 1e-4);
+    // a long one retired: released at once
+    var again = try t.run(.bf16, true, got);
+    defer again.deinit();
+    try testing.expect(a.long_held > 0);
+    a.releaseLong();
+    try testing.expect(a.long_held == 0 and a.bytes() == 0);
+    try testing.expect(!t.gpu.failed);
+}
+
+/// Whole layers and keys-only layers of a mirror.
+fn layerCount(a: *const attn_dev.AttnDev) [2]usize {
+    var n: [2]usize = .{ 0, 0 };
+    for (0..a.layers.len) |li| {
+        n[0] += @intFromBool(a.has(li));
+        n[1] += @intFromBool(a.keysOn(li));
+    }
+    return n;
 }
 
 /// Gaussian queries and keys; with ties, a quarter of the keys repeat an earlier one.
@@ -409,7 +572,85 @@ test "NVFP4 attend at the real shapes is the CPU's within rounding" {
     const n_vis = m.kb * m.gsz + n_tok - ts;
     const w = try ar.alloc(f32, m.nh * n_vis);
     const want = try ar.alloc(f32, qd);
-    attn.attend(attn.Paged(u8), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+    attn.attend(attn.Paged(u8, .nvfp4), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+    for (0..m.nh) |h| for (0..m.hd) |i| {
+        want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
+    };
+    for (want, out) |p, o| try testing.expectApproxEqAbs(p, o, 1e-4 * (1 + @abs(p)));
+    try testing.expect(!gpu.failed);
+}
+
+test "int8 attend at the real shapes is the CPU's within rounding (CUDA)" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return error.SkipZigTest;
+    const m: attn_dev.Dims = .{ .nh = 16, .nkv = 2, .hd = 256, .rot = 64, .ih = 4, .D = 128, .gsz = 4, .kb = 512, .eps = 1e-6 };
+    var c: Config = undefined;
+    c.num_heads = m.nh;
+    c.num_kv_heads = m.nkv;
+    c.head_dim = m.hd;
+    c.idx_group = m.gsz;
+    var prng = std.Random.DefaultPrng.init(0x17);
+    const r = prng.random();
+    const n_tok = 2103;
+    const ng = n_tok / m.gsz;
+    const qd = m.nh * m.hd;
+    const rw = m.nkv * m.rbI8();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const kv = try ar.alloc(u8, 2 * n_tok * rw);
+    var x: [256]f32 = undefined;
+    for (0..2 * n_tok * m.nkv) |i| {
+        for (&x) |*v| v.* = r.floatNorm(f32) * (1 + @as(f32, @floatFromInt(i % 7)));
+        int8kv.encodeRow(&x, kv[i * m.rbI8() ..][0..m.rbI8()]);
+    }
+    const sel = try ar.alloc(u32, m.kb);
+    var k: usize = 0;
+    for (0..ng) |g| if (k < m.kb and r.uintLessThan(usize, ng - g) < m.kb - k) {
+        sel[k] = @intCast(g);
+        k += 1;
+    };
+    try testing.expectEqual(m.kb, k);
+    const q = try ar.alloc(f32, qd);
+    for (q) |*v| v.* = r.floatNorm(f32);
+    const proj = try ar.alloc(f32, 2 * qd);
+    for (proj) |*v| v.* = r.floatNorm(f32);
+    const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
+    defer a.deinit();
+    a.i8 = true;
+    const dk = try B.alloc(n_tok * rw);
+    defer B.free(dk);
+    const dv = try B.alloc(n_tok * rw);
+    defer B.free(dv);
+    try B.upload(dk, kv[0 .. n_tok * rw], gpu.stream);
+    try B.upload(dv, kv[n_tok * rw ..], gpu.stream);
+    try gpu.put(a.sel, @ptrCast(sel));
+    try gpu.put(a.q, q);
+    a.setMeta(n_tok);
+    try gpu.put(a.meta, a.host_meta);
+    const dp = try gpu.allocF32(proj.len);
+    defer gpu.freeDev(dp);
+    try gpu.put(dp, proj);
+    const dout = try gpu.allocF32(qd);
+    defer gpu.freeDev(dout);
+    try a.attend(dk, dv, dp, dout);
+    const out = try ar.alloc(f32, qd);
+    try gpu.get(out, dout);
+    var kr: Rows = .init(rw);
+    defer kr.deinit(gpa);
+    var vr: Rows = .init(rw);
+    defer vr.deinit(gpa);
+    for (0..n_tok) |i| {
+        @memcpy(try kr.put(gpa, i), kv[i * rw ..][0..rw]);
+        @memcpy(try vr.put(gpa, i), kv[(n_tok + i) * rw ..][0..rw]);
+    }
+    const ts = ng * m.gsz;
+    const n_vis = m.kb * m.gsz + n_tok - ts;
+    const w = try ar.alloc(f32, m.nh * n_vis);
+    const want = try ar.alloc(f32, qd);
+    attn.attend(attn.Paged(u8, .int8), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
     for (0..m.nh) |h| for (0..m.hd) |i| {
         want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
     };
@@ -418,7 +659,7 @@ test "NVFP4 attend at the real shapes is the CPU's within rounding" {
 }
 
 test "ZINC_ATTN_BENCH=1: GPU attention a layer at 100K tokens, BF16 vs NVFP4 KV, f32 vs FP8 keys" {
-    if (std.c.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
+    if (libc.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -490,4 +731,66 @@ test "ZINC_ATTN_BENCH=1: GPU attention a layer at 100K tokens, BF16 vs NVFP4 KV,
         }
     }
     std.debug.print("attention a layer, {d}K tokens: select {d:.3} ms (f32 keys, {d:.1} MB) / {d:.3} ms (fp8 keys, {d:.1} MB); attend {d:.3} ms (BF16 KV, {d} MB) / {d:.3} ms (NVFP4 KV, {d} MB)\n", .{ n / 1000, sel[0], @as(f64, @floatFromInt(keys.len * 4)) / 1e6, sel[1], @as(f64, @floatFromInt(codes.len)) / 1e6, att[0], 2 * bb.len / 1000000, att[1], 2 * nb.len / 1000000 });
+}
+
+test "the long grant is asked per mirror: not by one without keys-only layers, nor past its limit" {
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.long_on, attn_dev.plan_grant };
+    defer {
+        attn_dev.long_from = saved[0];
+        attn_dev.long_keys = saved[1];
+        attn_dev.long_on = saved[2];
+        attn_dev.plan_grant = saved[3];
+    }
+    attn_dev.long_from = 100;
+    attn_dev.long_keys = 1000;
+    attn_dev.long_on = true;
+    attn_dev.plan_grant = 0;
+    var a: attn_dev.AttnDev = undefined;
+    a.long_held = 0;
+    a.keys_ok = true;
+    a.limit = 5000;
+    try testing.expect(a.needLong(200) and !a.needLong(50));
+    attn_dev.long_on = false; // the default (opt-in until measured)
+    try testing.expect(!a.needLong(200));
+    attn_dev.long_on = true;
+    a.keys_ok = false; // batch_dev's and an MTP head's mirrors
+    try testing.expect(!a.needLong(200));
+    a.keys_ok = true;
+    a.limit = 999; // a limit under the grant
+    try testing.expect(!a.needLong(200));
+}
+
+test "an MTP head's mirror takes no second long grant (keys_ok off, nothing releases it)" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.long_on, attn_dev.plan_grant, attn_dev.max_cap, attn_dev.min_room };
+    defer {
+        attn_dev.long_from = saved[0];
+        attn_dev.long_keys = saved[1];
+        attn_dev.long_on = saved[2];
+        attn_dev.plan_grant = saved[3];
+        attn_dev.max_cap = saved[4];
+        attn_dev.min_room = saved[5];
+    }
+    attn_dev.long_from = 16;
+    attn_dev.long_on = true;
+    attn_dev.plan_grant = 0;
+    attn_dev.min_room = 8;
+    attn_dev.max_cap = 4096; // the head's own plan (mtp_cap): a whole mirror, no room to grow
+    const m = attn_dev.Dims.of(&t.model.cfg);
+    attn_dev.long_keys = m.shape(false, false).bytes(2, 256);
+    t.dev.ad_no_keys = true; // as mtp.useGpu sets it
+    const V = t.model.cfg.vocab_size;
+    const got = try gpa.alloc(f32, 40 * V);
+    defer gpa.free(got);
+    const takes = attn_dev.AttnDev.long_takes;
+    var long = try t.run(.bf16, true, got); // 40 tokens: past long_from
+    defer long.deinit();
+    const a = t.dev.ad.?;
+    try testing.expect(!a.keys_ok and a.long_held == 0);
+    try testing.expect(attn_dev.AttnDev.long_takes == takes); // no second grant from the expert cache
+    try testing.expect(!t.gpu.failed);
 }

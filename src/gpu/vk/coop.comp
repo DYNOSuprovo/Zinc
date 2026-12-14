@@ -83,3 +83,116 @@ void main() {
     }
 }
 #endif
+
+// Fused prefill hyper-connection up GEMM + sigmoid mix + optional int8 quant on cooperative
+// matrices (hc = 4, cols = 256): 64 rows x 64 tokens, 4 subgroups of 32 x 32.
+#ifdef K_mm_hc_up_mix_tc
+PC { ptr w, rank, normed, out_, xq, xs; uint H, n; float inv_hc; } p;
+#define S 20 // words a row (80 bytes)
+shared uint sX[4 * 64 * S];
+shared uint sW[64 * S];
+shared float sws[64];
+shared float sxs[4 * 64];
+shared int sC[4 * 32 * 32]; // 4096 ints = 64 x 64 floats in epilogue
+
+uint pack4q(vec4 a, float iv) {
+    return (uint(int(roundEven(a.x * iv))) & 0xffu) |
+           ((uint(int(roundEven(a.y * iv))) & 0xffu) << 8) |
+           ((uint(int(roundEven(a.z * iv))) & 0xffu) << 16) |
+           ((uint(int(roundEven(a.w * iv))) & 0xffu) << 24);
+}
+
+void main() {
+    uint tid = TID.x, lane = tid & 31u, sg = tid >> 5;
+    uint nj = p.H / 64u, pid = BID.x;
+    uint j0 = (pid % nj) * 64u, t0 = (pid / nj) * 64u;
+    uint half_s = lane >> 4, sub = lane & 15u;
+    // Phase 1: silu(rank * inv_hc) -> int8 per 64 into sX[g][lt], reused across 4 streams
+    for (uint base = sg * 2u; base < 256u; base += 8u) {
+        uint idx = base + half_s, lt = idx >> 2, g = idx & 3u, t = t0 + lt;
+        if (t < p.n) {
+            vec4 v = F32x4(p.rank + (uint64_t(t) * 256ul + g * 64u + sub * 4u) * 4).v[0] * p.inv_hc;
+            v = vec4(siluf(v.x), siluf(v.y), siluf(v.z), siluf(v.w));
+            float m = subgroupClusteredMax(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))), 16u);
+            float iv = m > 0.f ? 127.f / m : 0.f;
+            sX[(g * 64u + lt) * S + sub] = pack4q(v, iv);
+            if (sub == 0u) sxs[g * 64u + lt] = m / 127.f;
+        } else {
+            sX[(g * 64u + lt) * S + sub] = 0u;
+            if (sub == 0u) sxs[g * 64u + lt] = 0.f;
+        }
+    }
+    barrier();
+    const uint64_t rb = (256ul + 256ul / 32ul + 15ul) & ~15ul;
+    uint lr = tid >> 2, lc = tid & 3u;
+    uint wr = (sg & 1u) * 32u, wt = (sg >> 1) * 32u, cb = sg * 1024u;
+    float mix[32];
+    for (int j = 0; j < 32; j++) mix[j] = 0.f;
+    for (uint st = 0u; st < 4u; st++) {
+        uint rbase = st * p.H + j0;
+        float gacc[32];
+        for (int j = 0; j < 32; j++) gacc[j] = 0.f;
+        for (uint g = 0u; g < 4u; g++) {
+            for (uint i = 0u; i < 2u; i++) {
+                uint r = lr + 32u * i;
+                uvec4 vw = U32x4(p.w + uint64_t(rbase + r) * rb + g * 64u + lc * 16u).v[0];
+                uint o = r * S + lc * 4u;
+                sW[o] = vw.x, sW[o + 1u] = vw.y, sW[o + 2u] = vw.z, sW[o + 3u] = vw.w;
+            }
+            if (tid < 64u) sws[tid] = float(F16(p.w + uint64_t(rbase + tid) * rb + 256ul).v[g]);
+            barrier();
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2][2];
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++) c[i][j] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            for (uint k = 0u; k < 64u; k += CK) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, CK, gl_MatrixUseA> a[2];
+                coopmat<int8_t, gl_ScopeSubgroup, CK, 16, gl_MatrixUseB> x[2];
+                for (uint i = 0u; i < 2u; i++) {
+                    coopMatLoad(a[i], sW, (wr + 16u * i) * S + k / 4u, S, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(x[i], sX, (g * 64u + wt + 16u * i) * S + k / 4u, S, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                for (int i = 0; i < 2; i++)
+                    for (int j = 0; j < 2; j++) c[i][j] = coopMatMulAdd(a[i], x[j], c[i][j]);
+            }
+            for (uint i = 0u; i < 2u; i++)
+                for (uint j = 0u; j < 2u; j++) coopMatStore(c[i][j], sC, cb + 16u * j * 32u + 16u * i, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            float s = sws[wr + lane];
+            for (uint j = 0u; j < 32u; j++) gacc[j] += float(sC[cb + j * 32u + lane]) * s * sxs[g * 64u + wt + j];
+            barrier();
+        }
+        for (uint j = 0u; j < 32u; j++) {
+            uint t = t0 + wt + j;
+            if (t < p.n) {
+                float nv = F32(p.normed + ((uint64_t(t) * 4ul + st) * p.H + j0 + wr + lane) * 4).v[0];
+                mix[j] += sigm(gacc[j]) * nv;
+            }
+        }
+    }
+    for (uint j = 0u; j < 32u; j++) {
+        uint t = t0 + wt + j;
+        if (t < p.n) {
+            float v = mix[j] * 0.25f;
+            F32(p.out_ + (uint64_t(t) * p.H + j0 + wr + lane) * 4).v[0] = v;
+            if (p.xq != 0ul) sC[(wt + j) * 64u + wr + lane] = floatBitsToInt(v);
+        }
+    }
+    if (p.xq != 0ul) {
+        barrier();
+        for (uint base = sg * 2u; base < 64u; base += 8u) {
+            uint lt = base + half_s, t = t0 + lt;
+            if (t < p.n) {
+                uint o = lt * 64u + sub * 4u;
+                vec4 v = vec4(intBitsToFloat(sC[o]), intBitsToFloat(sC[o + 1u]),
+                              intBitsToFloat(sC[o + 2u]), intBitsToFloat(sC[o + 3u]));
+                float m = subgroupClusteredMax(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))), 16u);
+                float iv = m > 0.f ? 127.f / m : 0.f;
+                uint64_t dst = uint64_t(t) * p.H + j0;
+                U32(p.xq + dst + sub * 4u).v[0] = pack4q(v, iv);
+                if (sub == 0u) F32(p.xs + (uint64_t(t) * (p.H / 64u) + (j0 / 64u)) * 4).v[0] = m / 127.f;
+            }
+        }
+    }
+}
+#endif

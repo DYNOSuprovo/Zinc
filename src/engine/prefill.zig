@@ -3,6 +3,7 @@
 //! chunk (batched on the GPU when resident). Only the small sequential parts run token by
 //! token: the GDN recurrence, attention over the cache and the PLE conv ring.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const hyper = @import("hyper.zig");
@@ -105,7 +106,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     // a streams buffer use the host path)
     if (st.gdn_round != null and per < tokens.len) return error.RoundChunked; // one pass
     if (st.trunk) |d| {
-        if (logits == null and streams == null and st.calib == null and st.gdn_round == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
+        if (logits == null and streams == null and st.calib == null and st.gdn_round == null and libc.getenv("ZINC_NO_DEVPREFILL") == null) {
             const start = st.decodeNow();
             const profile = st.decode_profile;
             st.decode_profile = null;
@@ -129,6 +130,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
 
     const own = st.streams;
     defer st.streams = own;

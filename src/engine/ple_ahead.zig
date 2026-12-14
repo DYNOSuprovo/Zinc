@@ -7,7 +7,7 @@ const ple = @import("ple.zig");
 const Config = @import("config.zig").Config;
 
 const n_threads = 16; // reads block: threads are the queue depth (Strata: 16)
-pub const max_rows = 64;
+pub const max_rows = 256; // a verify round's tokens (16 rows each) fit
 
 pub const Ahead = struct {
     io: std.Io,
@@ -15,7 +15,7 @@ pub const Ahead = struct {
     p: *const ple.Ple,
     // rows of the last two posts; a slow reader of an older post just reads a valid row
     rows: [2][max_rows]std.atomic.Value(u64) = @splat(@splat(.init(0))),
-    n: usize,
+    cnt: [2]std.atomic.Value(u32) = @splat(.init(0)), // rows in each of the two posts
     work: std.atomic.Value(u64) = .init(0), // post count << 16 | next row to claim
     wake: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
@@ -26,8 +26,7 @@ pub const Ahead = struct {
     pub fn create(io: std.Io, cfg: *const Config, p: *const ple.Ple) !?*Ahead {
         if (p.n_heads > max_rows or p.cache == null) return null;
         const a = try std.heap.page_allocator.create(Ahead);
-        a.* = .{ .io = io, .cfg = cfg.*, .p = p, .n = p.n_heads };
-        a.work.raw = a.n; // nothing to claim
+        a.* = .{ .io = io, .cfg = cfg.*, .p = p }; // post 0 has no rows
         for (&a.threads) |*t| {
             t.* = std.Thread.spawn(.{}, worker, .{a}) catch break;
             a.n_threads += 1;
@@ -53,9 +52,22 @@ pub const Ahead = struct {
         var it = ple.RowIds.init(&a.cfg, a.p, hist, token);
         var i: usize = 0;
         while (it.next()) |r| : (i += 1) a.rows[gen & 1][i].store(r, .monotonic);
+        a.publish(gen, i);
+    }
+
+    /// Read these rows (the first max_rows) on the helpers, a post replacing the last.
+    pub fn postRows(a: *Ahead, rows: []const u64) void {
+        const gen = (a.work.load(.monotonic) >> 16) + 1;
+        const n = @min(rows.len, max_rows);
+        for (rows[0..n], 0..) |r, i| a.rows[gen & 1][i].store(r, .monotonic);
+        a.publish(gen, n);
+    }
+
+    fn publish(a: *Ahead, gen: u64, n: usize) void {
+        a.cnt[gen & 1].store(@intCast(n), .monotonic);
         a.work.store(gen << 16, .release);
         _ = a.wake.fetchAdd(1, .release);
-        a.io.futexWake(u32, &a.wake.raw, @intCast(@min(a.n, a.n_threads)));
+        a.io.futexWake(u32, &a.wake.raw, @intCast(@min(n, a.n_threads)));
     }
 
     fn worker(a: *Ahead) void {
@@ -65,7 +77,7 @@ pub const Ahead = struct {
         while (!a.stopping.load(.acquire)) {
             const seen = a.wake.load(.acquire);
             const w = a.work.load(.acquire);
-            if (w & 0xffff >= a.n) {
+            if (w & 0xffff >= a.cnt[(w >> 16) & 1].load(.monotonic)) {
                 a.io.futexWaitUncancelable(u32, &a.wake.raw, seen);
                 continue;
             }

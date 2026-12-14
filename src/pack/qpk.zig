@@ -1,4 +1,6 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const Blake3 = std.crypto.hash.Blake3;
 const XxHash3 = std.hash.XxHash3;
 
@@ -95,7 +97,7 @@ pub const Pack = struct {
 
     pub fn deinit(self: *Pack) void {
         self.allocator.free(self.tensors);
-        if (self.owned_mmap) |m| std.posix.munmap(m);
+        if (self.owned_mmap) |m| vmem.munmap(m);
         self.* = undefined;
     }
 };
@@ -265,10 +267,10 @@ pub fn writeFile(
     try cwd.rename(tmp, cwd, path, io);
 }
 
-fn posixWriteAll(fd: std.posix.fd_t, data: []const u8) !void {
+fn posixWriteAll(fd: libc.fd_t, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
-        const n = std.c.write(fd, data.ptr + off, data.len - off);
+        const n = libc.write(fd, data.ptr + off, data.len - off);
         if (n <= 0) return error.IoFailed;
         off += @intCast(n);
     }
@@ -281,7 +283,7 @@ pub const StreamWriter = struct {
     alloc: std.mem.Allocator,
     out_path: []u8,
     payload_path: [:0]u8,
-    payload_fd: std.posix.fd_t,
+    payload_fd: libc.fd_t,
     descs: std.ArrayList(TensorDesc),
     rel_off: u64 = 0,
 
@@ -291,7 +293,7 @@ pub const StreamWriter = struct {
         const payload_path = try std.fmt.allocPrintSentinel(alloc, "{s}.payload.tmp", .{out_path}, 0);
         errdefer alloc.free(payload_path);
 
-        const fd = std.c.open(payload_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        const fd = libc.open(payload_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o644));
         if (fd < 0) return error.IoFailed;
         return .{
             .alloc = alloc,
@@ -304,10 +306,10 @@ pub const StreamWriter = struct {
 
     pub fn deinit(self: *StreamWriter) void {
         if (self.payload_fd >= 0) {
-            _ = std.c.close(self.payload_fd);
+            _ = libc.close(self.payload_fd);
             self.payload_fd = -1;
         }
-        _ = std.c.unlink(@ptrCast(self.payload_path.ptr));
+        _ = libc.unlink(@ptrCast(self.payload_path.ptr));
         self.descs.deinit(self.alloc);
         self.alloc.free(self.payload_path);
         self.alloc.free(self.out_path);
@@ -380,11 +382,11 @@ pub const StreamWriter = struct {
         const out_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{self.out_path}, 0);
         defer self.alloc.free(out_z);
 
-        var out_fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        var out_fd = libc.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o644));
         if (out_fd < 0) return error.IoFailed;
         errdefer {
-            if (out_fd >= 0) _ = std.c.close(out_fd); // closed already: its number may be reused
-            _ = std.c.unlink(tmp_path.ptr);
+            if (out_fd >= 0) _ = libc.close(out_fd); // closed already: its number may be reused
+            _ = libc.unlink(tmp_path.ptr);
         }
 
         var hasher = Blake3.init(.{});
@@ -406,13 +408,13 @@ pub const StreamWriter = struct {
         }
 
         // Rewind payload temp file and stream-copy in 4 MiB chunks
-        _ = std.c.lseek(self.payload_fd, 0, std.c.SEEK.SET);
+        _ = libc.lseek(self.payload_fd, 0, libc.SEEK.SET);
         const copy_buf = try self.alloc.alloc(u8, 4 * 1024 * 1024);
         defer self.alloc.free(copy_buf);
         var rem: u64 = self.rel_off;
         while (rem > 0) {
             const want: usize = @intCast(@min(rem, copy_buf.len));
-            const nr = std.c.read(self.payload_fd, copy_buf.ptr, want);
+            const nr = libc.read(self.payload_fd, copy_buf.ptr, want);
             if (nr <= 0) return error.IoFailed;
             const got: usize = @intCast(nr);
             try posixWriteAll(out_fd, copy_buf[0..got]);
@@ -429,15 +431,15 @@ pub const StreamWriter = struct {
         var file_hash: [32]u8 = undefined;
         hasher.final(&file_hash);
         try posixWriteAll(out_fd, &file_hash);
-        if (std.c.fsync(out_fd) != 0) return error.IoFailed;
-        _ = std.c.close(out_fd);
+        if (libc.fsync(out_fd) != 0) return error.IoFailed;
+        _ = libc.close(out_fd);
         out_fd = -1;
 
-        _ = std.c.close(self.payload_fd);
+        _ = libc.close(self.payload_fd);
         self.payload_fd = -1;
-        _ = std.c.unlink(@ptrCast(self.payload_path.ptr));
+        _ = libc.unlink(@ptrCast(self.payload_path.ptr));
 
-        if (std.c.rename(tmp_path.ptr, out_z.ptr) != 0) return error.IoFailed;
+        if (libc.rename(tmp_path.ptr, out_z.ptr) != 0) return error.IoFailed;
         return file_bytes;
     }
 };
@@ -450,8 +452,8 @@ pub fn openFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, veri
     const len: usize = @intCast(st.size);
 
     // True file-backed mmap: instant startup & lazy NVMe streaming for 35B+ models and 20GB PLE tables!
-    const mem = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
-    errdefer std.posix.munmap(mem);
+    const mem = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    errdefer vmem.munmap(mem);
 
     var pk = try openMem(allocator, mem[0..len], verify);
     errdefer pk.deinit();

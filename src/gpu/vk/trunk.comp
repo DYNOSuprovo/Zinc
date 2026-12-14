@@ -17,6 +17,32 @@ void main() {
 }
 #endif
 
+// out = x * w / rms(x) for the whole of x (mtp.zig chained draft norm): exact rounding to match math.rmsNorm bit for bit.
+#ifdef K_k_rms_w
+PC { ptr x, w, out_; uint n; float eps; } p;
+shared float s_inv;
+void main() {
+    F32 xx = F32(p.x), ww = F32(p.w), oo = F32(p.out_);
+    if (TID.x == 0u) {
+        precise float ss = 0.f;
+        for (uint i = 0u; i < p.n; i++) {
+            precise float v = xx.v[i];
+            precise float sq = v * v;
+            ss = ss + sq;
+        }
+        precise float mean = divRn(ss, float(p.n)) + p.eps;
+        s_inv = divRn(1.f, sqrtRn(mean));
+    }
+    barrier();
+    float iv = s_inv;
+    for (uint i = TID.x; i < p.n; i += BDIM.x) {
+        precise float a = xx.v[i] * iv;
+        precise float b = a * ww.v[i];
+        oo.v[i] = b;
+    }
+}
+#endif
+
 #ifdef K_k_rank_act
 PC { ptr r; uint n; float inv_hc; } p;
 void main() {
@@ -312,5 +338,321 @@ void main() {
     uint b0 = g * 64;
     F32 gt = F32(p.gt), u = F32(p.u);
     put64q(p.gt, p.xq, p.xs, b0, ln, siluf(gt.v[b0 + ln]) * u.v[b0 + ln], siluf(gt.v[b0 + 32 + ln]) * u.v[b0 + 32 + ln]);
+}
+#endif
+
+// PLE core for one token (ple.zig core(), matvec.cu twin): one workgroup per stream.
+#if defined(K_k_ple_core) || defined(K_k_ple_core_p)
+#ifdef K_k_ple_core_p
+PC { ptr streams, key, value, key1p, query1p, conv1p, convw, scratch, ring, pos_ptr; uint frames, H, hc, K, dil; float eps; } p;
+#else
+PC { ptr streams, key, value, key1p, query1p, conv1p, convw, scratch, ring; uint pos, frames, H, hc, K, dil; float eps; } p;
+#endif
+void main() {
+#ifdef K_k_ple_core_p
+    uint pos = U32(p.pos_ptr).v[0];
+#else
+    uint pos = p.pos;
+#endif
+    uint s = BID.x, H = p.H, H4 = H * p.hc;
+    uint64_t base = uint64_t(s) * H;
+    F32 streams = F32(p.streams + base * 4), key = F32(p.key + base * 4), value = F32(p.value);
+    F32 key1p = F32(p.key1p + base * 4), query1p = F32(p.query1p + base * 4), conv1p = F32(p.conv1p + base * 4);
+    F32 convw = F32(p.convw + base * 4 * uint64_t(p.K)), scratch = F32(p.scratch + base * 4), ring = F32(p.ring);
+    float ss = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) ss += key.v[i] * key.v[i];
+    float inv = inversesqrt(blockSum(ss) / H + p.eps);
+    for (uint i = TID.x; i < H; i += BDIM.x) key.v[i] *= inv * key1p.v[i];
+    ss = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) ss += streams.v[i] * streams.v[i];
+    inv = inversesqrt(blockSum(ss) / H + p.eps);
+    for (uint i = TID.x; i < H; i += BDIM.x) scratch.v[i] = streams.v[i] * inv * query1p.v[i];
+    float d = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) d += key.v[i] * scratch.v[i];
+    float gate = blockSum(d) * inversesqrt(float(H));
+    float mag = sqrt(max(abs(gate), 1e-6f));
+    gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+    float sg = sigm(gate);
+    for (uint i = TID.x; i < H; i += BDIM.x) key.v[i] = sg * value.v[i];
+    ss = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) ss += key.v[i] * key.v[i];
+    inv = inversesqrt(blockSum(ss) / H + p.eps);
+    for (uint i = TID.x; i < H; i += BDIM.x) scratch.v[i] = key.v[i] * inv * conv1p.v[i];
+    for (uint i = TID.x; i < H; i += BDIM.x) {
+        uint ch = s * H + i;
+        float acc = convw.v[i * p.K + p.K - 1] * scratch.v[i];
+        for (uint k = 0; k + 1 < p.K; k++) {
+            uint age = (p.K - 1 - k) * p.dil;
+            uint slot = (pos + p.frames - age) % p.frames;
+            acc += convw.v[i * p.K + k] * ring.v[uint(uint64_t(slot) * H4 + ch)];
+        }
+        streams.v[i] += key.v[i] + siluf(acc);
+        ring.v[uint(uint64_t(pos) * H4 + ch)] = scratch.v[i];
+    }
+}
+#endif
+
+// Multi-token fused inject + RMSNorm + int8 quant (prefill_dev.zig): grid = (hc * n, 1, 1), block = 1024.
+#ifdef K_k_inject_rms_q
+PC { ptr streams, y, shy, scale, inj, w, out_, xq, xs; uint group; float eps; uint hc; } p;
+void main() {
+    uint b = BID.x, t = b / p.hc, s = b % p.hc;
+    uint64_t o = uint64_t(b) * uint64_t(p.group);
+    F32 g = F32(p.streams + o * 4ul);
+    F32 yt = F32(p.y + uint64_t(t) * p.group * 4ul);
+    bool sh = p.shy != 0;
+    F32 shyt = F32(sh ? p.shy + uint64_t(t) * p.group * 4ul : 0ul);
+    float f = F32(p.inj).v[b], sg = sh ? sigm(F32(p.scale).v[t]) : 0.f;
+    if (p.group == 2048u) {
+        uint wp = TID.x >> 5, ln = TID.x & 31u;
+        uint i0 = wp * 64u + ln, i1 = i0 + 32u;
+        float v0 = g.v[i0] + f * (sh ? yt.v[i0] + sg * shyt.v[i0] : yt.v[i0]);
+        float v1 = g.v[i1] + f * (sh ? yt.v[i1] + sg * shyt.v[i1] : yt.v[i1]);
+        g.v[i0] = v0;
+        g.v[i1] = v1;
+        float inv = inversesqrt(blockSum(v0 * v0 + v1 * v1) / 2048.f + p.eps);
+        F32 ww = F32(p.w + uint64_t(s) * 2048ul * 4ul);
+        put64q(p.out_ + o * 4ul, p.xq + o, p.xs + (o / 64ul) * 4ul, wp * 64u, ln, v0 * inv * ww.v[i0], v1 * inv * ww.v[i1]);
+        return;
+    }
+    float ss = 0.f;
+    for (uint i = TID.x; i < p.group; i += BDIM.x) {
+        float v = g.v[i] + f * (sh ? yt.v[i] + sg * shyt.v[i] : yt.v[i]);
+        g.v[i] = v;
+        ss += v * v;
+    }
+    memoryBarrierBuffer();
+    float inv = inversesqrt(blockSum(ss) / float(p.group) + p.eps);
+    normQ(g, F32(p.w + uint64_t(s) * p.group * 4ul), p.out_ + o * 4ul, p.xq + o, p.xs + (o / 64ul) * 4ul, 0u, p.group, inv);
+}
+#endif
+
+// One-CTA-per-token fused inject + RMSNorm + int8 quant for hc = 4, group = 2048: grid = (n, 1, 1), block = 256.
+#ifdef K_k_inject_rms_q4
+PC { ptr streams, y, shy, scale, inj, w, out_, xq, xs; float eps; } p;
+shared float part4[4][8];
+uint pack4q(vec4 a, float iv) {
+    return (uint(int(roundEven(a.x * iv))) & 0xffu) |
+           ((uint(int(roundEven(a.y * iv))) & 0xffu) << 8) |
+           ((uint(int(roundEven(a.z * iv))) & 0xffu) << 16) |
+           ((uint(int(roundEven(a.w * iv))) & 0xffu) << 24);
+}
+void main() {
+    uint t = BID.x, wp = TID.x >> 5, ln = TID.x & 31u;
+    uint b0 = (wp * 2u) * 128u + ln * 4u, b1 = b0 + 128u;
+    uint64_t yt = p.y + uint64_t(t) * 2048ul * 4;
+    vec4 d0 = F32x4(yt + uint64_t(b0) * 4).v[0];
+    vec4 d1 = F32x4(yt + uint64_t(b1) * 4).v[0];
+    if (p.shy != 0) {
+        uint64_t shyt = p.shy + uint64_t(t) * 2048ul * 4;
+        float sg = sigm(F32(p.scale).v[t]);
+        d0 += sg * F32x4(shyt + uint64_t(b0) * 4).v[0];
+        d1 += sg * F32x4(shyt + uint64_t(b1) * 4).v[0];
+    }
+    F32 inp = F32(p.inj + uint64_t(t) * 4ul * 4);
+    vec4 sv0[4], sv1[4];
+    for (uint s = 0; s < 4u; s++) {
+        uint64_t o = (uint64_t(t) * 4ul + uint64_t(s)) * 2048ul;
+        uint64_t g = p.streams + o * 4;
+        float f = inp.v[s];
+        vec4 v0 = F32x4(g + uint64_t(b0) * 4).v[0] + f * d0;
+        vec4 v1 = F32x4(g + uint64_t(b1) * 4).v[0] + f * d1;
+        F32x4(g + uint64_t(b0) * 4).v[0] = v0;
+        F32x4(g + uint64_t(b1) * 4).v[0] = v1;
+        sv0[s] = v0;
+        sv1[s] = v1;
+        float ss = warpSum(dot(v0, v0) + dot(v1, v1));
+        if (ln == 0u) part4[s][wp] = ss;
+    }
+    barrier();
+    for (uint s = 0; s < 4u; s++) {
+        uint64_t o = (uint64_t(t) * 4ul + uint64_t(s)) * 2048ul;
+        float tot = part4[s][0] + part4[s][1] + part4[s][2] + part4[s][3] +
+                    part4[s][4] + part4[s][5] + part4[s][6] + part4[s][7];
+        float inv = inversesqrt(tot / 2048.f + p.eps);
+        uint64_t ww = p.w + uint64_t(s) * 2048ul * 4;
+        vec4 a0 = sv0[s] * inv * F32x4(ww + uint64_t(b0) * 4).v[0];
+        vec4 a1 = sv1[s] * inv * F32x4(ww + uint64_t(b1) * 4).v[0];
+        F32x4(p.out_ + (o + b0) * 4).v[0] = a0;
+        F32x4(p.out_ + (o + b1) * 4).v[0] = a1;
+        float m0 = subgroupClusteredMax(max(max(abs(a0.x), abs(a0.y)), max(abs(a0.z), abs(a0.w))), 16u);
+        float m1 = subgroupClusteredMax(max(max(abs(a1.x), abs(a1.y)), max(abs(a1.z), abs(a1.w))), 16u);
+        float iv0 = (m0 > 0.f && !isinf(m0) && !isnan(m0)) ? divRn(127.f, m0) : 0.f;
+        float iv1 = (m1 > 0.f && !isinf(m1) && !isnan(m1)) ? divRn(127.f, m1) : 0.f;
+        U32(p.xq + o + b0).v[0] = pack4q(a0, iv0);
+        U32(p.xq + o + b1).v[0] = pack4q(a1, iv1);
+        if ((ln & 15u) == 0u) {
+            F32(p.xs + ((o + b0) / 64ul) * 4).v[0] = divRn(m0, 127.f);
+            F32(p.xs + ((o + b1) / 64ul) * 4).v[0] = divRn(m1, 127.f);
+        }
+    }
+}
+#endif
+
+// Multi-token fused MoE scaled shared add + stream inject.
+#ifdef K_k_moe_inject_n
+PC { ptr streams, y, shy, scale, inj; uint H, hc, n; } p;
+void main() {
+    uint idx = GIDX;
+    if (idx >= p.H * p.n) return;
+    uint t = idx / p.H, j = idx - t * p.H;
+    float val = F32(p.y).v[idx] + sigm(F32(p.scale).v[t]) * F32(p.shy).v[idx];
+    uint64_t st = p.streams + (uint64_t(t) * p.hc * p.H + j) * 4;
+    F32 inp = F32(p.inj + uint64_t(t) * p.hc * 4);
+    for (uint s = 0; s < p.hc; s++) F32(st + uint64_t(s) * p.H * 4).v[0] += inp.v[s] * val;
+}
+#endif
+
+// k_mix then k_quant_x for n tokens, H a multiple of 64.
+#ifdef K_k_mix_qn
+PC { ptr normed, gate, out_, xq, xs; uint H, hc, n; } p;
+void main() {
+    uint g = BID.x * (BDIM.x / 32u) + TID.x / 32u, ln = TID.x & 31u, H = p.H;
+    if (g * 64u >= H * p.n) return;
+    uint t = (g * 64u) / H, j0 = (g * 64u) % H + ln, j1 = j0 + 32u;
+    F32 nr = F32(p.normed + uint64_t(t) * p.hc * H * 4);
+    F32 gt = F32(p.gate + uint64_t(t) * p.hc * H * 4);
+    float s0 = 0.f, s1 = 0.f;
+    for (uint k = 0; k < p.hc; k++) {
+        s0 += sigm(gt.v[k * H + j0]) * nr.v[k * H + j0];
+        s1 += sigm(gt.v[k * H + j1]) * nr.v[k * H + j1];
+    }
+    put64q(p.out_, p.xq, p.xs, g * 64u, ln, s0 / float(p.hc), s1 / float(p.hc));
+}
+#endif
+
+// Batched PLE norms + gated value + conv-in norm for n tokens: grid (n, hc), block 256.
+#ifdef K_k_ple_norms_n
+PC { ptr streams, key, value, key1p, query1p, conv1p, cin; uint H, hc; float eps; } p;
+void main() {
+    uint t = BID.x, s = BID.y, H = p.H;
+    uint64_t H4 = uint64_t(H) * p.hc;
+    uint64_t base = (uint64_t(t) * H4 + uint64_t(s) * H) * 4;
+    uint64_t woff = uint64_t(s) * H * 4;
+    uint64_t voff = uint64_t(t) * H * 4;
+    F32 st = F32(p.streams + base), ky = F32(p.key + base), vl = F32(p.value + voff);
+    F32 k1 = F32(p.key1p + woff), q1 = F32(p.query1p + woff), c1 = F32(p.conv1p + woff), ci = F32(p.cin + base);
+    if (H <= 2048u) {
+        float kv[8], qv[8];
+        float ssk = 0.f, ssq = 0.f;
+        for (uint e = 0; e < 8u; e++) {
+            uint i = TID.x + 256u * e;
+            float k = i < H ? ky.v[i] : 0.f;
+            float q = i < H ? st.v[i] : 0.f;
+            kv[e] = k;
+            qv[e] = q;
+            ssk += k * k;
+            ssq += q * q;
+        }
+        float inv_k = divRn(1.f, sqrtRn(divRn(blockSum(ssk), float(H)) + p.eps));
+        float inv_q = divRn(1.f, sqrtRn(divRn(blockSum(ssq), float(H)) + p.eps));
+        float d = 0.f;
+        for (uint e = 0; e < 8u; e++) {
+            uint i = TID.x + 256u * e;
+            if (i < H) d += (kv[e] * inv_k * k1.v[i]) * (qv[e] * inv_q * q1.v[i]);
+        }
+        float gate = blockSum(d) * divRn(1.f, sqrtRn(float(H)));
+        float mag = sqrtRn(max(abs(gate), 1e-6f));
+        gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+        float sg = sigm(gate);
+        float ssv = 0.f;
+        for (uint e = 0; e < 8u; e++) {
+            uint i = TID.x + 256u * e;
+            float v = i < H ? sg * vl.v[i] : 0.f;
+            kv[e] = v;
+            if (i < H) ky.v[i] = v;
+            ssv += v * v;
+        }
+        float inv_c = divRn(1.f, sqrtRn(divRn(blockSum(ssv), float(H)) + p.eps));
+        for (uint e = 0; e < 8u; e++) {
+            uint i = TID.x + 256u * e;
+            if (i < H) ci.v[i] = kv[e] * inv_c * c1.v[i];
+        }
+        return;
+    }
+    float ssk = 0.f, ssq = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) {
+        float k = ky.v[i], q = st.v[i];
+        ssk += k * k;
+        ssq += q * q;
+    }
+    float inv_k = divRn(1.f, sqrtRn(divRn(blockSum(ssk), float(H)) + p.eps));
+    float inv_q = divRn(1.f, sqrtRn(divRn(blockSum(ssq), float(H)) + p.eps));
+    float d = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) d += (ky.v[i] * inv_k * k1.v[i]) * (st.v[i] * inv_q * q1.v[i]);
+    float gate = blockSum(d) * divRn(1.f, sqrtRn(float(H)));
+    float mag = sqrtRn(max(abs(gate), 1e-6f));
+    gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+    float sg = sigm(gate);
+    float ssv = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) {
+        float v = sg * vl.v[i];
+        ky.v[i] = v;
+        ssv += v * v;
+    }
+    float inv_c = divRn(1.f, sqrtRn(divRn(blockSum(ssv), float(H)) + p.eps));
+    for (uint i = TID.x; i < H; i += BDIM.x) ci.v[i] = ky.v[i] * inv_c * c1.v[i];
+}
+#endif
+
+// Batched PLE causal depthwise conv + residual add into streams for n tokens.
+#ifdef K_k_ple_conv_n
+PC { ptr streams, key, cin, convw, ring; uint next0, frames, H4, K, dil, n; } p;
+void main() {
+    uint ch = GIDX;
+    if (ch >= p.H4) return;
+    uint t0 = BID.y * 8u, t1 = min(t0 + 8u, p.n);
+    float w[16];
+    F32 cw = F32(p.convw + uint64_t(ch) * p.K * 4);
+    for (uint k = 0; k < p.K; k++) w[k] = cw.v[k];
+    for (uint t = t0; t < t1; t++) {
+        uint64_t idx = uint64_t(t) * p.H4 + ch;
+        float acc = w[p.K - 1u] * F32(p.cin + idx * 4).v[0];
+        for (uint k = 0; k + 1u < p.K; k++) {
+            uint age = (p.K - 1u - k) * p.dil;
+            float v = age <= t
+                ? F32(p.cin + (uint64_t(t - age) * p.H4 + ch) * 4).v[0]
+                : F32(p.ring + (uint64_t(((p.next0 + t) % p.frames + p.frames - age) % p.frames) * p.H4 + ch) * 4).v[0];
+            acc += w[k] * v;
+        }
+        F32(p.streams + idx * 4).v[0] += F32(p.key + idx * 4).v[0] + siluf(acc);
+    }
+}
+#endif
+
+// Advance resident VRAM PLE ring with the last min(n, frames) rows of cin.
+#ifdef K_k_ple_ring_n
+PC { ptr cin, ring; uint next0, frames, H4, n; } p;
+void main() {
+    uint ch = GIDX;
+    if (ch >= p.H4) return;
+    uint keep = min(p.n, p.frames);
+    uint t = (p.n - keep) + BID.y;
+    uint slot = (p.next0 + t) % p.frames;
+    F32(p.ring + (uint64_t(slot) * p.H4 + ch) * 4).v[0] = F32(p.cin + (uint64_t(t) * p.H4 + ch) * 4).v[0];
+}
+#endif
+
+// Expand compact BF16 embeddings [n][H] to F32 hc streams [n][hc][H] in VRAM.
+#ifdef K_k_embed_bf16_expand
+PC { ptr src, streams; uint H, hc, n; } p;
+void main() {
+    uint j = GIDX, t = BID.y;
+    if (j >= p.H || t >= p.n) return;
+    float v = bf(uint(U16(p.src + (uint64_t(t) * p.H + j) * 2).v[0]));
+    uint64_t dst = p.streams + (uint64_t(t) * p.hc * p.H + j) * 4;
+    for (uint s = 0; s < p.hc; s++) F32(dst + uint64_t(s) * p.H * 4).v[0] = v;
+}
+#endif
+
+// Expand compact F32 embeddings [n][H] to hc streams [n][hc][H] in VRAM.
+#ifdef K_k_embed_f32_expand
+PC { ptr src, streams; uint H, hc, n; } p;
+void main() {
+    uint j = GIDX, t = BID.y;
+    if (j >= p.H || t >= p.n) return;
+    float v = F32(p.src + (uint64_t(t) * p.H + j) * 4).v[0];
+    uint64_t dst = p.streams + (uint64_t(t) * p.hc * p.H + j) * 4;
+    for (uint s = 0; s < p.hc; s++) F32(dst + uint64_t(s) * p.H * 4).v[0] = v;
 }
 #endif

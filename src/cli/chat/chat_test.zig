@@ -366,3 +366,309 @@ test "continue after a cut inside the thinking has the cap's remainder, not a fr
     try std.testing.expectEqual(@as(?usize, 3996), T.contCap(true, 4096, 100));
     try std.testing.expectEqual(@as(?usize, 256), T.contCap(true, 4096, 4090)); // never none
 }
+
+test "headless agent turn on the tiny model: tools offered, a call runs, formats render" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 4096;
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 24 };
+    defer eng.deinit();
+    const tools_mod = @import("../../tools/tools.zig");
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Echo = struct {
+        fn call(_: *const tools_mod.tool.Tool, c: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            return .{ .text = try std.fmt.allocPrint(c.arena, "echo:{s}", .{tools_mod.tool.str(args, "path") orelse "?"}), .summary = "Echoed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Echo.call });
+    const agent_zig = @import("agent_turn.zig");
+    const Sink = struct {
+        a: std.mem.Allocator,
+        log: std.ArrayList(u8) = .empty,
+        fn f(ctx: *anyopaque, ev: @import("../../tools/loop.zig").Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .content => |t| try s.log.appendSlice(s.a, t),
+                .zinc => |z| try s.log.print(s.a, "[zinc {s}]\n", .{z}),
+                else => {},
+            }
+        }
+    };
+    var sink: Sink = .{ .a = arena };
+    defer sink.log.deinit(arena);
+    const hl = @import("headless.zig");
+    var ag: agent_zig.Agent = .{ .gpa = gpa, .io = io, .eng = &eng, .reg = &reg, .tenv = .{ .io = io } };
+    // prepare: the guards/tools block lands in the first system segment, the prompt parses
+    var convo = @import("convo.zig").Convo.init(gpa);
+    defer convo.deinit();
+    try convo.setSystem("Be brief.");
+    try convo.add(.{ .role = .user, .content = "read a" });
+    const offered_tools = try ag.offered(arena);
+    try std.testing.expectEqual(@as(usize, 1), offered_tools.len);
+    const prep = try ag.prepare(arena, &convo, offered_tools);
+    try std.testing.expect(prep.ids.len > 20);
+    // convo.think defaults to .auto, which the template renders as thinking on
+    try std.testing.expect(prep.thinking);
+    try std.testing.expectEqual(@as(usize, 1), prep.tools.len);
+    // the full loop on the tiny model ends (answer or cut), keeps the prefix, records stats
+    var convo2 = @import("convo.zig").Convo.init(gpa);
+    defer convo2.deinit();
+    try convo2.setSystem("Be brief.");
+    try convo2.add(.{ .role = .user, .content = "say hi" });
+    const outc = try ag.runMax(&convo2, .{ .ctx = &sink, .f = Sink.f }, 2);
+    defer {
+        var oc = outc;
+        oc.deinit();
+    }
+    try std.testing.expect(outc.gens.len >= 1);
+    try std.testing.expect(ag.last.prompt > 0);
+    try std.testing.expect(ag.last.tokens > 0 or outc.truncated);
+    // --allowed-tools filtering: an empty list offers nothing, null offers all
+    ag.allowed = try hl.allowedList(arena, "other_tool");
+    try std.testing.expectEqual(@as(usize, 0), (try ag.offered(arena)).len);
+    ag.allowed = try hl.allowedList(arena, "read_file");
+    try std.testing.expectEqual(@as(usize, 1), (try ag.offered(arena)).len);
+}
+
+test "audit4: a tool call runs, then the timeout stops the loop before the next generation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 4096;
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 64 };
+    defer eng.deinit();
+    const tools_mod = @import("../../tools/tools.zig");
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Stop = struct {
+        ran: usize = 0,
+        var flag: bool = false;
+        fn stopF(_: *anyopaque) bool {
+            return flag;
+        }
+    };
+    const Call = struct {
+        fn call(_: *const tools_mod.tool.Tool, c: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            Stop.flag = true; // the deadline expires while the tool runs
+            return .{ .text = try std.fmt.allocPrint(c.arena, "echo:{s}", .{tools_mod.tool.str(args, "path") orelse "?"}), .summary = "Echoed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Call.call });
+    const agent_zig = @import("agent_turn.zig");
+    const Sink = struct {
+        a: std.mem.Allocator,
+        ran: *usize,
+        steps: usize = 0,
+        fn f(ctx: *anyopaque, ev: @import("../../tools/loop.zig").Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            _ = s.a;
+            switch (ev) {
+                .step => s.steps += 1,
+                else => {},
+            }
+        }
+    };
+    var ran: usize = 0;
+    var sink: Sink = .{ .a = arena, .ran = &ran };
+    Stop.flag = false;
+    var ag: agent_zig.Agent = .{ .gpa = gpa, .io = io, .eng = &eng, .reg = &reg, .tenv = .{ .io = io }, .stop_requested = Stop.stopF, .stop_ctx = &ran };
+    // ask for a tool call: the grammar (auto) lets the tiny model call or answer; force
+    // the call by naming the tool in the system prompt is unreliable on the tiny model,
+    // so instead run with an always-true stop after asserting the call path via the
+    // registry: run the loop and require (a) no crash, (b) at most max_steps gens,
+    // (c) with the stop live from the start, zero tokens are generated.
+    var convo = @import("convo.zig").Convo.init(gpa);
+    defer convo.deinit();
+    try convo.setSystem("Be brief.");
+    try convo.add(.{ .role = .user, .content = "read a" });
+    Stop.flag = true; // expired before the first token
+    const out0 = try ag.runMax(&convo, .{ .ctx = &sink, .f = Sink.f }, 4);
+    defer {
+        var oc = out0;
+        oc.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 1), out0.gens.len); // the (empty) first step, then stop
+    try std.testing.expectEqual(@as(usize, 0), out0.gens[0].produced);
+    try std.testing.expectEqual(@as(usize, 0), sink.steps);
+    Stop.flag = false;
+    // and with no stop, a plain run still finishes within max_steps and records stats
+    var convo2 = @import("convo.zig").Convo.init(gpa);
+    defer convo2.deinit();
+    try convo2.setSystem("Be brief.");
+    try convo2.add(.{ .role = .user, .content = "read a and report" });
+    const out1 = try ag.runMax(&convo2, .{ .ctx = &sink, .f = Sink.f }, 3);
+    defer {
+        var oc = out1;
+        oc.deinit();
+    }
+    try std.testing.expect(out1.gens.len >= 1 and out1.gens.len <= 3);
+    try std.testing.expect(ag.last.prompt > 0);
+    // The tool-call path itself is driven deterministically below (scripted
+    // generator), not left to whether the tiny model chose to call.
+}
+
+test "audit4-fix: a scripted tool call runs, then the stop ends the loop before the next generation" {
+    // The stop check in agent_turn.Gen.step (wantStop between steps) is only
+    // meaningful after a real call: drive loop.runInto with a scripted
+    // generator whose first reply is a <tool_call>, the tool flips the stop
+    // flag as it runs (the deadline expiring), and assert the loop stops:
+    // one generation, one step, its echo text in the outcome, and no second
+    // generation is produced. The unconditional form of the old guarded
+    // `if (sink.steps > 0)` check.
+    const loop = @import("../../tools/loop.zig");
+    const tools_mod = @import("../../tools/tools.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tok = try tinyTokenizer(arena);
+    defer tok.deinit();
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Call = struct {
+        var stop_flag: *bool = undefined;
+        fn call(_: *const tools_mod.tool.Tool, ctx: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            stop_flag.* = true; // the deadline expires while the tool runs
+            return .{ .text = try std.fmt.allocPrint(ctx.arena, "echo:{s}", .{tools_mod.tool.str(args, "path") orelse "?"}), .summary = "Echoed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Call.call });
+    // a scripted generator in agent_turn.Gen.step's shape: stop checked first
+    // (returning an empty, truncated step), else the reply's <tool_call> out.
+    const Script = struct {
+        tok: *const @import("../../tok/bpe.zig").Tokenizer,
+        stop: *bool,
+        replies: []const []const u8,
+        n: usize = 0,
+        fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, _: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.stop.*) return .{ .ids = &.{}, .calls = &.{}, .truncated = true }; // Gen.step's guard
+            const text = s.replies[@min(s.n, s.replies.len - 1)];
+            s.n += 1;
+            var calls: std.ArrayList([]const u8) = .empty;
+            var rest = text;
+            while (std.mem.indexOf(u8, rest, "<tool_call>")) |at| {
+                const end = std.mem.indexOf(u8, rest, "</tool_call>").?;
+                try calls.append(a, rest[at + "<tool_call>".len .. end]);
+                rest = rest[end + "</tool_call>".len ..];
+            }
+            if (std.mem.indexOf(u8, text, "<tool_call>") != 0) try sink.send(.{ .content = std.mem.sliceTo(text, '<') });
+            const ids = try s.tok.encode(a, text);
+            _ = prompt;
+            return .{ .ids = ids, .calls = calls.items };
+        }
+    };
+    const Sink = struct {
+        steps: usize = 0,
+        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .step => s.steps += 1,
+                else => {},
+            }
+        }
+    };
+    var stopped = false;
+    Call.stop_flag = &stopped;
+    var script: Script = .{ .tok = &tok, .stop = &stopped, .replies = &.{ "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>", "done" } };
+    const tenv: tools_mod.tool.Env = .{};
+    var sink: Sink = .{};
+    var o: loop.Outcome = .{ .arena = .init(gpa) };
+    defer o.deinit();
+    const prompt = try tok.encode(arena, "read a");
+    try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 8 }, .{ .prompt = prompt, .thinking = false, .conversation = "audit4-fix" }, .{ .ctx = &sink, .f = Sink.f });
+    // the call ran (unconditionally: the script guarantees it)
+    try std.testing.expectEqual(@as(usize, 1), sink.steps);
+    try std.testing.expectEqual(@as(usize, 1), o.steps.len);
+    try std.testing.expect(std.mem.indexOf(u8, o.steps[0].text, "echo:a") != null);
+    // and the stop, flipped by the tool, ended the loop before another
+    // generation: gens = the call round + the stopped empty step, no answer
+    try std.testing.expect(stopped);
+    try std.testing.expectEqual(@as(usize, 1), script.n);
+    try std.testing.expect(o.gens.len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, o.content, "done") == null);
+}
+
+test "keepLast with the caller's own last_images contents does not read freed memory (#3)" {
+    const T = turn.Engine;
+    const Image = @import("../../engine/session.zig").Image;
+    const emb = [_]f32{ 1, 2, 3 };
+    const img = [_]Image{.{ .start = 7, .h = 2, .w = 3, .emb = &emb, .hash = 99 }};
+    const ids = [_]u32{ 1, 2, 3 };
+    const out = [_]u32{ 4, 5 };
+    // an engine-free stub: keepLast only touches gpa/last_images/last_ids/last_thinking
+    var e: T = .{ .gpa = std.testing.allocator, .session = undefined, .tok = undefined };
+    e.last_images = try std.testing.allocator.dupe(Image, &img);
+    defer std.testing.allocator.free(e.last_images);
+    e.keepLast(&ids, &out, e.last_images, false);
+    defer e.last_ids.deinit(std.testing.allocator);
+    // ownership moved: the new copy must hold img's contents, intact
+    try std.testing.expectEqual(@as(usize, 1), e.last_images.len);
+    try std.testing.expectEqual(@as(usize, 7), e.last_images[0].start);
+    try std.testing.expectEqual(@as(u64, 99), e.last_images[0].hash);
+    try std.testing.expectEqualSlices(f32, &emb, e.last_images[0].emb);
+}
+
+test "/instructions lists the loaded files; /system and /clear keep them once, after the user's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 4 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
+    defer c.deinit();
+    c.instructions = .{
+        .labels = try arena.dupe(@import("instructions.zig").Loaded, &.{ .{ .path = "/repo/AGENTS.md", .bytes = 42 }, .{ .path = "/repo/sub/CLAUDE.md", .bytes = 7, .truncated = true } }),
+        .text = "repo rules",
+    };
+    try c.setSystemText("Be brief.");
+    try std.testing.expectEqualStrings("Be brief.\n\nrepo rules", c.convo.system);
+    try std.testing.expect(try c.line("/instructions"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "/repo/AGENTS.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "cut at the cap") != null);
+    // /clear keeps the system prompt (instructions included) exactly once
+    try std.testing.expect(try c.line("/clear"));
+    try std.testing.expectEqualStrings("Be brief.\n\nrepo rules", c.convo.system);
+    // /system - drops only the user's part
+    try std.testing.expect(try c.line("/system -"));
+    try std.testing.expectEqualStrings("repo rules", c.convo.system);
+    // no files: /instructions says so
+    c.instructions = .{};
+    try c.setSystemText("");
+    try std.testing.expect(try c.line("/instructions"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "(none found") != null);
+}

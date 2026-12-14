@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
@@ -14,6 +15,8 @@ const usage =
     \\  The first runs the original weights (or --experts) over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
     \\  agreement and perplexity.
+    \\  --skip N (save and compare alike): the first N tokens are prefilled, not measured, so a
+    \\  long context costs a prefill and 1 MB a measured token (KL at 128K: --tokens 131328 --skip 131072).
     \\  --xsens: KL with each layer's gate_up or down one format lower (kld_xsens.zig), for zn
     \\  alloc. The file must be the GPTQ base the error table was measured beside (same rotation).
     \\       zn kld --model DIR --texts DIR --save-topk OUT [--tokens 12800] [--window 2048] [--topk 64]
@@ -24,8 +27,89 @@ const usage =
     \\  with 95% intervals; --baseline: exit 3 when KL rises above the baseline's upper bound.
     \\  --prefill N: the first N tokens go in as a prompt (the GPU-resident prefill), the rest are
     \\  scored step by step from the last of them: the KL the prefill path leaves.
+    \\  --route-bias EPS (compare only): ZINC_ROUTE_BIAS for this run (0: off, the default):
+    \\  KL against eps>0 measures the mild cache-aware routing trade. Reports the swaps made;
+    \\  decode with --batch 1 to see the decode effect (ZINC_XROUTE=1 / GPU_LOOP for VRAM hits).
+    \\
+    \\       zn kld --model DIR --experts-a A --experts-b B --ref-topk OUT [--json OUT] [--rows N] [--resamples N] [--seed N]
+    \\       zn kld --model DIR --experts A --env-a KV=V --env-b KV=W --ref-topk OUT [--rows N]
+    \\  Paired mode (docs/04): A and B on the SAME cached rows; per-row delta B-A with a
+    \\  paired bootstrap 95% interval (rows; a window-block interval rides along), plus
+    \\  the top-1-agreement delta. --rows N caps the rows a domain (default 65536, sized
+    \\  for a 0.005 delta; 0 = every row in the reference). Env candidates share one
+    \\  experts file (--experts, or the package's) and differ only in the named switch.
+    \\  --env-a is also accepted as --kv-a (ZINC_KV); any NAME=VALUE works.
     \\
 ;
+
+/// Tokens prefilled before the measured positions (--skip).
+pub var skip: usize = 0;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
+
+/// NAME=value: set NAME for this process (an empty value or `<unset>` removes it). Both
+/// halves are copied out NUL-terminated: inside "NAME=value" the name is not, and setenv
+/// refuses a name with '=' (so env mode once compared a switch with itself).
+fn setEnvPair(spec: ?[]const u8) void {
+    const s = spec orelse return;
+    const eq = std.mem.indexOfScalar(u8, s, '=') orelse return;
+    var nb: [128:0]u8 = undefined;
+    var vb: [512:0]u8 = undefined;
+    if (eq == 0 or eq >= nb.len or s.len - eq - 1 >= vb.len) return;
+    @memcpy(nb[0..eq], s[0..eq]);
+    nb[eq] = 0;
+    const val = s[eq + 1 ..];
+    @memcpy(vb[0..val.len], val);
+    vb[val.len] = 0;
+    const unset = val.len == 0 or std.mem.eql(u8, val, "<unset>");
+    if (@import("builtin").os.tag == .windows) {
+        _ = _putenv_s(nb[0..eq :0], if (unset) "" else vb[0..val.len :0]);
+    } else if (unset) {
+        _ = unsetenv(nb[0..eq :0]);
+    } else {
+        _ = setenv(nb[0..eq :0], vb[0..val.len :0], 1);
+    }
+}
+
+test "setEnvPair sets NAME (not NAME=value) and removes it" {
+    setEnvPair("ZINC_KLD_PAIR_TEST=nvfp4");
+    try std.testing.expectEqualStrings("nvfp4", std.mem.span(std.c.getenv("ZINC_KLD_PAIR_TEST").?));
+    setEnvPair("ZINC_KLD_PAIR_TEST=<unset>");
+    try std.testing.expect(std.c.getenv("ZINC_KLD_PAIR_TEST") == null);
+}
+
+fn kvFromEnv() @import("../engine/state.zig").KvCodec {
+    const v = std.c.getenv("ZINC_KV") orelse return .bf16;
+    return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
+}
+
+const PairedCtx = struct {
+    model: *engine.Model,
+    st: *engine.State,
+    bytes: [2]?[]const u8,
+    env: [2]?[]const u8,
+    files: bool,
+
+    fn attach(self: *@This(), which: usize) anyerror!void {
+        if (self.files) {
+            const b = self.bytes[which].?;
+            if (b.len >= 4 and std.mem.eql(u8, b[0..4], "Q4ZB")) {
+                try engine.bpx.attach(self.model, b);
+            } else {
+                _ = try engine.xfile.attach(self.model, b);
+            }
+            return;
+        }
+        setEnvPair(self.env[which]);
+        self.st.kv_codec = kvFromEnv();
+    }
+    fn attachFn(ptr: *anyopaque, which: usize) anyerror!void {
+        const self: *PairedCtx = @ptrCast(@alignCast(ptr));
+        try self.attach(which);
+    }
+};
 
 pub const Header = extern struct {
     magic: [4]u8 = "Q4ZL".*,
@@ -45,7 +129,7 @@ pub fn refIds(ref: []const u8, vocab: usize, fp: u64) ?[]align(1) const u32 {
     const id_bytes = n * @sizeOf(u32);
     const pos_bytes = std.math.mul(usize, vocab, @sizeOf(f32)) catch return null;
     const base = @sizeOf(Header) + id_bytes;
-    if (base > ref.len or (std.math.mul(usize, n - 1, pos_bytes) catch return null) != ref.len - base) return null;
+    if (n < skip + 2 or base > ref.len or (std.math.mul(usize, n - 1 - skip, pos_bytes) catch return null) != ref.len - base) return null;
     return std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..base]);
 }
 
@@ -63,29 +147,99 @@ fn top5(x: []const f32) [5]usize {
     return t;
 }
 
+fn argmaxTop(x: []const f32) usize {
+    var best: usize = 0;
+    for (x, 0..) |v, i| {
+        if (v > x[best]) best = i;
+    }
+    return best;
+}
+
+pub const buckets = [_]struct { lo: usize, hi: usize, name: []const u8 }{
+    .{ .lo = 0, .hi = 1024, .name = "0-1k" },
+    .{ .lo = 1024, .hi = 4096, .name = "1-4k" },
+    .{ .lo = 4096, .hi = 16384, .name = "4-16k" },
+    .{ .lo = 16384, .hi = std.math.maxInt(usize), .name = "16k+" },
+};
+
+pub fn bucketOf(pos: usize) ?usize {
+    for (buckets, 0..) |b, i| {
+        if (pos >= b.lo and pos < b.hi) return i;
+    }
+    return null;
+}
+
 /// One comparison: the Report zn kld prints, plus top-5 agreement and non-finite logits.
 pub const Result = struct {
     rep: engine.kld.Report = .{},
     top5_has: usize = 0, // the reference's top token is in this model's top 5
     top5_shared: usize = 0, // sum of |top5(ref) & top5(got)|
     nonfinite: usize = 0, // positions with a NaN or infinite logit (kl() reads those as 0)
+    first_pos: usize = 0, // position of rep.kls[0] in the token stream (0 unless --skip/prefill)
+    bk: [buckets.len]std.ArrayList(f64) = @splat(.empty),
+    b_top1: [buckets.len]usize = @splat(0),
+    b_nll_ref: [buckets.len]f64 = @splat(0),
+    b_nll_got: [buckets.len]f64 = @splat(0),
 
     pub fn deinit(r: *Result, gpa: std.mem.Allocator) void {
         r.rep.deinit(gpa);
+        for (&r.bk) |*b| b.deinit(gpa);
     }
 
-    pub fn add(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32) !void {
+    pub fn addAt(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32, pos: usize) !void {
         for (got) |v| if (!std.math.isFinite(v)) {
             r.nonfinite += 1;
             break;
         };
-        try r.rep.add(gpa, want, got, next);
+        const kl_v = try r.rep.addKl(gpa, want, got, next);
         const a = top5(want);
         const b = top5(got);
         if (std.mem.indexOfScalar(usize, &b, a[0]) != null) r.top5_has += 1;
         for (a) |x| {
             if (std.mem.indexOfScalar(usize, &b, x) != null) r.top5_shared += 1;
         }
+        if (bucketOf(pos)) |bi| {
+            try r.bk[bi].append(gpa, kl_v);
+            if (argmaxTop(want) == argmaxTop(got)) r.b_top1[bi] += 1;
+            r.b_nll_ref[bi] += engine.kld.nll(want, next);
+            r.b_nll_got[bi] += engine.kld.nll(got, next);
+        }
+    }
+
+    /// Per-bucket summaries (sorts each bucket's KLs; the pooled reply stays usable).
+    pub fn bucketSummaries(r: *Result) [buckets.len]Summary {
+        var out: [buckets.len]Summary = @splat(.{});
+        for (&r.bk, &out, 0..) |*b, *s, bi| {
+            const k = b.items;
+            if (k.len == 0) continue;
+            std.mem.sort(f64, k, {}, std.sort.asc(f64));
+            var sum: f64 = 0;
+            for (k) |v| sum += v;
+            const n = k.len;
+            const nf: f64 = @floatFromInt(n);
+            s.* = .{
+                .positions = n,
+                .kl_mean = sum / nf,
+                .kl_median = k[n / 2],
+                .kl_p99 = k[(n * 99) / 100],
+                .kl_max = k[n - 1],
+                .top1 = @as(f64, @floatFromInt(r.b_top1[bi])) / nf,
+                .ppl_ref = @exp(r.b_nll_ref[bi] / nf),
+                .ppl_got = @exp(r.b_nll_got[bi] / nf),
+            };
+        }
+        return out;
+    }
+
+    /// Perplexity of the reference on its own text (its kls order does not matter).
+    pub fn refPpl(r: *const Result) f64 {
+        const n = r.rep.kls.items.len;
+        if (n == 0) return 0;
+        return @exp(r.rep.nll_ref / @as(f64, @floatFromInt(n)));
+    }
+
+    pub fn add(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32) !void {
+        try r.addAt(gpa, want, got, next, r.first_pos + r.rep.kls.items.len);
     }
 
     /// Pool `o` into `r`, for a figure over every position.
@@ -97,6 +251,12 @@ pub const Result = struct {
         r.top5_has += o.top5_has;
         r.top5_shared += o.top5_shared;
         r.nonfinite += o.nonfinite;
+        for (&r.bk, &o.bk, 0..) |*d, *s, bi| {
+            try d.appendSlice(gpa, s.items);
+            r.b_top1[bi] += o.b_top1[bi];
+            r.b_nll_ref[bi] += o.b_nll_ref[bi];
+            r.b_nll_got[bi] += o.b_nll_got[bi];
+        }
     }
 
     /// Report.print's figures (same percentiles) plus top-5. Sorts the KLs.
@@ -121,6 +281,29 @@ pub const Result = struct {
         };
     }
 };
+
+/// Perplexity of the reference on its own tokens, read off the mapped file: positions
+/// are the saved logits rows measured (all but last, or after `skip`). No model run.
+pub fn refPplOf(ref: []const u8, vocab: usize, fp: u64) ?f64 {
+    const ids = refIds(ref, vocab, fp) orelse return null;
+    const base = @sizeOf(Header) + ids.len * @sizeOf(u32);
+    const rows = ids.len - 1 - skip;
+    var nll: f64 = 0;
+    for (0..rows) |i| {
+        const t = skip + i;
+        const logits: []align(1) const f32 = std.mem.bytesAsSlice(f32, ref[base + i * vocab * @sizeOf(f32) ..][0 .. vocab * @sizeOf(f32)]);
+        nll += refNll(logits, ids[t + 1]);
+    }
+    return @exp(nll / @as(f64, @floatFromInt(rows)));
+}
+
+fn refNll(logits: []align(1) const f32, token: u32) f64 {
+    var m: f32 = -std.math.inf(f32);
+    for (logits) |v| m = @max(m, v);
+    var s: f64 = 0;
+    for (logits) |v| s += @exp(@as(f64, v) - @as(f64, m));
+    return @as(f64, m) + @log(s) - @as(f64, logits[token]);
+}
 
 pub const Summary = struct {
     positions: usize = 0,
@@ -167,7 +350,7 @@ pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u
         try tick(progress, started, chunks.pos, ids.len - 1);
     }
     try w.flush();
-    return @exp(nll / @as(f64, @floatFromInt(ids.len - 1)));
+    return @exp(nll / @as(f64, @floatFromInt(ids.len - 1 - chunks.first)));
 }
 
 /// Run the model over a reference's tokens and compare with its logits.
@@ -176,7 +359,7 @@ pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
 }
 
 /// --prefill N (0: off).
-var prefill_n: usize = 0;
+pub var prefill_n: usize = 0;
 
 pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?Progress, batch: usize) !Result {
     const V = model.cfg.vocab_size;
@@ -199,8 +382,9 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
         st.dev = dev;
         if (dev) |d| try d.push(st);
         const t = prefill_n - 1;
+        r.first_pos = t;
         @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
-        try r.add(gpa, want, lg, ids[t + 1]);
+        try r.addAt(gpa, want, lg, ids[t + 1], t);
         chunks.pos = prefill_n;
     }
     const started = startTime(progress);
@@ -208,8 +392,8 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
         try shutdown.check();
         for (0..rows.len / V) |i| {
             const t = chunks.pos - rows.len / V + i;
-            @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
-            try r.add(gpa, want, rows[i * V ..][0..V], ids[t + 1]);
+            @memcpy(std.mem.sliceAsBytes(want), ref[base + (t - chunks.first) * V * 4 ..][0 .. V * 4]);
+            try r.addAt(gpa, want, rows[i * V ..][0..V], ids[t + 1], t);
         }
         try tick(progress, started, chunks.pos, ids.len - 1);
     }
@@ -220,17 +404,26 @@ pub const Chunks = struct {
     tokens: []align(1) const u32,
     logits: []f32,
     pos: usize = 0,
+    first: usize = 0, // the first measured position (skip)
 
     pub fn init(gpa: std.mem.Allocator, ids: []align(1) const u32, batch: usize, vocab: usize) !Chunks {
-        if (ids.len < 2 or batch == 0) return error.InvalidBatch;
+        if (ids.len < 2 + skip or batch == 0) return error.InvalidBatch;
         const capacity = @min(256, batch, ids.len - 1);
         return .{
             .tokens = ids[0 .. ids.len - 1],
             .logits = try gpa.alloc(f32, try std.math.mul(usize, capacity, vocab)),
+            .first = skip,
         };
     }
 
     pub fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
+        if (c.pos < c.first) { // the skipped context: one prefill
+            const pre = try st.allocator.alloc(u32, c.first);
+            defer st.allocator.free(pre);
+            @memcpy(pre, c.tokens[0..c.first]);
+            _ = try model.prefill(st, pre, false, null);
+            c.pos = c.first;
+        }
         if (c.pos == c.tokens.len) return null;
         const vocab = model.cfg.vocab_size;
         const count = if (st.dev != null or st.route_hist != null or st.min_expert_w > 0)
@@ -262,6 +455,14 @@ fn tick(progress: ?Progress, started: std.Io.Timestamp, i: usize, n: usize) !voi
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var res: Result = .{};
     defer res.deinit(gpa);
     return runWithResult(io, gpa, arena, args, out, &res);
@@ -283,7 +484,20 @@ fn writeJson(io: std.Io, path: []const u8, r: *const engine.kld.Report) !void {
 
 /// `run`, leaving a comparison's figures in `res`.
 fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, res: *Result) !u8 {
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null } = .{};
+    defer skip = 0; // a later in-process run (tests) starts clean
+    defer prefill_n = 0;
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null, route_bias: ?f32 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null } = .{};
+    var rows_cap: usize = @import("kld_paired.zig").default_rows;
+    var pairs_resamples: usize = @import("kld_paired.zig").default_resamples;
+    var pairs_seed: u64 = @import("kld_paired.zig").default_seed;
     var dom: @import("kld_domains.zig").Opts = .{};
     var tokens_given = false;
     var xlayers: [2]usize = .{ 0, std.math.maxInt(usize) };
@@ -300,6 +514,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             tokens_given = true;
         } else if (std.mem.eql(u8, a, "--batch")) {
             batch = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--skip")) {
+            skip = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--threads")) {
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
@@ -314,29 +530,48 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             o.ref_topk = v;
         } else if (std.mem.eql(u8, a, "--baseline")) {
             o.baseline = v;
+        } else if (std.mem.eql(u8, a, "--experts-a")) {
+            o.experts_a = v;
+        } else if (std.mem.eql(u8, a, "--experts-b")) {
+            o.experts_b = v;
+        } else if (std.mem.eql(u8, a, "--env-a") or std.mem.eql(u8, a, "--kv-a")) {
+            o.env_a = v;
+        } else if (std.mem.eql(u8, a, "--env-b") or std.mem.eql(u8, a, "--kv-b")) {
+            o.env_b = v;
+        } else if (std.mem.eql(u8, a, "--rows")) {
+            rows_cap = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--resamples")) {
+            pairs_resamples = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            pairs_seed = std.fmt.parseInt(u64, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--topk")) {
             dom.k = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--window")) {
             dom.window = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--prefill")) {
             prefill_n = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--route-bias")) {
+            o.route_bias = engine.moe_mod.clampRouteBias(std.fmt.parseFloat(f32, v) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--xsens")) {
             o.xsens = v;
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
             var it = std.mem.splitScalar(u8, v, '-');
             xlayers[0] = std.fmt.parseInt(usize, it.first(), 10) catch return bad(out);
             xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     const topk_save = o.texts != null and o.save_topk != null;
     const topk_cmp = o.ref_topk != null;
+    const paired_mode = o.experts_a != null or o.experts_b != null or o.env_a != null or o.env_b != null;
     const plain = o.text != null or o.save != null or o.ref != null;
     const saving = (o.text != null and o.save != null and o.ref == null and !topk_save and !topk_cmp) or (topk_save and !plain and !topk_cmp);
-    const comparing = (o.ref != null and o.text == null and o.save == null and !topk_save and !topk_cmp) or (topk_cmp and !plain and !topk_save);
+    const comparing = (o.ref != null and o.text == null and o.save == null and !topk_save and !topk_cmp) or (topk_cmp and !plain and !topk_save and !paired_mode);
+    if (o.route_bias != null and !comparing) return bad(out); // a reference must stay unbiased
     if (tokens_given) dom.tokens = tokens;
     dom.batch = batch;
+    if (i != args.len) return badFlagFromArgs(out, args);
     if (dom.k == 0 or dom.window < 2) return bad(out);
-    if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
+    if (o.model == null or (saving == comparing and !paired_mode) or tokens < 2 + skip or batch == 0 or batch > 256) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
     load.ple_exact = saving; // a reference reads the exact PLE rows
@@ -344,6 +579,13 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     defer ckpt.deinit();
     defer model.deinit();
     const fp = engine.xfile.fingerprint(&model);
+    // Paired mode never combines with --baseline/--xsens, and pairs one kind of switch.
+    if (paired_mode and (o.baseline != null or o.xsens != null or o.text != null or o.save != null)) return bad(out);
+    if ((o.experts_a != null) != (o.experts_b != null)) return bad(out);
+    if ((o.env_a != null) != (o.env_b != null)) return bad(out);
+    if (paired_mode and o.experts_a != null and o.env_a != null) return bad(out);
+    if (paired_mode and o.ref_topk == null) return bad(out);
+    if (paired_mode and o.experts_a == null and o.env_a == null) return bad(out);
     // a package brings its experts; reference logits need the original trunk weights
     if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
     if (o.xsens != null and (!comparing or load.isPackage(&ckpt))) return bad(out); // needs the BF16 experts
@@ -368,6 +610,23 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     // saving takes experts only when named: never the default experts file
     var xbytes: ?[]const u8 = null;
     if (comparing or o.experts != null) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
+    // Paired mode attaches both candidates up front (mapped, not copied/locked/tiered:
+    // swapping tiers between passes is what attach() below cannot do safely).
+    const paired_bytes: [2]?[]const u8 = blk: {
+        if (!paired_mode) break :blk .{ null, null };
+        if (o.env_a != null) {
+            // env pair: one shared experts file (already attached above, a package's if any)
+            break :blk .{ xbytes, xbytes };
+        }
+        // files pair: refuse the package (its experts are not swappable in place)
+        if (load.isPackage(&ckpt)) {
+            try out.print("zn kld: paired --experts-a/b needs the raw checkpoint, not a ZIR package (use --env-a/b on the package)\n", .{});
+            return fail(out);
+        }
+        const ba = load.experts(io, &ckpt, &model, o.experts_a.?, out) catch return fail(out);
+        const bb = load.experts(io, &ckpt, &model, o.experts_b.?, out) catch return fail(out);
+        break :blk .{ ba, bb };
+    };
     if (comparing and !topk_cmp) {
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("zn kld: cannot open '{s}'\n", .{o.ref.?});
@@ -398,7 +657,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
     if (saving) {
-        const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(gpu);
+        const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(&model, gpu);
         try out.print("zn kld: reference: trunk {s}, experts {s}, PLE rows bf16, KV bf16\n", .{ w, o.experts orelse "bf16" });
         if (std.mem.eql(u8, w, "int8")) {
             try out.print("zn kld: an int8 trunk is not a reference (free the GPU or use --gpu off)\n", .{});
@@ -410,15 +669,22 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
-    if (prefill_n > 0) st.trunk = dev; // the prompt through prefill_dev, as a session's
-    if (std.c.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
-    if (std.c.getenv("ZINC_ROUTE_HIST") != null) {
+    if (skip > 0 or prefill_n > 0) st.trunk = dev; // the skipped context and the prompt prefill on the GPU, as a session's
+    if (libc.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+    if (o.route_bias) |e| engine.moe_mod.route_bias_override = e;
+    defer engine.moe_mod.route_bias_override = null;
+    if (libc.getenv("ZINC_ROUTE_HIST") != null) {
         const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);
         @memset(h, 0);
         st.route_hist = h;
     }
 
     const doms = @import("kld_domains.zig");
+    if (paired_mode) {
+        try shutdown.install();
+        defer shutdown.uninstall();
+        return pairedRun(io, gpa, arena, &ckpt, &model, &st, dev, gpu, .{ .experts = o.experts, .ref_topk = o.ref_topk, .json = o.json, .experts_a = o.experts_a, .experts_b = o.experts_b, .env_a = o.env_a, .env_b = o.env_b }, pairs_seed, pairs_resamples, rows_cap, xbytes, paired_bytes, out);
+    }
     if (topk_cmp) {
         try shutdown.install();
         defer shutdown.uninstall();
@@ -470,16 +736,70 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (o.json) |p| try writeJson(io, p, &res.rep);
     try out.writeAll("\n");
     try res.rep.print(out);
+    if (engine.moe_mod.routeBiasEps() > 0) {
+        const tot = @as(f64, @floatFromInt(res.rep.kls.items.len * model.cfg.numLayers() * model.cfg.top_k));
+        const gs = if (st.dev) |d| (if (d.xr) |r| r.swaps else 0) else 0;
+        const cpu = st.bias_swaps + (if (st.dev) |d| d.bias_swaps else 0);
+        try out.print("route bias eps {d}: {d} swaps ({d:.2}% of {d:.0} routed entries, CPU {d}, GPU {d})\n", .{ engine.moe_mod.routeBiasEps(), cpu + gs, 100 * @as(f64, @floatFromInt(cpu + gs)) / @max(tot, 1), tot, cpu, gs });
+    }
     if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);
     if (st.min_expert_w > 0) try out.print("experts skipped below weight {d}: {d} of {d} ({d:.1}%)\n", .{ st.min_expert_w, st.experts_skipped, positions * model.cfg.numLayers() * model.cfg.top_k, 100.0 * @as(f64, @floatFromInt(st.experts_skipped)) / @as(f64, @floatFromInt(positions * model.cfg.numLayers() * model.cfg.top_k)) });
     try out.flush();
     return 0;
 }
 
+/// Paired mode: score A, then B, on the same cached windows; table + JSON.
+const PairedOpts = struct { experts: ?[]const u8 = null, ref_topk: ?[]const u8 = null, json: ?[]const u8 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null };
+
+fn pairedRun(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, model: *engine.Model, st: *engine.State, dev: ?*engine.devstep.Dev, gpu: ?*engine.Gpu, o: PairedOpts, seed: u64, resamples: usize, rows_cap: usize, shared: ?[]const u8, bytes: [2]?[]const u8, out: *std.Io.Writer) !u8 {
+    const pairs = @import("kld_paired.zig");
+    const doms = @import("kld_domains.zig");
+    if (st.route_hist != null or st.min_expert_w > 0) {
+        try out.writeAll("zn kld: paired mode does not combine with ZINC_ROUTE_HIST/ZINC_MIN_EXPERT_W\n");
+        return fail(out);
+    }
+    if (dev != null or gpu != null) {
+        try out.print("zn kld: paired mode refuses the GPU ({s}): VRAM expert state would go stale when candidates swap; rerun with --gpu off\n", .{if (dev != null) "device-resident decode" else "GPU weights"});
+        return fail(out);
+    }
+    if (engine.xtier.current) |t| {
+        t.destroy(std.heap.page_allocator);
+        engine.xtier.current = null;
+    }
+    const Ctx = PairedCtx;
+    var c: Ctx = .{ .model = model, .st = st, .bytes = bytes, .env = .{ o.env_a, o.env_b }, .files = o.experts_a != null };
+    if (c.files) try c.attach(0);
+    const got = try doms.comparePaired(io, arena, gpa, model, st, o.ref_topk.?, engine.xfile.fingerprint(model), 32, rows_cap, &c, &PairedCtx.attachFn, out);
+    const cand_a: pairs.Candidate = .{ .experts = o.experts_a orelse o.experts orelse "the package's", .env = o.env_a };
+    const cand_b: pairs.Candidate = .{ .experts = o.experts_b orelse o.experts orelse "the package's", .env = o.env_b };
+    const rep = try pairs.build(arena, got.names, got.a_rows, got.b_rows, cand_a, cand_b, rows_cap, seed, resamples);
+    defer pairs.freeRows(gpa, got.a_rows);
+    defer pairs.freeRows(gpa, got.b_rows);
+    try pairs.printReport(&rep, out);
+    if (o.json) |p| {
+        const body = try std.json.Stringify.valueAlloc(arena, rep, .{});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = body });
+        try out.print("report: {s}\n", .{p});
+    }
+    _ = ckpt;
+    _ = shared;
+    try out.flush();
+    return 0;
+}
+
 fn bad(out: *std.Io.Writer) !u8 {
+    try out.writeAll(usage);
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "kld", flag, usage);
+}
+
+fn badFlagFromArgs(out: *std.Io.Writer, args: []const []const u8) !u8 {
+    return @import("cli_io.zig").badFlagFromArgs(out, "kld", args, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {
@@ -578,6 +898,43 @@ test "tiny model batched KL and perplexity match token decode" {
     const x = std.mem.bytesAsSlice(f32, one.written()[offset..]);
     const y = std.mem.bytesAsSlice(f32, seven.written()[offset..]);
     for (x, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-3);
+    // refPplOf reads the same perplexity off the file, no model run
+    try std.testing.expectApproxEqRel(p1, refPplOf(one.written(), model.cfg.vocab_size, 0).?, 1e-9);
+    try std.testing.expect(refPplOf(one.written(), model.cfg.vocab_size, 1) == null);
+}
+
+test "--skip: the context is prefilled, only the rest measured; its rows are the full run's" {
+    const a = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(a, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var st = try engine.State.init(a, &model);
+    defer st.deinit();
+    var ids: [300]u32 = undefined;
+    var rng = std.Random.DefaultPrng.init(4);
+    for (&ids) |*id| id.* = rng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var full: std.Io.Writer.Allocating = .init(a);
+    defer full.deinit();
+    _ = try saveBatched(&model, &st, &ids, 0, &full.writer, null, 1);
+    defer skip = 0;
+    skip = 280;
+    st.reset(&model);
+    var part: std.Io.Writer.Allocating = .init(a);
+    defer part.deinit();
+    _ = try saveBatched(&model, &st, &ids, 0, &part.writer, null, 1);
+    const V = model.cfg.vocab_size;
+    const base = @sizeOf(Header) + ids.len * 4;
+    try std.testing.expectEqual(base + 19 * V * 4, part.written().len);
+    const x = std.mem.bytesAsSlice(f32, full.written()[base + 280 * V * 4 ..]);
+    const y = std.mem.bytesAsSlice(f32, part.written()[base..]);
+    for (x, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-3 * (1 + @abs(want)));
+    st.reset(&model);
+    var got = try compareBatched(a, &model, &st, part.written(), 0, null, 1);
+    defer got.deinit(a);
+    try std.testing.expectEqual(@as(usize, 19), got.summary().positions);
+    try std.testing.expectApproxEqAbs(@as(f64, 0), got.summary().kl_max, 1e-7);
 }
 
 test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
@@ -664,6 +1021,7 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
 test {
     _ = @import("kld_xsens.zig");
     _ = @import("kld_topk.zig");
+    _ = @import("kld_paired.zig");
 }
 
 test "Ctrl+C stops kld at the next chunk" {

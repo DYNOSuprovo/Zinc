@@ -1,5 +1,6 @@
 //! `zn bench model` (`zn perf`): the fixed real-model suite, its record and history (docs/22).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
@@ -81,15 +82,19 @@ fn parse(args: []const []const u8) ?Opts {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const o = parse(args) orelse {
-        try out.writeAll(usage);
-        try out.flush();
-        return 1;
-    };
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const o = parse(args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "bench model", args, usage, &.{ "--compare", "--no-save", "--force", "--dry", "--model", "--experts", "--mtp", "--ref", "--history", "--json", "--gpu", "--max-load", "--threads", "--spec", "--repeats", "--long", "--decode", "--max-majflt", "--max-swap" });
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/perf/{s}.jsonl", .{ data, if (o.dry) "dry" else "history" });
     const model_dir = o.model orelse if (o.dry) "src/testdata/qwen4_tiny" else try std.fmt.allocPrint(a, "{s}/models/raw", .{data});
@@ -114,7 +119,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     r.load_start = env.load1(io);
     r.top_rss = env.topRss(a, io, 5);
     r.env = env.zincEnv(a);
-    r.threads = if (o.threads > 0) o.threads else if (@import("../sys/os.zig").darwin) @import("../sys/os.zig").defaultThreads() else @max(1, r.cpus / 2);
+    r.threads = if (o.threads > 0) o.threads else @import("../sys/os.zig").defaultThreads();
     r.long_tokens = o.long;
     r.decode_tokens = o.decode;
     r.repeats = o.repeats;
@@ -130,8 +135,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer @import("../engine/xtier.zig").stop(); // --ram's tier driver ends before the model and the unmap
     // useExperts returns the experts' bytes, not their path: never print it.
     const xb = (load.useExperts(io, a, &ckpt, &model, o.experts, &log.writer) catch return failLoad(out, &log)) orelse "";
-    r.experts_path = if (xb.len == 0) "" else load.expertsPath(io, a, o.experts) orelse "experts";
-    if (xb.len == 0 and load.isPackage(&ckpt)) r.experts_path = "package";
+    // a package's own experts (no --experts) are "package", not the experts.q4x that may also exist
+    r.experts_path = if (xb.len == 0) "" else if (o.experts == null and ckpt.experts != null) "package" else load.expertsPath(io, a, o.experts) orelse "experts";
     r.experts = if (r.experts_path.len == 0) "none" else load.experts_mode;
     if (std.mem.eql(u8, r.experts, "mapped") and !o.force and engine.ram_budget.current == null) {
         try out.print("{s}zn bench model: refused: the experts stayed file-mapped (not enough free RAM); free some RAM or pass --force\n", .{log.written()});
@@ -230,4 +235,13 @@ test "arguments" {
     const o = parse(&.{ "--dry", "--compare", "--spec", "4" }).?;
     try std.testing.expect(o.dry and o.compare and o.gpu.mode == .off and o.long == 256 and o.spec == 4);
     try std.testing.expectEqual(@as(usize, 8192), parse(&.{}).?.long);
+}
+
+test "bench model: an unknown flag names the flag, shows usage, exits nonzero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn bench model: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn bench model ") != null);
 }

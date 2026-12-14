@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -13,12 +14,22 @@ const shutdown = @import("../sys/shutdown.zig");
 const think_level = @import("../tok/think_level.zig");
 const think_budget = @import("../engine/think_budget.zig");
 
+pub const usage = "usage: zn gen [--model DIR] [--prompt TEXT | --user TEXT] [--prompt-file FILE] [--max-tokens N] [--threads N] [--ctx N] [--spec N] [--mtp FILE | --dflash DIR | --drafter FILE] [--gpu auto|off|N] [--experts FILE] [--think LEVEL] [--kv CODEC] [--kv-nvfp4-after N|never] [--ascii-only | --no-ascii-only] [--ascii-output] [--ram N | --lite]\n";
+
+test "gen: --help prints usage and returns 0" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectEqual(@as(u8, 0), try run(testing.io, testing.allocator, &.{"--help"}, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn gen ") != null);
+}
+
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR | --drafter FILE] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// ZINC_DFLASH_MIX=1 with --dflash: lookup, the DFlash2 drafter and (with --mtp) the MTP
 /// head as sources mixed each round (spec_mix.zig).
 /// Greedy completion from the original safetensors weights or a ZIR package.
@@ -28,6 +39,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, lookup_adapt: ?bool) !u8 {
+    const saved_current = engine.placement.current;
+    const saved_mtp = engine.placement.mtp_pending;
+    const saved_cap = @import("../engine/attn_dev.zig").max_cap;
+    const saved_ram = engine.placement.ram_free;
+    const saved_ttft = engine.ttft.enabled;
+    defer {
+        engine.placement.current = saved_current;
+        engine.placement.mtp_pending = saved_mtp;
+        @import("../engine/attn_dev.zig").max_cap = saved_cap;
+        engine.placement.ram_free = saved_ram;
+        engine.ttft.enabled = saved_ttft;
+    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -37,7 +60,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var max_tokens: usize = 32;
     var user: ?[]const u8 = null;
     var threads: usize = @import("../sys/os.zig").defaultThreads();
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
@@ -45,6 +68,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = null;
     var dflash_dir: ?[]const u8 = null;
+    var drafter_path: ?[]const u8 = null;
     var ctx: usize = 1 << 20;
     var think: think_level.Level = .auto;
     var i: usize = 0;
@@ -64,17 +88,28 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             i += 1;
             continue;
         }
-        if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
+        if (i + 1 >= args.len) return @import("cli_io.zig").badFlag(out, "gen", args[i], usage);
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) {
+            prompt = std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) catch |e| {
+                try out.print("zn gen: cannot read --prompt-file '{s}': {s}\n", .{ args[i + 1], @errorName(e) });
+                try out.flush();
+                return @backingInt(config.ExitCode.usage);
+            };
+        } else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = std.fmt.parseInt(usize, args[i + 1], 10) catch return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, std.fmt.parseInt(usize, args[i + 1], 10) catch return @import("cli_io.zig").badFlag(out, "gen", args[i], usage)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = std.fmt.parseInt(usize, args[i + 1], 10) catch return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--drafter")) drafter_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--ctx")) {
+            ctx = std.fmt.parseInt(usize, args[i + 1], 10) catch return @import("cli_io.zig").badFlag(out, "gen", args[i], usage);
+            if (ctx > (1 << 24)) return @import("cli_io.zig").badFlag(out, "gen", args[i], usage);
+        } else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else if (std.mem.eql(u8, args[i], "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(args[i + 1]) orelse return @import("cli_io.zig").badFlag(out, "gen", args[i], usage) else return @import("cli_io.zig").badFlag(out, "gen", args[i], usage);
         i += 2;
     }
     if (spec_n == 0) {
         mtp_path = null;
         dflash_dir = null;
+        drafter_path = null;
     }
     const mix_on = dflash_dir != null and std.c.getenv("ZINC_DFLASH_MIX") != null;
-    if (mtp_path != null and dflash_dir != null and !mix_on) return 1;
-    const lookup_depth = spec_n orelse if (mix_on or (mtp_path == null and dflash_dir == null)) engine.spec.default_lookup_depth else 0;
+    if (mtp_path != null and dflash_dir != null and !mix_on) return @import("cli_io.zig").badFlag(out, "gen", "--mtp", usage);
+    if (drafter_path != null and (mtp_path != null or dflash_dir != null)) return @import("cli_io.zig").badFlag(out, "gen", "--drafter", usage);
+    const lookup_depth = spec_n orelse if (mix_on or (mtp_path == null and dflash_dir == null and drafter_path == null)) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
@@ -85,9 +120,14 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         return 4;
     };
     engine.placement.want.ctx = ctx;
+    if (engine.kv_room.start_codec) |sc| engine.placement.want.kv = switch (sc) {
+        .bf16 => .bf16,
+        .nvfp4 => .nvfp4,
+        .int8 => .int8,
+    };
     // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
     engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
-    if (std.c.getenv("ZINC_PLAN_DRY") != null) {
+    if (libc.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
@@ -117,7 +157,11 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     st.trunk = dev;
-    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+        try out.print("zn gen: no tokenizer.json in {s}\n", .{model_dir});
+        try out.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
@@ -145,6 +189,15 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         };
         st.taps = &dflash.df.?.taps;
     }
+    var drafter: Drafter = .{};
+    defer drafter.deinit();
+    if (drafter_path) |path| {
+        session.speculative = drafter.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
+            try out.print("zn gen: cannot load the dense drafter '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
+            try out.flush();
+            return 4;
+        };
+    }
     // the mix: lookup, MTP (if loaded) and DFlash2, a source or a two-branch tree a round
     var mix: engine.spec_mix.Mix = .{};
     var mix_look: ?engine.spec.Lookup = null;
@@ -158,7 +211,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         session.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = if (spec_n) |n| @min(n, engine.spec.Depth.max) else engine.spec.Depth.max, .adapt = true };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
+    if (lookup_depth > 0 and dflash_dir == null and drafter_path == null and (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null)) {
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
         session.lookup.?.adapt = lookup_adapt;
     }
@@ -229,7 +282,13 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     session.st.chunk_hook = .{ .ctx = @ptrCast(&pr), .f = shutdown.chunkCheck };
     defer session.st.chunk_hook = null;
     if (budget) |*b| session.think = b;
-    const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
+    const produced = session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken) catch |e| {
+        if (e == error.ContextTooLargeForMemory) {
+            try out.print("zn gen: {s}\n", .{@import("../server/friendly_err.zig").kvRefusedText(session.last_fit, .harness, &engine.kv_room.refusal_buf)});
+            return 1;
+        }
+        return e;
+    };
     session.think = null;
     if (budget) |b| if (b.cut) try out.print("\n[thinking capped at {d} tokens]", .{b.limit});
     const end = std.Io.Timestamp.now(io, .awake);
@@ -354,7 +413,7 @@ pub const Mtp = struct {
         // 4-bit routed experts in RAM, and as bitplane rows for VRAM while drafting
         // (mtp_x.zig; ZINC_MTP_BF16=1: the mapped BF16 ones)
         // (made once: later starts read them from ~/.zinc/cache/gpu)
-        if (std.c.getenv("ZINC_MTP_BF16") == null) {
+        if (libc.getenv("ZINC_MTP_BF16") == null) {
             const ck = &self.ckpt.?;
             const cache = engine.trunk_cache.openDefault(gpa, ck, std.hash.Wyhash.hash(ck.ident, "mtp 4-bit experts"));
             defer if (cache) |c| {
@@ -368,7 +427,7 @@ pub const Mtp = struct {
         if (self.head.?.dev == null) try lowRank(&self.head.?);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
-        const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        const min: f32 = if (libc.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
         const adapt = engine.spec.adaptDefault();
         const prior = engine.spec.priorDefault();
@@ -402,6 +461,26 @@ pub const Mtp = struct {
         if (self.head) |*h| h.deinit();
         if (self.ckpt) |*c| c.deinit();
         if (self.vocab) |v| gpa.free(v);
+    }
+};
+
+/// `--drafter FILE`: the tiny dense drafter (drafter.zig, ZDR1) drafts `--spec N`
+/// tokens a round (default 4, adaptive) from the target's final streams. CPU only.
+pub const Drafter = struct {
+    df: ?*engine.drafter.Drafter = null,
+
+    pub fn load(self: *Drafter, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
+        _ = gpu;
+        const c = &model.cfg;
+        const df = try engine.drafter.loadFile(io, gpa, path, model.embed, model.lm_head, c.vocab_size, c.hidden_size, c.hidden_size * c.hc_count);
+        self.df = df;
+        df.pool = pool;
+        const adapt = engine.spec.adaptDefault();
+        return .{ .drafter = df.drafter(), .max_draft = if (depth > 0) depth else 4, .adapt = adapt };
+    }
+
+    pub fn deinit(self: *Drafter) void {
+        if (self.df) |df| df.deinit();
     }
 };
 
@@ -482,6 +561,64 @@ const c_env = struct { // namespaced: another test in this file declares its own
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 };
 
+test "gen: bad --max-tokens, missing --prompt-file and huge --ctx name the flag/path" {
+    const testing = std.testing;
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectEqual(@as(u8, 1), try run(testing.io, testing.allocator, &.{ "--max-tokens", "abc" }, &out.writer));
+        try testing.expect(std.mem.indexOf(u8, out.written(), "--max-tokens") != null);
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectEqual(@as(u8, 1), try run(testing.io, testing.allocator, &.{ "--prompt-file", "/nonexistent/p" }, &out.writer));
+        try testing.expect(std.mem.indexOf(u8, out.written(), "/nonexistent/p") != null);
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectEqual(@as(u8, 1), try run(testing.io, testing.allocator, &.{ "--ctx", "99999999999" }, &out.writer));
+    }
+}
+
+test "gen: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const code = try run(testing.io, testing.allocator, &.{ "--model", "x", "--prompt", "hi", "-n", "160" }, &out.writer);
+    try testing.expectEqual(@as(u8, 1), code);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn gen: unknown flag '-n'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn gen ") != null);
+}
+
+test "gen: the tiny fixture dir generates tokens (tokenizer.json ships with it)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const td = @import("../engine/testdata.zig");
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(gpa, td.tokenizer);
+    defer tok.deinit();
+    const ids = try tok.encode(gpa, "hi");
+    defer gpa.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 104, 105 }, ids); // 'h','i' keep their byte ids
+
+    // Like the other gen tests: write the embedded fixture to a tmp dir (no cwd-relative path).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = td.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = td.model });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = td.tokenizer });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const args = [_][]const u8{ "--model", path, "--prompt", "hi", "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "4", "--spec", "0" };
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "prompt tokens") != null);
+}
+
 test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -533,4 +670,91 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
     const accepted = speculative.written()[spec_end + acc_at + accepted_key.len ..];
     const acc_end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
     try testing.expect(try std.fmt.parseInt(u64, accepted[0..acc_end], 10) > 0);
+}
+
+test "ZINC_TRACE_DUMP records a tiny trace gen can score (predict lab)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const testdata = @import("../engine/testdata.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = testdata.model });
+    var tokenizer: std.Io.Writer.Allocating = .init(gpa);
+    defer tokenizer.deinit();
+    try tokenizer.writer.writeAll("{\"model\":{\"vocab\":{\"g\":103");
+    for (0..320) |id| {
+        if (id != 103) try tokenizer.writer.print(",\"\\u{x:0>4}\":{d}", .{ 0x4e00 + id, id });
+    }
+    try tokenizer.writer.writeAll("},\"merges\":[]}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tokenizer.written() });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const dump = try std.fmt.allocPrint(gpa, "{s}/traces\x00", .{path});
+    defer gpa.free(dump);
+    const trace_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const dumpz: [*:0]const u8 = @ptrCast(dump.ptr);
+    _ = trace_env.setenv("ZINC_TRACE_DUMP", dumpz, 1);
+    // unset before the next test: left set, every later test in this process recorded traces into a
+    // deleted dir and took the tracing path (it failed six device-trunk speculative tests in test-all)
+    defer {
+        _ = trace_env.unsetenv("ZINC_TRACE_DUMP");
+        @import("../engine/predict_trace.zig").resetEnabledForTest();
+    }
+    @import("../engine/predict_trace.zig").resetEnabledForTest();
+    const prompt = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &.{ "--model", path, "--prompt", prompt, "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "16", "--spec", "0" }, &w.writer));
+    const clean = dump[0 .. dump.len - 1];
+    const read_path = try std.fmt.allocPrint(gpa, "{s}/trace-0.zpt", .{clean});
+    defer gpa.free(read_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, read_path, gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    try testing.expect(bytes.len > 36 and std.mem.eql(u8, bytes[0..4], "ZPT1"));
+    // header: L=5 E=8 K=3 H=48 hc=4 (tiny config)
+    try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, bytes[4..][0..2], .little));
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[8..][0..2], .little));
+    // walk the records after the router block: per-token T records must exist
+    // (indexOf "T" would pass on the magic alone). T payload is interleaved per
+    // layer: [x H f16][K ids u16][K w f16].
+    const L: usize = 5;
+    const E: usize = 8;
+    const K: usize = 3;
+    const H: usize = 48;
+    const hc: usize = 4;
+    var off: usize = 36 + L * E * H * 2;
+    var tokens: usize = 0;
+    var heads: usize = 0;
+    while (off < bytes.len) {
+        try testing.expect(off + 5 <= bytes.len);
+        const kind = bytes[off];
+        const n = std.mem.readInt(u32, bytes[off + 1 ..][0..4], .little);
+        off += 5;
+        switch (kind) {
+            'T' => {
+                try testing.expectEqual(@as(u32, L), n);
+                try testing.expect(off + n * (2 * H + 4 * K) <= bytes.len);
+                off += @as(usize, n) * (2 * H + 4 * K);
+                tokens += 1;
+            },
+            'H' => {
+                try testing.expect(off + @as(usize, n) * hc * H * 2 <= bytes.len);
+                off += @as(usize, n) * hc * H * 2;
+                heads += n;
+            },
+            else => try testing.expect(false),
+        }
+    }
+    try testing.expectEqual(off, bytes.len);
+    try testing.expect(tokens >= 8);
+    try testing.expect(heads >= 1);
+    // host flag (2): tracing runs the host step, never the device trunk, so a
+    // trace must not be mistaken for device-path routing. Reserved stays 0.
+    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, bytes[14..][0..2], .little));
+    try testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, bytes[28..][0..8], .little));
 }

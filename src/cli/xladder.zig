@@ -66,7 +66,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.calib = true;
             continue;
         }
-        if (i + 1 >= args.len) return help(out);
+        if (i + 1 >= args.len) return badFlag(out, a);
         const v = args[i + 1];
         i += 1;
         if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--corpus")) o.corpus = v else if (std.mem.eql(u8, a, "--dir")) o.dir = v else if (std.mem.eql(u8, a, "--calib-tag")) o.calib_tag = v else if (std.mem.eql(u8, a, "--ref-tag")) o.ref_tag = v else if (std.mem.eql(u8, a, "--confirm-tag")) o.confirm_tag = v else if (std.mem.eql(u8, a, "--gpu")) {
@@ -80,7 +80,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
                     known = true;
                 }
             }
-            if (!known) return help(out);
+            if (!known) return badFlag(out, a);
         }
     }
     if (o.model == null or o.dir == null or o.tokens < 2 or o.chunk == 0 or o.threads == 0 or o.checks < 1) return help(out);
@@ -102,6 +102,10 @@ fn help(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "expert-ladder", flag, usage);
 }
 
 fn path(arena: std.mem.Allocator, dir: []const u8, comptime fmt: []const u8, args: anytype) ![]const u8 {

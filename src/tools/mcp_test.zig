@@ -116,12 +116,12 @@ test "mcp manager: namespacing, lazy restart after a crash, bad and disabled ser
     };
     var m = try mcp.Manager.init(a, t.io, &cfgs);
     defer m.deinit();
-    try t.expectEqual(@as(usize, 1), try f.starts()); // "off" never started
+    try t.expectEqual(@as(usize, 0), try f.starts()); // lazy: nothing started yet
     try t.expectEqual(@as(?anyerror, error.BadServerName), m.status("bad__name"));
+    const tools = try m.listTools(); // manager-owned: do not free
+    try t.expectEqual(@as(usize, 1), try f.starts()); // "off" never started
     try t.expect(m.status("missing") != null);
     try t.expect(m.status("fake") == null);
-    const tools = try m.listTools();
-    defer mcp.freeTools(a, tools);
     try t.expectEqual(@as(usize, 5), tools.len);
     try t.expectEqualStrings("mcp__fake__echo", tools[0].name);
 

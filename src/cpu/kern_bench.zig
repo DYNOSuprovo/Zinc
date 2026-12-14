@@ -32,7 +32,7 @@ pub fn run(a: std.mem.Allocator, out: *std.Io.Writer) !void {
         cp[i] = sc[i * na ..].ptr;
         yp[i] = y[i * rows ..].ptr;
     }
-    var buf: [4]*const kern.Table = undefined;
+    var buf: [5]*const kern.Table = undefined;
     // a cold start on the M4 ran the first row at half speed for longer than 100 calls
     const w0 = os.monoNs();
     while (os.monoNs() - w0 < 300 * std.time.ns_per_ms) kern.active().act(x.ptr, cols, aq.ptr, sum.ptr, sc.ptr);

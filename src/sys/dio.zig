@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const os = @import("os.zig");
+const libc = @import("pc.zig").c;
 
 pub const page = 4096;
 
@@ -18,16 +19,16 @@ pub const File = struct {
     pub fn open(path: [*:0]const u8) !File {
         var direct = true;
         var fd: c_int = -1;
-        if (builtin.os.tag == .linux) fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .DIRECT = true, .CLOEXEC = true });
+        if (builtin.os.tag == .linux) fd = libc.open(path, .{ .ACCMODE = .RDONLY, .DIRECT = true, .CLOEXEC = true });
         if (fd < 0) {
             direct = false;
-            fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            fd = libc.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
             if (fd < 0) return error.Open;
-            if (os.darwin) direct = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1)) == 0;
+            if (os.darwin) direct = libc.fcntl(fd, libc.F.NOCACHE, @as(c_int, 1)) == 0;
         }
-        const size = std.c.lseek(fd, 0, std.c.SEEK.END);
+        const size = libc.lseek(fd, 0, libc.SEEK.END);
         if (size < 0) {
-            _ = std.c.close(fd);
+            _ = libc.close(fd);
             return error.Open;
         }
         var f: File = .{ .fd = fd, .size = @intCast(size), .direct = direct };
@@ -36,7 +37,7 @@ pub const File = struct {
     }
 
     pub fn close(f: File) void {
-        _ = std.c.close(f.fd);
+        _ = libc.close(f.fd);
     }
 
     /// Whole pages from page-aligned `off` into `buf` (page-aligned, a multiple of a page);
@@ -45,9 +46,9 @@ pub const File = struct {
         std.debug.assert(off % page == 0 and buf.len % page == 0);
         var done: usize = 0;
         while (done < buf.len) {
-            const n = std.c.pread(f.fd, buf.ptr + done, buf.len - done, @intCast(off + done));
+            const n = libc.pread(f.fd, buf.ptr + done, buf.len - done, @intCast(off + done));
             if (n < 0) {
-                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                if (libc._errno().* == @backingInt(libc.E.INTR)) continue;
                 return error.Read;
             }
             if (n == 0) break;
@@ -208,20 +209,20 @@ pub const KeepAlive = struct {
 };
 
 fn sleepMs(ms: u64) void {
-    var ts: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
-    _ = std.c.nanosleep(&ts, &ts);
+    var ts: libc.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+    _ = libc.nanosleep(&ts, &ts);
 }
 
 /// A scratch file of `pages` pages of `byte(i)` patterns, for tests (dir on a real disk).
 pub fn testFile(dir: []const u8, name: []const u8, pages: usize, buf: *[std.fs.max_path_bytes]u8) ![:0]const u8 {
     const path = try std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0);
-    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
+    const fd = libc.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o600));
     if (fd < 0) return error.Open;
     defer _ = std.c.close(fd);
     var b: [page]u8 = undefined;
     for (0..pages) |p| {
         for (&b, 0..) |*x, i| x.* = @truncate(p *% 131 +% i *% 7);
-        if (std.c.write(fd, &b, page) != page) return error.Write;
+        if (libc.write(fd, &b, page) != page) return error.Write;
     }
     return path;
 }
@@ -230,7 +231,7 @@ test "direct reads match the bytes; rows across a page boundary; probe and keep-
     const t = std.testing;
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = testFile(".zig-cache", "dio-test.bin", 8, &pb) catch return error.SkipZigTest;
-    defer _ = std.c.unlink(path);
+    defer _ = libc.unlink(path);
     const f = try File.open(path);
     defer f.close();
     try t.expectEqual(@as(u64, 8 * page), f.size);
@@ -264,10 +265,10 @@ test "direct reads leave nothing in the page cache, also where O_DIRECT is buffe
     const pages = 1024; // 4 MiB of compressible pages: past btrfs's inline files
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = testFile(".zig-cache", "dio-leak.bin", pages, &pb) catch return error.SkipZigTest;
-    defer _ = std.c.unlink(path);
-    const wfd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+    defer _ = libc.unlink(path);
+    const wfd = libc.open(path, .{ .ACCMODE = .RDONLY });
     try t.expect(wfd >= 0);
-    _ = std.c.fsync(wfd); // written back, so the cache can drop it
+    _ = libc.fsync(wfd); // written back, so the cache can drop it
     _ = posix_fadvise(wfd, 0, 0, 4);
     const before = cachedPages(wfd, 0, pages * page);
     const f = try File.open(path);
@@ -276,7 +277,7 @@ test "direct reads leave nothing in the page cache, also where O_DIRECT is buffe
     var buf: [page]u8 align(page) = undefined;
     for (0..512) |_| _ = try f.readPages(rng.random().uintLessThan(u64, pages) * page, &buf);
     const after = cachedPages(wfd, 0, pages * page);
-    _ = std.c.close(wfd);
+    _ = libc.close(wfd);
     // (f.leaky says whether this filesystem needed the drop: true on compressed btrfs)
     try t.expect(before < pages / 20);
     try t.expect(after < pages / 20);

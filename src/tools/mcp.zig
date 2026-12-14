@@ -7,10 +7,15 @@ const Http = @import("mcp_http.zig");
 
 pub const KV = jr.KV;
 pub const Manager = @import("mcp_manager.zig").Manager;
+pub const manager = @import("mcp_manager.zig");
 pub const config = @import("mcp_config.zig");
 
 /// Protocol versions we speak, newest first.
 pub const versions = [_][]const u8{ "2025-06-18", "2025-03-26", "2024-11-05" };
+
+/// How a server's tools reach the model: `direct` (full schemas in the prompt) or
+/// `deferred` (names only until `tool_search` loads the ones asked for).
+pub const Exposure = enum { direct, deferred };
 
 pub const Config = struct {
     name: []const u8,
@@ -20,6 +25,7 @@ pub const Config = struct {
     url: ?[]const u8 = null,
     headers: []const KV = &.{}, // HTTP only, e.g. Authorization
     enabled: bool = true,
+    exposure: Exposure = .deferred,
     timeout_ms: u32 = 60_000,
     init_timeout_ms: u32 = 15_000,
 };

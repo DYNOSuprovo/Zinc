@@ -17,6 +17,11 @@ const Req = struct {
     tools: usize = 0,
     timed: bool = false,
     src: ?Source = null, // where the cached prefix came from
+    // the tool round (decode / execute / prefill / next-token, ms); 0 = not measured
+    rd_decode: f64 = 0,
+    rd_execute: f64 = 0,
+    rd_prefill: f64 = 0,
+    rd_next: f64 = 0,
 };
 
 const Source = @import("../engine/prefix_cache.zig").Source;
@@ -81,9 +86,17 @@ pub fn tool() void {
     cur.tools += 1;
 }
 
+/// The tool round's phases (ms, summed over the round); all zero: no round ran.
+pub fn round(decode_ms: f64, execute_ms: f64, prefill_ms: f64, next_token_ms: f64) void {
+    cur.rd_decode = decode_ms;
+    cur.rd_execute = execute_ms;
+    cur.rd_prefill = prefill_ms;
+    cur.rd_next = next_token_ms;
+}
+
 pub fn end(truncated: bool) void {
     if (!cur.timed or @import("builtin").is_test) return;
-    var buf: [256]u8 = undefined;
+    var buf: [384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const style = ui.Style.detect(2);
     format(&w, style, wallClock(), cur, if (cur.tools > 0) "tool_calls" else if (truncated) "length" else "stop") catch return;
@@ -91,9 +104,9 @@ pub fn end(truncated: bool) void {
     cur = .{};
 }
 
-const Tm = extern struct { sec: c_int, min: c_int, hour: c_int, mday: c_int, mon: c_int, year: c_int, wday: c_int, yday: c_int, isdst: c_int, gmtoff: c_long, zone: ?[*:0]const u8 };
+const Tm = @import("../sys/pc.zig").Tm;
 extern "c" fn time(t: ?*i64) i64;
-extern "c" fn localtime_r(t: *const i64, tm: *Tm) ?*Tm;
+const localtime_r = @import("../sys/pc.zig").localtime_r;
 
 fn wallClock() [3]u8 {
     const t = time(null);
@@ -119,6 +132,8 @@ fn format(w: *std.Io.Writer, style: ui.Style, hms: [3]u8, r: Req, finish: []cons
         rate(r.gen, r.decode_ms),
     });
     if (r.tools > 0) try w.print("  {d} tool{s}", .{ r.tools, if (r.tools == 1) "" else "s" });
+    if (r.rd_decode + r.rd_execute + r.rd_prefill + r.rd_next > 0)
+        try w.print("  round dec {d:.1} exec {d:.1} pre {d:.1} next {d:.1}ms", .{ r.rd_decode, r.rd_execute, r.rd_prefill, r.rd_next });
     if (r.cached > 0) if (r.src) |x| try w.print("  from {s}", .{@tagName(x)});
     try w.print("  {s}\n", .{finish});
 }
@@ -131,6 +146,11 @@ test "a request line, aligned, plain" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(&w, .{}, .{ 14, 2, 7 }, cur, "stop");
     try std.testing.expectEqualStrings("14:02:07  chat      curl       in  2.2K ( 1.1K cached)  out   142  prefill   4800 tok/s  decode   41.2 tok/s  1 tool  stop\n", w.buffered());
+    round(1.5, 12.25, 0.5, 3);
+    var buf2: [384]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&buf2);
+    try format(&w2, .{}, .{ 14, 2, 7 }, cur, "stop");
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "round dec 1.5 exec 12.3 pre 0.5 next 3.0ms") != null);
 }
 
 test "routes get short names" {

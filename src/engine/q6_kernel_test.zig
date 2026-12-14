@@ -6,6 +6,8 @@ const Gpu = @import("gpu.zig").Gpu;
 const gz = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
 const spec = @import("mv_spec.zig");
+const mv_gen = @import("mv_gen.zig");
+const descr = @import("descr.zig");
 
 const rows: usize = 301; // not a multiple of the rows a block takes
 const nx = 3;
@@ -51,7 +53,7 @@ fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u16, rnd: std.Random) !vo
     try gpu.put(dxq, @as([*]const f32, @ptrCast(xq.ptr))[0 .. xq.len / 4]);
     try gpu.put(dxs, xs);
 
-    const sv = spec.shape(rows, T);
+    const sv = spec.shape(rows, T, 1);
     const sm = spec.shapeMulti(.q8q8, rows, C, T);
     const mvs8 = std.fmt.comptimePrint("mvs_q8q8_{d}_{d}", .{ C, T });
     const mvs6 = std.fmt.comptimePrint("mvs_q6q8_{d}_{d}", .{ C, T });
@@ -71,9 +73,10 @@ fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u16, rnd: std.Random) !vo
     try gpu.launch(try gpu.func(mvs8), sv.grid, sv.block, 0, &p0);
     var p1 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y1, &a_rows };
     try gpu.launch(try gpu.func(mvs6), sv.grid, sv.block, 0, &p1);
-    var p2 = [_]?*anyopaque{ &a_w8, &a_xq, &a_xs, &a_y2, &a_rows, &a_n };
+    // one matrix: every group member is the same y (Group.at's e0 = rows sends every row there)
+    var p2 = [_]?*anyopaque{ &a_w8, &a_xq, &a_xs, &a_y2, &a_y2, &a_y2, &a_y2, &a_rows, &a_rows, &a_rows, &a_rows, &a_n };
     try gpu.launch(try gpu.func(mms8), sm.grid, sm.block, 0, &p2);
-    var p3 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y3, &a_rows, &a_n };
+    var p3 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y3, &a_y3, &a_y3, &a_y3, &a_rows, &a_rows, &a_rows, &a_rows, &a_n };
     try gpu.launch(try gpu.func(mms6), sm.grid, sm.block, 0, &p3);
 
     const lens = [4]usize{ rows, rows, nx * rows, nx * rows };
@@ -95,14 +98,6 @@ test "q6g kernels equal the q8q8 kernels on the same codes and scales, bit for b
     var prng = std.Random.DefaultPrng.init(0x6b6d);
     const rnd = prng.random();
     // Every (C, T) MVS_Q / MVS_Q6 instantiates, launched through mv_spec's shape / shapeMulti.
-    inline for (.{
-        .{ 256, 4 },    .{ 256, 8 },    .{ 256, 16 },
-        .{ 512, 4 },    .{ 512, 8 },    .{ 512, 16 },
-        .{ 512, 32 },   .{ 2048, 8 },   .{ 2048, 16 },
-        .{ 2048, 32 },  .{ 2048, 64 },  .{ 2048, 128 },
-        .{ 4096, 16 },  .{ 4096, 32 },  .{ 4096, 64 },
-        .{ 4096, 128 }, .{ 4096, 256 }, .{ 8192, 32 },
-        .{ 8192, 64 },  .{ 8192, 128 }, .{ 8192, 256 },
-    }) |case| try checkCase(gpu, case[0], case[1], rnd);
+    inline for (comptime mv_gen.pairs(&.{descr.qwen4_35b_a3b})) |p| try checkCase(gpu, p.cols, p.t, rnd);
     try testing.expect(!gpu.failed);
 }

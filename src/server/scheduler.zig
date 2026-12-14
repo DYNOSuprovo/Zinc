@@ -5,16 +5,21 @@
 //! streams. Prompts restore shared prefixes from the prefix cache, and leave them there at
 //! the end of their system turns or where they part from another conversation.
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("../engine/model.zig");
 const batch = @import("../engine/batch.zig");
 const BatchDev = @import("../engine/batch_dev.zig").BatchDev;
 const PrefixCache = @import("../engine/prefix_cache.zig").Cache;
 const sampler = @import("../tok/sampler.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const ttft = @import("../engine/ttft.zig");
 const Slots = @import("slots.zig").Slots;
 const lane = @import("lane.zig");
+const Snapshot = @import("../engine/snapshot.zig").Snapshot;
+const Saver = @import("../engine/disk_saver.zig").Saver;
 const decode = @import("decode.zig");
 const Drafts = @import("drafts.zig").Drafts;
+const kv_share = @import("kv_share.zig");
 const Ticket = lane.Ticket;
 const Session = engine.Session;
 const shutdown = @import("../sys/shutdown.zig");
@@ -28,7 +33,13 @@ pub const Options = struct {
     mtp: ?*engine.Mtp = null,
     /// Conversations idle this long are saved (slots' conv store), checked when idle.
     conv_idle_ns: u64 = 5 * 60 * std.time.ns_per_s,
+    /// A request waiting for the KV share (kv_share.zig) gives up after this (503/529):
+    /// serve passes its --queue-timeout. Its client gets a keep-alive every mem_ping_ms.
+    mem_wait_ms: u64 = 600_000,
+    mem_ping_ms: u64 = 5_000,
 };
+
+pub const ParkHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
 
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
@@ -45,15 +56,20 @@ pub const Scheduler = struct {
     active: std.ArrayList(*Ticket) = .empty,
     marks: std.AutoHashMapUnmanaged(*Ticket, [3]usize) = .empty, // Session.marks
     drafts: Drafts,
+    saver: Saver, // the disk cache's writes, off this thread (Session.disk)
     logits: []f32, // a batched round's [rows][vocab]
     rows: []f32, // and final streams
     seats: std.atomic.Value(usize) = .init(0),
+    real_active: std.atomic.Value(u32) = .init(0), // non-spec, non-parked active tickets (/zinc/stats)
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
+    park_hook: ?ParkHook = null, // tests: parkGrows pauses after slot_released is set, before it frees rd/slot
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
     swept: u64 = 0, // when idle conversations were last looked at
     busy_at: u64 = 0, // when a tick last did work
+    beat: std.atomic.Value(u64) = .init(0), // prefill chunks and decode rounds done (lane.Queue.beat)
     thread: ?std.Thread = null,
+    tid: std.atomic.Value(std.Thread.Id) = .init(0), // the loop's thread (tests)
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
     steps: u64 = 0,
@@ -69,6 +85,15 @@ pub const Scheduler = struct {
     spec_cut: u64 = 0, // drafts cut short (a real request, a newer draft, a leaving client)
     spec_tokens: u64 = 0, // tokens drafts prefilled
     spec_skipped: u64 = 0, // drafts refused (busy, no room, memory)
+    // the KV share (kv_share.zig)
+    ended: u64 = 0, // requests retired: one waiting for memory tries again when it moves
+    mem_waits: u64 = 0, // requests that waited for memory
+    mem_timeouts: u64 = 0, // and gave up
+    mem_pauses: u64 = 0, // replies paused for a window younger requests held
+    mem_cuts: u64 = 0, // replies cut beside requests in flight (for now: they may recover)
+    mem_overruns: u64 = 0, // oldest-paused windows granted past the share (e-pause-2)
+    reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
+    kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
     // serve's system prompt prefix (warm): pending (under `lock`), then the last result
     warm_ids: ?[]u32 = null,
     warmed: Warmed = .{},
@@ -89,9 +114,17 @@ pub const Scheduler = struct {
         errdefer gpa.free(rows);
         var drafts = try Drafts.init(gpa, n, opts.mtp, set.speculative);
         errdefer drafts.deinit();
-        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
+        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .saver = .init(gpa, io), .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io, .beat = &s.beat } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
         s.cache.spill = slots.settings.conv; // evicted prefixes worth reading back go to disk
+        s.cache.saver = &s.saver; // their writes run on the saver's helper, never here
+        s.saver.store = slots.settings.conv; // the helper's spill store
+        s.saver.on_spill = .{ .ctx = &s.cache.spill_cost, .f = struct {
+            fn f(ctx: *anyopaque, bytes: u64, ns: u64) void {
+                const c: *@import("../engine/disk_saver.zig").CostSink = @ptrCast(@alignCast(ctx));
+                c.note(bytes, ns);
+            }
+        }.f };
         if (opts.prefix_every) |ev| s.cache.every = ev;
         s.busy_at = now(io);
         return s;
@@ -101,6 +134,7 @@ pub const Scheduler = struct {
         s.stop();
         if (s.warm_ids) |w| s.gpa.free(w);
         if (s.bd) |*b| b.deinit();
+        s.saver.deinit();
         s.cache.deinit();
         s.sc.deinit();
         s.gpa.free(s.logits);
@@ -117,10 +151,12 @@ pub const Scheduler = struct {
     }
 
     pub fn stop(s: *Scheduler) void {
-        const t = s.thread orelse return;
-        s.quit.store(true, .release);
-        t.join();
-        s.thread = null;
+        if (s.thread) |t| {
+            s.quit.store(true, .release);
+            t.join();
+            s.thread = null;
+        }
+        s.saver.stop(); // queued spills drain, a save in flight ends, its thread joins
     }
 
     /// For front sessions (Session.front).
@@ -201,6 +237,11 @@ pub const Scheduler = struct {
         const ss = s.sessionOf(slot);
         ss.st.dev = null; // as begin()
         ss.prefixes = &s.cache;
+        // the pinned prefix outranks idle conversations (design 2.4): room for it first
+        // (warm forgets the slot's state anyway)
+        ss.forget();
+        _ = kv_share.settle(s, slot, null, ids.len);
+        defer ss.st.charge = 0;
         const t0 = now(s.io);
         if (s.bd) |*b| b.quiesce() catch |e| {
             r.err = e;
@@ -253,11 +294,13 @@ pub const Scheduler = struct {
     }
 
     fn loop(s: *Scheduler) void {
+        s.tid.store(std.Thread.getCurrentId(), .release);
         var idle: u6 = 0;
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
             if (!s.hold.load(.acquire) and s.work.tryLock()) {
                 // nothing to run: serve's system prompt prefix, if one waits
                 const did = s.tick() or (s.active.items.len == 0 and s.waiting() == 0 and !shutdown.requested() and s.runWarm());
+                s.kv_high = @max(s.kv_high, @import("../kv/pages.zig").live_bytes.load(.monotonic));
                 s.work.unlock();
                 if (did) {
                     idle = 0;
@@ -268,16 +311,21 @@ pub const Scheduler = struct {
             if (s.active.items.len == 0 and !shutdown.requested() and now(s.io) -% s.swept > std.time.ns_per_s) {
                 s.slots.saveIdle(s.opts.conv_idle_ns);
                 s.swept = now(s.io);
+                // fold in a finished spill's disk figure (noted on the helper)
+                if (s.cache.spill_cost.take()) |f| s.cache.cost.noteDisk(f[0], f[1]);
                 // idle release: the shared prefixes go to disk too, when there is room there
-                if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) {
-                    const b = s.cache.budget;
-                    s.cache.shrinkTo(0);
-                    s.cache.budget = b;
-                }
+                if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) s.cache.releaseIdle();
             }
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);
         }
+        // stopped with requests still queued: their connections wait on `done`
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        var rest = s.incoming;
+        s.incoming = .empty;
+        s.lock.unlock();
+        defer rest.deinit(s.gpa);
+        for (rest.items) |t| s.done(t, error.ShuttingDown);
     }
 
     /// One unit of work; false when there was none.
@@ -285,6 +333,9 @@ pub const Scheduler = struct {
         // a stop (sys/shutdown.zig): every request ends here, its state consistent
         if (shutdown.requested()) for (s.active.items) |t| t.cancel.store(true, .release);
         if (s.preempt.swap(false, .acq_rel)) s.cancelSpecs();
+        s.parkGrows();
+        s.unparkGrows();
+        s.resumePaused();
         s.admit();
         if (s.realActive()) s.cancelSpecs(); // a real request got in during the draft's chunk
         var i: usize = 0;
@@ -294,19 +345,26 @@ pub const Scheduler = struct {
         }
         var pre: ?*Ticket = null;
         var decoding: usize = 0;
+        var real: u32 = 0;
         for (s.active.items) |t| {
-            if (t.fed < t.prompt.len) {
+            if (t.parkedGrow()) continue; // slot released for the tool run (item 6)
+            if (!t.spec) real += 1;
+            if (t.fed < t.prompt.len or (t.grow_mode and t.growPending())) {
                 if (pre == null) pre = t;
-            } else decoding += 1;
+            } else if ((!t.grow_mode or t.ended) and !t.mem_paused) decoding += 1;
         }
+        s.real_active.store(real, .monotonic);
         const t0 = now(s.io);
         if (pre != null and (decoding == 0 or s.owed <= 0)) {
             s.prefillChunk(pre.?, decoding == 0);
+            s.refreshRealActive();
             if (decoding > 0) s.owed += @intCast(now(s.io) - t0);
             return true;
         }
         if (decoding == 0) return false;
         decode.tick(s);
+        _ = s.beat.fetchAdd(1, .monotonic);
+        s.refreshRealActive();
         s.owed = @max(0, s.owed - @as(i64, @intCast(now(s.io) - t0)));
         return true;
     }
@@ -314,6 +372,15 @@ pub const Scheduler = struct {
     fn realActive(s: *Scheduler) bool {
         for (s.active.items) |t| if (!t.spec) return true;
         return false;
+    }
+
+    /// Publishes the non-spec, non-parked active count for /zinc/stats.
+    fn refreshRealActive(s: *Scheduler) void {
+        var n: u32 = 0;
+        for (s.active.items) |t| if (!t.spec and !t.parkedGrow()) {
+            n += 1;
+        };
+        s.real_active.store(n, .monotonic);
     }
 
     /// End every draft now (its state stays consistent, what it prefilled kept).
@@ -349,6 +416,7 @@ pub const Scheduler = struct {
         s.lock.unlock();
         defer list.deinit(s.gpa);
         var n: usize = 0; // those that wait stay at the front
+        var behind = false; // one has waited for memory a while: the later ones queue behind it
         for (list.items) |t| {
             if (shutdown.requested()) {
                 s.done(t, error.ShuttingDown);
@@ -356,6 +424,36 @@ pub const Scheduler = struct {
             }
             if (t.spec) {
                 s.admitSpec(t, list.items);
+                continue;
+            }
+            if (t.cancel.load(.acquire)) { // its client left, or a time cap ran out, while queued:
+                s.done(t, null); // it ends as a cancelled one does (finish); a client that left has its own error
+                continue;
+            }
+            if (t.mem_since != 0) switch (s.memHold(t)) {
+                .keep => {
+                    behind = behind or s.waitedLong(t);
+                    list.items[n] = t;
+                    n += 1;
+                    continue;
+                },
+                .give_up => {
+                    s.mem_timeouts += 1;
+                    if (!builtin.is_test) std.debug.print("zn serve: a request waited {d} s for memory: 503 (529 to Anthropic clients), retry later\n", .{(now(s.io) -| t.mem_since) / std.time.ns_per_s});
+                    s.done(t, error.MemoryBusy);
+                    continue;
+                },
+                .retry => {},
+            };
+            if (behind and !t.grow_mode) { // held behind one waiting for memory: it waits too
+                const at = now(s.io);
+                if (t.mem_since == 0) { // keep-alives, and --queue-timeout bounds it
+                    t.mem_since = at;
+                    s.mem_waits += 1;
+                }
+                s.memPing(t, at);
+                list.items[n] = t;
+                n += 1;
                 continue;
             }
             const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
@@ -366,10 +464,23 @@ pub const Scheduler = struct {
                 continue;
             };
             s.begin(t, slot) catch |e| {
+                if (e == error.MemoryWait) { // fits alone, not beside the others: their end frees room
+                    s.memWait(t, slot);
+                    if (t.grow_mode) { // a streamed prefill does not wait: the turn prefills it later
+                        s.done(t, error.StreamRefused);
+                        continue;
+                    }
+                    behind = behind or s.waitedLong(t);
+                    list.items[n] = t;
+                    n += 1;
+                    continue;
+                }
                 s.sessionOf(slot).forget();
                 s.slots.release(slot);
                 s.done(t, e);
+                continue;
             };
+            if (t.mem_since != 0 and !builtin.is_test) std.debug.print("zn serve: the request that waited for memory starts after {d:.1} s\n", .{@as(f64, @floatFromInt(now(s.io) -| t.mem_since)) / std.time.ns_per_s});
         }
         if (n == 0) return;
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -377,9 +488,59 @@ pub const Scheduler = struct {
         s.incoming.insertSlice(s.gpa, 0, list.items[0..n]) catch for (list.items[0..n]) |t| s.done(t, error.OutOfMemory);
     }
 
+    const Chunk = struct { s: *Scheduler, t: *Ticket };
+
+    /// begin found no room beside the others (kv_share.admit): the slot goes back with its
+    /// state (the reused prefix; the images reuse placed past it dropped) and t stays queued.
+    fn memWait(s: *Scheduler, t: *Ticket, slot: usize) void {
+        const ss = s.sessionOf(slot);
+        var k: usize = 0;
+        while (k < ss.st.spans.items.len and ss.st.spans.items[k].start < ss.st.pos) k += 1;
+        ss.st.truncateSpans(k);
+        ss.img_hashes.shrinkRetainingCapacity(@min(k, ss.img_hashes.items.len));
+        s.slots.release(slot);
+        if (t.grow_mode) return; // refused, not queued
+        const at = now(s.io);
+        if (t.mem_since == 0) {
+            t.mem_since = at;
+            t.mem_ping = at;
+            s.mem_waits += 1;
+        }
+        t.mem_epoch = s.ended;
+        t.mem_tried = at;
+    }
+
+    /// A request waiting for memory: tried again once a request has ended since its last
+    /// try (or each second); its client gets keep-alives (pings), and past mem_wait_ms
+    /// it gives up.
+    fn memHold(s: *Scheduler, t: *Ticket) enum { keep, retry, give_up } {
+        const at = now(s.io);
+        if (at -| t.mem_since > s.opts.mem_wait_ms *| std.time.ns_per_ms) return .give_up;
+        s.memPing(t, at);
+        if (t.mem_epoch != s.ended or at -| t.mem_tried >= std.time.ns_per_s) return .retry;
+        return .keep;
+    }
+
+    /// A keep-alive for t's client every mem_ping_ms while it waits or is paused for memory
+    /// (a client that left ends it: lane.run's hook fails and sets cancel).
+    fn memPing(s: *Scheduler, t: *Ticket, at: u64) void {
+        if (at -| t.mem_ping < s.opts.mem_ping_ms *| std.time.ns_per_ms) return;
+        t.mem_ping = at;
+        t.take();
+        t.pings += 1;
+        t.lock.unlock();
+    }
+
+    /// Waiting for memory past two seconds: later requests queue behind it (no starving).
+    fn waitedLong(s: *Scheduler, t: *const Ticket) bool {
+        return t.mem_since != 0 and now(s.io) -| t.mem_since > 2 * std.time.ns_per_s;
+    }
+
     /// After each prefill chunk: a keep-alive for the client, or stop if it left.
     fn chunkDone(ctx: *anyopaque) anyerror!void {
-        const t: *Ticket = @ptrCast(@alignCast(ctx));
+        const c: *Chunk = @ptrCast(@alignCast(ctx));
+        const t = c.t;
+        _ = c.s.beat.fetchAdd(1, .monotonic);
         if (t.cancel.load(.acquire)) return error.ClientDisconnected;
         if (t.preempt) |p| if (p.load(.acquire)) return error.ClientDisconnected;
         t.take();
@@ -391,8 +552,9 @@ pub const Scheduler = struct {
         return &s.slots.sessions[slot].?;
     }
 
-    fn begin(s: *Scheduler, t: *Ticket, slot: usize) !void {
+    pub fn begin(s: *Scheduler, t: *Ticket, slot: usize) !void {
         const ss = s.sessionOf(slot);
+        if (ss.disk) |*d| d.saver = &s.saver;
         ss.st.dev = null; // decode steps go through batch_dev
         ss.prefixes = &s.cache;
         ss.images = t.images;
@@ -403,13 +565,20 @@ pub const Scheduler = struct {
         const r = try ss.reuse(t.prompt);
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
+        var grant = @min(t.max_tokens, ss.max_context - t.prompt.len);
         if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
+            // a draft BF16 cannot hold may start NVFP4 on an empty state (nothing to re-encode)
             const total = @min(ss.max_context, t.prompt.len);
+            ss.st.charge = kv_share.charge(s, slot, t); // nor room others hold: a draft frees nothing
+            defer ss.st.charge = 0;
             const dec = engine.kv_room.check(s.model, &ss.st, total) catch return error.NoRoom;
-            if (dec != .keep) return error.NoRoom;
+            if (dec != .keep and !ss.startNvfp4()) return error.NoRoom;
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
-        } else try ss.room(t.prompt.len, t.max_tokens);
+        } else {
+            grant = try s.roomWithReclaim(ss, slot, t.prompt.len, t.max_tokens);
+            if (kv_share.admit(s, t, slot, grant) == .wait) return error.MemoryWait;
+        }
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
@@ -430,11 +599,52 @@ pub const Scheduler = struct {
         t.restored = ss.restored_tokens;
         t.src = ss.reuse_src;
         t.restore_ns = ss.restore_ns;
-        t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
+        t.budget = grant;
+        t.grant = grant;
+        t.mem_alone = grant;
+        t.checked = 1; // recheck at the first token: the prompt's KV is in the slots then
         t.t0 = now(s.io);
+        if (t.grow_mode) { // streaming prefill: own the prompt, stash the reused end state
+            try t.owned.appendSlice(s.gpa, t.prompt);
+            errdefer t.owned.deinit(s.gpa);
+            t.prompt = t.owned.items;
+            const sn = try s.gpa.create(Snapshot);
+            var inited = false;
+            errdefer {
+                if (inited) sn.deinit();
+                s.gpa.destroy(sn);
+            }
+            sn.* = try Snapshot.init(s.gpa, &ss.st);
+            inited = true;
+            try sn.save(&ss.st);
+            t.stash = sn;
+            t.stash_img_n = @min(ss.img_hashes.items.len, sn.spans_len);
+        }
         try s.active.append(s.gpa, t);
         const mk = ss.marks(t.prompt, t.fed, part);
         if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
+        t.admitted.store(true, .release);
+    }
+
+    /// Reclaim unlocked file views, drafts, prefix entries, and idle slots before refusing for RAM.
+    fn roomWithReclaim(s: *Scheduler, ss: *Session, slot: usize, prompt_len: usize, max_tokens: usize) !usize {
+        if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        if (@import("builtin").os.tag == .windows) {
+            @import("../sys/win_mem.zig").trimViews();
+            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        }
+        s.cancelSpecs();
+        if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        while (kv_share.reclaim(s, slot, std.math.maxInt(usize)) != null) {
+            s.reclaimed += 1;
+            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        }
+        if (s.cache.entries.items.len > 0) {
+            s.cache.releaseIdle();
+            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        }
+        if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimViews();
+        return ss.room(prompt_len, max_tokens);
     }
 
     /// Where prompt parts from every slot's conversation (its own included).
@@ -456,15 +666,31 @@ pub const Scheduler = struct {
     /// prefill's own chunks (pings and cancel checks after each).
     fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
         const ss = s.sessionOf(t.slot);
+        // streaming prefill: take whatever grew, under the ticket's lock
+        var grow_done = false;
+        if (t.grow_mode) {
+            t.take();
+            if (t.grow.items.len > 0) {
+                t.owned.appendSlice(s.gpa, t.grow.items) catch |e| {
+                    t.lock.unlock();
+                    return s.fail(t, e);
+                };
+                t.grow.clearRetainingCapacity();
+                t.prompt = t.owned.items;
+            }
+            grow_done = t.grow_done;
+            t.lock.unlock();
+        }
         // alone: 4096-token chunks fit; a draft's are small, so a real request cuts in soon
         const per = if (alone and !t.spec) 8 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk);
         var end = @min(t.prompt.len, t.fed + per);
         const mk = s.nextMark(t);
         if (mk > t.fed and mk < end) end = mk;
-        const last = end == t.prompt.len;
+        const last = end == t.prompt.len and (!t.grow_mode or grow_done);
         if (s.bd) |*b| b.quiesce() catch |e| return s.fail(t, e);
         const pos0 = ss.st.pos;
-        ss.st.chunk_hook = .{ .ctx = t, .f = chunkDone };
+        var hk: Chunk = .{ .s = s, .t = t };
+        ss.st.chunk_hook = .{ .ctx = &hk, .f = chunkDone };
         defer ss.st.chunk_hook = null;
         const opts = t.rd.?.opts;
         var sink: ?@import("../engine/prefill.zig").Sink = null;
@@ -479,9 +705,35 @@ pub const Scheduler = struct {
         ss.st.pf_ahead = 0;
         s.drafts.leave(t.slot, saved);
         const out = fed catch |e| {
-            if (e != error.ClientDisconnected) return s.fail(t, e);
-            t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
-            return s.finish(t);
+            if (e == error.ClientDisconnected) {
+                t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
+                return s.finish(t);
+            }
+            if ((e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead or e == error.GpuOom) and s.gpuRecover(t, &ss.st)) {
+                // host path from here: the state was rewound to 0 (t.fed/t.start reset),
+                // so re-feed the whole prompt prefix [0, end) on the CPU.
+                const retry = s.model.prefillFed(&ss.st, t.prompt[0..end], last, null, sink);
+                const out2 = retry catch |e2| return s.fail(t, e2);
+                t.fed = end;
+                if (end == mk) ss.share(t.prompt, .marked);
+                t.take();
+                t.pings += 1;
+                t.lock.unlock();
+                if (!last) return;
+                if (t.spec) ss.share(t.prompt, .marked);
+                ss.endPrompt(t.prompt, t.start) catch |e2| return s.fail(t, e2);
+                t.ended = true;
+                t.take();
+                t.prompt_ns = @max(1, now(s.io) - t.t0);
+                t.lock.unlock();
+                if (t.budget == 0) return s.finish(t);
+                const tok = s.verify(t, @constCast(out2.?), null) catch |e2| return s.fail(t, e2);
+                ttft.report();
+                if (!s.emitWatched(t, tok)) return;
+                t.next = tok;
+                return;
+            }
+            return s.fail(t, e);
         };
         t.fed = end;
         if (end == mk) ss.share(t.prompt, if (std.mem.indexOfScalar(usize, &(s.marks.get(t) orelse [3]usize{ 0, 0, 0 }), mk) == null) .periodic else .marked);
@@ -508,7 +760,16 @@ pub const Scheduler = struct {
         ttft.report();
         if (!s.emitWatched(t, tok)) return;
         t.next = tok;
-        if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
+        if (s.bd) |*b| {
+            // Plan before allocating: when a new slot does not fit beside the margin,
+            // shrink the cache first. attach() is always called (it creates the slot
+            // record and decides slot-vs-host: no room, it stays host-resident and
+            // decode runs it on the host path).
+            b.reclaim(b.attachBytes(&ss.st));
+            b.attach(&ss.st) catch {
+                b.on_host += 1; // no slot could be made: the host path serves it
+            };
+        }
     }
 
     /// Hand tok over to t's client; false when t ended there (a stop, or its budget).
@@ -527,15 +788,184 @@ pub const Scheduler = struct {
         t.produced += 1;
         s.sessionOf(t.slot).tokens_generated += 1;
         s.tokens += 1;
-        if (t.produced < t.budget) return true;
+        if (t.produced >= t.checked and t.produced < t.mem_alone) s.recheck(t);
+        if (t.produced < t.budget or t.mem_paused) return true;
         t.truncated = true;
         s.finish(t);
         return false;
     }
 
+    /// The reply passed what was last checked: free RAM moves while it grows, so check
+    /// again and cut it where its KV no longer fits (finish "length"), never past RAM or
+    /// the --ram share. Idle conversations make room for its next stretch (Slots.makeRoom,
+    /// saved, as for a prompt; issue #73). At the first token, then every replyFloor()
+    /// tokens; budget never drops below produced. The next window is the reply's KV
+    /// reserved against the others (kv_share.charge); short of it, idle holders go first,
+    /// and a request alone is counted as today. When requests in flight hold its window,
+    /// the reply pauses instead of being cut (owner decision 12-12, e-pause-1): an older
+    /// request has priority whatever its state, and a progressing peer may free room by
+    /// ending. It resumes in resumePaused; the cut in setWindow's `.held` is only the
+    /// fallback when nothing else can progress (lane e-pause-2).
+    fn recheck(s: *Scheduler, t: *Ticket) void {
+        if (kv_share.olderPaused(s, t)) return s.pauseFor(t);
+        s.makeRoomFor(t);
+        const n = kv_share.next(s, t, s.windowEnd(t));
+        if (n == .reach and rShrinks(s, t, n)) return s.pauseFor(t);
+        if (n == .held and kv_share.othersActive(s, t.slot)) return s.pauseFor(t); // any peer may free room; cut only alone
+        s.setWindow(t, n);
+    }
+
+    /// Whether a `.reach` window would shrink t's alone budget below what it already
+    /// produced a window for, while a peer still holds a slot (or its finished KV is
+    /// still live in the share): pause instead (e-pause-1). Alone with nothing left to
+    /// free, today's count applies.
+    fn rShrinks(s: *Scheduler, t: *const Ticket, n: kv_share.Next) bool {
+        return switch (n) {
+            .reach => |r| r -| t.prompt.len < t.budget and kv_share.peersLive(s, t.slot),
+            .held => false,
+        };
+    }
+
+    /// The slots' own budget: idle conversations make room for t's next stretch (#73).
+    fn makeRoomFor(s: *Scheduler, t: *const Ticket) void {
+        const sl = @import("slots.zig");
+        const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
+        _ = s.slots.makeRoom(t.slot, @min(t.mem_alone -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
+    }
+
+    /// Where t's next reply window ends (prompt and reply tokens), toward its budget alone.
+    fn windowEnd(_: *Scheduler, t: *const Ticket) usize {
+        return t.prompt.len +| @min(t.mem_alone, t.produced +| @max(1, engine.kv_room.replyFloor()));
+    }
+
+    /// After a check. `.reach`, today's count (alone): the budget follows it, and a cut
+    /// beside others before is undone. `.held` (requests in flight hold its window; only
+    /// resumePaused's fallback reaches it now): cut where it fits beside them for now, and
+    /// checked again at that point, so it runs on if room has come back by then
+    /// (review-b11 F3). Never below what it produced.
+    fn setWindow(s: *Scheduler, t: *Ticket, n: kv_share.Next) void {
+        const floor = @max(1, engine.kv_room.replyFloor());
+        const was = t.budget;
+        t.mem_paused = false;
+        t.mem_pause_since = 0;
+        switch (n) {
+            .reach => |r| {
+                // a reply never loses its alone budget to a peer's held KV: pause (the
+                // caller decides) rather than shrink; alone, today's count applies.
+                t.mem_alone = @max(t.produced, @min(t.mem_alone, r -| t.prompt.len));
+                t.budget = t.mem_alone;
+                t.checked = t.produced +| floor;
+            },
+            .held => |r| {
+                t.budget = @max(t.produced, @min(t.mem_alone, r -| t.prompt.len));
+                t.checked = @min(t.produced +| floor, t.budget);
+                if (t.budget < t.mem_alone) s.mem_cuts += 1;
+            },
+        }
+        if (t.budget < was) s.ended +%= 1; // its reservation shrank: a waiting request looks again
+    }
+
+    fn pauseFor(s: *Scheduler, t: *Ticket) void {
+        const at = now(s.io);
+        if (!t.mem_paused) {
+            s.mem_pauses += 1;
+            t.mem_pause_since = at;
+            s.ended +%= 1; // forward window yielded: an older paused peer may resume now
+        }
+        t.mem_paused = true;
+        t.mem_epoch = s.ended;
+        t.mem_tried = at;
+        t.mem_ping = at;
+    }
+
+    /// Paused replies (recheck), oldest first: on again once their window is had. Looked
+    /// at when a request has ended (or each second); their clients get keep-alives meanwhile.
+    fn resumePaused(s: *Scheduler) void {
+        var i: usize = 0;
+        while (i < s.active.items.len) {
+            if (!s.resumeOne(s.active.items[i])) i += 1; // else it ended: the next took its place
+        }
+    }
+
+    /// resumePaused for t; true when it ended (cut where it stopped). A pause past
+    /// --queue-timeout (mem_wait_ms) ends cleanly as at max_tokens (e-pause-3): the
+    /// client has had keep-alives throughout, and a peer may now take the share.
+    fn resumeOne(s: *Scheduler, t: *Ticket) bool {
+        if (!t.mem_paused or t.cancel.load(.acquire)) return false; // tick finishes a cancelled one
+        const at = now(s.io);
+        s.memPing(t, at);
+        if (t.mem_pause_since != 0 and at -| t.mem_pause_since > s.opts.mem_wait_ms *| std.time.ns_per_ms) {
+            s.mem_timeouts += 1;
+            if (!builtin.is_test) std.debug.print("zn serve: a paused reply waited {d} s for memory: ended at {d} tokens, finish length\n", .{ (at -| t.mem_pause_since) / std.time.ns_per_s, t.produced });
+            t.mem_paused = false;
+            t.mem_pause_since = 0;
+            t.truncated = true;
+            s.finish(t);
+            return true;
+        }
+        if (t.mem_epoch == s.ended and at -| t.mem_tried < std.time.ns_per_s) return false;
+        t.mem_epoch = s.ended;
+        t.mem_tried = at;
+        s.makeRoomFor(t);
+        const n = kv_share.next(s, t, s.windowEnd(t));
+        // paused peers hold no forward window (kv_share.charge skips them), so a paused
+        // reply beside only paused peers reaches as today's count; any progressing peer
+        // may free room, so t waits for its end (bumping `ended`) rather than being cut.
+        if (n == .held and kv_share.peerProgressing(s, t)) return false; // a peer may free room by ending
+        if (n == .held and kv_share.older(s, t)) return false; // an older paused reply resumes first
+        // rShrinks defers only while a peer can progress and free room; when all
+        // are paused nothing frees it, so the oldest must run on (e-pause-2
+        // below) instead of deferring forever (review r-pause-12).
+        if (n == .reach and rShrinks(s, t, n) and !kv_share.allPaused(s)) return false;
+        // e-pause-2: every running request paused and even the oldest cannot resume inside
+        // the share. The oldest progresses past the share by at most one reply window in all
+        // (never cut while a pause would do); the others resume as room returns when it ends.
+        if ((n == .held or rShrinks(s, t, n)) and kv_share.allPaused(s) and !kv_share.older(s, t)) {
+            const floor = @max(1, engine.kv_room.replyFloor());
+            const want = @min(t.mem_alone, t.produced +| floor - t.mem_over);
+            if (want > t.produced) {
+                const over = @min(floor - t.mem_over, want - t.produced);
+                s.mem_overruns += 1;
+                if (!builtin.is_test) std.debug.print("zn serve: every reply paused for memory: the oldest (slot {d}, {d} tokens in) runs on {d} tokens past the KV share; the others stay paused\n", .{ t.slot, t.produced, over });
+                t.mem_over += over;
+                t.budget = want;
+                t.checked = want;
+                t.mem_paused = false;
+                t.mem_pause_since = 0;
+                s.ended +%= 1;
+                return false;
+            }
+            // window overrun spent: cut the youngest paused peer (its pages free
+            // room for the oldest to run on whole, as before e-pause-1/2 the
+            // youngest was the one cut); with no younger paused peer, fall
+            // through to the held cut (nothing can progress). Only t is cut
+            // here, so a sole paused request still ends as today's alone count.
+            if (kv_share.youngestPausedAfter(s, t)) |y| {
+                y.mem_paused = false;
+                y.budget = y.produced;
+                y.checked = y.produced;
+                if (y.budget < y.mem_alone) s.mem_cuts += 1;
+                y.truncated = true;
+                s.finish(y);
+                s.ended +%= 1; // a paused peer may pass again now
+                return false;
+            }
+        }
+        s.ended +%= 1; // a waiting request may pass again
+        s.setWindow(t, n);
+        if (t.produced < t.budget) return false;
+        t.truncated = true;
+        s.finish(t);
+        return true;
+    }
+
     /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
     /// history is what the client was given and its next turn reuses it.
+    /// With t.guard_repeat (harness and /v1 turns) the repeat guard is installed here, since
+    /// the scheduler path hands off before Session installs its own (lane.zig).
     pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return s.emit(t, tok);
+        if (!s.guardFeed(t, tok)) return false;
         if (!s.emit(t, tok)) return false;
         const hit = t.watch.hit(s.gpa, tok) catch |e| {
             s.fail(t, e);
@@ -545,12 +975,34 @@ pub const Scheduler = struct {
         return !hit;
     }
 
+    /// Feed tok to t's repeat guard (when t.guard_repeat): false, and t finished
+    /// looping, when the guard fires; the looping token is not handed over.
+    pub fn guardFeed(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (!t.guard_repeat) return true;
+        if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) return true;
+        if (t.guard == null) {
+            t.guard = repeat_guard.Guard.init(s.gpa, 0) catch null;
+            if (t.guard) |*g| g.skip = t.guard_skip;
+        }
+        if (t.guard) |*g| if (g.feed(s.gpa, tok) catch false) {
+            t.looping = true;
+            s.finish(t);
+            return false; // the looping token is not handed over
+        };
+        return true;
+    }
+
     /// sampler.verify on t's row of logits (the allowed ids only, with an output set),
     /// masked and advanced by t's grammar if any (as Session.walk; the row is overwritten).
     pub fn verify(s: *Scheduler, t: *Ticket, row: []f32, draft: ?u32) !u32 {
-        const c = t.constraint orelse return s.sample(t, row, draft);
+        const c = t.constraint orelse {
+            const id = try s.sample(t, row, draft);
+            try t.counts.add(s.gpa, id);
+            return id;
+        };
         if (c.apply(row, null) == 0) return t.stop_id orelse s.model.cfg.eos_token_id;
         const id = try s.sample(t, row, draft);
+        try t.counts.add(s.gpa, id);
         c.advance(id);
         return id;
     }
@@ -564,13 +1016,207 @@ pub const Scheduler = struct {
                 }
             }.order) else null;
             const compact: ?u32 = if (at) |j| @intCast(j) else null;
-            return o.ids[try sampler.verify(s.gpa, o.logits, t.params, compact, t.prng.random())];
+            return o.ids[try sampler.verifyIds(s.gpa, o.logits, o.ids, t.params, &t.counts, compact, t.prng.random())];
         }
-        return sampler.verify(s.gpa, row, t.params, draft, t.prng.random());
+        // penalties in place (touched ids saved/restored): no full-row copy per token
+        const mut: []f32 = @constCast(row);
+        const saved = try sampler.penaliseRow(s.gpa, mut, t.params, &t.counts);
+        defer {
+            sampler.restoreRow(mut, saved);
+            if (saved.len > 0) s.gpa.free(saved);
+        }
+        return sampler.verifyPenalised(s.gpa, row, t.params, draft, t.prng.random());
+    }
+
+    // item 6: park a grow ticket while its tool runs. The scheduler thread
+    // keeps fed prompt state consistent (history to t.fed) before releasing
+    // the slot; the streamer keeps appending to t.grow meanwhile.
+    // Non-blocking: callers include the streamer worker (mid-tool) and the
+    // prefiller's begin, neither of which may stall the tool; the flag is
+    // picked up on the scheduler's next tick (and prefillChunk skips a
+    // parked ticket as soon as the flag is set).
+    pub fn releaseGrow(s: *Scheduler, t: *Ticket) void {
+        _ = s;
+        t.take();
+        defer t.lock.unlock();
+        t.parked = true;
+    }
+
+    /// Re-admit a parked grow ticket (its fed prefix is preserved); blocks
+    /// until a slot is free, as admission normally would. Under one lock:
+    /// never parked -> already back; parked but the slot was never released
+    /// (parkGrows has not run) -> cancel the park, already back; released ->
+    /// want_back and wait for unparkGrows/beginParked to clear both flags.
+    pub fn reacquireGrow(s: *Scheduler, t: *Ticket) !void {
+        t.take();
+        if (!t.parked) {
+            t.lock.unlock();
+            return; // never parked, or beginParked already brought it back
+        }
+        if (!t.slot_released) {
+            // the park never landed: cancel it here, so parkGrows (which
+            // skips want_back) cannot strand the ticket mid-wait below
+            t.parked = false;
+            t.want_back = false;
+            t.lock.unlock();
+            return;
+        }
+        t.want_back = true;
+        t.lock.unlock();
+        const io = s.io;
+        while (true) {
+            t.take();
+            const is_done = t.done;
+            const back = !t.parked and !t.slot_released;
+            const err = t.err;
+            t.lock.unlock();
+            if (is_done) return err orelse error.StreamRefused;
+            if (back) return;
+            std.Io.sleep(io, .fromMicroseconds(500), .awake) catch return error.StreamRefused;
+        }
+    }
+
+    /// Scheduler thread: park every grow ticket the tool is about to run
+    /// (want_back false, parked true) and release its slot (item 6).
+    fn parkGrows(s: *Scheduler) void {
+        for (s.active.items) |t| {
+            if (!t.grow_mode) continue;
+            t.take();
+            const want = t.parked and !t.want_back and !t.slot_released;
+            // claim the release here, under the lock: reacquireGrow/cancelGrow
+            // in the gap below must see a truly parked ticket, not cancel a
+            // park parkGrows is already carrying out (it would strand t with
+            // rd == null on a freed slot)
+            if (want) t.slot_released = true;
+            t.lock.unlock();
+            if (!want) continue;
+            if (s.park_hook) |h| h.f(h.ctx);
+            const ss = s.sessionOf(t.slot);
+            if (!t.ended and t.fed > t.start) {
+                // keep the fed prefix: history to t.fed, spans trimmed (as finish)
+                var n: usize = 0;
+                while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
+                ss.st.truncateSpans(n);
+                ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
+                ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+            }
+            const pd = @import("../engine/prefill_dev.zig");
+            pd.dropKept(&ss.st); // as finish's retire: the slot's next owner must not inherit these
+            pd.dropSel(&ss.st);
+            pd.releaseLong(&ss.st);
+            if (t.rd) |r| r.deinit(s.gpa);
+            t.rd = null;
+            if (s.marks.fetchRemove(t) != null) {}
+            const slot = t.slot;
+            s.slots.release(slot);
+        }
+    }
+
+    /// Scheduler thread: re-admit parked grow tickets that want back, on a
+    /// slot holding their fed prefix if one is free (else any free slot:
+    /// the fed prefix travels in `owned`, so begin redoes reuse + redrives
+    /// `fed` from t.start over the new slot's state via the stash).
+    fn unparkGrows(s: *Scheduler) void {
+        var i: usize = 0;
+        while (i < s.active.items.len) {
+            const t = s.active.items[i];
+            t.take();
+            const want = t.parked and t.want_back and t.slot_released;
+            t.lock.unlock();
+            if (!want) {
+                i += 1;
+                continue;
+            }
+            // cancelled (cancelGrow, a stop): retire it here, never re-admit it
+            // onto a free slot (reuse would evict that slot's conversation) just
+            // to finish it on the next line of tick
+            if (t.cancel.load(.acquire)) {
+                s.retireReleased(t); // its slot is free: finish() would touch another request's session
+                s.done(t, error.ClientDisconnected);
+                continue; // active shrank
+            }
+            const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
+                if (e != error.AllBusy) { // only AllBusy retries: any other error ends it
+                    s.retireReleased(t); // its slot is free: finish() would touch another request's session
+                    s.done(t, e);
+                    continue; // active shrank
+                }
+                i += 1;
+                continue;
+            };
+            _ = s.active.orderedRemove(i);
+            s.beginParked(t, slot) catch |e| {
+                s.sessionOf(slot).forget();
+                s.slots.release(slot); // pickIndex marked it busy: retireReleased never frees it
+                s.retireReleased(t);
+                s.done(t, e);
+            };
+        }
+    }
+
+    fn beginParked(s: *Scheduler, t: *Ticket, slot: usize) !void {
+        const ss = s.sessionOf(slot);
+        if (ss.disk) |*d| d.saver = &s.saver;
+        ss.st.dev = null;
+        ss.prefixes = &s.cache;
+        ss.images = t.images;
+        defer ss.images = &.{};
+        const part = s.near(t.prompt);
+        const r = try ss.reuse(t.prompt);
+        if (t.fed > r.start) {
+            // the parked prefix was fed on the old slot: on this slot, refed
+            // from the reused end is handled by prefillChunk (t.fed reset)
+            t.fed = r.start;
+        }
+        _ = try ss.room(t.prompt.len, t.max_tokens);
+        // the stash belongs to the old slot: a rollback must restore THIS
+        // slot's reused end, not the old slot's state (finish() restores it)
+        if (t.stash) |sn| {
+            sn.deinit();
+            s.gpa.destroy(sn);
+            t.stash = null;
+        }
+        if (t.grow_mode) {
+            const sn = try s.gpa.create(Snapshot);
+            var inited = false;
+            errdefer {
+                if (inited) sn.deinit();
+                s.gpa.destroy(sn);
+            }
+            sn.* = try Snapshot.init(s.gpa, &ss.st);
+            inited = true;
+            try sn.save(&ss.st);
+            t.stash = sn;
+            t.stash_img_n = @min(ss.img_hashes.items.len, sn.spans_len);
+        }
+        const opts = s.drafts.options(slot, ss);
+        const stream_fed = if (opts) |o| o.drafter.accept != null else false;
+        t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
+        if (opts) |o| { // as begin: the drafters see the reused prefix (the slot's may hold another conversation)
+            const saved = s.drafts.enter(slot);
+            defer s.drafts.leave(slot, saved);
+            if (o.drafter.prompt) |p| p(o.drafter.ctx, t.prompt[0..r.start], r.kept);
+            if (o.alt) |a| if (a.prompt) |p| p(a.ctx, t.prompt[0..r.start], r.kept);
+        }
+        t.slot = slot;
+        t.start = r.start;
+        t.reused = r.start;
+        t.take();
+        t.parked = false;
+        t.want_back = false;
+        t.slot_released = false;
+        t.lock.unlock();
+        try s.active.append(s.gpa, t);
+        const mk = ss.marks(t.prompt, t.fed, part);
+        if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
     }
 
     /// End t's request (normally or cancelled): its state stays consistent for the next turn.
     pub fn finish(s: *Scheduler, t: *Ticket) void {
+        if (t.slot_released) { // parked: the slot is another request's now, never touch it
+            s.retireReleased(t);
+            return s.done(t, error.ClientDisconnected);
+        }
         const ss = s.sessionOf(t.slot);
         if (s.bd) |*b| b.detach(&ss.st) catch {
             ss.forget();
@@ -578,11 +1224,17 @@ pub const Scheduler = struct {
         // a prompt cut short keeps the chunks done, so a retry resumes; images not reached
         // go in again with it (as Session)
         if (!t.ended) {
-            var n: usize = 0;
-            while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
-            ss.st.truncateSpans(n);
-            ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
-            if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+            if (t.rollback) { // a streamed prefill the text did not extend: undo it whole
+                if (t.stash) |sn| sn.restore(&ss.st) catch ss.forget();
+                ss.history.shrinkRetainingCapacity(@min(t.start, ss.history.items.len));
+                ss.img_hashes.shrinkRetainingCapacity(@min(t.stash_img_n, ss.img_hashes.items.len));
+            } else {
+                var n: usize = 0;
+                while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
+                ss.st.truncateSpans(n);
+                ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
+                if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+            }
         }
         if (t.spec) {
             if (t.ended) s.spec_runs += 1 else s.spec_cut += 1;
@@ -593,6 +1245,10 @@ pub const Scheduler = struct {
     }
 
     pub fn fail(s: *Scheduler, t: *Ticket, e: anyerror) void {
+        if (t.slot_released) { // parked: as finish, never touch the released slot
+            s.retireReleased(t);
+            return s.done(t, e);
+        }
         const ss = s.sessionOf(t.slot);
         if (s.bd) |*b| b.detach(&ss.st) catch {};
         ss.forget();
@@ -600,8 +1256,47 @@ pub const Scheduler = struct {
         s.done(t, e);
     }
 
-    fn retire(s: *Scheduler, t: *Ticket) void {
-        @import("../engine/prefill_dev.zig").dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
+    /// The device path failed: retire it (host from now on) and rewind t to its
+    /// chunk start so prefillChunk re-feeds the chunk on the host. The ticket's
+    /// `fed` is the chunk start (it only advances on success), and `forget()`
+    /// clears the half-advanced state (including any reused prefix, which the
+    /// prompt slice re-feeds from t.start). Returns false without a device path.
+    pub fn gpuRecover(s: *Scheduler, t: *Ticket, st: *engine.State) bool {
+        _ = st;
+        const bd = s.bd orelse return false;
+        bd.d.gpu.fail(error.GpuSyncFailed);
+        var b = bd;
+        b.retireAll();
+        s.bd = null;
+        s.retireDevices();
+        const ss = s.sessionOf(t.slot);
+        ss.forget();
+        t.fed = 0;
+        t.start = 0;
+        return true;
+    }
+
+    /// Detach the retired device trunk from every slot: host steps and the host
+    /// prefill must not take the device path (st.dev/st.trunk) or the per-matvec
+    /// GPU (st.gpu) again. The slots' states go back to the host (forgetting the
+    /// in-flight ones is the caller's job; here just the wiring).
+    pub fn retireDevices(s: *Scheduler) void {
+        @import("../gpu/hal.zig").noteRetired(error.GpuSyncFailed); // /health says retired after the pointers go
+        for (s.slots.sessions) |*x| if (x.*) |*ss| {
+            ss.st.dev = null;
+            ss.st.trunk = null;
+            ss.st.gpu = null;
+        };
+        // the trunk now runs from host memory: the ledger's trunk RAM row says so
+        @import("../engine/offload.zig").noteHost(@import("../engine/offload.zig").needed(s.model));
+    }
+
+    /// Retire a ticket whose slot was already released (parked): free its
+    /// own state only, never the (possibly re-owned) old slot's session.
+    fn retireReleased(s: *Scheduler, t: *Ticket) void {
+        s.ended +%= 1;
+        t.counts.deinit(s.gpa);
+        if (t.guard) |*g| g.deinit(s.gpa);
         for (s.active.items, 0..) |x, i| if (x == t) {
             _ = s.active.orderedRemove(i);
             break;
@@ -610,13 +1305,55 @@ pub const Scheduler = struct {
         if (t.rd) |r| r.deinit(s.gpa);
         t.rd = null;
         t.watch.deinit(s.gpa);
-        s.slots.release(t.slot);
+        if (t.grow_mode) {
+            if (t.stash) |sn| {
+                sn.deinit();
+                s.gpa.destroy(sn);
+                t.stash = null;
+            }
+            t.grow.deinit(s.gpa);
+            t.owned.deinit(s.gpa);
+        }
     }
 
-    /// The last touch of t: its connection may free it once done is set.
+    fn retire(s: *Scheduler, t: *Ticket) void {
+        if (t.slot_released) return s.retireReleased(t); // parked: the slot is not ours to touch
+        s.ended +%= 1;
+        const pd = @import("../engine/prefill_dev.zig");
+        pd.dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
+        pd.dropSel(&s.sessionOf(t.slot).st);
+        pd.releaseLong(&s.sessionOf(t.slot).st);
+        t.counts.deinit(s.gpa);
+        if (t.guard) |*g| g.deinit(s.gpa);
+        for (s.active.items, 0..) |x, i| if (x == t) {
+            _ = s.active.orderedRemove(i);
+            break;
+        };
+        _ = s.marks.remove(t);
+        if (t.rd) |r| r.deinit(s.gpa);
+        t.rd = null;
+        t.watch.deinit(s.gpa);
+        if (t.grow_mode) {
+            if (t.stash) |sn| {
+                sn.deinit();
+                s.gpa.destroy(sn);
+                t.stash = null;
+            }
+            t.grow.deinit(s.gpa);
+            t.owned.deinit(s.gpa);
+        }
+        if (!t.slot_released) s.slots.release(t.slot); // parked: already free (item 6)
+        t.slot_released = false;
+    }
+
+    /// The last touch of t: its connection may free it once done is set. A refusal keeps
+    /// kv_room's fit count for the client's message.
     fn done(_: *Scheduler, t: *Ticket, e: ?anyerror) void {
         t.take();
         t.err = e;
+        if (e) |x| if (x == error.ContextTooLargeForMemory) {
+            t.fit = engine.kv_room.last_fit;
+        };
         t.done = true;
         t.lock.unlock();
     }
@@ -627,7 +1364,7 @@ pub const Scheduler = struct {
         defer alloc.free(pc);
         const w = s.lastWarm();
         const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
-        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, pc });
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"overruns\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.mem_overruns, s.reclaimed, pc });
     }
 };
 
@@ -639,5 +1376,12 @@ test {
     _ = @import("scheduler_test.zig");
     _ = @import("defer_sched_test.zig");
     _ = @import("stop_sched_test.zig");
+    _ = @import("guard_sched_test.zig");
+    _ = @import("disk_sched_test.zig");
+    _ = @import("spill_sched_test.zig");
     _ = @import("draft_test.zig");
+    _ = @import("vram_own_test.zig");
+    _ = @import("gen_limit_test.zig");
+    _ = @import("kv_budget_sched_test.zig");
+    _ = @import("kv_share.zig");
 }

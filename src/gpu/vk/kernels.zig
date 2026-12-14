@@ -33,28 +33,40 @@ pub const list = [_]Kernel{
     .{ .name = "mmw_q8q8", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=32", "-DQQ" }, .dot = true },
     .{ .name = "mmb_q8q8", .src = "matvec", .defs = &.{ "-DSKINNY", "-DT=256", "-DQQ" }, .dot = true },
 } ++ each("trunk", &.{
-    "k_group_rms",   "k_rank_act",  "k_mix",        "k_inject_act", "k_inject",     "k_inject_raw",
-    "k_moe_out",     "k_gdn_conv",  "k_l2norm",     "k_gdn_head",   "k_silu_mul",   "k_add_scaled_sig",
-    "k_add",         "k_argmax",    "k_argmax_fin", "k_spin",       "k_handoff",    "k_fetch",
-    "k_group_rms_q", "k_add_rms_q", "k_rank_act_q", "k_mix_q",      "k_silu_mul_q",
+    "k_group_rms",      "k_rms_w",       "k_rank_act",     "k_mix",               "k_inject_act",       "k_inject",
+    "k_inject_raw",     "k_moe_out",     "k_gdn_conv",     "k_l2norm",            "k_gdn_head",         "k_silu_mul",
+    "k_add_scaled_sig", "k_add",         "k_argmax",       "k_argmax_fin",        "k_spin",             "k_handoff",
+    "k_fetch",          "k_group_rms_q", "k_add_rms_q",    "k_rank_act_q",        "k_mix_q",            "k_silu_mul_q",
+    "k_ple_core",       "k_ple_core_p",  "k_inject_rms_q", "k_inject_rms_q4",     "k_moe_inject_n",     "k_mix_qn",
+    "k_ple_norms_n",    "k_ple_conv_n",  "k_ple_ring_n",   "k_embed_bf16_expand", "k_embed_f32_expand",
 }) ++ each("gdn", &.{
-    "k_gdn_head1", "k_gdn_head1n", "k_gdn_conv_head1n", "k_gdn_conv_n", "k_l2norm_n", "k_gdn_head_n", "k_gdn_head_n128",
+    "k_gdn_head1", "k_gdn_head1n", "k_gdn_conv_head1n", "k_gdn_conv_n", "k_gdn_conv_n2d", "k_gdn_hist_n", "k_l2norm_n", "k_gdn_head_n", "k_gdn_head_n128", "k_gdn_keep_n128",
 }) ++ each("moe", &.{
-    "k_xc_act", "k_route",  "k_route_n",     "k_xc_act_rot", "k_rot_quant_xn", "k_xe_quant",
-    "k_xe_act", "k_xe_sum", "k_xe_sum_rows", "k_xe_rot_x",   "k_xe_act_rot",
+    "k_xc_act",   "k_route",         "k_route_n",     "k_route_rows",      "k_xc_act_rot",    "k_rot_quant_xn",
+    "k_xe_quant", "k_xe_act",        "k_xe_act_rows", "k_xe_sum",          "k_xe_sum_rows",   "k_xe_sum_routed_rows",
+    "k_xe_rot_x", "k_xe_rot_x_rows", "k_xe_act_rot",  "k_xe_act_rot_rows", "k_xe_group_rows",
 }) ++ each("attn", &.{
-    "k_attn_prep",   "k_attn_prepq",   "k_attn_key8",    "k_nv4_rows",       "k_attn_score", "k_attn_score8", "k_attn_topk",
-    "k_attn_attend", "k_attn_attend4", "k_attn_combine", "k_attn_combine_q", "k_pf_topk",    "k_pf_qprep",    "k_pf_score",
-    "k_pf_attend",
+    "k_attn_prep",      "k_attn_prepq",      "k_attn_prep_n",      "k_attn_key8",         "k_nv4_rows",           "k_nv4_to_16",
+    "k_attn_score",     "k_attn_score8",     "k_attn_score_n",     "k_attn_topk",         "k_attn_topk_n",        "k_attn_attend",
+    "k_attn_attend4",   "k_attn_attend_gqa", "k_attn_attend4_gqa", "k_attn_attend_gqa_n", "k_attn_attend4_gqa_n", "k_attn_combine",
+    "k_attn_combine_q", "k_attn_combine_n",  "k_pf_topk",          "k_pf_qprep",          "k_pf_kvprep",          "k_pf_idxprep",
+    "k_pf_grp",         "k_pf_score",        "k_pf_attend",
 }) ++ each("gdn_tree", &.{ "k_gdn_conv_t", "k_gdn_head_t", "k_gdn_head_t128" }) ++ each("dflash", &.{ "k_df_conv", "k_df_rope", "k_df_ring", "k_df_attn", "k_df_topk" }) ++ each("prefill", &.{"k_xpf_sum"}) ++ each("gdnc", &.{ "k_gdn_prep", "k_gdn_state", "k_gdn_out" }) ++ [_]Kernel{
     .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
+    .{ .name = "mm_hc_up_mix", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
+    .{ .name = "k_xpf_gu_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES" }, .dot = true },
+    .{ .name = "k_xpf_dn_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DRES" }, .dot = true },
     .{ .name = "k_xe_mv", .src = "moe", .dot = true },
+    .{ .name = "k_xe_mv_grp", .src = "moe", .dot = true },
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
+    .{ .name = "mm_hc_up_mix_tc", .src = "coop" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
     .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
+    .{ .name = "k_xpf_gu_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DCOOP" } },
+    .{ .name = "k_xpf_dn_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DRES", "-DCOOP" } },
 };
 
 /// Kernels of one source with no extra defines.

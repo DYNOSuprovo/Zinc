@@ -26,9 +26,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, args[i], "--threads")) threads = v else if (std.mem.eql(u8, args[i], "--gpu-us")) {
             gpu_us[0] = v;
             n_gpu = 1;
-        } else return 1;
+        } else return @import("cli_io.zig").badFlag(out, "bench defer", args[i], "usage: zn bench defer [--threads N] [--gpu-us N]\n");
     }
-    if (i != args.len) return 1;
+    if (i != args.len) return @import("cli_io.zig").badFlagFromArgs(out, "bench defer", args, "usage: zn bench defer [--threads N] [--gpu-us N]\n");
     var prng = std.Random.DefaultPrng.init(5);
     const rnd = prng.random();
     var bytes_e: usize = 0;

@@ -61,14 +61,14 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     const w = try gpa.alloc(f32, 16 * (kb * 4 + 4));
     defer gpa.free(w);
     var want: [qd]f32 = undefined;
-    const kv = attn.Paged(u16).of(&as.k, &as.v, 2, 256);
+    const kv = attn.Paged(u16, .bf16).of(&as.k, &as.v, 2, 256);
     var worst: f32 = 0;
     for (0..n) |t| {
         const n_tok = p0 + t + 1;
         const ns: usize = @min(n_tok / 4, kb);
         const ts = n_tok / 4 * 4;
         const n_vis = ns * 4 + n_tok - ts;
-        attn.attend(attn.Paged(u16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+        attn.attend(attn.Paged(u16, .bf16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
         for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
     }
     // F16 Q, P, K and V on the tensor cores; F32 dots otherwise
@@ -88,58 +88,85 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     try testing.expect(!gpu.failed);
 }
 
-test "GPU selection picks the CPU's groups, across the budget and in short passes" {
+test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF16 rounding" {
     const gpa = testing.allocator;
-    const indexer = @import("indexer.zig");
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    const nvfp4 = @import("../kv/nvfp4.zig");
     var c: Config = undefined;
     c.num_heads = 16;
     c.num_kv_heads = 2;
     c.head_dim = 256;
-    c.idx_heads = 4;
     c.idx_group = 4;
     c.idx_budget = 2048;
     c.idx_head_dim = 128;
     c.rotary_dim = 64;
     c.rms_norm_eps = 1e-6;
-    c.layer_kinds = &.{.indexed_attention};
-    const kb = 512;
-    const D = 128;
-    const idn = 5 * D;
+    c.layer_kinds = &.{ .linear_attention, .indexed_attention };
+    const kb: usize = 512;
+    const qd = 16 * 256;
+    const p0 = 6001;
+    const n = 37;
     var prng = std.Random.DefaultPrng.init(12);
     const r = prng.random();
-    var tail: [D]f32 = undefined;
+    var tail: [128]f32 = undefined;
     var as = attn.AttnState.init(&c, &tail);
     defer as.deinit(gpa);
-    const n = 300;
-    const iq = try gpa.alloc(f32, n * idn);
-    defer gpa.free(iq);
-    for (iq) |*v| v.* = r.floatNorm(f32);
-    const want = try gpa.alloc(u32, n * kb);
-    defer gpa.free(want);
-    const got = try gpa.alloc(u32, n * kb);
+    const rb = nvfp4.rowBytes(256);
+    var f: [512]f32 = undefined;
+    for (0..p0 + n) |t| for ([_]*@import("../kv/pages.zig").Rows{ &as.k, &as.v }, [_]*@import("../kv/pages.zig").Rows{ &as.k4, &as.v4 }) |rows, rows4| {
+        for (&f) |*v| v.* = r.floatNorm(f32);
+        for (std.mem.bytesAsSlice(u16, try rows.put(gpa, t)), f) |*d, v| d.* = f32ToBf16(v);
+        const o = try rows4.put(gpa, t);
+        for (0..2) |h| nvfp4.encodeRow(f[h * 256 ..][0..256], o[h * rb ..][0..rb]);
+    };
+    const q = try gpa.alloc(f32, 2 * n * qd);
+    defer gpa.free(q);
+    for (q) |*v| v.* = r.floatNorm(f32) * 0.2;
+    const sel = try gpa.alloc(u32, n * kb);
+    defer gpa.free(sel);
+    for (0..n) |t| for (sel[t * kb ..][0..kb], 0..) |*s, i| {
+        s.* = @intCast(i * 2 + t); // overlapping, closed, ascending
+    };
+    const x = (try PfAttn.initGather(gpa, gpu, &c, p0 + n, n)) orelse {
+        std.debug.print("gathered K/V: no VRAM ({d} MB free)\n", .{gpu.freeVram() >> 20});
+        return error.SkipZigTest;
+    };
+    var live = true;
+    defer if (live) x.deinit();
+    const gather = @import("../mem/mem.zig").ram.getPtr(.gather);
+    const g0 = gather.get();
+    const out = try gpu.allocF32(n * qd);
+    defer gpu.freeDev(out);
+    const got = try gpa.alloc(f32, n * qd);
     defer gpa.free(got);
-    const x = (try PfAttn.init(gpa, gpu, &c, 4096, n)) orelse return error.SkipZigTest;
-    defer x.deinit();
-    var key: [D]f32 = undefined;
-    // 1900: the chunk crosses the budget (512 groups at token 148); then a later chunk in
-    // passes of 64 tokens, its first groups already up
-    for ([_]usize{ 1900, 3500 }, [_]usize{ n, 64 }) |p0, sub| {
-        while (as.groups.len < (p0 + n) / 4) {
-            for (&key) |*v| v.* = r.floatNorm(f32);
-            @memcpy(try as.groups.put(gpa, as.groups.len), std.mem.sliceAsBytes(&key));
-        }
-        x.tsub = sub;
-        try x.select(0, &as, p0, n, iq);
-        try gpu.get(@as([]f32, @ptrCast(got)), x.sd);
-        try indexer.selectChunk(null, gpa, iq, idn, .of(&as.groups, D), 4, D, p0, n, 4, kb, want);
+    const w = try gpa.alloc(f32, 16 * (kb * 4 + 4));
+    defer gpa.free(w);
+    var want: [qd]f32 = undefined;
+    for ([_]bool{ false, true }) |nv4| {
+        try testing.expect(try x.gatherAttend(&as, nv4, p0, n, q, sel, out));
+        // the ledger: the staged rows are `gather`'s while x holds them
+        try testing.expectEqual(g0 + std.mem.sliceAsBytes(x.gk).len + x.gnv4.len, gather.get());
+        try gpu.get(got, out);
+        var worst: f32 = 0;
         for (0..n) |t| {
-            const ns = @min((p0 + t + 1) / 4, kb);
-            try testing.expectEqualSlices(u32, want[t * kb ..][0..ns], got[t * kb ..][0..ns]);
+            const n_tok = p0 + t + 1;
+            const ns: usize = @min(n_tok / 4, kb);
+            const ts = n_tok / 4 * 4;
+            const n_vis = ns * 4 + n_tok - ts;
+            const s = sel[t * kb ..][0..ns];
+            if (nv4) {
+                attn.attend(attn.Paged(u8, .nvfp4), .of(&as.k4, &as.v4, 2, 256), &c, null, s, n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+            } else attn.attend(attn.Paged(u16, .bf16), .of(&as.k, &as.v, 2, 256), &c, null, s, n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+            for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
         }
+        std.debug.print("gathered K/V, {s}: worst error {e:.2}\n", .{ if (nv4) "nvfp4" else "bf16", worst });
+        try testing.expect(worst < @as(f32, if (nv4) 2e-2 else if (x.ftc != null) 2e-4 else 1e-5)); // TC: F16 K/V
     }
     try testing.expect(!gpu.failed);
+    live = false;
+    x.deinit();
+    try testing.expectEqual(g0, gather.get());
 }
 
 test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU prefill (tiny model)" {
@@ -164,6 +191,7 @@ test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU pre
     defer cpu.deinit();
     const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
     defer gpa.free(want);
+    const sel0 = @import("pf_sel.zig").PfSel.calls;
     defer PfAttn.max_slots = null;
     const pd = @import("prefill_dev.zig");
     defer pd.pin = null;
@@ -179,7 +207,105 @@ test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU pre
         const got = (try model.prefill(&g, toks, true, null)).?;
         for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
     }
+    if (@import("pf_sel.zig").PfSel.on()) try testing.expect(@import("pf_sel.zig").PfSel.calls > sel0); // the GPU picked the groups
     try testing.expect(PfAttn.refills > refills0);
+    try testing.expect(!gpu.failed);
+}
+
+test "gathered K/V (no room for the context's, or NVFP4 rows) matches the CPU prefill (tiny model)" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 3000);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(5);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    defer PfAttn.force_gather = false;
+    for ([_]@import("state.zig").KvCodec{ .bf16, .nvfp4 }) |codec| {
+        var cpu = try mz.State.init(gpa, &model);
+        defer cpu.deinit();
+        cpu.kv_codec = codec;
+        const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+        defer gpa.free(want);
+        PfAttn.force_gather = true; // test gather path explicitly for both bf16 and nvfp4
+        const before = PfAttn.gathered;
+        var st = try mz.State.init(gpa, &model);
+        defer st.deinit();
+        st.kv_codec = codec;
+        st.gpu = gpu;
+        st.trunk = dev;
+        st.prefill_chunk = 1024;
+        const got = (try model.prefill(&st, toks, true, null)).?;
+        if (std.c.getenv("ZINC_PF_GATHER") == null) try testing.expect(PfAttn.gathered > before);
+        if (codec == .bf16) {
+            for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+            continue;
+        }
+        // NVFP4 rows go to the GPU as BF16 (decoded, rounded): the tiny model's 2-group
+        // budget turns that into some other picks, so the logits as a whole
+        var d: f64 = 0;
+        var m: f64 = 0;
+        for (want, got) |x, y| {
+            d += @abs(x - y);
+            m += @abs(x);
+        }
+        std.debug.print("gathered NVFP4 prefill vs CPU: mean logit error {d:.4} of mean {d:.3}\n", .{ d / @as(f64, @floatFromInt(want.len)), m / @as(f64, @floatFromInt(want.len)) });
+        try testing.expect(d < 0.01 * m);
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "whole-context NVFP4 prefill attention on GPU matches CPU prefill (tiny model)" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 3000);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(6);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    cpu.kv_codec = .nvfp4;
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    const before_calls = PfAttn.calls;
+    const before_gather = PfAttn.gathered;
+    var st = try mz.State.init(gpa, &model);
+    defer st.deinit();
+    st.kv_codec = .nvfp4;
+    st.gpu = gpu;
+    st.trunk = dev;
+    st.prefill_chunk = 1024;
+    const got = (try model.prefill(&st, toks, true, null)).?;
+    try testing.expect(PfAttn.calls > before_calls);
+    try testing.expectEqual(before_gather, PfAttn.gathered);
+    var d: f64 = 0;
+    var m: f64 = 0;
+    for (want, got) |x, y| {
+        d += @abs(x - y);
+        m += @abs(x);
+    }
+    try testing.expect(d < 0.01 * m);
     try testing.expect(!gpu.failed);
 }
 
@@ -321,6 +447,43 @@ test "a prompt fed in slices keeps attention's device K/V; rows changed under it
         for (want, got2) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
         g.reset(&model);
     }
+    try testing.expect(!gpu.failed);
+}
+
+test "prefill with int8 KV on GPU trunk: no device gather, logits match CPU int8" {
+    // local guard for the stacked pf gather: int8 prefill must stay CPU-attention
+    // (as.k empty) and produce the CPU int8 logits, never read BF16 rows.
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 400);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    cpu.kv_codec = .int8;
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    var g = try mz.State.init(gpa, &model);
+    defer g.deinit();
+    g.kv_codec = .int8;
+    g.gpu = gpu;
+    g.trunk = dev;
+    g.prefill_chunk = 100;
+    const got = (try model.prefill(&g, toks, true, null)).?;
+    try testing.expect(dev.pfa == null);
+    for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
     try testing.expect(!gpu.failed);
 }
 

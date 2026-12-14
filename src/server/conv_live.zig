@@ -1,6 +1,7 @@
 //! Turns in progress, one per conversation: the stop flag and everything streamed so far,
 //! which GET /zinc/conversations/:id/stream replays and then follows (a reload reattaches).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Live = struct {
     used: bool = false, // the slot is taken (a turn, or readers still on it)
@@ -132,8 +133,8 @@ pub fn follow(id: []const u8, ctx: anytype, comptime write: fn (@TypeOf(ctx), []
         }
         if (over or @import("../sys/shutdown.zig").requested()) return true;
         if (n == 0) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
+            var ts: libc.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
         }
     }
 }
@@ -149,8 +150,8 @@ test "live turns: one per conversation, replayed to a late reader" {
             return true;
         }
         fn late(l: *Live) void {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
+            var ts: libc.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
             append(l, "data: two\n\n");
             finish(l);
         }

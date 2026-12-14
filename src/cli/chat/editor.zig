@@ -5,7 +5,7 @@ const keys = @import("keys.zig");
 const text = @import("text.zig");
 pub const History = @import("history.zig").History;
 
-pub const Action = enum { none, submit, eof, cancel, complete, clear_screen };
+pub const Action = enum { none, submit, eof, cancel, complete, clear_screen, search, expand, escape };
 
 pub const Editor = struct {
     gpa: std.mem.Allocator,
@@ -16,6 +16,10 @@ pub const Editor = struct {
     hist_pos: ?usize = null,
     stash: std.ArrayList(u8) = .empty,
     pasting: bool = false,
+    searching: bool = false,
+    search_query: std.ArrayList(u8) = .empty,
+    search_saved: std.ArrayList(u8) = .empty,
+    search_idx: usize = 0, // history index to search below (older matches)
     parser: keys.Parser = .{},
 
     pub fn init(gpa: std.mem.Allocator, hist: *History) Editor {
@@ -25,6 +29,8 @@ pub const Editor = struct {
     pub fn deinit(e: *Editor) void {
         e.buf.deinit(e.gpa);
         e.stash.deinit(e.gpa);
+        e.search_query.deinit(e.gpa);
+        e.search_saved.deinit(e.gpa);
     }
 
     pub fn line(e: *const Editor) []const u8 {
@@ -37,6 +43,8 @@ pub const Editor = struct {
         e.cur = 0;
         e.hist_pos = null;
         e.pasting = false;
+        e.searching = false;
+        e.search_query.clearRetainingCapacity();
     }
 
     pub fn feed(e: *Editor, b: u8) !Action {
@@ -65,6 +73,7 @@ pub const Editor = struct {
     }
 
     pub fn apply(e: *Editor, k: keys.Key) !Action {
+        if (e.searching) return e.applySearch(k);
         if (e.pasting) switch (k) {
             .enter, .newline => {
                 try e.insert("\n");
@@ -80,7 +89,7 @@ pub const Editor = struct {
             .char => try e.insert(k.bytes()),
             .paste_begin => e.pasting = true,
             .paste_end => e.pasting = false,
-            .newline => try e.insert("\n"),
+            .newline, .newline_ctrl => try e.insert("\n"),
             .enter => {
                 // a trailing backslash continues the message on a new line
                 if (e.cur == e.buf.items.len and std.mem.endsWith(u8, e.buf.items, "\\")) {
@@ -120,12 +129,71 @@ pub const Editor = struct {
             .down => if (!e.vertical(1)) try e.historyMove(1),
             .tab => return .complete,
             .clear_screen => return .clear_screen,
+            .history_search => {
+                e.searching = true;
+                e.search_query.clearRetainingCapacity();
+                e.search_idx = e.hist.items.items.len;
+                e.search_saved.clearRetainingCapacity();
+                try e.search_saved.appendSlice(e.gpa, e.buf.items);
+                return .search;
+            },
+            .expand_last => return .expand,
+            .escape => return .escape,
             .interrupt => {
                 e.reset();
                 return .cancel;
             },
         }
         return .none;
+    }
+
+    /// Ctrl+R: type to filter history (newest first); Enter keeps the match, Esc/Ctrl+C restores.
+    fn applySearch(e: *Editor, k: keys.Key) !Action {
+        switch (k) {
+            .escape, .interrupt => {
+                e.searching = false;
+                try e.setLine(e.search_saved.items);
+                try e.search_saved.appendSlice(e.gpa, "");
+                return .search;
+            },
+            .enter, .newline, .newline_ctrl => {
+                e.searching = false;
+                return .search;
+            },
+            .backspace => {
+                if (e.search_query.items.len > 0) {
+                    const p = text.prev(e.search_query.items, e.search_query.items.len);
+                    e.search_query.items.len = p;
+                    e.search_idx = e.hist.items.items.len;
+                }
+            },
+            .char => {
+                try e.search_query.appendSlice(e.gpa, k.bytes());
+                e.search_idx = e.hist.items.items.len;
+            },
+            .history_search, .up => return e.searchStep(true),
+            .down => return e.searchStep(false),
+            else => return .search,
+        }
+        if (k == .char or k == .backspace) return e.searchStep(false);
+        return .search;
+    }
+
+    fn searchStep(e: *Editor, older: bool) !Action {
+        const q = e.search_query.items;
+        var i = @min(e.search_idx, e.hist.items.items.len);
+        if (!older) i = e.hist.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            const item = e.hist.items.items[i];
+            if (q.len == 0 or std.mem.indexOf(u8, item, q) != null) {
+                e.search_idx = i;
+                try e.setLine(item);
+                e.hist_pos = null;
+                return .search;
+            }
+        }
+        return .search;
     }
 
     fn remove(e: *Editor, from: usize, to: usize) void {
@@ -272,4 +340,34 @@ test "history: Up/Down walk it and restore the typed line" {
     _ = try e.feedAll("\x1b[B\x1b[B");
     try std.testing.expectEqualStrings("draft", e.line());
     try std.testing.expectEqual(Action.complete, try e.feedAll("\t"));
+}
+
+test "Ctrl+J inserts a newline, Esc is its own action, Ctrl+R filters history" {
+    var t: T = undefined;
+    t.init();
+    defer t.deinit();
+    const e = &t.ed;
+    _ = try e.feedAll("one");
+    _ = try e.feedAll("\n"); // Ctrl+J byte
+    try std.testing.expectEqualStrings("one\n", e.line());
+    _ = e.parser.timeout();
+    // that key is .escape (handled by loop on timeout); text continues
+    _ = try e.feedAll("two");
+    try std.testing.expectEqualStrings("one\ntwo", e.line());
+    try t.hist.add("alpha first");
+    try t.hist.add("beta second");
+    try std.testing.expectEqual(Action.search, try e.feedAll("\x12"));
+    // feedAll stops at the first .search, so feed the query bytes one by one
+    for ("alp") |b| _ = try e.feed(b);
+    try std.testing.expectEqualStrings("alpha first", e.line());
+    // Enter keeps the match and leaves search mode
+    _ = try e.feed('\r');
+    try std.testing.expectEqualStrings("alpha first", e.line());
+    _ = try e.feedAll("\x12");
+    _ = try e.feed('b');
+    try std.testing.expectEqualStrings("beta second", e.line());
+    _ = try e.feed(0x1b);
+    const esc = e.parser.timeout().?;
+    try std.testing.expectEqual(Action.search, try e.apply(esc));
+    try std.testing.expectEqualStrings("alpha first", e.line());
 }

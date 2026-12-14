@@ -42,6 +42,60 @@ test "a round on a mixed-format file: unrotated experts, Q8 layers on the CPU" {
     try check(m, "mixed");
 }
 
+test "a round's rows route the same batched or a row a launch" {
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    const V = c.vocab_size;
+    const L = m.layers.len;
+    const k = c.top_k;
+    const n = toks.len;
+    _ = try offload.upload(gpu, m, .{ .reserve = 0 });
+    defer devstep.cpu_route = false;
+    defer xcache.route_rows_on = null;
+    const y = try gpa.alloc(f32, 2 * n * V);
+    defer gpa.free(y);
+    const tab = try gpa.alloc(f32, 2 * n * (1 + k));
+    defer gpa.free(tab);
+    const wt = try gpa.alloc(f32, 2 * n * k);
+    defer gpa.free(wt);
+    // A round moves its state on (the attention mirror's open group), so each setting
+    // gets its own device state, both from the same prefill.
+    for (0..2) |mode| {
+        const dev = try devstep.Dev.init(gpa, gpu, m);
+        defer dev.deinit();
+        if (dev.xc) |x| x.deinit();
+        dev.xc = (try xcache.XCache.init(gpa, gpu, L, c.num_experts, c.hidden_size, c.moe_inter, 0, k, .{})).?;
+        for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
+        var st = try model_zig.State.init(gpa, m);
+        defer st.deinit();
+        st.gpu = gpu;
+        _ = try m.prefill(&st, &prompt, false, null);
+        try dev.push(&st);
+        st.dev = dev;
+        xcache.route_rows_on = mode == 1;
+        try verify_dev.run(m, &st, dev, &toks, &.{n}, y[mode * n * V ..][0 .. n * V], null);
+        try gpu.get(tab[mode * n * (1 + k) ..][0 .. n * (1 + k)], dev.xc.?.table);
+        try gpu.get(wt[mode * n * k ..][0 .. n * k], dev.xc.?.wts);
+        try verify_dev.keep(m, &st, dev, 0, &toks, n);
+        try testing.expect(dev.xc.?.route_rows >= n); // the batched launch, not the fallback
+    }
+    // each row's y sums its experts with their weights: the same bit for bit
+    const a = y[0 .. n * V];
+    const b = y[n * V ..][0 .. n * V];
+    for (0..n) |r| try testing.expectEqualSlices(u32, @ptrCast(a[r * V ..][0..V]), @ptrCast(b[r * V ..][0..V]));
+    // and the launch's own bytes for the last row: the old loop's table holds only it
+    const r = n - 1;
+    try testing.expectEqualSlices(u32, @ptrCast(tab[0 .. 1 + k]), @ptrCast(tab[n * (1 + k) + r * (1 + k) ..][0 .. 1 + k]));
+    try testing.expectEqualSlices(u32, @ptrCast(wt[0..k]), @ptrCast(wt[n * k + r * k ..][0..k]));
+    try testing.expect(!gpu.failed);
+}
+
 fn check(m: *model_zig.Model, name: []const u8) !void {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
@@ -63,7 +117,7 @@ fn check(m: *model_zig.Model, name: []const u8) !void {
         if (dev.xc) |x| x.deinit();
         dev.xc = null;
         if (pass > 0) dev.xc = (try xcache.XCache.init(gpa, gpu, L, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 3) 2 * L * sb else 0, c.top_k, .{})).?;
-        if (pass == 1 or pass == 2) for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?);
+        if (pass == 1 or pass == 2) for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
         devstep.cpu_route = pass == 2;
         for (0..2) |k| {
             var st = try model_zig.State.init(gpa, m);

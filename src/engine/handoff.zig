@@ -3,6 +3,7 @@
 //! it is a kernel that reads them, launched in the next segment. ZINC_HANDOFF=sync: the
 //! copies and stream waits instead (A/B).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
@@ -13,14 +14,14 @@ pub var sync = false;
 pub const max_n = 1 << 14;
 
 pub const Handoff = struct {
-    maps: [6]hal.HostRing = @splat(.{}),
+    maps: [7]hal.HostRing = @splat(.{}),
     flag: hal.HostRing = .{},
     k: ?[2]hal.Func = null, // k_handoff, k_fetch
     armed: bool = false, // a flag kernel queued and not waited for
     gets: u64 = 0, // gets by flag
 
     pub fn init() void {
-        sync = if (std.c.getenv("ZINC_HANDOFF")) |v| std.mem.eql(u8, std.mem.span(v), "sync") else false;
+        sync = if (libc.getenv("ZINC_HANDOFF")) |v| std.mem.eql(u8, std.mem.span(v), "sync") else false;
     }
 
     /// Gets into and puts from `r` (page-locked, mapped) take the kernels.

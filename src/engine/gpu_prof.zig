@@ -3,6 +3,7 @@
 //! grid width (the width tells matrices apart) when the GPU closes. ZINC_GPU_PROF=2: graphs
 //! stay on and each graph segment is timed whole (waited on by a copy, or beside the CPU).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 
@@ -19,7 +20,7 @@ var pend: std.ArrayList(Rec) = .empty;
 var spare: std.ArrayList(hal.Event) = .empty;
 
 pub fn init() void {
-    const v = if (std.c.getenv("ZINC_GPU_PROF")) |x| std.mem.span(x) else "";
+    const v = if (libc.getenv("ZINC_GPU_PROF")) |x| std.mem.span(x) else "";
     on = std.mem.eql(u8, v, "1");
     segs = std.mem.eql(u8, v, "2");
 }

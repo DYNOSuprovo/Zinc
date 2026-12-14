@@ -6,6 +6,8 @@
 
 **Since (2026-12-07):** KV rows live in 256-token refcounted pages (`src/kv/pages.zig`): copy-on-write, snapshots fork the page tables, reset returns the pages; logits bit-identical to the contiguous layout. Overhead vs contiguous at the decode budget (2048 of 32K tokens): BF16 +5–11%, NVFP4 ~1%. NVFP4 KV is opt-in (`ZINC_KV=nvfp4`, `src/kv/nvfp4.zig`): E2M1 values, an E4M3 scale per 16, an f32 scale per row; 4.625 bits a value, 592 instead of 2048 bytes a token and layer (~5.5 GiB at 1M, `22`). Tiny model vs BF16: mean KL ~1e-3, 92–98% same greedy token; the real model is not measured; the disk cache skips NVFP4 states. An FP8 (E4M3) codec for index keys exists (`src/kv/fp8.zig`) but is not wired in: index keys stay f32 and are not paged. The prefill indexer selects a whole chunk's groups at once (tiled, same selection as token by token; 512-token chunk at 8192 groups 127 -> 6.85 ms). Still no 1M run, no rotation, no fp16 window, no needle on the real model.
 
+**Long context (2026-12-07, docs/35):** a cost model and `zn bench long`; index keys on the GPU for every layer when whole layers do not fit, GPU selection in prefill, gathered K/V for prefill attention, RoPE checked against config.json (plain, f32 as upstream), needle tests to 1.1M positions; what 1M needs on a 30 GB box.
+
 ## The bill
 
 | Item | bytes/token | @1M | Where it lives | Precision |

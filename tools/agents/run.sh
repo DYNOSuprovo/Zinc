@@ -100,21 +100,63 @@ serve() {                                       # zinc lane: the GPU is ours unt
     for _ in $(seq 180); do health && return 0; sleep 2; done
     echo "zn serve did not come up (see $traces/serve.log)"; systemctl --user stop "$unit" 2>/dev/null; return 1
 }
+# processes still inside the job's worktree, by exact PID (cwd), never by a name pattern
+inwt() {
+    r=$(realpath "$wt")                         # -cont jobs reach their worktree through a symlink
+    for p in /proc/[0-9]*; do
+        p=${p#/proc/}
+        case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in "$r" | "$r"/*) echo "$p" ;; esac
+    done
+}
+# a hung command once held a job idle for 4 h (2026-12-09): stop pi when its session has not grown for
+# AGENT_STALL seconds and no zbuild (which waits for a slot, then has its own timeout) is running
+stall_watch() {
+    while kill -0 "$1" 2>/dev/null; do
+        sleep 60
+        last=$(find "$traces" -maxdepth 1 -name '*.jsonl' -printf '%T@\n' | sort -n | tail -1)
+        [ -n "$last" ] || continue
+        [ $(( $(date +%s) - ${last%.*} )) -gt "${AGENT_STALL:-3000}" ] || continue
+        for p in $(inwt); do [ "$(cat "/proc/$p/comm" 2>/dev/null)" = zbuild ] && continue 2; done
+        echo "STALLED: no agent activity for $(( ${AGENT_STALL:-3000} / 60 )) min; stopping pi ($1)"
+        kill -TERM "$1" 2>/dev/null
+        return
+    done
+}
+# after pi is gone, nothing of the job may keep running (servers, captures it left behind)
+reap() {
+    left=$(inwt)
+    [ -n "$left" ] || return 0
+    for p in $left; do echo "leftover: $p $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | cut -c1-100)"; done
+    kill -TERM $left 2>/dev/null; sleep 10
+    left=$(inwt); [ -n "$left" ] && kill -KILL $left 2>/dev/null
+    return 0
+}
 run() {
     unit=
     if [ "$lane" = zinc ]; then serve || return 1; fi
     key=
     [ "$lane" = ember ] && key=$(jq -r '.openrouter.key' "$HOME/.pi/agent/auth.json")
     start=$(date +%s)
-    (cd "$wt" && OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
-        --model "$model" "$(cat "$traces/brief.md")") || { rc=$?; echo "pi exited with $rc"; }
+    # env -C, not a subshell, so $! is timeout itself and the stall check can stop it by exact PID
+    env -C "$wt" PATH="$scratch/agent-lanes/bin-guard:$PATH" OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
+        --model "$model" "$(cat "$traces/brief.md")" &
+    jp=$!
+    stall_watch "$jp" &
+    sw=$!
+    wait "$jp" || { rc=$?; echo "pi exited with $rc"; }
+    kill "$sw" 2>/dev/null || true
     echo "job time: $(( $(date +%s) - start )) s"
+    reap
     # free-tier quota (1,000 requests a day): say so plainly, so the job can move to another lane
     [ -n "${rc:-}" ] && tail -n 40 "$traces/run.log" 2>/dev/null | grep -qiE "\b429\b|rate.?limit|too many requests|quota exceeded" && echo "EMBER_QUOTA_HIT"
     [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null || true
     if [ -s "$logs/$job.commit" ] && [ -n "$(git -C "$wt" status --porcelain)" ]; then
         sed -i '1{n;/^[[:space:]]*$/!{x;p;x}}' "$logs/$job.commit"   # a blank line after the subject
         cp "$logs/$job.commit" "$traces/commit.txt"
+        # never commit unresolved conflicts (a job once popped another job's stash into its tree)
+        if [ -n "$(git -C "$wt" ls-files -u)" ] || git -C "$wt" grep -qE '^(<<<<<<<|>>>>>>>) ' -- . 2>/dev/null; then
+            echo "NOT COMMITTED: unresolved merge conflicts in the worktree (see git status)"; exit 0
+        fi
         git -C "$wt" add -A
         git -C "$wt" -c user.name=bybrooklyn -c user.email="$(git -C "$root" config user.email)" \
             commit -q -s -F "$logs/$job.commit" && echo "committed: $(git -C "$wt" log --oneline -1)"
@@ -122,6 +164,8 @@ run() {
         echo "nothing committed (no message at $logs/$job.commit, or no change)"
     fi
     git -C "$wt" diff origin/main...HEAD --stat >"$traces/diffstat.txt" 2>/dev/null || true
+    # the build cache is 2-5 GB a job and /home filled twice (12-11, 12-12): drop it once the job is done
+    rm -rf "${wt:?}/.zig-cache" "${wt:?}/zig-out"
 }
 if [ "$fg" = 1 ]; then
     run 2>&1 | tee "$traces/run.log"

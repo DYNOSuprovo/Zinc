@@ -46,7 +46,7 @@ fn run(a: std.mem.Allocator, fork: bool, graphs: bool) !Run {
     dev.xc = null;
     const c = &w.model.cfg;
     dev.xc = try xcache.XCache.init(a, gpu, w.model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-    for (w.model.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?);
+    for (w.model.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
     if (w.model.layers[0].moe.bp.?.rot != null) {
         dev.xc.?.rot = try @import("xrot.zig").XRot.init(a, gpu, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;
     }
