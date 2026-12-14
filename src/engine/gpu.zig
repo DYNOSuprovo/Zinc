@@ -122,6 +122,7 @@ pub const Gpu = struct {
     seg: usize = 0,
     segs: std.ArrayList(Seg) = .empty,
     mode: enum { direct, capturing, buffering } = .direct,
+    seg_direct: bool = false, // a fork opened outside a segment: the rest of it stays direct
     sig: u64 = 0,
     pend: std.ArrayList(Pending) = .empty,
     replays: u64 = 0,
@@ -825,6 +826,7 @@ pub const Gpu = struct {
         self.join() catch {};
         if (self.mode == .capturing) B.graphDestroy(B.captureEnd(self.stream));
         self.mode = .direct;
+        self.seg_direct = false;
         self.pend.clearRetainingCapacity();
     }
 
@@ -833,6 +835,7 @@ pub const Gpu = struct {
     pub fn segEnd(self: *Gpu) !void {
         prof.primed = false;
         if (self.mode == .direct) {
+            self.seg_direct = false;
             try self.join();
             return self.pend.clearRetainingCapacity();
         }
@@ -937,6 +940,7 @@ pub const Gpu = struct {
         const ps = self.params.get(f) orelse return error.PtxParams;
         errdefer self.segAbort(); // a failed launch ends the capture or the buffered run
         if (self.mode == .direct) { // first launch of a segment
+            if (self.seg_direct) return B.launch(f, grid, block, smem, self.cur, params); // a fork is open: no capture may start
             self.sig = 0xcbf29ce484222325;
             const have = self.seg < self.segs.items.len and self.segs.items[self.seg].exec != null;
             if (have) {
@@ -986,8 +990,9 @@ pub const Gpu = struct {
     /// base: two side chains are then independent of each other.
     pub fn fork(self: *Gpu, i: u2) !void {
         if (!self.fork_on) return error.ForkOff;
+        if (i >= self.side.len) return error.ForkStream;
         if (self.cur != self.stream) return error.ForkNested;
-        if (self.graphs_on and self.mode == .direct) return error.ForkOutsideSegment; // no capture to join
+        if (self.graphs_on and self.mode == .direct) self.seg_direct = true; // a graph would miss the launches before it
         try self.ensureFork();
         self.tag(.fork, i);
         if (self.mode == .buffering) {

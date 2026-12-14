@@ -2142,3 +2142,46 @@ test "fork: two side streams are independent" {
     try testing.expect(took < 250 * std.time.ns_per_ms);
     try testing.expect(took_base < 250 * std.time.ns_per_ms);
 }
+
+test "fork: direct launches with graphs on order the streams" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.fork_on = true;
+    gpu.graphs_on = hal.Backend.graphsAvailable();
+    var prng = std.Random.DefaultPrng.init(0xf04e);
+    const rnd = prng.random();
+    const n = 4;
+    var xh: [n]f32 = undefined;
+    for (&xh) |*v| v.* = rnd.floatNorm(f32);
+    const x = try gpu.allocF32(n);
+    defer gpu.freeDev(x);
+    const a = try gpu.allocF32(n);
+    defer gpu.freeDev(a);
+    const b = try gpu.allocF32(n);
+    defer gpu.freeDev(b);
+    try gpu.put(x, &xh);
+    const nu: u32 = n;
+    var got: [n]f32 = undefined;
+    const zero: [n]f32 = @splat(0);
+
+    try testing.expectError(error.ForkStream, gpu.fork(2)); // only two sides exist
+
+    // A fork opened before the segment's first launch: the rest of the segment stays
+    // direct, so no graph is recorded from its middle (ZINC_GPU_PROF=1 runs like this).
+    try gpu.put(a, &zero);
+    try gpu.put(b, &zero);
+    gpu.stepBegin();
+    try gpu.fork(0);
+    try addLaunch(gpu, b, x, nu);
+    gpu.unfork();
+    try addLaunch(gpu, a, x, nu);
+    try gpu.join();
+    try addLaunch(gpu, a, b, nu);
+    try gpu.segEnd();
+    try gpu.get(&got, a);
+    var want: [n]f32 = undefined;
+    for (&want, xh) |*w, v| w.* = v + v;
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+    try testing.expectEqual(@as(u64, 0), gpu.replays); // nothing was recorded
+    try testing.expectEqual(@as(u64, 0), gpu.rerecords);
+}
