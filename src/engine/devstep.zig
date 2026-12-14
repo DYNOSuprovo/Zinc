@@ -105,6 +105,7 @@ pub const Dev = struct {
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
     kc: ?[3]hal.Func = null, // chunkwise GDN: prep, state, out
+    kc_st_120: bool = false, // k_gdn_state_tc120 (64 cols/block, dynamic smem)
     scr: Ptr = 0, // its scratch (W, U, L), grown on demand
     scr_cap: usize = 0,
     // prefill chunk buffers (grown on demand): projections in, head outputs out
@@ -151,10 +152,12 @@ pub const Dev = struct {
     k_ple_pf: ?[3]hal.Func = null, // k_ple_norms_n, k_ple_conv_n, k_ple_ring_n
     k_gdn_conv2d: ?[2]hal.Func = null, // k_gdn_conv_n2d, k_gdn_hist_n
     k_inj_rms_q4: ?hal.Func = null,
+    k_inj_rms_q4_120: ?hal.Func = null,
     k_embed_pf: ?[2]hal.Func = null, // k_embed_bf16_expand, k_embed_f32_expand
     k_ple_pf_off: bool = false,
     k_gdn_conv2d_off: bool = false,
     k_inj_rms_q4_off: bool = false,
+    k_inj_rms_q4_120_off: bool = false,
     k_embed_pf_off: bool = false,
     gdn_conv2d_on: bool = true,
     ple_off: bool = false, // refused once: not asked again
@@ -218,6 +221,7 @@ pub const Dev = struct {
         d.kn = null;
         d.k128 = null;
         d.kc = null;
+        d.kc_st_120 = false;
         d.kt = null;
         d.gdn_regs = false;
         d.scr = 0;
@@ -253,10 +257,12 @@ pub const Dev = struct {
         d.k_ple_pf = null;
         d.k_gdn_conv2d = null;
         d.k_inj_rms_q4 = null;
+        d.k_inj_rms_q4_120 = null;
         d.k_embed_pf = null;
         d.k_ple_pf_off = false;
         d.k_gdn_conv2d_off = false;
         d.k_inj_rms_q4_off = false;
+        d.k_inj_rms_q4_120_off = false;
         d.k_embed_pf_off = false;
         d.gdn_conv2d_on = if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         d.ple_off = false;
@@ -838,8 +844,10 @@ pub const Dev = struct {
                 const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
                 const tc = if (use_tc) blk: {
                     const p = try d.gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
-                    const st_f = try d.gpu.func80("k_gdn_state_tc80") orelse break :blk null;
+                    const st120 = try d.gpu.func120("k_gdn_state_tc120");
+                    const st_f = st120 orelse (try d.gpu.func80("k_gdn_state_tc80") orelse break :blk null);
                     const o_f = try d.gpu.func80("k_gdn_out_tc80") orelse break :blk null;
+                    d.kc_st_120 = st120 != null;
                     break :blk [3]hal.Func{ p, st_f, o_f };
                 } else null;
                 d.kc = tc orelse .{ try d.gpu.func("k_gdn_prep"), try d.gpu.func("k_gdn_state"), try d.gpu.func("k_gdn_out") };
@@ -849,7 +857,7 @@ pub const Dev = struct {
             var pp = [_]?*anyopaque{ &qkvp, &cdu, &kd, &aa, &bb, &aexp, &dtb, &scr, &rep, &nvu, &nn };
             try d.gpu.launch(kc[0], .{ @intCast(nv), nch, 1 }, .{ 256, 1, 1 }, 0, &pp);
             var ps = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &scr, &oo, &rep, &nvu, &nn };
-            try d.gpu.launch(kc[1], .{ @intCast(nv), 4, 1 }, .{ 256, 1, 1 }, 0, &ps);
+            try d.gpu.launch(kc[1], .{ @intCast(nv), 4, 1 }, .{ 256, 1, 1 }, if (d.kc_st_120) 41472 else 0, &ps);
             var po = [_]?*anyopaque{ &qkvp, &cdu, &kd, &zz, &nw, &scr, &oo, &rep, &nvu, &eps, &gsl, &nn };
             try d.gpu.launch(kc[2], .{ @intCast(nv), nch, 1 }, .{ 256, 1, 1 }, 0, &po);
         } else if (dk == 128 and dv <= 128) { // the state in registers (the real model's shape)

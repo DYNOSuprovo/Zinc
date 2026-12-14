@@ -15,6 +15,8 @@ const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else
 const ptx61: [:0]const u8 = @embedFile("../gpu/matvec_sm61.ptx");
 /// Compute 8.0+ kernels (int8 mma m16n8k32), loaded beside ptx on such cards.
 const ptx80: [:0]const u8 = if (hal.metal) "" else @embedFile("../gpu/matvec_sm80.ptx");
+/// Compute 12.0+ kernels (Blackwell 256-bit streaming, wider dynamic-smem TC/GDN/expert tiles).
+const ptx120: [:0]const u8 = if (hal.metal) "" else @embedFile("../gpu/matvec_sm120.ptx");
 /// ZINC_HIP=1: the same kernels as CUDA-dialect source for hipRTC (docs/37), no PTX.
 const hip_src: [:0]const u8 = @embedFile("../gpu/matvec.cu");
 const hip_headers = [_]hal.Header{
@@ -41,8 +43,10 @@ pub var tc80_calls: usize = 0;
 pub var bf80_calls: usize = 0; // bf16 weights on the tensor cores (mm_bf16_tc80)
 /// ZINC_BF16_TC=0: bf16 GEMMs on mm_bf16 (F32 activations, CUDA cores), not the tensor cores.
 pub var bf_tc_off = false;
-/// ZINC_MM_Q4TC=0: disable direct q4g x q8 SM80 TC GEMM (A/B).
+/// ZINC_MM_Q4TC=0: disable direct q4g x q8 TC GEMM (A/B).
 var q4tc_off = false;
+/// ZINC_MM_Q6TC=0: disable direct q6g x q8 TC GEMM (A/B).
+var q6tc_off = false;
 /// ZINC_HC_PF=0: disable fused prefill hyper-up mix TC kernel (A/B).
 var hcpf_off = false;
 /// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
@@ -100,10 +104,13 @@ pub const Gpu = struct {
     gpa: std.mem.Allocator,
     mod: hal.Module,
     mod80: hal.Module = null, // ptx80, on cc >= 8.0 beside the sm_75 kernels
+    mod120: hal.Module = null, // ptx120, on cc >= 12.0 beside the sm_80 kernels
     src: [:0]const u8 = ptx, // the module's PTX (ptxParams)
     src80: [:0]const u8 = ptx80,
+    src120: [:0]const u8 = ptx120,
     src_owned: bool = false,
     src80_owned: bool = false,
+    src120_owned: bool = false,
     mma_ok: bool = false,
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
@@ -140,7 +147,8 @@ pub const Gpu = struct {
     k_gemm: ?hal.Func = null, // mm_q8q8
     k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
     coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
-    k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80, mm_q8q8_tc80s
+    k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80/tc120, mm_q8q8_tc80s/tc120s
+    k_gemm80_smem: [2]u32 = .{ 0, 0 },
     k_bf80: ?[3]hal.Func = null, // k_f16_rows, mm_bf16_tc80, mm_bf16_tc80s
     bq: hal.DevPtr = 0, // int8 (or F16) copy of a token chunk for the GEMMs, and its scales
     bs: hal.DevPtr = 0,
@@ -156,9 +164,11 @@ pub const Gpu = struct {
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     hcum: ?hal.Func = null, // k_hc_up_mix4 (CUDA's mv_spec only); hcum_off: not in this module
+    hcum_120: ?hal.Func = null, // k_hc_up_mix2_120 (Blackwell single-wave)
     hcum_q6: ?hal.Func = null, // k_hc_up_mix4_q6
     hcum_cnt: hal.DevPtr = 0, // zeroed atomic counters [hcum_cnt_n] for k_hc_up_mix4
     hcum_cnt_n: usize = 0,
+    hcum_120_off: bool = false,
     kt_file: ktune.File = undefined, // autotune cache (ktune.zig); kt_loaded/kt_off gate it
     kt_loaded: bool = false,
     kt_off: bool = false, // ZINC_TUNE=0, or no cache home: today's choices, no timing
@@ -189,8 +199,12 @@ pub const Gpu = struct {
     q6y_cap: usize = 0,
     k_q6: ?[2]hal.Func = null, // k_q6_unpack, k_rows_scatter
     k_q4_unpack: ?hal.Func = null,
-    k_q4_80: ?[2]hal.Func = null, // mm_q4q8_tc80, mm_q4q8_tc80s (direct q4x8 TC GEMM)
+    k_q4_80: ?[2]hal.Func = null, // mm_q4q8_tc80/tc120, mm_q4q8_tc80s/tc120s (direct q4x8 TC GEMM)
+    k_q4_80_smem: [2]u32 = .{ 0, 0 },
     k_q4_80_off: bool = false,
+    k_q6_80: ?[2]hal.Func = null, // mm_q6q8_tc80/tc120, mm_q6q8_tc80s/tc120s (direct q6x8 TC GEMM)
+    k_q6_80_smem: [2]u32 = .{ 0, 0 },
+    k_q6_80_off: bool = false,
     k_hcpf: ?hal.Func = null, // mm_hc_up_mix_tc80 (fused prefill hyper-up+mix)
     k_hcpf_off: bool = false,
 
@@ -221,6 +235,7 @@ pub const Gpu = struct {
         tc_off = libc.getenv("ZINC_NO_TC") != null;
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        q6tc_off = if (libc.getenv("ZINC_MM_Q6TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         if (!B.init(ordinal)) {
             if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else if (ordinal == hal.auto_ordinal) diag.set("no capable GPU (need compute 6.1+; see zn doctor)", .{}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
@@ -242,10 +257,13 @@ pub const Gpu = struct {
         self.* = .{ .gpa = gpa, .mod = mod, .src = src, .src_owned = src_owned, .mma_ok = mma_ok, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
         self.mod80 = load80(self);
+        self.mod120 = load120(self);
         if (B.memInfo()) |m| mem.kernels.store(free0 -| m.free, .monotonic); // (the ledger's row)
         self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
         errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
+        errdefer if (self.mod120 != null) B.unloadModule(self.mod120);
         errdefer if (self.src80_owned) gpa.free(self.src80);
+        errdefer if (self.src120_owned) gpa.free(self.src120);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
         inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
             comptime std.debug.assert(@backingInt(enc) == i);
@@ -341,6 +359,39 @@ pub const Gpu = struct {
         return f;
     }
 
+    /// ptx120 on cc >= 12.0 beside the sm_80 kernels (not with ZINC_PTX=80, 75 or 61), else null.
+    fn load120(self: *Gpu) hal.Module {
+        if (hal.metal or hal.vulkan() or hal.hip) return null;
+        if (self.mod80 == null) return null;
+        const d = B.info() orelse return null;
+        if (d.cc_major < 12) return null;
+        if (libc.getenv("ZINC_PTX")) |v| {
+            const s = std.mem.span(v);
+            if (std.mem.eql(u8, s, "80") or std.mem.eql(u8, s, "75") or std.mem.eql(u8, s, "61")) return null;
+        }
+        if (readPtxOverride(self.gpa, "matvec_sm120.ptx")) |ov| {
+            if (B.loadPtx(ov)) |m| {
+                self.src120 = ov;
+                self.src120_owned = true;
+                return m;
+            } else |_| self.gpa.free(ov);
+        }
+        return B.loadPtx(ptx120) catch null;
+    }
+
+    /// Kernel `name` of ptx120, or null without it.
+    pub fn func120(self: *Gpu, name: [*:0]const u8) !?hal.Func {
+        if (self.mod120 == null) return null;
+        const f = try B.getFunc(self.mod120, name);
+        prof.name(f, name);
+        const g = try self.params.getOrPut(self.gpa, f);
+        if (!g.found_existing) g.value_ptr.* = ptxParams(self.src120, std.mem.span(name)) orelse {
+            self.params.removeByPtr(g.key_ptr);
+            return error.PtxParams;
+        };
+        return f;
+    }
+
     /// Whether the tensor-core kernels (vision) are loaded.
     pub fn hasMma(self: *const Gpu) bool {
         return !hal.metal and !hal.vulkan() and self.mma_ok;
@@ -385,6 +436,8 @@ pub const Gpu = struct {
         h.update(spec.driver());
         h.update(@import("build_info").commit);
         h.update(self.src);
+        if (self.mod80 != null) h.update(self.src80);
+        if (self.mod120 != null) h.update(self.src120);
         var name: [64]u8 = undefined;
         var n: usize = 0;
         for (d.nameSlice()) |ch| {
@@ -647,7 +700,7 @@ pub const Gpu = struct {
     /// The mm_q8q8_tc80 vs ...80s tile for (rows, cols, n): cached, or tuned on the
     /// real weights (both tiles are bit-identical; the check runs here too).
     pub fn ktGemm80(self: *Gpu, w: Hit, rows_n: usize, cols_n: usize, n: usize, bq: hal.DevPtr, bs: hal.DevPtr) u1 {
-        const heuristic: u1 = if (rows_n >= 1024) 0 else 1;
+        const heuristic: u1 = if (self.mod120 != null) 1 else if (rows_n >= 1024) 0 else 1;
         if (self.kt_off or self.mod80 == null) return heuristic;
         const key: ktune.Key = .{ .kind = .gemm, .fmt = "q8q8", .rows = @intCast(rows_n), .cols = @intCast(cols_n), .n = @intCast(n) };
         if (self.gemm80s.get(key)) |v| return v;
@@ -666,6 +719,7 @@ pub const Gpu = struct {
     const KtGemm = struct {
         gpu: *Gpu,
         k: [2]hal.Func,
+        smem: [2]u32,
         pw: hal.DevPtr,
         pq: hal.DevPtr,
         ps: hal.DevPtr,
@@ -683,7 +737,8 @@ pub const Gpu = struct {
             const s: *@This() = @ptrCast(@alignCast(ctx));
             var pg = [_]?*anyopaque{ &s.pw, &s.pq, &s.ps, &s.py, &s.rows, &s.cols, &s.nn };
             s.gpu.launches += 1;
-            try B.launch(s.k[@intCast(choice)], s.grid(choice), .{ 256, 1, 1 }, 0, s.gpu.stream, &pg);
+            const c: usize = @intCast(choice);
+            try B.launch(s.k[c], s.grid(choice), .{ 256, 1, 1 }, s.smem[c], s.gpu.stream, &pg);
         }
         fn run(ctx: *anyopaque, choice: i64) anyerror!void {
             try impl(ctx, choice);
@@ -701,10 +756,27 @@ pub const Gpu = struct {
         }
     };
 
+    fn ensureGemm80(self: *Gpu) !?[2]hal.Func {
+        if (self.k_gemm80) |k| return k;
+        if (self.mod120 != null) {
+            if (try self.func120("mm_q8q8_tc120")) |f0| if (try self.func120("mm_q8q8_tc120s")) |f1| {
+                self.k_gemm80 = .{ f0, f1 };
+                self.k_gemm80_smem = .{ 87040, 39168 };
+                return self.k_gemm80;
+            };
+        }
+        if (self.mod80 != null) {
+            self.k_gemm80 = .{ (try self.func80("mm_q8q8_tc80")).?, (try self.func80("mm_q8q8_tc80s")).? };
+            self.k_gemm80_smem = .{ 0, 0 };
+            return self.k_gemm80;
+        }
+        return null;
+    }
+
     fn ktTuneGemm80(self: *Gpu, heuristic: u1, w: Hit, rows_n: usize, cols_n: usize, n: usize, bq: hal.DevPtr, bs: hal.DevPtr) u1 {
         if (self.mode != .direct) return heuristic; // tuning syncs: never inside a segment
         if (now() >= self.kt_deadline) return heuristic;
-        if (self.k_gemm80 == null) self.k_gemm80 = .{ (self.func80("mm_q8q8_tc80") catch return heuristic).?, (self.func80("mm_q8q8_tc80s") catch return heuristic).? };
+        const k80 = (self.ensureGemm80() catch return heuristic) orelse return heuristic;
         const graphs = self.graphs_on;
         self.graphs_on = false;
         defer self.graphs_on = graphs;
@@ -712,7 +784,7 @@ pub const Gpu = struct {
         defer arena.deinit();
         const aa = arena.allocator();
         const ylen = n * rows_n;
-        var st: KtGemm = .{ .gpu = self, .k = self.k_gemm80.?, .pw = w.dev, .pq = bq, .ps = bs, .py = 0, .rows = @intCast(rows_n), .cols = @intCast(cols_n), .nn = @intCast(n), .ref = aa.alloc(f32, ylen) catch return heuristic, .ylen = ylen };
+        var st: KtGemm = .{ .gpu = self, .k = k80, .smem = self.k_gemm80_smem, .pw = w.dev, .pq = bq, .ps = bs, .py = 0, .rows = @intCast(rows_n), .cols = @intCast(cols_n), .nn = @intCast(n), .ref = aa.alloc(f32, ylen) catch return heuristic, .ylen = ylen };
         st.py = self.allocFor(.scratch, ylen) catch return heuristic;
         defer self.freeDev(st.py);
         KtGemm.impl(&st, heuristic) catch return heuristic;
@@ -839,9 +911,11 @@ pub const Gpu = struct {
         B.free(self.hcum_cnt);
         B.destroyStream(self.stream);
         B.unloadModule(self.mod);
+        if (self.mod120 != null) B.unloadModule(self.mod120);
         if (self.mod80 != null) B.unloadModule(self.mod80);
         if (self.src_owned) self.gpa.free(self.src);
         if (self.src80_owned) self.gpa.free(self.src80);
+        if (self.src120_owned) self.gpa.free(self.src120);
         B.shutdown();
         self.gpa.destroy(self);
     }
@@ -1631,12 +1705,26 @@ pub const Gpu = struct {
             const keep = self.takeKeep(x, cols_n, n);
             return self.skinny(w, enc, rows_n, cols_n, n, x, y, keep);
         }
-        // direct q4g x q8 SM80 Tensor Core GEMM: skips k_q4_unpack, q6w/q6y scratch, and halves weight bandwidth
-        if (w.q4 and !q4tc_off and !self.k_q4_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and !tc_off and !gemm_off and self.mod80 != null) {
+        const tc_blocks = (rows_n + 63) / 64 * ((n + 31) / 32);
+        // direct q4g x q8 Tensor Core GEMM: skips k_q4_unpack, q6w/q6y scratch, and halves weight bandwidth
+        if (w.q4 and !q4tc_off and !self.k_q4_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
             if (self.k_q4_80 == null) {
-                const f0 = try self.func80("mm_q4q8_tc80");
-                const f1 = try self.func80("mm_q4q8_tc80s");
-                if (f0 != null and f1 != null) self.k_q4_80 = .{ f0.?, f1.? } else self.k_q4_80_off = true;
+                if (self.mod120 != null) {
+                    const f0 = try self.func120("mm_q4q8_tc120");
+                    const f1 = try self.func120("mm_q4q8_tc120s");
+                    if (f0 != null and f1 != null) {
+                        self.k_q4_80 = .{ f0.?, f1.? };
+                        self.k_q4_80_smem = .{ 61440, 48128 };
+                    }
+                }
+                if (self.k_q4_80 == null) {
+                    const f0 = try self.func80("mm_q4q8_tc80");
+                    const f1 = try self.func80("mm_q4q8_tc80s");
+                    if (f0 != null and f1 != null) {
+                        self.k_q4_80 = .{ f0.?, f1.? };
+                        self.k_q4_80_smem = .{ 0, 0 };
+                    } else self.k_q4_80_off = true;
+                }
             }
             if (self.k_q4_80) |k| {
                 const keep = self.takeKeep(x, cols_n, n);
@@ -1649,8 +1737,45 @@ pub const Gpu = struct {
                 var cols: u32 = @intCast(cols_n);
                 var nn: u32 = @intCast(n);
                 var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
-                const bm: u32 = if (rows_n >= 1024) 128 else 64;
-                return self.launch(k[@intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                const bm: u32 = if (self.mod120 != null or rows_n < 1024) 64 else 128;
+                const idx: usize = @intFromBool(bm == 64);
+                return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_q4_80_smem[idx], &pg);
+            }
+        }
+        // direct q6g x q8 Tensor Core GEMM: skips k_q6_unpack and q6w/q6y scratch
+        if (w.q6 and !q6tc_off and !self.k_q6_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
+            if (self.k_q6_80 == null) {
+                if (self.mod120 != null) {
+                    const f0 = try self.func120("mm_q6q8_tc120");
+                    const f1 = try self.func120("mm_q6q8_tc120s");
+                    if (f0 != null and f1 != null) {
+                        self.k_q6_80 = .{ f0.?, f1.? };
+                        self.k_q6_80_smem = .{ 69632, 39168 };
+                    }
+                }
+                if (self.k_q6_80 == null) {
+                    const f0 = try self.func80("mm_q6q8_tc80");
+                    const f1 = try self.func80("mm_q6q8_tc80s");
+                    if (f0 != null and f1 != null) {
+                        self.k_q6_80 = .{ f0.?, f1.? };
+                        self.k_q6_80_smem = .{ 0, 0 };
+                    } else self.k_q6_80_off = true;
+                }
+            }
+            if (self.k_q6_80) |k| {
+                const keep = self.takeKeep(x, cols_n, n);
+                try self.quantRows(x, cols_n, n, keep);
+                var pw = w.dev;
+                var pq = self.bq;
+                var ps = self.bs;
+                var py = y;
+                var rows: u32 = @intCast(rows_n);
+                var cols: u32 = @intCast(cols_n);
+                var nn: u32 = @intCast(n);
+                var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+                const bm: u32 = if (self.mod120 != null or rows_n < 1024) 64 else 128;
+                const idx: usize = @intFromBool(bm == 64);
+                return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_q6_80_smem[idx], &pg);
             }
         }
         const rbp = if (w.q4) q4gRowBytes(cols_n, 64) else q6gRowBytes(cols_n, 64);
@@ -1761,12 +1886,12 @@ pub const Gpu = struct {
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             if (n >= 64 and !tc_off and self.hasTc()) {
                 tc_calls += 1;
-                if (self.k_gemm80 == null and self.mod80 != null) self.k_gemm80 = .{ (try self.func80("mm_q8q8_tc80")).?, (try self.func80("mm_q8q8_tc80s")).? };
-                if (self.k_gemm80) |k| { // m16n8k32: 128 x 128 tiles, 64 x 128 under 1024 rows
+                if (try self.ensureGemm80()) |k| { // m16n8k32: 128 x 128 tiles, 64 x 128 under 1024 rows
                     tc80_calls += 1;
                     const tile = self.ktGemm80(w, m.rows, m.cols, n, self.bq, self.bs);
                     const bm: u32 = if (tile == 0) 128 else 64;
-                    return self.launch(k[@intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                    const idx: usize = @intFromBool(bm == 64);
+                    return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_gemm80_smem[idx], &pg);
                 }
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
                 return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
@@ -2039,19 +2164,26 @@ pub const Gpu = struct {
         if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
         const sl = (try self.slotFor(out, H)) orelse return false;
         const ng = H / 64;
-        const kf = if (w.q6) blk: {
+        const kf_pair: struct { hal.Func, u32, u32 } = if (w.q6) blk: {
             if (self.hcum_q6_off) return false;
             if (self.hcum_q6 == null) self.hcum_q6 = self.func("k_hc_up_mix4_q6") catch {
                 self.hcum_q6_off = true;
                 return false;
             };
-            break :blk self.hcum_q6.?;
+            break :blk .{ self.hcum_q6.?, @intCast(H / 16), 256 };
         } else blk: {
+            if (self.mod120 != null and !self.hcum_120_off) {
+                if (self.hcum_120 == null) self.hcum_120 = (self.func120("k_hc_up_mix1_120") catch null) orelse blk2: {
+                    self.hcum_120_off = true;
+                    break :blk2 null;
+                };
+                if (self.hcum_120) |f120| break :blk .{ f120, @intCast(H / 64), 512 };
+            }
             if (self.hcum == null) self.hcum = self.func("k_hc_up_mix4") catch {
                 self.hcum_off = true;
                 return false;
             };
-            break :blk self.hcum.?;
+            break :blk .{ self.hcum.?, @intCast(H / 16), 256 };
         };
         if (self.hcum_cnt_n < ng) {
             if (self.mode != .direct) return false;
@@ -2068,7 +2200,7 @@ pub const Gpu = struct {
         var hh: u32 = @intCast(H);
         var iv = inv_hc;
         var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &pc, &hh, &iv };
-        try self.launch(kf, .{ @intCast(H / 16), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        try self.launch(kf_pair[0], .{ kf_pair[1], 1, 1 }, .{ kf_pair[2], 1, 1 }, 0, &params);
         return true;
     }
 
@@ -2083,12 +2215,13 @@ pub const Gpu = struct {
         const w = self.findHit(up) orelse return false;
         if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
         if (self.k_hcpf == null) {
-            self.k_hcpf = if (use_sm80)
-                try self.func80("mm_hc_up_mix_tc80")
-            else if (use_vk_coop)
-                self.func("mm_hc_up_mix_tc") catch null
-            else
-                self.func("mm_hc_up_mix") catch null;
+            if (use_sm80) {
+                self.k_hcpf = try self.func80("mm_hc_up_mix_tc80");
+            } else if (use_vk_coop) {
+                self.k_hcpf = self.func("mm_hc_up_mix_tc") catch null;
+            } else {
+                self.k_hcpf = self.func("mm_hc_up_mix") catch null;
+            }
             if (self.k_hcpf == null) {
                 self.k_hcpf_off = true;
                 return false;

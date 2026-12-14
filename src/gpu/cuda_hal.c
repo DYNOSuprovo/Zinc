@@ -544,9 +544,15 @@ ZincModule zinc_cuda_load_ptx(const char *ptx_src) {
     return G.cuModuleLoadData(&mod, ptx_src) == 0 ? mod : nullptr;
 }
 
+static struct { void *fn; uint32_t cap; } smem_caps[32];
+static uint32_t smem_caps_n = 0;
+
 void zinc_cuda_unload_module(ZincModule mod) {
     bind();
-    if (G.ready && G.cuModuleUnload && mod) G.cuModuleUnload(mod);
+    if (G.ready && G.cuModuleUnload && mod) {
+        G.cuModuleUnload(mod);
+        smem_caps_n = 0;
+    }
 }
 
 ZincFunc zinc_cuda_get_func(ZincModule mod, const char *name) {
@@ -564,6 +570,29 @@ ZincFunc zinc_cuda_get_func(ZincModule mod, const char *name) {
     return fn;
 }
 
+static void ensure_dynamic_smem(void *fn, uint32_t smem_bytes) {
+    if (smem_bytes <= 49152 || !G.cuFuncSetAttribute) return;
+    for (uint32_t i = 0; i < smem_caps_n; i++) {
+        if (smem_caps[i].fn == fn) {
+            if (smem_caps[i].cap >= smem_bytes) return;
+            /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8, PREFERRED_SHARED_MEMORY_CARVEOUT = 9 */
+            if (G.cuFuncSetAttribute(fn, 8, (int)smem_bytes) == 0) {
+                (void)G.cuFuncSetAttribute(fn, 9, 100);
+                smem_caps[i].cap = smem_bytes;
+            }
+            return;
+        }
+    }
+    if (G.cuFuncSetAttribute(fn, 8, (int)smem_bytes) == 0) {
+        (void)G.cuFuncSetAttribute(fn, 9, 100);
+        if (smem_caps_n < 32) {
+            smem_caps[smem_caps_n].fn = fn;
+            smem_caps[smem_caps_n].cap = smem_bytes;
+            smem_caps_n++;
+        }
+    }
+}
+
 bool zinc_cuda_launch(ZincFunc fn,
                        uint32_t gx, uint32_t gy, uint32_t gz,
                        uint32_t bx, uint32_t by, uint32_t bz,
@@ -571,6 +600,7 @@ bool zinc_cuda_launch(ZincFunc fn,
                        void **kernel_params) {
     bind();
     if (!G.ready || !G.cuLaunchKernel || !fn) return false;
+    if (smem_bytes > 49152) ensure_dynamic_smem(fn, smem_bytes);
     CUresult r = G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr);
     if (r != 0) note_err("launch", r);
     return r == 0;

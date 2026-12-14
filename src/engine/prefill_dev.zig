@@ -157,19 +157,39 @@ pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usiz
         var xs = q.xs;
         if (pending) |pj| {
             if (!hal.metal) {
-                if (H == 2048 and hc == 4 and !inj_rms4_off and !d.k_inj_rms_q4_off) {
-                    if (d.k_inj_rms_q4 == null) {
-                        d.k_inj_rms_q4 = gpu.func("k_inject_rms_q4") catch null;
-                        if (d.k_inj_rms_q4 == null) d.k_inj_rms_q4_off = true;
+                if (H == 2048 and hc == 4 and !inj_rms4_off) {
+                    const aligned32 = streams % 32 == 0 and pj.y % 32 == 0 and (pj.shy == 0 or pj.shy % 32 == 0) and nrm % 32 == 0 and normed % 32 == 0 and xq % 8 == 0;
+                    if (aligned32 and gpu.mod120 != null and !d.k_inj_rms_q4_120_off) {
+                        if (d.k_inj_rms_q4_120 == null) {
+                            d.k_inj_rms_q4_120 = (gpu.func120("k_inject_rms_q4_120") catch null) orelse blk: {
+                                d.k_inj_rms_q4_120_off = true;
+                                break :blk null;
+                            };
+                        }
+                        if (d.k_inj_rms_q4_120) |kf120| {
+                            var py = pj.y;
+                            var pshy = pj.shy;
+                            var psc = pj.scale;
+                            var pinj = b.inj;
+                            var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &eps };
+                            try gpu.launch(kf120, .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+                            return preAfterNorm(d, b, c, h, n, with_inject);
+                        }
                     }
-                    if (d.k_inj_rms_q4) |kf4| {
-                        var py = pj.y;
-                        var pshy = pj.shy;
-                        var psc = pj.scale;
-                        var pinj = b.inj;
-                        var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &eps };
-                        try gpu.launch(kf4, .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
-                        return preAfterNorm(d, b, c, h, n, with_inject);
+                    if (!d.k_inj_rms_q4_off) {
+                        if (d.k_inj_rms_q4 == null) {
+                            d.k_inj_rms_q4 = gpu.func("k_inject_rms_q4") catch null;
+                            if (d.k_inj_rms_q4 == null) d.k_inj_rms_q4_off = true;
+                        }
+                        if (d.k_inj_rms_q4) |kf4| {
+                            var py = pj.y;
+                            var pshy = pj.shy;
+                            var psc = pj.scale;
+                            var pinj = b.inj;
+                            var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &eps };
+                            try gpu.launch(kf4, .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+                            return preAfterNorm(d, b, c, h, n, with_inject);
+                        }
                     }
                 }
                 if (d.k_inj_rms_q == null) d.k_inj_rms_q = gpu.func("k_inject_rms_q") catch null;
