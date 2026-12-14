@@ -433,7 +433,7 @@ const Tests = struct {
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE", "ZINC_VK_PROF", "ZINC_VK_PROF_SKIP", "ZINC_VK_ISA" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});

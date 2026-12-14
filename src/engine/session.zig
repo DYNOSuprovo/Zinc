@@ -729,8 +729,7 @@ pub const Session = struct {
             // traces nothing rather than interleaving records into its file.
             try predict_trace.beginGen(self.gpa, routers[0..L], c.top_k, c.hc_count, c.vocab_size, c.moe_inter, c.shared_inter, self.speculative != null);
         }
-        ttft.ensure();
-        const lookup_start = ttft.now();
+        const lookup_start = ttft.lookupStart();
         // prefill runs on the CPU state; the device step is for decode only (set below)
         const saved_dev = self.st.dev;
         self.st.dev = null;

@@ -55,44 +55,45 @@ pub const GdnDev = struct { s: Ptr, hist: Ptr, conv: Ptr, a_exp: Ptr, dt_bias: P
 pub const PleDev = struct { emb: Ptr, kv: Ptr, key1p: Ptr, query1p: Ptr, conv1p: Ptr, convw: Ptr, scratch: Ptr, ring: Ptr, frames: usize };
 
 pub const Dev = struct {
-    gpa: std.mem.Allocator,
-    gpu: *Gpu,
-    // per token
-    streams: Ptr,
-    xl: Ptr, // [H + E]: x, then router logits (downloaded together)
-    y: Ptr,
-    normed: Ptr,
-    rank: Ptr,
-    gate: Ptr,
+    gpa: std.mem.Allocator = undefined,
+    gpu: *Gpu = undefined,
+    // per token (0 until init allocates them; every field has a default, so a
+    // default-built Dev is zero, never garbage: see the Dev defaults test)
+    streams: Ptr = 0,
+    xl: Ptr = 0, // [H + E]: x, then router logits (downloaded together)
+    y: Ptr = 0,
+    normed: Ptr = 0,
+    rank: Ptr = 0,
+    gate: Ptr = 0,
     fuse_hc: bool = true, // k_hc_up_mix in pre (off while taps read d.gate)
-    inj: Ptr,
-    raw: Ptr,
-    qkv: Ptr,
-    z: Ptr,
-    ga: Ptr,
-    gb: Ptr,
-    o: Ptr,
-    sg: Ptr,
-    su: Ptr,
-    scale: Ptr,
-    shy: Ptr,
-    logits: Ptr,
-    proj: Ptr, // attention: [2 q_dim | kv | kv | idx], downloaded together
-    aout: Ptr, // attention core output, uploaded for the o projection
+    inj: Ptr = 0,
+    raw: Ptr = 0,
+    qkv: Ptr = 0,
+    z: Ptr = 0,
+    ga: Ptr = 0,
+    gb: Ptr = 0,
+    o: Ptr = 0,
+    sg: Ptr = 0,
+    su: Ptr = 0,
+    scale: Ptr = 0,
+    shy: Ptr = 0,
+    logits: Ptr = 0,
+    proj: Ptr = 0, // attention: [2 q_dim | kv | kv | idx], downloaded together
+    aout: Ptr = 0, // attention core output, uploaded for the o projection
     // weights that are vectors, uploaded once
-    attn_norm: []Ptr, // per layer, attn_hc then mlp_hc norm1p
-    mlp_norm: []Ptr,
-    mixer_norm: Ptr,
-    gdn: []?GdnDev,
-    host_xl: []f32,
-    host_y: []f32,
-    host_ple: []f32, // per layer, the PLE gather's output: page-locked, put by kernel in the
+    attn_norm: []Ptr = &.{}, // per layer, attn_hc then mlp_hc norm1p
+    mlp_norm: []Ptr = &.{},
+    mixer_norm: Ptr = 0,
+    gdn: []?GdnDev = &.{},
+    host_xl: []f32 = &.{},
+    host_y: []f32 = &.{},
+    host_ple: []f32 = &.{}, // per layer, the PLE gather's output: page-locked, put by kernel in the
     // segment (a layer's own slice: nothing the stream still reads is written again)
     pinned: [3]hal.HostRing = .{ .{}, .{}, .{} }, // page-locked memory behind host_xl, host_y, host_ple
     resident_buf: []bool = &.{}, // ZINC_ROUTE_BIAS: one layer's resident set for the CPU route
     bias_swaps: u64 = 0, // its CPU-route swaps (the GPU route's are the XRoute's)
-    k: Kernels,
-    cnt: Ptr, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
+    k: Kernels = undefined,
+    cnt: Ptr = 0, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -203,79 +204,10 @@ pub const Dev = struct {
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         if (gpu.find(model.lm_head) == null) return error.NotResident;
         const d = try gpa.create(Dev);
-        d.* = undefined;
+        d.* = .{}; // every field's default: nothing holds garbage from here on
         d.gpa = gpa;
         d.gpu = gpu;
-        d.owned = .empty;
-        d.cap = 0; // (d.* = undefined above drops the field defaults)
-        d.qd = null;
-        for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
-        d.pf = .{};
-        d.xc = null;
-        d.ahead = .{};
-        d.xpf = null;
-        d.xpf_off = false;
-        d.pfa = null;
-        d.pfs = null;
-        d.gdn_on_dev = false;
-        d.kn = null;
-        d.k128 = null;
-        d.kc = null;
-        d.kc_st_120 = false;
-        d.kt = null;
-        d.gdn_regs = false;
-        d.scr = 0;
-        d.scr_cap = 0;
-        d.ad = null;
-        d.ad_failed = false;
-        d.ad_cap = null;
-        d.ad_no_keys = false;
-        d.want_streams = false;
-        d.chain_hid = false;
-        d.hid_norm = 0;
-        d.k_rms_w = null;
-        d.logits_dst = 0;
-        d.bank = 0;
-        d.vf = null;
-        d.dfr = null;
-        d.greedy_rounds = false;
-        d.k_argmax = null;
-        d.greedy_step = false;
-        d.step_id = 0;
-        d.am_part = 0;
-        d.am_ids = 0;
-        d.k_mix_qn = null;
-        d.tls = null; // deinit reads it; d.* = undefined above drops the default
-        d.k_inj_rms_q = null;
-        d.k_moe_inj_n = null;
-        d.xr = null;
-        d.xr_off = false;
-        d.ple_state = null;
-        d.ple_steps = 0;
-        d.k_ple = null;
-        d.k_ple_p = null;
-        d.k_ple_pf = null;
-        d.k_gdn_conv2d = null;
-        d.k_inj_rms_q4 = null;
-        d.k_inj_rms_q4_120 = null;
-        d.k_embed_pf = null;
-        d.k_ple_pf_off = false;
-        d.k_gdn_conv2d_off = false;
-        d.k_inj_rms_q4_off = false;
-        d.k_inj_rms_q4_120_off = false;
-        d.k_embed_pf_off = false;
         d.gdn_conv2d_on = if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        d.ple_off = false;
-        // everything deinit reads, empty until made (deinit also destroys d)
-        d.attn_norm = &.{};
-        d.mlp_norm = &.{};
-        d.gdn = &.{};
-        d.pledev = &.{};
-        d.host_xl = &.{};
-        d.host_y = &.{};
-        d.host_ple = &.{};
-        d.resident_buf = &.{};
-        d.pinned = .{ .{}, .{}, .{} };
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
@@ -1627,6 +1559,46 @@ pub fn allResident(gpu: *const Gpu, model: *const Model) bool {
         if (l.gdn) |g| if (gpu.find(g.qkv) == null or gpu.find(g.out) == null) return false;
     }
     return true;
+}
+
+test "Dev defaults: undefined fields are zero or null, not garbage" {
+    const t = std.testing;
+    const d: Dev = .{};
+    try t.expectEqual(@as(usize, 0), d.cap);
+    try t.expectEqual(@as(usize, 0), d.scr_cap);
+    try t.expectEqual(@as(u64, 0), d.bias_swaps);
+    try t.expectEqual(@as(u64, 0), d.ple_steps);
+    try t.expectEqual(@as(usize, 0), d.bank);
+    try t.expectEqual(@as(u32, 0), d.step_id);
+    try t.expect(d.fuse_hc);
+    try t.expectEqual(@as(usize, 0), d.host_xl.len);
+    try t.expectEqual(@as(usize, 0), d.host_ple.len);
+    try t.expectEqual(@as(Ptr, 0), d.scr);
+    try t.expectEqual(@as(Ptr, 0), d.hid_norm);
+    try t.expectEqual(@as(Ptr, 0), d.logits_dst);
+    try t.expectEqual(@as(Ptr, 0), d.am_part);
+    try t.expectEqual(@as(Ptr, 0), d.c_raw);
+    try t.expectEqual(@as(Ptr, 0), d.pf.streams);
+    try t.expectEqual(@as(usize, 0), d.pf.cap);
+    try t.expect(d.ad == null);
+    try t.expect(d.ad_cap == null);
+    try t.expect(d.xc == null);
+    try t.expect(d.xpf == null);
+    try t.expect(d.pfa == null);
+    try t.expect(d.pfs == null);
+    try t.expect(d.vf == null);
+    try t.expect(d.dfr == null);
+    try t.expect(d.qd == null);
+    try t.expect(d.xr == null);
+    try t.expect(d.ple_state == null);
+    try t.expect(d.k_ple == null);
+    try t.expect(d.k_argmax == null);
+    try t.expect(d.kn == null);
+    try t.expect(d.owned.items.len == 0);
+    try t.expect(d.pinned[0].host_ptr == null);
+    try t.expect(!d.gdn_on_dev);
+    try t.expect(!d.want_streams);
+    try t.expect(!d.greedy_step);
 }
 
 test "plan and planned() agree on what is built (min_slots, 256 MB steps)" {

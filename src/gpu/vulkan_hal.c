@@ -78,6 +78,7 @@ static VkPhysicalDeviceProperties2 props;
 static VkPhysicalDeviceMemoryProperties2 memp;
 static uint32_t sg_min, sg_max, sg_size, sg_stages;
 static bool has_dot, has_sgctl, has_budget, has_coop, has_coop_f16, has_hostmem, has_bf16, sg32;
+static bool isa_on; /* ZINC_VK_ISA asked and the driver offers pipeline executable properties */
 static uint32_t coop_k; /* int8 cooperative matrices 16 x 16 x coop_k (16 or 32), when has_coop */
 static uint64_t host_align;
 static char driver[256];
@@ -272,8 +273,15 @@ static bool make_device(void) {
         e.pNext = &ec;
         e12.f[F12_vulkanMemoryModel] = 1, e12.f[F12_vulkanMemoryModelDeviceScope] = f12.f[F12_vulkanMemoryModelDeviceScope];
     }
-    const char *exts[4];
+    /* ZINC_VK_ISA=<dir> (diagnostic): ask the driver for pipeline executable properties;
+       skipped cleanly when it does not offer them (isa_dump in vulkan_kern.c). */
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR ep = { ST_PEXEC_FEATURES, NULL, 1 };
+    const char *iv = getenv("ZINC_VK_ISA");
+    if (iv && *iv && strcmp(iv, "0") && has_ext(pd, "VK_KHR_pipeline_executable_properties")) isa_on = true;
+    if (isa_on) ep.pNext = e.pNext, e.pNext = (void *)&ep;
+    const char *exts[5];
     uint32_t ne = 0;
+    if (isa_on) exts[ne++] = "VK_KHR_pipeline_executable_properties";
     if ((has_budget = has_ext(pd, "VK_EXT_memory_budget"))) exts[ne++] = "VK_EXT_memory_budget";
     if (has_coop || has_coop_f16) exts[ne++] = "VK_KHR_cooperative_matrix";
     if ((has_hostmem = has_ext(pd, "VK_EXT_external_memory_host") && !getenv("ZINC_VK_NO_IMPORT"))) {

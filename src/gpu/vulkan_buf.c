@@ -454,11 +454,13 @@ void zinc_vk_graph_destroy(void *exec) {
 }
 
 /* submit and wait; mu is held on entry and exit, released while waiting */
+static void prof_late(void); /* (vulkan_kern.c) */
 static bool sync_locked(Stream *s) {
     if (!flush(s)) return false;
     uint64_t v = s->submitted;
     unlock(&mu);
     bool ok = wait_sem(s->tl, v);
+    if (ok) prof_late();
     lock(&mu);
     if (ok && s->submitted == v && s->rec < 0 && s->xrec < 0) s->stage_used = 0;
     return ok;
