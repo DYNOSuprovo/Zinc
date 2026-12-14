@@ -257,6 +257,9 @@ pub const XPf = struct {
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
     k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
+    k_sum_120: ?hal.Func = null, // k_xpf_sum_120 (256-bit streaming sum)
+    tn: usize = TN, // slots per work item (64 on sm_120 TC, 32 otherwise)
+    xpf_smem: u32 = 0, // dynamic smem for 3-stage sm_120 expert kernels
 
     pub const Res = struct { ptrs: []const Ptr, stride: usize, off: [4]usize };
 
@@ -328,12 +331,16 @@ pub const XPf = struct {
             x.deinit();
             return refuse("no layer's experts in the streamable formats");
         }
+        const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
+        const use_tc120 = use_tc and gpu.mod120 != null;
         if (x.n_res > 0) {
             x.res_live = res.?.ptrs;
             x.res_stride = res.?.stride;
             x.res_off = res.?.off;
-            const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
-            if (use_tc) {
+            if (use_tc120) {
+                x.k_res[0] = (try gpu.func120("k_xpf_gu_res_tc120")) orelse (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
+                x.k_res[1] = (try gpu.func120("k_xpf_dn_res_tc120")) orelse (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
+            } else if (use_tc) {
                 x.k_res[0] = (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
                 x.k_res[1] = (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
             } else {
@@ -395,9 +402,24 @@ pub const XPf = struct {
             }
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
-        if (gpu.hasTc() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
+        if (use_tc120) {
+            const gu120 = try gpu.func120("k_xpf_gu_tc120");
+            const dn120 = try gpu.func120("k_xpf_dn_tc120");
+            if (gu120 != null and dn120 != null) {
+                x.k_[2] = gu120.?;
+                x.k_[5] = dn120.?;
+                x.tn = 64;
+                x.xpf_smem = 47616;
+            } else {
+                x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
+                x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
+            }
+        } else if (use_tc) { // the tensor cores, same floats
             x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
             x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
+        }
+        if (gpu.mod120 != null and H % 8 == 0 and k <= 64) {
+            x.k_sum_120 = try gpu.func120("k_xpf_sum_120");
         }
         const need_ring = n > 0 and want_ring;
         var ok = try x.acquireMode(need_ring);
@@ -1045,8 +1067,8 @@ pub const XPf = struct {
             const e0 = j * x.pe;
             for (e0..@min(x.eg, e0 + x.pe)) |p| {
                 var t = pst[p];
-                while (t < pst[p + 1]) : (t += TN) {
-                    work[4 * nw ..][0..4].* = .{ @intCast(p - e0), t, @min(TN, pst[p + 1] - t), 0 };
+                while (t < pst[p + 1]) : (t += @intCast(x.tn)) {
+                    work[4 * nw ..][0..4].* = .{ @intCast(p - e0), t, @intCast(@min(x.tn, pst[p + 1] - t)), 0 };
                     nw += 1;
                 }
             }
@@ -1100,7 +1122,7 @@ pub const XPf = struct {
                 var rows: u32 = @intCast(2 * I);
                 var cols: u32 = @intCast(H);
                 var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols };
-                try gpu.launch(x.k_[2], .{ rows / 64, nwj, 1 }, .{ 256, 1, 1 }, 0, &p1);
+                try gpu.launch(x.k_[2], .{ rows / 64, nwj, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
                 var g = if (x.aliasGu()) x.yk + p0 * 4 * H else x.gu + p0 * 8 * I;
                 var all = x.all;
                 var a = x.aq + p0 * I;
@@ -1122,7 +1144,7 @@ pub const XPf = struct {
                 var rows2: u32 = @intCast(H);
                 var cols2: u32 = @intCast(I);
                 var p3 = [_]?*anyopaque{ &wd, &sd2, &wk, &aq, &asd, &yk, &rows2, &cols2 };
-                try gpu.launch(x.k_[5], .{ rows2 / 64, nwj, 1 }, .{ 256, 1, 1 }, 0, &p3);
+                try gpu.launch(x.k_[5], .{ rows2 / 64, nwj, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p3);
             }
             try gpu.segEnd();
             try B.recordEvent(x.ev_free[s], gpu.stream);
@@ -1155,8 +1177,8 @@ pub const XPf = struct {
         for (0..x.E) |e| {
             var t = b.start[e];
             const end = b.start[e + 1];
-            while (t < end) : (t += TN) {
-                work[4 * nw ..][0..4].* = .{ @intCast(e), t, @min(TN, end - t), 0 };
+            while (t < end) : (t += @intCast(x.tn)) {
+                work[4 * nw ..][0..4].* = .{ @intCast(e), t, @intCast(@min(x.tn, end - t)), 0 };
                 nw += 1;
             }
         }
@@ -1187,7 +1209,7 @@ pub const XPf = struct {
             var cols: u32 = @intCast(H);
             var stride: u64 = x.res_stride;
             var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols, &stride };
-            try gpu.launch(x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, 0, &p1);
+            try gpu.launch(x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
             var g = x.gu;
             var all = x.all;
             var a = x.aq;
@@ -1209,7 +1231,7 @@ pub const XPf = struct {
             var rows2: u32 = @intCast(H);
             var cols2: u32 = @intCast(I);
             var p3 = [_]?*anyopaque{ &wd, &sd2, &wk, &aq, &asd, &yk, &rows2, &cols2, &stride };
-            try gpu.launch(x.k_res[1], .{ rows2 / 64, nw, 1 }, .{ 256, 1, 1 }, 0, &p3);
+            try gpu.launch(x.k_res[1], .{ rows2 / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p3);
         }
         x.pend = null;
         pp.mark(.xker);
@@ -1255,7 +1277,9 @@ pub const XPf = struct {
         var nn: u32 = @intCast(n);
         var a: u32 = @intFromBool(acc);
         var p = [_]?*anyopaque{ &yk, &w, &inv, &py, &H, &k, &nn, &a };
-        try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        if (x.k_sum_120) |fs| if (x.yk % 32 == 0 and y % 32 == 0) {
+            try x.gpu.launch(fs, .{ @intCast(n), @intCast((x.H + 2047) / 2048), 1 }, .{ 256, 1, 1 }, 0, &p);
+        } else try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p) else try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
         if (ix) |i| if (x.skip) { // the next layer's gap starts here
             try x.gpu.segEnd();
             try B.recordEvent(x.ev_end[i], x.gpu.stream);

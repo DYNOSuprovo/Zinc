@@ -360,6 +360,10 @@ pub fn build(b: *std.Build) void {
     const nvcc80 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_80", "-O3" });
     nvcc80.addFileArg(b.path("src/gpu/matvec_sm80.cu"));
     nvcc80.addArgs(&.{ "-o", "src/gpu/matvec_sm80.ptx" });
+    // compute_120 (Blackwell+): 256-bit streaming loads/stores, wider dynamic-smem TC/GDN/expert tiles; loaded on cc >= 12.0
+    const nvcc120 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_120", "-O3" });
+    nvcc120.addFileArg(b.path("src/gpu/matvec_sm120.cu"));
+    nvcc120.addArgs(&.{ "-o", "src/gpu/matvec_sm120.ptx" });
     // compute_61 (Pascal) and PTX ISA 6.4 for old drivers: CUDA 13 nvcc dropped sm_61, clang has it
     const env = b.graph.environ_map;
     const clang = b.addSystemCommand(&.{ env.get("CLANG") orelse "clang++", "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_61", "--cuda-feature=+ptx64", "-O3", "-S", "-Wno-unknown-cuda-version" });
@@ -372,9 +376,10 @@ pub fn build(b: *std.Build) void {
     clang.addFileInput(b.path("src/gpu/vision.cu"));
     clang.addFileInput(b.path("src/gpu/xexact.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
-    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
+    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx, matvec_sm120.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);
     ptx.dependOn(&nvcc80.step);
+    ptx.dependOn(&nvcc120.step);
     ptx.dependOn(&clang.step);
 
     // The SPIR-V is committed too; this rebuilds it with glslc (shaderc; GLSLC=path).

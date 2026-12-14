@@ -789,10 +789,13 @@ const GdnIn = struct {
         var p_state = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &scr, &po, &rep, &nvu, &nn };
         var p_out = [_]?*anyopaque{ &pq, &cdu, &kd, &pz, &pw, &scr, &po, &rep, &nvu, &eps, &gsl, &nn };
         const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
+        var st_120 = false;
         const kc = if (use_tc) blk: {
             const p = try gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
-            const st_f = try gpu.func80("k_gdn_state_tc80") orelse break :blk null;
+            const st120 = try gpu.func120("k_gdn_state_tc120");
+            const st_f = st120 orelse (try gpu.func80("k_gdn_state_tc80") orelse break :blk null);
             const o_f = try gpu.func80("k_gdn_out_tc80") orelse break :blk null;
+            st_120 = st120 != null;
             break :blk [3]hal.Func{ p, st_f, o_f };
         } else null;
         const f = [_]hal.Func{
@@ -811,7 +814,7 @@ const GdnIn = struct {
             }
             if (chunked) {
                 try gpu.launch(f[1], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_prep);
-                try gpu.launch(f[2], .{ nvg, 4, 1 }, .{ 256, 1, 1 }, 0, &p_state);
+                try gpu.launch(f[2], .{ nvg, 4, 1 }, .{ 256, 1, 1 }, if (st_120) 41472 else 0, &p_state);
                 try gpu.launch(f[3], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_out);
             } else try gpu.launch(f[0], .{ nvg, 1, 1 }, .{ 128, 1, 1 }, 0, &p_seq);
         }
