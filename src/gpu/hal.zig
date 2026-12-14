@@ -760,6 +760,9 @@ const Dispatch = struct {
     pub fn graphsAvailable() bool {
         return if (vulkan()) Vk.graphsAvailable() else Cuda.graphsAvailable();
     }
+    pub fn noBarrier(s: Stream) void {
+        if (vulkan()) Vk.noBarrier(s);
+    }
     pub fn captureBegin(s: Stream) bool {
         return if (vulkan()) Vk.captureBegin(s) else Cuda.captureBegin(s);
     }

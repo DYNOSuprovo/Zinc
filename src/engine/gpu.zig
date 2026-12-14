@@ -137,6 +137,7 @@ pub const Gpu = struct {
     // CUDA graphs for the device step: each run of launches between copies is a segment,
     // recorded once and replayed with one call while its launches stay the same.
     graphs_on: bool = false,
+    next_no_barrier: bool = false,
     seg: usize = 0,
     segs: std.ArrayList(Seg) = .empty,
     mode: enum { direct, capturing, buffering } = .direct,
@@ -220,7 +221,7 @@ pub const Gpu = struct {
     /// Most kernel params a graph segment records (k_xloop_route has 22 with the route bias).
     const max_params = 24;
     pub const bank_segs = 1024;
-    const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
+    const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, no_barrier: bool = false, n: usize, vals: [max_params]u64 };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
@@ -1482,14 +1483,21 @@ pub const Gpu = struct {
     /// Drop an open segment after an error: end a capture (its launches never ran) and
     /// forget buffered launches.
     pub fn segAbort(self: *Gpu) void {
+        self.next_no_barrier = false;
         if (self.mode == .capturing) B.graphDestroy(B.captureEnd(self.stream));
         self.mode = .direct;
         self.pend.clearRetainingCapacity();
     }
 
+    /// Skip the Vulkan compute barrier before the next independent launch (also inside graphs).
+    pub fn noBarrier(self: *Gpu) void {
+        if (hal.vulkan() and !prof.on) self.next_no_barrier = true;
+    }
+
     /// End the current segment: launch its graph (recorded now, or replayed if its launches
     /// match), or issue the buffered launches if they changed.
     pub fn segEnd(self: *Gpu) !void {
+        self.next_no_barrier = false;
         prof.primed = false;
         if (self.mode == .direct) return self.pend.clearRetainingCapacity();
         const r = if (prof.segs) prof.segBefore(self.stream) else null;
@@ -1524,6 +1532,7 @@ pub const Gpu = struct {
                     for (self.pend.items) |*pl| {
                         var ptrs: [max_params]?*anyopaque = undefined;
                         for (0..pl.n) |i| ptrs[i] = &pl.vals[i];
+                        if (pl.no_barrier) B.noBarrier(self.stream);
                         try B.launch(pl.f, pl.grid, pl.block, pl.smem, self.stream, ptrs[0..pl.n]);
                     }
                     B.graphDestroy(sg.exec);
@@ -1564,6 +1573,8 @@ pub const Gpu = struct {
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
+        const nb = self.next_no_barrier;
+        self.next_no_barrier = false;
         self.launches += 1;
         if (prof.on) {
             if (!prof.primed) try self.spin();
@@ -1571,7 +1582,10 @@ pub const Gpu = struct {
             defer prof.after(r, self.stream);
             return B.launch(f, grid, block, smem, self.stream, params);
         }
-        if (!self.graphs_on) return B.launch(f, grid, block, smem, self.stream, params);
+        if (!self.graphs_on) {
+            if (nb) B.noBarrier(self.stream);
+            return B.launch(f, grid, block, smem, self.stream, params);
+        }
         const ps = self.params.get(f) orelse return error.PtxParams;
         errdefer self.segAbort(); // a failed launch ends the capture or the buffered run
         if (self.mode == .direct) { // first launch of a segment
@@ -1581,18 +1595,25 @@ pub const Gpu = struct {
                 self.mode = .buffering;
             } else if (B.captureBegin(self.stream)) {
                 self.mode = .capturing;
-            } else return B.launch(f, grid, block, smem, self.stream, params);
+            } else {
+                if (nb) B.noBarrier(self.stream);
+                return B.launch(f, grid, block, smem, self.stream, params);
+            }
         }
-        // signature: kernel, shape and every parameter in full
+        // signature: kernel, shape, overlap flag and every parameter in full
         var h = std.hash.Wyhash.init(self.sig);
         h.update(std.mem.asBytes(&f));
         h.update(std.mem.sliceAsBytes(&grid));
         h.update(std.mem.sliceAsBytes(&block));
         h.update(std.mem.asBytes(&smem));
-        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined };
+        h.update(&.{@intFromBool(nb)});
+        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .no_barrier = nb, .n = params.len, .vals = undefined };
         record(&pl, &h, ps, params);
         self.sig = h.final();
-        if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.stream, params);
+        if (self.mode == .capturing) {
+            if (nb) B.noBarrier(self.stream);
+            return B.launch(f, grid, block, smem, self.stream, params);
+        }
         try self.pend.append(self.gpa, pl);
     }
 

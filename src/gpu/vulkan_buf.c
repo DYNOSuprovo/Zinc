@@ -123,7 +123,7 @@ typedef struct {
     uint64_t submitted;
     Cmd ring[NCB], xring[NCB];
     int at, rec, xat, xrec, n, last_op; /* ring slot recording (rec/xrec), commands in it, last op */
-    bool last_is_xfer;
+    bool last_is_xfer, no_barrier;
     uint64_t xfer_lo, xfer_hi;
     VkGraph *cap; /* non-NULL while capturing a reusable command buffer */
     VkSemaphore wsem[NWAIT];
@@ -198,6 +198,8 @@ static VkCommandBuffer ensure_xrec(Stream *s) {
 static VkCommandBuffer cmd_compute(Stream *s) {
     VkCommandBuffer cb = ensure_rec(s);
     if (!cb) return NULL;
+    bool skip = s->no_barrier;
+    s->no_barrier = false;
     int *pn = s->cap ? &s->cap->n : &s->n;
     int *pl = s->cap ? &s->cap->last_op : &s->last_op;
     if (*pn == 0) {
@@ -205,8 +207,8 @@ static VkCommandBuffer cmd_compute(Stream *s) {
                    ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE | ACCESS_HOST_WRITE,
                    STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
     } else if (*pl == OP_COMPUTE) {
-        barrier_ex(cb, STAGE_COMPUTE_SHADER, ACCESS_SHADER_WRITE,
-                   STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
+        if (!skip) barrier_ex(cb, STAGE_COMPUTE_SHADER, ACCESS_SHADER_WRITE,
+                              STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
     } else {
         barrier_ex(cb, STAGE_TRANSFER | STAGE_COMPUTE_SHADER, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE,
                    STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
@@ -218,6 +220,7 @@ static VkCommandBuffer cmd_compute(Stream *s) {
 
 /* transfer copy on s (or capture); uses dedicated async DMA queue when idle on compute */
 static VkCommandBuffer cmd_copy(Stream *s, uint64_t dst, uint64_t src, uint64_t len) {
+    s->no_barrier = false;
     if (!s->cap && xfer_queue && s->xpool && s->rec < 0) {
         VkCommandBuffer cb = ensure_xrec(s);
         if (!cb) return NULL;
@@ -349,11 +352,21 @@ static void after_xfer(Stream *s) {
 
 bool zinc_vk_graphs_available(void) { return dev != NULL && !getenv("ZINC_VK_NO_GRAPHS"); }
 
+void zinc_vk_no_barrier(void *sp) {
+    if (!dev) return;
+    const char *e = getenv("ZINC_VK_OVERLAP");
+    if (e && strcmp(e, "0") == 0) return;
+    lock(&mu);
+    st(sp)->no_barrier = true;
+    unlock(&mu);
+}
+
 bool zinc_vk_capture_begin(void *sp) {
     if (!dev) return false;
     lock(&mu);
     Stream *s = st(sp);
     if (s->cap) { unlock(&mu); return false; }
+    s->no_barrier = false;
     VkGraph *g = calloc(1, sizeof *g);
     VkCommandPoolCreateInfo pi = { ST_COMMAND_POOL_CREATE_INFO, NULL, 0, qfam };
     VkCommandBufferAllocateInfo ai = { ST_COMMAND_BUFFER_ALLOCATE_INFO, NULL, 0, 0, 1 };

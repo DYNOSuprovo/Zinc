@@ -75,6 +75,7 @@ extern "c" fn zinc_vk_get_func(m: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_vk_param_sizes(f: Func, sizes: *[24]u8) c_int;
 extern "c" fn zinc_vk_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 extern "c" fn zinc_vk_graphs_available() bool;
+extern "c" fn zinc_vk_no_barrier(s: Stream) void;
 extern "c" fn zinc_vk_capture_begin(s: Stream) bool;
 extern "c" fn zinc_vk_capture_end(s: Stream, exec: *?*anyopaque) bool;
 extern "c" fn zinc_vk_graph_launch(exec: *anyopaque, s: Stream) bool;
@@ -215,6 +216,9 @@ pub const Backend = struct {
     }
     pub fn graphsAvailable() bool {
         return zinc_vk_graphs_available();
+    }
+    pub fn noBarrier(s: Stream) void {
+        zinc_vk_no_barrier(s);
     }
     pub fn captureBegin(s: Stream) bool {
         return zinc_vk_capture_begin(s);

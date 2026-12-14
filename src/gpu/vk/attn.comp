@@ -414,16 +414,27 @@ void adScore(uint64_t groups, uint64_t iq, uint64_t meta, uint64_t scores, uint 
     if (ng <= kb || g0 >= ng) return;
     uint rows = min(64u, ng - g0);
     for (uint j = TID.x; j < ih * D; j += BDIM.x) sh[sq + j] = F32(iq).v[j];
-    for (uint j = TID.x; j < rows * D; j += BDIM.x) {
-        float v;
-        if (f8) {
-            uint64_t r = groups + uint64_t(g0 + j / D) * (D + 4);
-            precise float fv = ad_e4m3f(uint(U8(r).v[j % D])) * get32(r + D);
-            v = fv;
-        } else {
-            v = F32(groups).v[g0 * D + j];
+    if (f8) {
+        uint dw = D >> 2;
+        for (uint j = TID.x; j < rows * dw; j += BDIM.x) {
+            uint ri = j / dw, wi = j % dw;
+            uint64_t r = groups + uint64_t(g0 + ri) * uint64_t(D + 4u);
+            uint packed = U32(r).v[wi];
+            float sc = get32(r + D);
+            uint dst = ri * (D + 1u) + (wi << 2);
+            precise float v0 = ad_e4m3f(packed & 0xffu) * sc;
+            precise float v1 = ad_e4m3f((packed >> 8u) & 0xffu) * sc;
+            precise float v2 = ad_e4m3f((packed >> 16u) & 0xffu) * sc;
+            precise float v3 = ad_e4m3f((packed >> 24u) & 0xffu) * sc;
+            sh[dst] = v0;
+            sh[dst + 1u] = v1;
+            sh[dst + 2u] = v2;
+            sh[dst + 3u] = v3;
         }
-        sh[j / D * (D + 1) + j % D] = v;
+    } else {
+        for (uint j = TID.x; j < rows * D; j += BDIM.x) {
+            sh[j / D * (D + 1) + j % D] = F32(groups).v[g0 * D + j];
+        }
     }
     barrier();
     uint gl = TID.x & 63, h = TID.x >> 6;
