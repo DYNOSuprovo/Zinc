@@ -22,6 +22,7 @@ const bpx = @import("bpx.zig");
 const Defer = @import("defer.zig").Defer;
 const xroute = @import("xroute.zig");
 const tlsplit = @import("tlsplit.zig");
+const qch = @import("qch.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -1421,7 +1422,7 @@ pub const Dev = struct {
             try d.fill(st);
             return null;
         }
-        if (d.qd) |q| try q.apply(gpu, d.xl, 1);
+        if (d.qd) |q| if (qch.enabled()) try q.apply(gpu, d.xl, 1);
         const lrow = if (d.logits_dst != 0) d.logits_dst else d.logits;
         d.logits_dst = 0;
         try gpu.mvDev(model.lm_head, d.xl, lrow);

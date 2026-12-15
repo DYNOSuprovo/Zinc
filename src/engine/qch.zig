@@ -4,6 +4,9 @@
 const std = @import("std");
 const silu = @import("math.zig").silu;
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 pub const Header = extern struct {
     magic: [4]u8 = "ZQCH".*,
     version: u32 = 1,
@@ -97,9 +100,20 @@ pub fn filePrint(b: []const u8) u64 {
     return h.final() | 1;
 }
 
-/// ZINC_QCH=0 turns a present head off (never in tests).
+/// Per-forward: ZINC_QCH=0 turns a loaded head off. Read at every apply site, never
+/// cached, so kld paired mode can flip it between candidates. Tests never set it
+/// (the probe tests that do compare against a no-head run in the same process).
 pub fn enabled() bool {
-    if (@import("builtin").is_test) return true;
     const v = std.c.getenv("ZINC_QCH") orelse return true;
     return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+test "enabled reads ZINC_QCH per call" {
+    _ = unsetenv("ZINC_QCH");
+    try std.testing.expect(enabled());
+    _ = setenv("ZINC_QCH", "0", 1);
+    defer _ = unsetenv("ZINC_QCH");
+    try std.testing.expect(!enabled());
+    _ = setenv("ZINC_QCH", "1", 1);
+    try std.testing.expect(enabled());
 }

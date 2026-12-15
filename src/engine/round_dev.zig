@@ -18,6 +18,7 @@ const batch_round = @import("batch_round.zig");
 const round_x = @import("round_x.zig");
 const row = prefill.row;
 const grid = Dev.grid;
+const qch = @import("qch.zig");
 
 /// Graph banks (Gpu.stepBeginAt), in disjoint ranges: the device step 0 and 1, an MTP
 /// head's steps head_bank and head_bank + 1, then chains, cuts and two-branch trees.
@@ -227,7 +228,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     }
     // every position's logits, the new KV rows and the streams: one wait
     try prefill_dev.preAdd(d, b, c, &m.mixer, d.mixer_norm, n, false, pending);
-    if (d.qd) |q| try q.apply(gpu, b.x, n);
+    if (d.qd) |q| if (qch.enabled()) try q.apply(gpu, b.x, n);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
     if (ga) |a| try a.sendRound(n);
