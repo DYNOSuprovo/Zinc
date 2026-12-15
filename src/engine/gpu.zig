@@ -47,7 +47,7 @@ pub var bf_tc_off = false;
 /// path stays the default so default numerics are unchanged). ZINC_MM_Q4TC=0 also disables.
 var q4tc_off = true;
 /// ZINC_MM_Q6TC=0: disable direct q6g x q8 TC GEMM (A/B).
-var q6tc_off = false;
+pub var q6tc_off = false;
 /// Fused prefill hyper-up mix TC kernel: opt-in ZINC_HC_PF=1 (default off, same reason:
 /// its reduction order differs from mmDev+k_mix_qn, so default prefill logits stay put).
 var hcpf_off = true;
