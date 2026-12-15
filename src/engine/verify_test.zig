@@ -12,6 +12,16 @@ const gdn_round = @import("gdn_round.zig");
 const session_zig = @import("session.zig");
 const Session = session_zig.Session;
 const tiny = @import("testdata.zig");
+const pc = @import("../sys/pc.zig");
+const env_unset = struct {
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+}.unsetenv;
+fn saveEvict() ?[*:0]const u8 {
+    return std.c.getenv("ZINC_SPEC_EVICT");
+}
+fn restoreEvict(saved: ?[*:0]const u8) void {
+    if (saved) |v| _ = pc.setenv("ZINC_SPEC_EVICT", v, 1) else _ = env_unset("ZINC_SPEC_EVICT");
+}
 
 const Rig = struct {
     gpu: *Gpu,
@@ -46,6 +56,9 @@ const Rig = struct {
 };
 
 test "speculative rounds on the device trunk give plain device decoding's tokens" {
+    const saved = saveEvict();
+    defer restoreEvict(saved);
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1); // these pin fixed depths' shapes; pricing is covered in spec_sel_test
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -253,6 +266,9 @@ fn expectMirror(st: *const model_zig.State, d: *devstep.Dev) !void {
 }
 
 test "the MTP head's runner-up as a second branch: two-branch rounds, plain decoding's tokens" {
+    const saved = saveEvict();
+    defer restoreEvict(saved);
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1);
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -509,6 +525,9 @@ const Oracle = struct {
 };
 
 test "two-branch rounds (MTP and a second drafter) give plain device decoding's tokens" {
+    const saved = saveEvict();
+    defer restoreEvict(saved);
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1);
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
