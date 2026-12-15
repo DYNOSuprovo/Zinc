@@ -34,6 +34,9 @@ pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// ZINC_RMS2048=1: the group-2048 fast paths in k_group_rms_q/k_add_rms_q/k_inject_rms_q
+/// (different reduction order than the loop; off by default so default numerics stay put).
+pub var rms2048 = false;
 /// Resident layers route on the CPU (ZINC_CPU_ROUTE=1; tests set it).
 pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
@@ -292,6 +295,10 @@ pub const Dev = struct {
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (libc.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = libc.getenv("ZINC_NO_FUSE") != null;
+        rms2048 = blk: {
+            const v = libc.getenv("ZINC_RMS2048") orelse break :blk false;
+            break :blk !std.mem.eql(u8, std.mem.span(v), "0");
+        };
         // its shape-specialized kernels; a q6 trunk keeps the descriptor gpu_opt.setup picked
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
@@ -935,7 +942,8 @@ pub const Dev = struct {
         if (if (H % 64 == 0) try d.gpu.slotFor(d.normed, H * hc) else null) |sl| {
             var xq = sl.xq;
             var xs = sl.xs;
-            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
+            var fast: u32 = @intFromBool(rms2048);
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod, &fast };
             try d.gpu.launch(d.k.rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
         } else {
             var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
@@ -961,7 +969,8 @@ pub const Dev = struct {
             var xq = sl.xq;
             var xs = sl.xs;
             var eps: f32 = c.rms_norm_eps;
-            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+            var fast: u32 = @intFromBool(rms2048);
+            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
             try d.gpu.launch(d.k.add_rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
             return true;
         };

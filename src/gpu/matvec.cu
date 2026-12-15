@@ -1478,11 +1478,11 @@ __device__ __forceinline__ void normQ(const float *g, const float *ww, float *ou
 
 // k_group_rms then k_quant_x in one launch: 1024 threads a group.
 extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x, const float *w, float *out, signed char *xq, float *xs,
-                                                                 unsigned group, float eps, unsigned wmod) {
+                                                                 unsigned group, float eps, unsigned wmod, unsigned fast) {
     size_t o = (size_t)blockIdx.x * group;
     const float *g = x + o;
     const float *ww = w + (size_t)(blockIdx.x % wmod) * group;
-    if (group == 2048) {
+    if (fast != 0 && group == 2048) {
         unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
         float v0 = g[i0], v1 = g[i1];
@@ -1507,11 +1507,11 @@ extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x,
 // each, w per stream): the end of one block and the next one's norm in one launch.
 extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, const float *y, const float *shy, const float *scale,
                                                                const float *raw, const float *w, float *out, signed char *xq,
-                                                               float *xs, unsigned group, float eps, unsigned hc) {
+                                                               float *xs, unsigned group, float eps, unsigned hc, unsigned fast) {
     size_t o = (size_t)blockIdx.x * group;
     float *g = streams + o;
     float f = 2.f * sigm(raw[blockIdx.x] / hc), sg = shy ? sigm(scale[0]) : 0.f;
-    if (group == 2048) {
+    if (fast != 0 && group == 2048) {
         unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
         float v0 = g[i0] + f * (shy ? y[i0] + sg * shy[i0] : y[i0]);
@@ -1545,14 +1545,14 @@ extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, c
 // grid = (hc * n, 1, 1), block = (1024, 1, 1); inj holds activated 2*sigmoid(raw/hc).
 extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams, const float *y, const float *shy, const float *scale,
                                                                   const float *inj, const float *w, float *out, signed char *xq,
-                                                                  float *xs, unsigned group, float eps, unsigned hc) {
+                                                                  float *xs, unsigned group, float eps, unsigned hc, unsigned fast) {
     unsigned b = blockIdx.x, t = b / hc, s = b % hc;
     size_t o = (size_t)b * group;
     float *g = streams + o;
     const float *yt = y + (size_t)t * group;
     const float *shyt = shy ? shy + (size_t)t * group : nullptr;
     float f = inj[b], sg = shyt ? sigm(scale[t]) : 0.f;
-    if (group == 2048) {
+    if (fast != 0 && group == 2048) {
         unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
         float v0 = g[i0] + f * (shyt ? yt[i0] + sg * shyt[i0] : yt[i0]);

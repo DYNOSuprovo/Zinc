@@ -7,6 +7,12 @@ const testdata = @import("testdata.zig");
 const Session = @import("session.zig").Session;
 const spec_sel = @import("spec_sel.zig");
 const sampler = @import("../tok/sampler.zig");
+const prefill_dev = @import("prefill_dev.zig");
+const pc = @import("../sys/pc.zig");
+const env_set = pc.setenv;
+const env_unset = struct {
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+}.unsetenv;
 
 /// Drafts a known continuation: right, off by one after two, or random.
 const Drafter = struct {
@@ -163,4 +169,17 @@ test "token recycling: greedy output unchanged; acceptance against lookup alone 
     }.r;
     std.debug.print("tiny, tokens a round: lookup {d:.2}, lookup + recycling {d:.2} ({d} recycled proposals)\n", .{ f(tok[0], rounds[0]), f(tok[1], rounds[1]), recycled });
     try testing.expect(recycled > 0);
+}
+
+test "ZINC_INJ_RMS4 is opt-in: only =1 enables k_inject_rms_q4 (preAdd's gates agree)" {
+    const saved = std.c.getenv("ZINC_INJ_RMS4");
+    defer {
+        if (saved) |v| _ = env_set("ZINC_INJ_RMS4", v, 1) else _ = env_unset("ZINC_INJ_RMS4");
+    }
+    _ = env_unset("ZINC_INJ_RMS4");
+    try testing.expect(!prefill_dev.injRms4Enabled()); // unset: opt-in, off (differs from loop path)
+    _ = env_set("ZINC_INJ_RMS4", "0", 1);
+    try testing.expect(!prefill_dev.injRms4Enabled());
+    _ = env_set("ZINC_INJ_RMS4", "1", 1);
+    try testing.expect(prefill_dev.injRms4Enabled());
 }
