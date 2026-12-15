@@ -73,7 +73,9 @@ const State = struct {
 };
 
 fn isSep(c: u8) bool {
-    return c == '/' or c == '\\';
+    // '\' separates paths only on Windows; elsewhere it is a filename byte, so
+    // treating it as a separator there would widen the containment roots below.
+    return c == '/' or (@import("builtin").os.tag == .windows and c == '\\');
 }
 
 fn samePath(a: []const u8, b: []const u8) bool {
@@ -449,9 +451,18 @@ test "nothing found: no instructions" {
 }
 
 test "path helpers treat slash and backslash separators identically" {
-    try std.testing.expect(samePath("C:\\Users\\a\\.config/zinc/AGENTS.md", "C:\\Users\\a\\.config\\zinc\\AGENTS.md"));
-    try std.testing.expect(!samePath("C:\\Users\\a\\AGENTS.md", "C:\\Users\\b\\AGENTS.md"));
-    try std.testing.expect(beneath("C:\\repo", "C:\\repo\\sub\\CLAUDE.md"));
-    try std.testing.expect(beneath("C:\\", "C:\\AGENTS.md"));
-    try std.testing.expect(!beneath("C:\\repo", "C:\\repo2\\CLAUDE.md"));
+    // '\' is a separator on Windows only; elsewhere it is an ordinary filename
+    // byte, so a sibling directory literally named "root\\evil" is not beneath "root".
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expect(samePath("C:\\Users\\a\\.config/zinc/AGENTS.md", "C:\\Users\\a\\.config\\zinc\\AGENTS.md"));
+        try std.testing.expect(!samePath("C:\\Users\\a\\AGENTS.md", "C:\\Users\\b\\AGENTS.md"));
+        try std.testing.expect(beneath("C:\\repo", "C:\\repo\\sub\\CLAUDE.md"));
+        try std.testing.expect(beneath("C:\\", "C:\\AGENTS.md"));
+        try std.testing.expect(!beneath("C:\\repo", "C:\\repo2\\CLAUDE.md"));
+    } else {
+        try std.testing.expect(!beneath("/tmp/root", "/tmp/root\\evil"));
+        try std.testing.expect(!samePath("/tmp/a\\b", "/tmp/a/b"));
+        try std.testing.expect(beneath("/tmp/repo", "/tmp/repo/sub/CLAUDE.md"));
+        try std.testing.expect(!beneath("/tmp/repo", "/tmp/repo2/CLAUDE.md"));
+    }
 }

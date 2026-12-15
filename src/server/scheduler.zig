@@ -631,20 +631,38 @@ pub const Scheduler = struct {
 
     /// Reclaim unlocked file views, drafts, prefix entries, and idle slots before refusing for RAM.
     fn roomWithReclaim(s: *Scheduler, ss: *Session, slot: usize, prompt_len: usize, max_tokens: usize) !usize {
-        if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        const tryRoom = struct {
+            fn f(sess: *Session, plen: usize, max_tok: usize) !?usize {
+                return sess.room(plen, max_tok) catch |err| if (err == error.ContextTooLargeForMemory) null else return err;
+            }
+        }.f;
+        if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
         if (@import("builtin").os.tag == .windows) {
             @import("../sys/win_mem.zig").trimViews();
-            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+            if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
         }
         s.cancelSpecs();
-        if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
-        while (kv_share.reclaim(s, slot, std.math.maxInt(usize)) != null) {
-            s.reclaimed += 1;
-            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
-        }
-        if (s.cache.entries.items.len > 0) {
-            s.cache.releaseIdle();
-            if (ss.room(prompt_len, max_tokens)) |g| return g else |err| if (err != error.ContextTooLargeForMemory) return err;
+        if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
+        // Evict only while freeing can raise this room. room() reads free RAM
+        // (evicting idle KV raises it), capped by the --ram/--lite share less
+        // st.charge, which is 0 here: with a budget set, evicting another slot
+        // cannot raise the share, so the loop is skipped and the request refuses
+        // with every idle conversation intact. shareFits/admit (below) still
+        // reclaim for the charge side. Without a budget, stop as soon as a probe
+        // stops widening the fit (pages shared with a live state free nothing).
+        if (engine.ram_budget.current == null) {
+            var base = engine.kv_room.last_fit orelse 0;
+            while (kv_share.reclaim(s, slot, std.math.maxInt(usize))) |_| {
+                s.reclaimed += 1;
+                if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
+                const fit = engine.kv_room.last_fit orelse 0;
+                if (fit <= base) break;
+                base = fit;
+            }
+            if (s.cache.entries.items.len > 0) {
+                s.cache.releaseIdle();
+                if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
+            }
         }
         if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimViews();
         return ss.room(prompt_len, max_tokens);
