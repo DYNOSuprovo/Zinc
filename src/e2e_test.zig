@@ -128,6 +128,7 @@ fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: ?[]const u8
 }
 
 test "zn chat uses a running server; zn status and zn stop" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pid_t (handle server)
     const io = t.io;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -243,6 +244,7 @@ test "zn eval against the tiny model, end to end" {
 // The serve that `zn eval --local` starts dies with it, even when eval is SIGKILLed
 // (sys/child.zig): no 13 GB orphan after a killed eval.
 test "zn eval --local: a killed eval takes its server with it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: poll on a pipe, no pid tree
     const io = t.io;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -316,6 +318,7 @@ fn request(port: u16, req: []const u8, buf: []u8) ![]const u8 {
 }
 
 test "POST /zinc/admin/restart stops gracefully and comes back in the same process" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pid_t (handle server)
     const io = t.io;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
