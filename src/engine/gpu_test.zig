@@ -2844,6 +2844,43 @@ test "autotune inside an open graph segment does not sync the capturing stream" 
     try testing.expect(!gpu.failed);
 }
 
+test "Vulkan graph replay after its buffer is freed does not run" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!hal.vulkan() or !hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    const k = try gpu.func("k_add");
+    const x = try gpu.allocF32(4);
+    defer gpu.freeDev(x);
+    try gpu.put(x, &.{ 1, 2, 3, 4 });
+    const y = try gpu.allocF32(4);
+    var py = y;
+    var px = x;
+    var n: u32 = 4;
+    var params = [_]?*anyopaque{ &py, &px, &n };
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd(); // segment 0 captured: y += x
+    var got: [4]f32 = undefined;
+    try gpu.get(&got, y);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &got);
+    // A buffer free drops every recorded graph (its address may be recycled), so
+    // the next step re-records instead of replaying. Never relaunch with a freed
+    // pointer: even the fresh capture would fault the device (observed: the
+    // wait after it timed out x3 and the device was lost for the next test).
+    const z = try gpu.allocF32(4);
+    gpu.freeDev(z); // unrelated free: still drops the graph that baked y's address
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd();
+    try std.testing.expect(gpu.replays == 0);
+    try gpu.get(&got, y);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got); // re-recorded, ran on y
+    gpu.freeDev(y); // the segment referencing a freed buffer is gone, not replayable
+    try std.testing.expect(gpu.segs.items.len == 0);
+}
+
 test "a refused scratch grow is logged once and keeps the old scratch working" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
