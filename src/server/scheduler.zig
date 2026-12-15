@@ -23,6 +23,7 @@ const kv_share = @import("kv_share.zig");
 const Ticket = lane.Ticket;
 const Session = engine.Session;
 const shutdown = @import("../sys/shutdown.zig");
+const attn_dev = @import("../engine/attn_dev.zig");
 
 pub const Options = struct {
     chunk: usize = 256, // prefill tokens a tick
@@ -385,6 +386,67 @@ pub const Scheduler = struct {
         s.real_active.store(n, .monotonic);
     }
 
+    /// ZINC_KV_VRAM_ONLY: the reply tokens granted once ss's attention mirror, every layer
+    /// whole, holds the prompt and the reply in VRAM: `grant` as asked; cut (finish
+    /// "length") to what fits once the expert cache gave back what it could, while a
+    /// short reply (kv_room.replyFloor) still fits; else error.ContextTooLargeForVram,
+    /// attn_dev.last_vram_fit the tokens that fit. Never the CPU attention core instead.
+    fn vramRoom(s: *Scheduler, ss: *Session, prompt_len: usize, grant: usize) !usize {
+        const b = if (s.bd) |*x| x else return grant; // no device trunk: nothing to mirror
+        var layers: usize = 0;
+        for (s.model.layers) |l| layers += @intFromBool(l.kind == .indexed_attention);
+        const nv4 = ss.st.kv_codec == .nvfp4;
+        const held = if (b.find(&ss.st)) |sl| (if (sl.ad) |a| a.bytes() else 0) else 0;
+        const total = prompt_len +| grant;
+        var short = attn_dev.vramShort(&s.model.cfg, layers, nv4, total, b.d.gpu.freeVram(), held);
+        if (short > 0) if (@import("../gpu/hal.zig").oom_hook) |h| {
+            _ = h(short); // the expert cache and idle mirrors give VRAM back
+            short = attn_dev.vramShort(&s.model.cfg, layers, nv4, total, b.d.gpu.freeVram(), held);
+        };
+        if (short == 0) return grant;
+        const fit = attn_dev.last_vram_fit orelse 0;
+        const floor = @min(grant, engine.kv_room.replyFloor());
+        if (fit >= prompt_len +| floor and grant > 0) return fit - prompt_len;
+        return error.ContextTooLargeForVram;
+    }
+
+    /// Windows: drop the read-only file views (weights already in VRAM, the PLE table) from
+    /// the working set, so free RAM counts them; false elsewhere (nothing to take back).
+    fn trimMapped() bool {
+        if (@import("builtin").os.tag != .windows) return false;
+        @import("../sys/win_mem.zig").trimViews();
+        return true; // main's trimViews voids the count: re-check room after trimming
+    }
+
+    /// A request on `slot` refused for RAM: free what idle work holds before refusing it —
+    /// drafts end, the shared prefixes spill to disk (the pinned one stays), idle
+    /// conversations are saved and evicted. Free RAM counts all of it as used, so without
+    /// this a long conversation was refused while its own server's caches held the room.
+    /// True when anything was freed (the caller checks again).
+    fn reclaim(s: *Scheduler, slot: usize) bool {
+        var specs: usize = 0;
+        for (s.active.items) |x| specs += @intFromBool(x.spec);
+        s.cancelSpecs();
+        // With a --ram/--lite budget, room() is capped by the share less st.charge, which is 0 here: freeing
+        // idle conversations or prefix entries cannot raise it, so keep them and let the request refuse
+        // (review of #88, 1f21a93e: it evicted every idle conversation for a refusal it could not lift).
+        if (engine.ram_budget.current != null) return specs > 0;
+        const held = s.cache.held;
+        const b = s.cache.budget;
+        // entries only: evictFreeing drops sole-held ones (freeing their pages);
+        // shrinkTo(0) also drops entries a live conversation shares pages with
+        while (s.cache.evictFreeing()) {}
+        s.cache.budget = b;
+        // idle conversations in kv_share's order (saved ones first, then the rest),
+        // never a slot a live ticket holds: evictIdle alone would take a prefilling
+        // or waiting slot's session out from under its ticket, and a paused peer's
+        // (the pause-and-resume design). One holder at a time, as settle does.
+        var evicted: usize = 0;
+        while (kv_share.reclaim(s, slot, std.math.maxInt(usize))) |_| evicted += 1;
+        s.reclaimed += evicted;
+        return specs > 0 or evicted > 0 or s.cache.held < held;
+    }
+
     /// End every draft now (its state stays consistent, what it prefilled kept).
     fn cancelSpecs(s: *Scheduler) void {
         var i: usize = 0;
@@ -578,7 +640,16 @@ pub const Scheduler = struct {
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
         } else {
-            grant = try s.roomWithReclaim(ss, slot, t.prompt.len, t.max_tokens);
+            grant = ss.room(t.prompt.len, t.max_tokens) catch |e| blk: {
+                if (e != error.ContextTooLargeForMemory) return e;
+                // first what the OS can take back without losing anything: mapped weights
+                if (trimMapped()) {
+                    if (ss.room(t.prompt.len, t.max_tokens)) |g| break :blk g else |e2| if (e2 != error.ContextTooLargeForMemory) return e2;
+                }
+                if (!s.reclaim(slot)) return e;
+                break :blk try ss.room(t.prompt.len, t.max_tokens); // with what the idle ones held
+            };
+            if (attn_dev.vram_only) grant = s.vramRoom(ss, t.prompt.len, grant) catch |e| return e;
             if (kv_share.admit(s, t, slot, grant) == .wait) return error.MemoryWait;
         }
         const opts = s.drafts.options(slot, ss);
@@ -627,45 +698,6 @@ pub const Scheduler = struct {
         const mk = ss.marks(t.prompt, t.fed, part);
         if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
         t.admitted.store(true, .release);
-    }
-
-    /// Reclaim unlocked file views, drafts, prefix entries, and idle slots before refusing for RAM.
-    fn roomWithReclaim(s: *Scheduler, ss: *Session, slot: usize, prompt_len: usize, max_tokens: usize) !usize {
-        const tryRoom = struct {
-            fn f(sess: *Session, plen: usize, max_tok: usize) !?usize {
-                return sess.room(plen, max_tok) catch |err| if (err == error.ContextTooLargeForMemory) null else return err;
-            }
-        }.f;
-        if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
-        if (@import("builtin").os.tag == .windows) {
-            @import("../sys/win_mem.zig").trimViews();
-            if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
-        }
-        s.cancelSpecs();
-        if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
-        // Evict only while freeing can raise this room. room() reads free RAM
-        // (evicting idle KV raises it), capped by the --ram/--lite share less
-        // st.charge, which is 0 here: with a budget set, evicting another slot
-        // cannot raise the share, so the loop is skipped and the request refuses
-        // with every idle conversation intact. shareFits/admit (below) still
-        // reclaim for the charge side. Without a budget, stop as soon as a probe
-        // stops widening the fit (pages shared with a live state free nothing).
-        if (engine.ram_budget.current == null) {
-            var base = engine.kv_room.last_fit orelse 0;
-            while (kv_share.reclaim(s, slot, std.math.maxInt(usize))) |_| {
-                s.reclaimed += 1;
-                if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
-                const fit = engine.kv_room.last_fit orelse 0;
-                if (fit <= base) break;
-                base = fit;
-            }
-            if (s.cache.entries.items.len > 0) {
-                s.cache.releaseIdle();
-                if (try tryRoom(ss, prompt_len, max_tokens)) |g| return g;
-            }
-        }
-        if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimViews();
-        return ss.room(prompt_len, max_tokens);
     }
 
     /// Where prompt parts from every slot's conversation (its own included).

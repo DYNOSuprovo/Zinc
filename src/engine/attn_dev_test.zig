@@ -18,6 +18,27 @@ const fp8 = @import("../kv/fp8.zig");
 const Rows = @import("../kv/pages.zig").Rows;
 const Config = @import("config.zig").Config;
 
+test "ZINC_IDX_FP8 is opt-in: unset follows idx_fp8, =0 forces f32, =1 forces FP8" {
+    const setenv = @import("../sys/pc.zig").setenv;
+    const ue = struct {
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const unsetenv = ue.unsetenv;
+    const was = attn_dev.idx_fp8;
+    defer attn_dev.idx_fp8 = was;
+    defer _ = unsetenv("ZINC_IDX_FP8");
+    _ = unsetenv("ZINC_IDX_FP8");
+    attn_dev.idx_fp8 = false;
+    try testing.expect(!attn_dev.idxFp8AtInit()); // default off (dominic's Vulkan default held back)
+    attn_dev.idx_fp8 = true;
+    try testing.expect(attn_dev.idxFp8AtInit());
+    _ = setenv("ZINC_IDX_FP8", "0", 1);
+    try testing.expect(!attn_dev.idxFp8AtInit()); // =0 wins over the plan word
+    _ = setenv("ZINC_IDX_FP8", "1", 1);
+    attn_dev.idx_fp8 = false;
+    try testing.expect(attn_dev.idxFp8AtInit());
+}
+
 fn gpuOrSkip() !*Gpu {
     return Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
 }
