@@ -822,13 +822,14 @@ pub const Dev = struct {
     }
 
     /// State-only GDN commit over n kept tokens (verify_dev.keep): skips q/o/z/normw/o_all
-    /// and both k_l2norm_n launches when dk == 128 and dv <= 128, matching gdnRun's state to the bit.
+    /// when dk == 128 and dv <= 128, matching gdnRun's state to the bit. The k norm runs
+    /// as gdnRun's launch, not k_gdn_keep_n128's inline copy (rounds differently on sm_61).
     pub fn gdnKeep(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr, qkv: Ptr) !void {
         const nk = c.num_k_heads;
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
         const dv = c.v_head_dim;
-        if (hal.metal or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
+        if (hal.metal or hal.vulkan() or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
         const key_dim = nk * dk;
         const cd = 2 * key_dim + nv * dv;
         const gd = d.gdn[li].?;
@@ -843,6 +844,13 @@ pub const Dev = struct {
         var nn: u32 = @intCast(n);
         var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
         try d.gpu.launch(d.kn.?[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        // k_l2norm_n on k alone, as gdnRun (k_gdn_keep_n128 reads the normalized k)
+        var dku: u32 = @intCast(dk);
+        var one: f32 = 1.0;
+        var nku: u32 = @intCast(nk);
+        var kp = off(qkv, key_dim);
+        var pkq = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ 128, 1, 1 }, 0, &pkq);
         var s = gd.s;
         var kd: u32 = @intCast(key_dim);
         var aa = ap;
