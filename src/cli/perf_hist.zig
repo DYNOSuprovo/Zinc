@@ -92,13 +92,13 @@ pub fn judge(a: std.mem.Allocator, r: *Record, l: Limits, extra: []const []const
     // that stays VALID; the header prints the figures so a reader can see it. INVALID:
     // (a) the trunk did not fit, or part of it stayed off the GPU, while it fits at the
     // card's total (a card too small on both plans is not this), or (b) other processes
-    // held more than 35% of the card: past a desktop's ~34% (2.7/8 GiB), a game-like
+    // held more than 45% of the card: well past a desktop (2.5-2.7 of 8 GiB here, ~34%), a game-like
     // footprint (4.4 GiB held, 3.3 GiB free, case 12-13) that contends for the card.
     if (r.vram_total) |tot| if (tot > 0) {
         const trunk_short = r.vram_other > 0 and (!r.placed_trunk_fits or r.trunk_off > 0) and r.full_trunk_fits;
-        const heavy = @as(f64, @floatFromInt(r.vram_other)) > 0.35 * @as(f64, @floatFromInt(tot));
+        const heavy = @as(f64, @floatFromInt(r.vram_other)) > 0.45 * @as(f64, @floatFromInt(tot));
         if (trunk_short) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB): trunk did not fit whole on the GPU though it fits at this card's total", .{r.vram_other >> 20}));
-        if (heavy) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB) over 35% of this card's total", .{r.vram_other >> 20}));
+        if (heavy) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB) over 45% of this card's total", .{r.vram_other >> 20}));
     };
     if (r.load_start > l.max_load) try why.append(a, try std.fmt.allocPrint(a, "load average {d:.1} > {d:.1}", .{ r.load_start, l.max_load }));
     if (r.anon_refaults_run > l.max_majflt) try why.append(a, try std.fmt.allocPrint(a, "{d} anonymous pages faulted back from swap while measuring > {d}", .{ r.anon_refaults_run, l.max_majflt }));
@@ -292,7 +292,7 @@ test "VRAM held by other processes: a desktop stays valid, a game or a trunk sho
     }.f;
     // a normal desktop: 1.2 GiB and 2.7 GiB held on an 8 GiB card shrink the placement
     // (the expert cache the plan can hold, r.placed_experts_bytes) but stay VALID --
-    // 2.7 GiB is under the 35% line (2.8 GiB). (The mirror cap itself stays full at
+    // 2.7 GiB is under the 45% line (3.6 GiB). (The mirror cap itself stays full at
     // these figures on this card: placement caps it at the 32K working context.)
     const w_mtp: placement.Want = .{ .mtp = true };
     const full_experts = blk: {
@@ -307,16 +307,16 @@ test "VRAM held by other processes: a desktop stays valid, a game or a trunk sho
         try judge(A, &r, .{}, &.{});
         try std.testing.expect(r.valid);
     }
-    // a game: 4.7 GiB held (the 12-13 shape: 4.4 GiB held, 3.3 GiB free) is over 35%
+    // a game: 4.7 GiB held (the 12-13 shape: 4.4 GiB held, 3.3 GiB free) is over 45%
     {
         const card: hal.FakeCard = .{ .total = 8 * GiB, .outside = 4700 * MiB };
         var r = record(card, w_mtp);
         try std.testing.expect(r.vram_other > 8 * GiB * 35 / 100);
         try judge(A, &r, .{}, &.{});
         try std.testing.expect(!r.valid);
-        try std.testing.expect(r.invalid.len == 1 and std.mem.indexOf(u8, r.invalid[0], "over 35% of this card's total") != null);
+        try std.testing.expect(r.invalid.len == 1 and std.mem.indexOf(u8, r.invalid[0], "over 45% of this card's total") != null);
     }
-    // clause (a) alone, under 35%: part of the trunk stayed off the GPU though it fits
+    // clause (a) alone, under 45%: part of the trunk stayed off the GPU though it fits
     // at the card's total (the plan's own sizes need no other process' bytes simulated)
     {
         const card: hal.FakeCard = .{ .total = 8 * GiB, .outside = 1200 * MiB };
