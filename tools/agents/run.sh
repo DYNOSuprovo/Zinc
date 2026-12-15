@@ -139,7 +139,15 @@ stall_watch() {
             age=$(( $(awk '{print int($1)}' /proc/uptime) - st / hz ))
             # a zbuild waiting for the GPU lock (its `flock` child) is waiting its turn, not stuck: an overnight
             # model run holds the GPU for hours (12-14), so count it as fresh
-            for c in $(cat "/proc/$p/task/$p/children" 2>/dev/null); do [ "$(cat "/proc/$c/comm" 2>/dev/null)" = flock ] && age=0; done
+            # age from the youngest child: a zbuild that waited long for the GPU or a slot is old by the time its
+            # build starts, and the build itself has zbuild's own timeout (12-15: vram-ledger stopped a minute
+            # into a build after a 59 min GPU wait); a child `flock` is still waiting its turn: fresh
+            for c in $(cat "/proc/$p/task/$p/children" 2>/dev/null); do
+                [ "$(cat "/proc/$c/comm" 2>/dev/null)" = flock ] && { age=0; break; }
+                cst=$(awk '{print $22}' "/proc/$c/stat" 2>/dev/null) || continue
+                cage=$(( $(awk '{print int($1)}' /proc/uptime) - cst / hz ))
+                [ "$cage" -lt "$age" ] && age=$cage
+            done
             { [ -z "$zb_age" ] || [ "$age" -lt "$zb_age" ]; } && { zb_age=$age; zb_pid=$p; }
         done
         [ -n "$zb_age" ] && [ "$zb_age" -le "${AGENT_STALL:-3000}" ] && continue
