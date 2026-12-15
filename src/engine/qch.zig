@@ -25,10 +25,17 @@ pub const Qch = struct {
         q.applyRows(1, x);
     }
 
-    /// apply with scratch on the stack (H + r <= 8192).
+    /// apply with scratch on the stack, chunked so any H + r fits.
     pub fn applyRows(q: *const Qch, n: usize, x: []f32) void {
-        var buf: [8192]f32 = undefined;
-        q.apply(n, x, buf[0 .. q.H + q.r]);
+        if (q.H + q.r <= 8192) {
+            var buf: [8192]f32 = undefined;
+            q.apply(n, x, buf[0 .. q.H + q.r]);
+            return;
+        }
+        const buf = std.heap.page_allocator.alloc(f32, q.H + q.r) catch unreachable; // a wide head's scratch is mandatory
+        defer std.heap.page_allocator.free(buf);
+        var off: usize = 0;
+        while (off < n) : (off += 1) q.apply(1, x[off * q.H ..][0..q.H], buf);
     }
 
     /// x += B act(A n(x)) for each of the n rows of x ([n][H]); scratch holds H + r floats.
@@ -67,7 +74,7 @@ pub fn parse(bytes: []align(4) const u8, hidden: usize, experts_fp: ?u64) !Qch {
     if (!std.mem.eql(u8, &h.magic, "ZQCH") or h.version != 1 or h.hidden != hidden or h.rank == 0 or h.act > 1) return error.BadQch;
     if (h.experts_fp != 0 and experts_fp != null and h.experts_fp != experts_fp.?) return error.QchOtherExperts;
     const n = 2 * @as(usize, h.rank) * hidden;
-    if (bytes.len != @sizeOf(Header) + n * 4 or hidden + h.rank > 8192) return error.BadQch;
+    if (bytes.len != @sizeOf(Header) + n * 4) return error.BadQch;
     const f: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes[@sizeOf(Header)..]));
     return .{ .H = hidden, .r = h.rank, .act = h.act == 1, .a = f[0 .. n / 2], .b = f[n / 2 ..] };
 }
