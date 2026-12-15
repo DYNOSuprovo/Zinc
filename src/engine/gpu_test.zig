@@ -971,6 +971,74 @@ test "gdnRun default (no ZINC_GDN_TC) matches the sequential FP32 recurrence (PR
     for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
 
+test "k_df_attn over a 2049-key row matches the CPU attention" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hd = 32;
+    const nk = 2048;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    const qh = try gdnFill(a, r, hd, 1);
+    const kbh = try gdnFill(a, r, hd, 1);
+    const vbh = try gdnFill(a, r, hd, 1);
+    const krh = try gdnFill(a, r, nk * hd, 1);
+    const vrh = try gdnFill(a, r, nk * hd, 1);
+    var q = try gpu.allocF32(hd);
+    defer gpu.freeDev(q);
+    var kb = try gpu.allocF32(hd);
+    defer gpu.freeDev(kb);
+    var vb = try gpu.allocF32(hd);
+    defer gpu.freeDev(vb);
+    var kr = try gpu.allocF32(nk * hd);
+    defer gpu.freeDev(kr);
+    var vr = try gpu.allocF32(nk * hd);
+    defer gpu.freeDev(vr);
+    var out = try gpu.allocF32(hd);
+    defer gpu.freeDev(out);
+    try gpu.put(q, qh);
+    try gpu.put(kb, kbh);
+    try gpu.put(vb, vbh);
+    try gpu.put(kr, krh);
+    try gpu.put(vr, vrh);
+    var nh: u32 = 1;
+    var nkv: u32 = 1;
+    var hdu: u32 = @intCast(hd);
+    var pp: u32 = @intCast(nk);
+    var lo: u32 = 0;
+    var sl: u32 = @intCast(nk);
+    var w: u32 = 0;
+    var bb: u32 = 1;
+    var causal: u32 = 0;
+    var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var pa = [_]?*anyopaque{ &q, &kb, &vb, &kr, &vr, &out, &nh, &nkv, &hdu, &pp, &lo, &sl, &w, &bb, &causal, &scale };
+    try gpu.launch(try gpu.func("k_df_attn"), .{ 1, 1, 1 }, .{ 32, 1, 1 }, if (hal.vulkan()) 0 else @as(u32, @intCast((nk + 1) * 4)), &pa);
+    const got = try a.alloc(f32, hd);
+    try gpu.get(got, out);
+    // CPU oracle over nk context keys plus the one block key (causal=0): 2049 > the 1024 tile
+    var mx: f32 = -std.math.inf(f32);
+    var sc = try a.alloc(f32, nk + 1);
+    for (0..nk + 1) |j| {
+        const k = if (j < nk) krh[j * hd ..][0..hd] else kbh;
+        var sv: f32 = 0;
+        for (qh, k) |x, y| sv += x * y;
+        sc[j] = sv * scale;
+        mx = @max(mx, sc[j]);
+    }
+    var sum: f32 = 0;
+    for (sc) |*x| {
+        x.* = @exp(x.* - mx);
+        sum += x.*;
+    }
+    for (0..hd) |d| {
+        var acc: f32 = 0;
+        for (0..nk + 1) |j| acc += sc[j] * (if (j < nk) vrh[j * hd + d] else vbh[d]);
+        try testing.expectApproxEqAbs(acc / sum, got[d], 1e-4 * (1 + @abs(acc / sum)));
+    }
+}
+
 test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

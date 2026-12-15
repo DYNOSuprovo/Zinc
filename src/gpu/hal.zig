@@ -1236,4 +1236,5 @@ test {
     _ = @import("metal.zig");
     if (!metal) _ = @import("hip_test.zig");
     if (!metal) _ = @import("vulkan.zig");
+    _ = @import("vk/smem_test.zig");
 }

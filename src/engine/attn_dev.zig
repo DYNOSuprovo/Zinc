@@ -48,6 +48,11 @@ pub const Dims = struct {
         return 4 * (64 * (m.D + 1) + m.ih * (m.D + 64));
     }
 
+    /// The Vulkan k_attn_score reads keys from memory: only the queries and the heads' dots.
+    fn scoreSmemVk(m: Dims) usize {
+        return 4 * m.ih * (m.D + 64);
+    }
+
     fn kvd(m: Dims) usize {
         return m.nkv * m.hd;
     }
@@ -633,7 +638,7 @@ pub const AttnDev = struct {
         const s2 = if (m.ih <= 4 and m.D <= 512 and m.D % 4 == 0 and ng >= score2_from) a.g2[@intFromBool(a.f8)] else null;
         if (s2) |f| {
             try a.gpu.launch(f, .{ @intCast(@max(1, (ng + 255) / 256)), 1, 1 }, .{ 128, 1, 1 }, 0, &p1);
-        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
+        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(if (hal.vulkan()) m.scoreSmemVk() else m.scoreSmem()), &p1);
         if (a.twoLevel()) {
             var cs = a.cs;
             var ci = a.cs + topBlocks(ng) * m.kb * 4;
@@ -862,7 +867,7 @@ pub const AttnDev = struct {
         var sc_stride: u32 = @intCast(ng);
         var f8u: u32 = @intFromBool(a.f8);
         var p_score = [_]?*anyopaque{ &g, &pr, &me, &sc, &u[4], &u[5], &u[6], &kb, &inv, &pwu, &iq_off, &mwu, &sc_stride, &f8u };
-        try a.gpu.launch(a.batch_k[1], .{ @intCast(@max(1, (ng + 63) / 64)), nu, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p_score);
+        try a.gpu.launch(a.batch_k[1], .{ @intCast(@max(1, (ng + 63) / 64)), nu, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(if (hal.vulkan()) m.scoreSmemVk() else m.scoreSmem()), &p_score);
 
         var se = a.r_sel;
         var p_topk = [_]?*anyopaque{ &sc, &me, &se, &u[6], &kb, &mwu, &sc_stride };
