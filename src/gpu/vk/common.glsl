@@ -44,8 +44,20 @@ float bf(uint b) { return uintBitsToFloat(b << 16); }
 float hf(uint b) { return unpackHalf2x16(b).x; }
 float sigm(float x) { return 1.f / (1.f + exp(-x)); }
 float siluf(float x) { return x * sigm(x); }
-float warpSum(float v) { return subgroupClusteredAdd(v, 32); }
-int warpSumI(int v) { return subgroupClusteredAdd(v, 32); }
+// CUDA's warpSum is shuffle-down and attend's dot is xor-shuffle; xor's lane-0 tree is the
+// down tree, and it broadcasts to every lane as attend needs. Clustered add is a different
+// tree (it flipped bf16 midpoints in decode: chain waived 26/96 rows on it). blockSum's
+// first stage and k_gdn_keep_n128's stage 1 keep clustered add (warpSumCl): the ple/xpf/
+// gdn_tree bit-identity canaries are tuned to that tree there.
+float warpSum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+int warpSumI(int v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+float warpSumCl(float v) { return subgroupClusteredAdd(v, 32); }
 float warpMax(float v) { return subgroupClusteredMax(v, 32); }
 
 // 4 signed bytes of a and b, dotted, plus c (dp4a)
@@ -62,7 +74,7 @@ int dp4a(int a, int b, int c) {
 shared float bs_part[32];
 float blockSum(float v) {
     uint t = TID.x, n = BDIM.x * BDIM.y;
-    v = warpSum(v);
+    v = warpSumCl(v);
     if ((t & 31) == 0) bs_part[t / 32] = v;
     barrier();
     float s = t < (n + 31) / 32 ? bs_part[t] : 0.f;

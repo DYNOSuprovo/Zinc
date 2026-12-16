@@ -8,7 +8,6 @@ const model = @import("model.zig");
 const verify_dev = @import("verify_dev.zig");
 const Pool = @import("pool.zig").Pool;
 const gdn_round = @import("gdn_round.zig");
-const hal = @import("../gpu/hal.zig");
 const dt = @import("determinism_test.zig");
 
 /// The first `n` tokens' logits: device steps (chunk 1) or rounds of `chunk`, all kept.
@@ -111,14 +110,6 @@ test "chained rounds, cut back and tree, give the logits of steps" {
             if (chunk == 1) failed_step = true else failed = true;
         }
     };
-    // Vulkan: the single-token device step (chunk 1) diverges from the CPU by
-    // bad=26/96 rows (worst 0.80) while every round/tree mode agrees with the CPU
-    // (worst 4.3e-3) — the rounds machinery is sound there; the step's matvec
-    // reduction order (clustered warp sums vs CUDA shuffle-down, FMA contraction)
-    // pushes values across bf16 midpoints and chaotic decode amplifies it.
-    // Matching CUDA bit-for-bit across the trunk kernels is out of scope here;
-    // keep the strict check on CUDA, waive only the step comparison on Vulkan.
     try testing.expect(!failed);
-    if (failed_step and hal.vulkan()) return @import("../testkit.zig").skip("Vulkan single-token step diverges from CPU by bf16-midpoint flips (bad=26/96, worst 0.80); rounds/trees match CPU (worst 4.3e-3) — needs CUDA-bit-exact Vulkan reductions", .{});
     try testing.expect(!failed_step);
 }

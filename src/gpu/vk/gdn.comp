@@ -340,7 +340,7 @@ void main() {
     for (uint t = 0; t < p.n; t++) {
         F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4ul);
         float k0 = row.v[ko + tid], k1 = row.v[ko + 64u + tid];
-        float s0 = warpSum(k0 * k0), s1 = warpSum(k1 * k1);
+        float s0 = warpSumCl(k0 * k0), s1 = warpSumCl(k1 * k1); // stage 1 matches blockSum's (k_l2norm_n)
         if ((tid & 31u) == 0u) {
             sw[tid >> 5] = s0;
             sw[2u + (tid >> 5)] = s1;
