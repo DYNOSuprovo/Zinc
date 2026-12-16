@@ -961,6 +961,10 @@ test "gdnRun default does not pick the TF32 tc80 kernels (PR75 afd1918d)" {
     d.scr = 0;
     d.scr_cap = 0;
     d.gdn_regs = false;
+    d.gdn_conv2d_on = true;
+    d.k_gdn_conv2d = null;
+    d.k_gdn_conv2d_off = false;
+    d.kc_st_120 = false;
     defer if (d.scr != 0) gpu.freeDev(d.scr);
     defer devstep.gdn_seq = false;
     devstep.gdn_seq = false;
@@ -1014,6 +1018,10 @@ test "gdnRun default (no ZINC_GDN_TC) matches the sequential FP32 recurrence (PR
     d.scr = 0;
     d.scr_cap = 0;
     d.gdn_regs = false;
+    d.gdn_conv2d_on = true;
+    d.k_gdn_conv2d = null;
+    d.k_gdn_conv2d_off = false;
+    d.kc_st_120 = false;
     defer if (d.scr != 0) gpu.freeDev(d.scr);
     defer devstep.gdn_seq = false;
     var o: [2][]f32 = undefined;
@@ -1138,6 +1146,10 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     d.scr = 0;
     d.scr_cap = 0;
     d.gdn_regs = false;
+    d.gdn_conv2d_on = true;
+    d.k_gdn_conv2d = null;
+    d.k_gdn_conv2d_off = false;
+    d.kc_st_120 = false;
     defer if (d.scr != 0) gpu.freeDev(d.scr);
     defer devstep.gdn_seq = false;
     var o: [2][]f32 = undefined;
