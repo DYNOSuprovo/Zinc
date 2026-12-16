@@ -47,7 +47,7 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
             o.ple_rows = null;
             continue;
         }
-        if (i + 1 >= args.len) return bad(out);
+        if (i + 1 >= args.len) return badFlag(out, a);
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, a, "--model")) o.model_dir = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--out")) o.out_dir = v else if (std.mem.eql(u8, a, "--mtp")) o.mtp = v else if (std.mem.eql(u8, a, "--mtp-vocab")) o.mtp_vocab = v else if (std.mem.eql(u8, a, "--hot-text")) o.hot_text = v else if (std.mem.eql(u8, a, "--repo")) o.upstream_repo = v else if (std.mem.eql(u8, a, "--revision")) o.revision = v else if (std.mem.eql(u8, a, "--ple-codec")) {
@@ -59,7 +59,7 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
             const n = std.fmt.parseInt(u64, v, 10) catch return bad(out);
             if (n == 0 or n > 1 << 20) return bad(out);
             o.shard_max = n << 20;
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     if (o.model_dir.len == 0 or o.experts.len == 0 or o.out_dir.len == 0) return bad(out);
     if (o.ple_rows == null) o.ple_hot = null;
@@ -84,7 +84,7 @@ fn verify(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *st
     var allow_unsigned = false;
     var dir: ?[]const u8 = null;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--allow-missing-optional")) o.allow_missing = true else if (std.mem.eql(u8, a, "--allow-unsigned")) allow_unsigned = true else if (dir == null and !std.mem.startsWith(u8, a, "--")) dir = a else return bad(out);
+        if (std.mem.eql(u8, a, "--allow-missing-optional")) o.allow_missing = true else if (std.mem.eql(u8, a, "--allow-unsigned")) allow_unsigned = true else if (dir == null and !std.mem.startsWith(u8, a, "--")) dir = a else return badFlag(out, a);
     }
     const d = dir orelse return bad(out);
     const signer = checkSig(io, gpa, d, allow_unsigned) catch |e| return fail(out, "verify", e);
@@ -141,7 +141,8 @@ fn signCmd(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn keygen(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    if (args.len != 1) return bad(out);
+    // a flag is never a file name (`zn zir keygen --help` once wrote a key named "--help")
+    if (args.len != 1 or std.mem.startsWith(u8, args[0], "-")) return bad(out);
     const pk = zir.sign.keygen(io, gpa, args[0]) catch |e| {
         if (e == error.PathAlreadyExists) diag.set("'{s}' exists; keygen never overwrites a key", .{args[0]});
         return fail(out, "keygen", e);
@@ -178,4 +179,8 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return @backingInt(ExitCode.usage);
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "zir", flag, usage);
 }

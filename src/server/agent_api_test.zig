@@ -84,8 +84,21 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     const jb = j[(std.mem.indexOf(u8, j, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, jb, .{});
     const content = v.object.get("content").?.array.items;
+    // the tiny model may take two search rounds (sampling defaults changed
+    // its seeded path): server_tool_use/result pairs, in order, no tool_use
+    try testing.expect(content.len >= 2);
+    var pairs: usize = 0;
+    for (content) |c| {
+        const ty = c.object.get("type").?.string;
+        if (std.mem.eql(u8, ty, "server_tool_use")) pairs += 1;
+        try testing.expect(!std.mem.eql(u8, ty, "tool_use"));
+    }
+    try testing.expect(pairs >= 1);
     try testing.expectEqualStrings("server_tool_use", content[0].object.get("type").?.string);
+    // Serial event order (/v1): each use right before its result, not
+    // both uses then both results.
     try testing.expectEqualStrings("web_search_tool_result", content[1].object.get("type").?.string);
+    try testing.expectEqualStrings(content[0].object.get("id").?.string["srvtoolu_".len..], content[1].object.get("tool_use_id").?.string["srvtoolu_".len..]);
     try testing.expectEqualStrings("message", v.object.get("type").?.string);
 
     // a client tool beside it: its call goes back as tool_use
@@ -99,11 +112,19 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(std.mem.startsWith(u8, both, "HTTP/1.1 400"));
 
     // Responses: a web_search_call item (searching, then completed) with the query and sources
-    const r = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"stream\":true,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search\"}]}");
+    // (seed 2: the guard prompt (description and update sentences) changed the tiny model's path)
+    const r = try post(a, cfg, "/v1/responses", "{\"seed\":2,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"stream\":true,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search\"}]}");
     try testing.expect(has(r, "event: response.web_search_call.searching") and has(r, "event: response.completed"));
     try testing.expect(has(r, "\"type\":\"web_search_call\",\"id\":\"ws_") and has(r, "\"action\":{\"type\":\"search\",\"query\":\"zig\",\"sources\":[{\"type\":\"url\",\"url\":\"https://ziglang.org/\"}]}"));
     const rj = try post(a, cfg, "/v1/responses", "{\"seed\":3,\"reasoning\":{\"effort\":\"none\"},\"max_output_tokens\":400,\"tool_choice\":\"required\",\"input\":\"zig?\",\"tools\":[{\"type\":\"web_search_preview\"}]}");
     try testing.expect(std.mem.startsWith(u8, rj, "HTTP/1.1 200") and has(rj, "\"type\":\"web_search_call\"") and has(rj, "\"object\":\"response\""));
     const rbad = try post(a, cfg, "/v1/responses", "{\"input\":\"x\",\"tools\":[{\"type\":\"file_search\"}]}");
     try testing.expect(std.mem.startsWith(u8, rbad, "HTTP/1.1 400"));
+
+    // zinc_tools:true (all built-ins) is refused on these APIs (issue 2): no result
+    // shape for non-free tools, and it must not bypass settings approval mode.
+    const all = try post(a, cfg, "/v1/messages", "{\"zinc_tools\":true,\"max_tokens\":9,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
+    try testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 400") and has(all, "zinc_tools (all built-ins) is not available"));
+    const all_r = try post(a, cfg, "/v1/responses", "{\"zinc_tools\":true,\"input\":\"x\"}");
+    try testing.expect(std.mem.startsWith(u8, all_r, "HTTP/1.1 400") and has(all_r, "not available"));
 }

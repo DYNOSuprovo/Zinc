@@ -2,6 +2,8 @@
 //! the pressure is a cgroup limit, as unprivileged as it gets; system-wide pressure also
 //! needs floors on the slices above). Skips without a delegated systemd user scope.
 const std = @import("std");
+const vmem = @import("vmem.zig");
+const libc = @import("pc.zig").c;
 const linux = std.os.linux;
 const t = std.testing;
 const psi = @import("../gov/psi.zig");
@@ -12,7 +14,7 @@ const MiB = 1 << 20;
 const file_len = 256 * MiB;
 
 test "cgroup floor: a file's cached pages survive a hog that evicts them without it" {
-    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_TEST_NO_CGROUP") != null or std.c.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
+    if (@import("builtin").os.tag != .linux or libc.getenv("ZINC_TEST_NO_CGROUP") != null or libc.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
     // the floor only guards against the box's own limit: global reclaim ignores it (no floors
     // above), so on a machine already short of memory the result means nothing
     if (globalPressure()) |why| return testkit.skip("{s} before the test", .{why});
@@ -20,14 +22,14 @@ test "cgroup floor: a file's cached pages survive a hog that evicts them without
     defer tmp.cleanup();
     // a delegated scope: zn-test-<pid>, held by a sleep
     var nb: [64]u8 = undefined;
-    const unit = try std.fmt.bufPrint(&nb, "--unit=zn-resid-test-{d}", .{std.c.getpid()});
+    const unit = try std.fmt.bufPrint(&nb, "--unit=zn-resid-test-{d}", .{libc.getpid()});
     var sleep = std.process.spawn(t.io, .{ .argv = &.{ "systemd-run", "--user", "--scope", "--quiet", "-p", "Delegate=yes", unit, "--", "sleep", "120" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return error.SkipZigTest;
     defer sleep.kill(t.io);
     var db: [512]u8 = undefined;
     const d = scopeDir(&db, sleep.id) orelse return error.SkipZigTest;
     defer for ([_][]const u8{ "box/a", "box/b", "box/mid/a", "box/mid", "box", "idle" }) |s| rmdir(d, s);
     var pid_b: [16]u8 = undefined;
-    const sleep_pid = try std.fmt.bufPrint(&pid_b, "{d}", .{sleep.id.?});
+    const sleep_pid = try std.fmt.bufPrint(&pid_b, "{d}", .{@import("win_proc.zig").pidOf(sleep.id.?)});
     // no process may stay in a cgroup that hands controllers down
     const ok = mk(d, "idle") and put(d, "idle/cgroup.procs", sleep_pid) and put(d, "cgroup.subtree_control", "+memory") and
         mk(d, "box") and put(d, "box/cgroup.subtree_control", "+memory") and put(d, "box/memory.max", "402653184") and
@@ -40,8 +42,8 @@ test "cgroup floor: a file's cached pages survive a hog that evicts them without
     const zeros: [MiB]u8 = @splat(0x5a);
     for (0..file_len / MiB) |_| try f.writeStreamingAll(t.io, &zeros);
     _ = linux.fsync(f.handle);
-    const map = try std.posix.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
-    defer std.posix.munmap(map);
+    const map = try vmem.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+    defer vmem.munmap(map);
 
     // without a floor the hog pushes the file out; with one the file stays; a floor under a
     // level that grants none does nothing (resid.zig's ancestor rule)
@@ -127,15 +129,15 @@ fn resident(map: []const u8) f64 {
 }
 
 /// The delegated scope's directory once the sleep is in it (null: no delegation here).
-fn scopeDir(buf: []u8, pid: ?std.posix.pid_t) ?[]const u8 {
+fn scopeDir(buf: []u8, pid: ?libc.pid_t) ?[]const u8 {
     var pb: [64]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&pb, "/proc/{d}/cgroup", .{pid orelse return null}, 0) catch return null;
     for (0..60) |_| { // systemd-run execs sleep once the scope exists
         var b: [512]u8 = undefined;
-        const fd = std.c.open(p, .{ .ACCMODE = .RDONLY });
+        const fd = libc.open(p, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return null;
-        const n = std.c.read(fd, &b, b.len);
-        _ = std.c.close(fd);
+        const n = libc.read(fd, &b, b.len);
+        _ = libc.close(fd);
         const cg = psi.cgroupDir(b[0..@intCast(@max(n, 0))]) orelse return null;
         if (std.mem.indexOf(u8, cg, "zn-resid-test") != null) return std.fmt.bufPrint(buf, "/sys/fs/cgroup{s}", .{cg}) catch null;
         var ts: linux.timespec = .{ .sec = 0, .nsec = 50_000_000 };
@@ -147,20 +149,20 @@ fn scopeDir(buf: []u8, pid: ?std.posix.pid_t) ?[]const u8 {
 fn mk(d: []const u8, sub: []const u8) bool {
     var b: [600]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ d, sub }, 0) catch return false;
-    return std.c.mkdir(p, 0o755) == 0;
+    return libc.mkdir(p, 0o755) == 0;
 }
 
 fn rmdir(d: []const u8, sub: []const u8) void {
     var b: [600]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ d, sub }, 0) catch return;
-    _ = std.c.rmdir(p);
+    _ = libc.rmdir(p);
 }
 
 fn put(d: []const u8, sub: []const u8, v: []const u8) bool {
     var b: [600]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ d, sub }, 0) catch return false;
-    const fd = std.c.open(p, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+    const fd = libc.open(p, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
     if (fd < 0) return false;
-    defer _ = std.c.close(fd);
-    return std.c.write(fd, v.ptr, v.len) == @as(isize, @intCast(v.len));
+    defer _ = libc.close(fd);
+    return libc.write(fd, v.ptr, v.len) == @as(isize, @intCast(v.len));
 }

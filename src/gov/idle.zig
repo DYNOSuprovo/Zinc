@@ -136,8 +136,15 @@ fn experts(t: *const xtier.Tiers) []const u8 {
 fn fill(b: []const u8, cancel: *const std.atomic.Value(bool)) void {
     if (!os.linux) return;
     _ = @import("prio.zig").set(.background);
-    const f = filemap.lookup(@intFromPtr(b.ptr)) orelse return;
-    fillRange(f.fd, @intCast(f.off), b.len, cancel);
+    // one piece per mapped part: a ZIR shard's file ends where the next part begins
+    var p = @intFromPtr(b.ptr);
+    const end = p + b.len;
+    while (p < end and !cancel.load(.acquire)) {
+        const f = filemap.piece(p) orelse return;
+        const len = @min(end, f.hi) - p;
+        fillRange(f.fd, @intCast(f.off), len, cancel);
+        p += len;
+    }
 }
 
 /// readahead in chunks: one call over the whole span is capped by the kernel, and only
@@ -163,8 +170,14 @@ pub fn fillRange(fd: c_int, off: i64, len: usize, cancel: *const std.atomic.Valu
 
 fn dropCache(b: []const u8) void {
     if (!os.linux) return;
-    const f = filemap.lookup(@intFromPtr(b.ptr)) orelse return;
-    _ = posix_fadvise(f.fd, @intCast(f.off), @intCast(b.len), 4); // DONTNEED
+    var p = @intFromPtr(b.ptr);
+    const end = p + b.len;
+    while (p < end) {
+        const f = filemap.piece(p) orelse return;
+        const len = @min(end, f.hi) - p;
+        _ = posix_fadvise(f.fd, @intCast(f.off), @intCast(len), 4); // DONTNEED
+        p += len;
+    }
 }
 
 extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;

@@ -2,6 +2,7 @@
 //! quotes, word-wrapped at the terminal width. Works a codepoint at a time, so how the
 //! text is split into tokens never changes the output. Without color it passes text through.
 const std = @import("std");
+const wrap = @import("wrap.zig");
 const text = @import("text.zig");
 
 const reset = "\x1b[0m";
@@ -22,7 +23,11 @@ pub const Renderer = struct {
     hn: usize = 0,
     line_start: bool = true,
     fenced: bool = false,
-    kind: enum { para, code } = .para,
+    lang: [32]u8 = undefined,
+    langn: usize = 0,
+    kind: enum { para, code, table } = .para,
+    codebuf: [1024]u8 = undefined,
+    cbn: usize = 0,
     line_style: []const u8 = "",
     bold: bool = false,
     code: bool = false,
@@ -117,9 +122,17 @@ pub const Renderer = struct {
             r.hn += s.len;
             return r.decide(false);
         }
-        if (s[0] == '\n') return r.endLine(true);
+        if (s[0] == '\n') {
+            if (r.kind == .code) try r.flushCode();
+            if (r.kind == .table) try r.flushTable();
+            return r.endLine(true);
+        }
         if (r.kind == .code) {
-            try r.out.writeAll(s);
+            try r.codeFeed(s);
+            return;
+        }
+        if (r.kind == .table) {
+            try r.tableFeed(s);
             return;
         }
         try r.inline_(s);
@@ -148,12 +161,15 @@ pub const Renderer = struct {
             r.kind = .code;
             r.line_start = false;
             r.hn = 0;
-            try r.out.writeAll(h);
+            try r.codeFeed(h);
             return;
         }
         if (std.mem.startsWith(u8, rest, "```")) {
             if (!complete) return;
             const lang = std.mem.trim(u8, rest[3..], " \t");
+            const ln = @min(lang.len, r.lang.len);
+            @memcpy(r.lang[0..ln], lang[0..ln]);
+            r.langn = ln;
             try r.out.print("{s}╭─ {s}{s}", .{ dim, if (lang.len > 0) lang else "code", reset });
             r.fenced = true;
             r.kind = .code;
@@ -192,6 +208,16 @@ pub const Renderer = struct {
                 const skip: usize = if (rest.len > 1 and rest[1] == ' ') 2 else 1;
                 return r.start(h, sp + skip, dim ++ "│" ++ reset ++ " ", "", 2);
             },
+            '|' => {
+                if (!r.fenced) {
+                    r.line_start = false;
+                    r.kind = .table;
+                    r.hn = 0;
+                    r.col = 0;
+                    try r.tableFeed(h);
+                    return;
+                }
+            },
             else => {},
         }
         return r.start(h, 0, "", "", 0);
@@ -225,6 +251,133 @@ pub const Renderer = struct {
             try r.inline_(tail[i..][0..n]);
             i += n;
         }
+    }
+
+    /// Buffer a table row; flushed whole on newline (cells joined, cut to width).
+    fn tableFeed(r: *Renderer, s: []const u8) !void {
+        if (r.cbn + s.len > r.codebuf.len) {
+            // over-long row: flush what is buffered, then the rest plain
+            try r.flushTable();
+            return r.out.writeAll(s);
+        }
+        @memcpy(r.codebuf[r.cbn..][0..s.len], s);
+        r.cbn += s.len;
+    }
+
+    fn flushTable(r: *Renderer) !void {
+        if (r.cbn == 0) return;
+        const line = std.mem.trim(u8, r.codebuf[0..r.cbn], " \t");
+        r.cbn = 0;
+        var cells: [16][]const u8 = undefined;
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, line, '|');
+        while (it.next()) |c| {
+            if (n < cells.len) {
+                cells[n] = std.mem.trim(u8, c, " \t");
+                n += 1;
+            }
+        }
+        while (n > 0 and cells[n - 1].len == 0) n -= 1;
+        var lo: usize = 0;
+        while (lo < n and cells[lo].len == 0) lo += 1;
+        // separator row (--- | :---:): dim dashes per cell
+        var sep = n > lo;
+        for (cells[lo..n]) |c| {
+            if (c.len == 0 or std.mem.indexOfNone(u8, c, "-:") != null) sep = false;
+        }
+        var col: usize = 0;
+        for (cells[lo..n], 0..) |c, idx| {
+            if (idx > 0) {
+                if (col + 3 > r.width) return;
+                try r.out.print("{s}│{s} ", .{ dim, reset });
+                col += 3;
+            }
+            if (sep) {
+                const wdt = @max(text.width(c), 3);
+                if (col + wdt > r.width) return;
+                try r.out.print("{s}", .{dim});
+                for (0..wdt) |_| try r.out.writeAll("─");
+                try r.out.print("{s}", .{reset});
+                col += wdt;
+            } else {
+                var cut: [512]u8 = undefined;
+                const room = r.width -| col;
+                const cell = wrap.truncate(&cut, c, room);
+                try r.out.writeAll(cell);
+                col += text.width(cell);
+                if (text.width(cell) < text.width(c)) return;
+            }
+        }
+        r.col = col;
+    }
+
+    fn codeFeed(r: *Renderer, s: []const u8) !void {
+        if (r.cbn + s.len > r.codebuf.len) try r.flushCode();
+        const n = @min(s.len, r.codebuf.len - r.cbn);
+        @memcpy(r.codebuf[r.cbn..][0..n], s[0..n]);
+        r.cbn += n;
+        if (n < s.len) try r.out.writeAll(s[n..]);
+    }
+
+    /// One code line, lightly highlighted by language family (keywords cyan, strings
+    /// amber, comments/numbers dim); unknown languages pass through plain.
+    fn flushCode(r: *Renderer) !void {
+        if (r.cbn == 0) return;
+        const line = r.codebuf[0..r.cbn];
+        r.cbn = 0;
+        const l = r.lang[0..r.langn];
+        const hi = l.len > 0 and !std.mem.eql(u8, l, "code");
+        if (!hi) return r.out.writeAll(line);
+        var i: usize = 0;
+        var word_start = true;
+        while (i < line.len) {
+            const b = line[i];
+            if (b == '/' and i + 1 < line.len and line[i + 1] == '/') { // comment to EOL
+                try r.out.print("\x1b[2m{s}\x1b[0m", .{line[i..]});
+                return;
+            }
+            if (b == '#') { // python/shell comment (also preproc)
+                try r.out.print("\x1b[2m{s}\x1b[0m", .{line[i..]});
+                return;
+            }
+            if (b == '"' or b == '\'') {
+                var j = i + 1;
+                while (j < line.len and line[j] != b) : (j += 1) {
+                    if (line[j] == '\\' and j + 1 < line.len) j += 1;
+                }
+                const end = @min(j + 1, line.len);
+                try r.out.print("\x1b[38;5;214m{s}\x1b[0m", .{line[i..end]});
+                i = end;
+                word_start = true;
+                continue;
+            }
+            if (std.ascii.isDigit(b) and word_start) {
+                var j = i;
+                while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == '.' or line[j] == '_')) j += 1;
+                try r.out.print("\x1b[38;5;81m{s}\x1b[0m", .{line[i..j]});
+                i = j;
+                word_start = false;
+                continue;
+            }
+            if (std.ascii.isAlphabetic(b) or b == '_') {
+                var j = i;
+                while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
+                const w = line[i..j];
+                if (isKeyword(w)) try r.out.print("\x1b[36m{s}\x1b[0m", .{w}) else try r.out.writeAll(w);
+                i = j;
+                word_start = false;
+                continue;
+            }
+            try r.out.writeByte(b);
+            word_start = !(std.ascii.isAlphanumeric(b) or b == '_');
+            i += 1;
+        }
+    }
+
+    fn isKeyword(w: []const u8) bool {
+        const kws = [_][]const u8{ "const", "fn", "pub", "var", "let", "mut", "if", "else", "for", "while", "return", "struct", "enum", "union", "import", "from", "class", "def", "print", "try", "catch", "defer", "switch", "case", "break", "continue", "new", "function", "void", "int", "char", "unsigned", "static", "sizeof", "typedef", "namespace", "template", "auto", "ref", "this", "self", "impl", "match", "async", "await", "yield", "in", "of", "is", "not", "and", "or", "comptime", "test", "usingnamespace", "extern", "inline", "noinline", "export", "errdefer", "unreachable", "asm", "volatile", "do", "goto", "sizeof" };
+        for (kws) |k| if (std.mem.eql(u8, w, k)) return true;
+        return false;
     }
 
     fn styleSeq(r: *const Renderer, buf: []u8) []const u8 {
@@ -301,6 +454,8 @@ pub const Renderer = struct {
     }
 
     fn endLine(r: *Renderer, newline: bool) !void {
+        if (r.kind == .code) try r.flushCode();
+        if (r.kind == .table) try r.flushTable();
         if (r.star) {
             r.star = false;
             try r.wordAdd("*", 1);
@@ -471,4 +626,31 @@ test "a narrower width takes effect mid-stream" {
     var n: usize = 0;
     while (lines.next()) |l| : (n += 1) if (n >= 1) try std.testing.expect(text.width(l) <= 12);
     try std.testing.expect(n >= 6);
+}
+
+test "pipe tables render rows and a dash separator, cut to width" {
+    const a = std.testing.allocator;
+    const src = "| name | value |\n| --- | --- |\n| x | 42 |\n| a fairly long cell here | 99 |\n";
+    const out = try renderChunks(a, src, 3, true);
+    defer a.free(out);
+    const vis = try visible(a, out);
+    defer a.free(vis);
+    try std.testing.expect(std.mem.indexOf(u8, vis, "name│ value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vis, "───│ ───") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vis, "42") != null);
+    var lines = std.mem.splitScalar(u8, vis, '\n');
+    while (lines.next()) |l| try std.testing.expect(text.width(l) <= 24);
+}
+
+test "code blocks highlight keywords, strings and comments by language" {
+    const a = std.testing.allocator;
+    const src = "```zig\nconst x = \"hi\"; // note\n```\n";
+    const out = try renderChunks(a, src, 2, true);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[36mconst") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[38;5;214m\"hi\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "// note") != null);
+    const plain = try renderChunks(a, "```\nconst x = 1;\n```\n", 9, true);
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\x1b[36mconst") == null); // no language: plain
 }

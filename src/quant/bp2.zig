@@ -27,7 +27,7 @@ pub extern "c" fn quarry_gemv_bp2_zen5_asm(mat: *const Bp2Matrix, aq: [*]const i
 
 pub fn gemvBest(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void {
     const cpu = @import("builtin").cpu;
-    if (cpu.arch == .x86_64 and
+    if (cpu.arch == .x86_64 and @import("builtin").os.tag != .windows and // the asm is SysV-only
         std.Target.x86.featureSetHas(cpu.features, .avx512f) and
         std.Target.x86.featureSetHas(cpu.features, .avx512bw) and
         std.Target.x86.featureSetHas(cpu.features, .avx512vnni) and

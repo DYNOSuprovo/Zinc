@@ -5,7 +5,7 @@
 #   scripts/recal.sh [--dry-run]
 # env: ZN (zig-out/bin/zn)  MODEL (~/.zinc/models/raw)  OLD (~/.zinc/models/experts.q4x)
 #      OUT (~/.zinc/models/experts-mix.q4x)  REFS (/home/brook/data/zinc-scratch/gate-refs-new)
-#      TOKENS (16384)  BALANCE (1)  MEMMAX (26G)  WORK (/home/brook/data/zinc-scratch/recal)
+#      TOKENS (131072)  BALANCE (1)  MEMMAX (26G)  WORK (/home/brook/data/zinc-scratch/recal)
 # Same flags as zn compile's quant step (--gptq --bitplane --rotate), only --text differs.
 set -u
 cd "$(dirname "$0")/.." || exit 4
@@ -14,7 +14,7 @@ MODEL=${MODEL:-$HOME/.zinc/models/raw}
 OLD=${OLD:-$HOME/.zinc/models/experts.q4x}
 OUT=${OUT:-$HOME/.zinc/models/experts-mix.q4x}
 REFS=${REFS:-/home/brook/data/zinc-scratch/gate-refs-new}
-TOKENS=${TOKENS:-16384}
+TOKENS=${TOKENS:-131072}
 BALANCE=${BALANCE:-1}
 MEMMAX=${MEMMAX:-26G}
 WORK=${WORK:-/home/brook/data/zinc-scratch/recal}
@@ -45,7 +45,7 @@ run() { # run LOGFILE cmd...   (logs the command; gate exits 3 on a hard fail, w
 
 mkdir -p "$WORK"
 echo "== 1. quantize on calib/mix ($TOKENS tokens, balance $BALANCE) -> $OUT"
-run "$WORK/quant.log" "$ZN" quant --gptq --bitplane --rotate --model "$MODEL" --out "$OUT" --tokens "$TOKENS" --balance "$BALANCE" "${TEXT[@]}"
+run "$WORK/quant.log" "$ZN" quant --gptq --bitplane --rotate --stream "$WORK/stream" --model "$MODEL" --out "$OUT" --tokens "$TOKENS" --balance "$BALANCE" "${TEXT[@]}"
 rc=$?; if [ $rc != 0 ]; then echo "recal: quant failed ($rc); log $WORK/quant.log" >&2; exit $rc; fi
 
 echo "== 2. gate: old experts"

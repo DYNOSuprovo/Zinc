@@ -13,6 +13,14 @@ const usage_text = "usage: zn mtp-accept --model DIR --mtp FILE --text FILE [--t
 const max_depth = 8;
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
     var dir: ?[]const u8 = null;
     var mtp_path: ?[]const u8 = null;
     var text_path: ?[]const u8 = null;
@@ -34,7 +42,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage(err));
         } else if (eq(u8, f, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return usage(err);
-        } else return usage(err);
+        } else return badFlag(err, f);
     }
     if (i != args.len or depth == 0 or depth > max_depth or limit < 3) return usage(err);
     const model_dir = dir orelse return usage(err);
@@ -111,7 +119,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             hits[j] += 1;
             j += 1;
             if (j == depth or t + 2 + j >= toks.len) break;
-            d = try h.draftNext(h.hidden(), d, t + j);
+            d = try h.draftNext(try h.hidden(), d, t + j);
             drafts += 1;
         }
         try h.truncate(t + 1);
@@ -133,6 +141,10 @@ fn usage(err: *std.Io.Writer) !u8 {
     try err.writeAll(usage_text);
     try err.flush();
     return 1;
+}
+
+fn badFlag(err: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(err, "mtp-accept", flag, usage_text);
 }
 
 test "mtp-accept on the tiny model: per-position rates" {

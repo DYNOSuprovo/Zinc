@@ -103,7 +103,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var model_dir: ?[]const u8 = null;
     var text_file: ?[]const u8 = null;
     var output: ?[]const u8 = null;
-    if (args.len % 2 != 0) return help(out);
+    if (args.len % 2 != 0) return badFlagFromArgs(out, args);
     var i: usize = 0;
     while (i < args.len) : (i += 2) {
         const flag = args[i];
@@ -126,7 +126,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
                     known = true;
                 }
             }
-            if (!known) return help(out);
+            if (!known) return badFlag(out, flag);
         }
     }
     if (!options.valid() or model_dir == null or text_file == null or output == null) return help(out);
@@ -220,6 +220,14 @@ fn help(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("../cli/cli_io.zig").badFlag(out, "sensitivity", flag, usage);
+}
+
+fn badFlagFromArgs(out: *std.Io.Writer, args: []const []const u8) !u8 {
+    return @import("../cli/cli_io.zig").badFlagFromArgs(out, "sensitivity", args, usage);
 }
 
 fn search(

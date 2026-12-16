@@ -5,6 +5,8 @@
 //! model (file sizes and times, experts fingerprint) and this converter's version. Any
 //! mismatch and it is rewritten; a run that misses entries writes a new file with what it used.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const Mat = @import("mat.zig").Mat;
 const quantRowQ8G = @import("gpu.zig").quantRowQ8G;
 const quantRowQ6G = @import("gpu.zig").quantRowQ6G;
@@ -19,16 +21,20 @@ pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6' }
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
+/// The source is a ZIR package: its q8r64 entries are already the uploaded int8 bytes
+/// and its raw entries the stored bytes, so neither is rewritten to the disk cache.
+pub var source_is_package: bool = false;
 
 /// The cache in ~/.zinc/cache/gpu (ZINC_GPU_CACHE=DIR; =0: none) for `ck`'s files, as `id`.
 pub fn openDefault(gpa: std.mem.Allocator, ck: *const @import("checkpoint.zig").Checkpoint, id: u64) ?*Cache {
+    source_is_package = ck.package;
     if (ck.mappings.items.len == 0 or @import("builtin").is_test) return null;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const env = if (std.c.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
+    const env = if (libc.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
     if (std.mem.eql(u8, env, "0")) return null;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = if (env.len > 0) env else blk: {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+        const home = std.mem.span(libc.getenv("HOME") orelse return null);
         break :blk std.fmt.bufPrint(&buf, "{s}/{s}/cache/gpu", .{ home, @import("../config.zig").dataDirName(io, home) }) catch return null;
     };
     const bases: []const []const u8 = @ptrCast(ck.mappings.items);
@@ -70,7 +76,7 @@ pub const Cache = struct {
         defer f.close(c.io);
         const size: usize = @intCast((try f.stat(c.io)).size);
         if (size < @sizeOf(Header)) return error.Bad;
-        c.old = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+        c.old = try vmem.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
         const h = std.mem.bytesToValue(Header, c.old[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &h.magic, "ZNTC") or h.version != version or h.id != c.id) return error.Bad;
         const ilen = std.math.mul(u64, h.n, @sizeOf(Entry)) catch return error.Bad;
@@ -83,11 +89,11 @@ pub const Cache = struct {
             c.index.putAssumeCapacity(e.key, e);
         }
         // read ahead in big requests: the upload walks the file in order
-        std.posix.madvise(@constCast(c.old.ptr), c.old.len, std.posix.MADV.SEQUENTIAL) catch {};
+        vmem.madvise(@constCast(c.old.ptr), c.old.len, vmem.MADV.SEQUENTIAL) catch {};
     }
 
     fn drop(c: *Cache) void {
-        if (c.old.len > 0) std.posix.munmap(c.old);
+        if (c.old.len > 0) vmem.munmap(c.old);
         c.old = &.{};
         c.index.clearRetainingCapacity();
     }
@@ -163,7 +169,7 @@ pub const Cache = struct {
     }
 
     fn begin(c: *Cache) !void {
-        const pid = std.c.getpid();
+        const pid = libc.getpid();
         c.new_path = try std.fmt.allocPrint(c.gpa, "{s}.{d}.tmp", .{ c.path, pid });
         c.new = try std.Io.Dir.cwd().createFile(c.io, c.new_path, .{ .truncate = true });
         noCompressFd(c.new.?.handle);
@@ -244,14 +250,15 @@ fn pidAlive(name: []const u8) bool {
     const stem = name[0 .. name.len - ".tmp".len];
     const dot = std.mem.lastIndexOfScalar(u8, stem, '.') orelse return false;
     const pid = std.fmt.parseInt(i32, stem[dot + 1 ..], 10) catch return false;
-    if (pid == std.c.getpid()) return true;
+    if (pid == libc.getpid()) return true;
     if (!@import("../sys/os.zig").linux) { // EPERM: it runs, as another user
-        const rc = std.c.kill(pid, @fromBackingInt(@intCast(0)));
-        return rc == 0 or std.c.errno(rc) == .PERM;
+        const rc = libc.kill(pid, @fromBackingInt(@intCast(0)));
+        if (@import("builtin").os.tag == .windows) return rc == 0; // OpenProcess on a live pid
+        return rc == 0 or libc.errno(rc) == .PERM;
     }
     var buf: [32]u8 = @splat(0);
     _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "/proc/{d}", .{pid}) catch return false;
-    return std.c.access(@ptrCast(&buf), 0) == 0;
+    return libc.access(@ptrCast(&buf), 0) == 0;
 }
 
 /// chattr +m (btrfs: no compression) on a directory, so new files in it inherit it.
@@ -285,7 +292,8 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
     const keyed = if (cache) |c| keysOf(c, ms, .q8, gl, rb, &keys, &lens) else false;
     if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
     if (ms.len == 1 and ms[0].enc == .q8r64) {
-        if (keyed) cache.?.put(keys[0], ms[0].data);
+        // already the uploaded int8 bytes: from a package, use them directly, write nothing
+        if (keyed and !source_is_package) cache.?.put(keys[0], ms[0].data);
         return ms[0].data;
     }
     const buf = try gpa.alloc(u8, rows * rb);
@@ -299,7 +307,7 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
             @memcpy(dst, b);
             continue;
         };
-        try convert(gpa, m, gl, dst, rb, false);
+        try convert(gpa, m, gl, dst, rb, .q8);
         if (keyed) cache.?.put(keys[i], dst);
     }
     return buf;
@@ -308,11 +316,22 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
 /// q8Rows for the q6g layout (Gpu.q6gRowBytes): always converted from the matrix's floats, q8r64
 /// input included. Cached under Kind.q6, so int8 entries are never read as q6 or the reverse.
 pub fn q6Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
+    return packedRows(gpa, cache, ms, rb, hold, .q6);
+}
+
+/// q8Rows for the q4g layout (Gpu.q4gRowBytes): always converted from the matrix's floats, q8r64
+/// input included. Cached under Kind.q4.
+pub fn q4Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
+    return packedRows(gpa, cache, ms, rb, hold, .q4);
+}
+
+fn packedRows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8, mode: PackMode) ![]const u8 {
+    const kind: Kind = if (mode == .q6) .q6 else .q4;
     var keys: [8]u64 = undefined;
     var lens: [8]usize = undefined;
     var rows: usize = 0;
     for (ms) |m| rows += m.rows;
-    const keyed = if (cache) |c| keysOf(c, ms, .q6, 6, rb, &keys, &lens) else false;
+    const keyed = if (cache) |c| keysOf(c, ms, kind, 6, rb, &keys, &lens) else false;
     if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
     const buf = try gpa.alloc(u8, rows * rb);
     hold.* = buf;
@@ -325,7 +344,7 @@ pub fn q6Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize
             @memcpy(dst, b);
             continue;
         };
-        try convert(gpa, m, 6, dst, rb, true);
+        try convert(gpa, m, 6, dst, rb, mode);
         if (keyed) cache.?.put(keys[i], dst);
     }
     return buf;
@@ -338,7 +357,7 @@ pub fn rawBytes(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, hold: *
     const keyed = if (cache) |c| keysOf(c, ms, .raw, 0, 0, &keys, &lens) else false;
     if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
     if (ms.len == 1) {
-        if (keyed) cache.?.put(keys[0], ms[0].data);
+        if (keyed and !source_is_package) cache.?.put(keys[0], ms[0].data);
         return ms[0].data;
     }
     var len: usize = 0;
@@ -379,14 +398,21 @@ pub fn has(cache: ?*const Cache, ms: []const Mat, kind: Kind, gl: u8, rb: usize)
     return true;
 }
 
-/// m's rows as int8 (q6: as q6g) into `dst` (rows of rb bytes, zeroed), on up to 8 threads when large.
-fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, q6: bool) !void {
-    if (m.enc == .q8r64 and !q6) return @memcpy(dst, m.data); // the GPU's layout already (gl 6)
+const PackMode = enum { q8, q6, q4 };
+
+/// m's rows as int8, q6g, or q4g into `dst` (rows of rb bytes, zeroed), on up to 8 threads when large.
+fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, mode: PackMode) !void {
+    if (m.enc == .q8r64 and mode == .q8) return @memcpy(dst, m.data); // the GPU's layout already (gl 6)
     const Job = struct {
-        fn run(mm: Mat, g: u8, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32, six: bool) void {
+        fn run(mm: Mat, g: u8, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32, pm: PackMode) void {
+            const gs = @as(usize, 1) << @intCast(g);
             for (lo..hi) |i| {
                 mm.row(i, tmp);
-                if (six) quantRowQ6G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g)) else quantRowQ8G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g));
+                switch (pm) {
+                    .q8 => quantRowQ8G(tmp, d[i * r ..][0..r], gs),
+                    .q6 => quantRowQ6G(tmp, d[i * r ..][0..r], gs),
+                    .q4 => @import("gpu.zig").quantRowQ4G(tmp, d[i * r ..][0..r], gs),
+                }
             }
         }
     };
@@ -399,8 +425,8 @@ fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, q6: boo
         const lo = @min(m.rows, t * per);
         const hi = @min(m.rows, lo + per);
         const tt = tmp[t * m.cols ..][0..m.cols];
-        if (t + 1 < nt) ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, gl, dst, rb, lo, hi, tt, q6 }) catch null;
-        if (ts[t] == null) Job.run(m, gl, dst, rb, lo, hi, tt, q6);
+        if (t + 1 < nt) ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, gl, dst, rb, lo, hi, tt, mode }) catch null;
+        if (ts[t] == null) Job.run(m, gl, dst, rb, lo, hi, tt, mode);
     }
     for (ts) |t| if (t) |th| th.join();
 }

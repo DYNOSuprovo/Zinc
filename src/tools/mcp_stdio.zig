@@ -1,7 +1,10 @@
 //! MCP stdio transport: newline-delimited JSON-RPC with a child process.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const rpc = @import("mcp_rpc.zig");
 const linux = std.os.linux;
+const win = @import("builtin").os.tag == .windows;
+const wp = @import("../sys/win_proc.zig");
 
 const Stdio = @This();
 const max_line = 64 << 20;
@@ -22,7 +25,7 @@ pub fn spawn(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []
     defer map.deinit();
     if (env.len > 0) {
         var i: usize = 0;
-        while (std.c.environ[i]) |e| : (i += 1) {
+        while (libc.environ[i]) |e| : (i += 1) {
             const kv = std.mem.span(e);
             const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
             try map.put(kv[0..eq], kv[eq + 1 ..]);
@@ -43,21 +46,32 @@ pub fn spawn(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []
 /// `deadline` (rpc.now ms) instead of blocking forever.
 pub fn send(s: *Stdio, msg: []const u8, deadline: i64) !void {
     if (s.dead) return error.ServerDied;
+    if (win) {
+        s.child.stdin.?.writeStreamingAll(s.io, msg) catch {
+            s.dead = true;
+            return error.ServerDied;
+        };
+        s.child.stdin.?.writeStreamingAll(s.io, "\n") catch {
+            s.dead = true;
+            return error.ServerDied;
+        };
+        return;
+    }
     const fd = s.child.stdin.?.handle;
     const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
     if (fl >= 0) _ = std.c.fcntl(fd, std.c.F.SETFL, fl | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
     for ([2][]const u8{ msg, "\n" }) |part| {
         var off: usize = 0;
         while (off < part.len) {
-            const n = std.c.write(fd, part[off..].ptr, part.len - off);
-            if (n < 0 and std.c.errno(n) == .AGAIN) { // the pipe is full: wait for room
+            const n = libc.write(fd, part[off..].ptr, part.len - off);
+            if (n < 0 and libc.errno(@as(c_int, @intCast(n))) == .AGAIN) { // the pipe is full: wait for room
                 const left = deadline - rpc.now(s.io);
                 if (left <= 0) return error.Timeout;
-                var p = [1]std.c.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
-                _ = std.c.poll(&p, 1, @intCast(@min(left, 1000)));
+                var p = [1]libc.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+                _ = libc.poll(&p, 1, @intCast(@min(left, 1000)));
                 continue;
             }
-            if (n < 0 and std.c.errno(n) == .INTR) continue;
+            if (n < 0 and libc.errno(@as(c_int, @intCast(n))) == .INTR) continue;
             if (n <= 0) { // EPIPE: it exited (SIGPIPE is ignored by Zig's start code)
                 s.dead = true;
                 return error.ServerDied;
@@ -83,9 +97,11 @@ fn readLine(s: *Stdio, deadline: i64) ![]u8 {
         if (s.dead) return error.ServerDied;
         const left = deadline - rpc.now(s.io);
         if (left <= 0) return error.Timeout;
-        var p = [1]std.c.pollfd{.{ .fd = s.child.stdout.?.handle, .events = std.c.POLL.IN, .revents = 0 }};
-        if (std.c.poll(&p, 1, @intCast(@min(left, 1000))) <= 0) continue;
-        const n = std.c.read(p[0].fd, &chunk, chunk.len);
+        const n = if (win) readWin(s, &chunk, @intCast(@min(left, 1000))) orelse continue else blk: {
+            var p = [1]libc.pollfd{.{ .fd = s.child.stdout.?.handle, .events = linux.POLL.IN, .revents = 0 }};
+            if (libc.poll(&p, 1, @intCast(@min(left, 1000))) <= 0) continue;
+            break :blk libc.read(p[0].fd, &chunk, chunk.len);
+        };
         if (n <= 0) {
             s.dead = true;
             return error.ServerDied;
@@ -93,6 +109,14 @@ fn readLine(s: *Stdio, deadline: i64) ![]u8 {
         if (s.buf.items.len + @as(usize, @intCast(n)) > max_line) return error.MessageTooLarge;
         try s.buf.appendSlice(s.a, chunk[0..@intCast(n)]);
     }
+}
+
+// a pipe has no poll on Windows: peek, then read (null: nothing yet; 0: closed)
+fn readWin(s: *Stdio, buf: []u8, ms: u32) ?isize {
+    const out = s.child.stdout.?;
+    if (!wp.waitPipe(out.handle, ms)) return null;
+    const n = out.readStreaming(s.io, &.{buf}) catch return 0;
+    return @intCast(n);
 }
 
 /// Sends `msg` and returns the response with id `id` (owned), answering server requests meanwhile.
@@ -118,20 +142,22 @@ pub fn deinit(s: *Stdio) void {
         f.close(s.io);
         s.child.stdin = null;
     }
-    if (exitsWithin(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
+    if (win) {
+        if (wp.waitExit(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
+    } else if (exitsWithin(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
     s.buf.deinit(s.a);
 }
 
 /// Whether `pid` exits within `ms` (pidfd on Linux, kqueue on macOS), without reaping it.
-fn exitsWithin(pid: std.c.pid_t, ms: u32) bool {
+fn exitsWithin(pid: libc.pid_t, ms: u32) bool {
     const os = @import("builtin").os.tag;
     if (os == .linux) {
         const rc = linux.pidfd_open(pid, 0);
         if (linux.errno(rc) != .SUCCESS) return false;
         const fd: i32 = @intCast(rc);
         defer _ = std.c.close(fd);
-        var p = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-        return std.c.poll(&p, 1, @intCast(ms)) > 0;
+        var p = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+        return libc.poll(&p, 1, @intCast(ms)) > 0;
     }
     if (!os.isDarwin()) return false;
     const kq = std.c.kqueue();

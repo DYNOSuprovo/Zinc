@@ -8,6 +8,7 @@
 //! ZINC_XQ_MASSIVE=X (scale of the massive channels, 20), ZINC_XQ_FIT=N (fit tokens, 256),
 //! ZINC_XQ_SF=X (trellis scale factor, 1.15).
 const std = @import("std");
+const libc = @import("sys/pc.zig").c;
 const la = @import("engine/linalg.zig");
 const gptq = @import("engine/gptq.zig");
 const gl = @import("engine/gptq_layer.zig");
@@ -299,15 +300,15 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const env = struct {
         fn int(name: [*:0]const u8, def: usize) usize {
-            const v = std.c.getenv(name) orelse return def;
+            const v = libc.getenv(name) orelse return def;
             return std.fmt.parseInt(usize, std.mem.span(v), 10) catch def;
         }
     };
     const ne = env.int("ZINC_XQ_EXPERTS", 4);
     n_fit = env.int("ZINC_XQ_FIT", 256);
-    if (std.c.getenv("ZINC_XQ_MIX")) |v| mix_std = std.fmt.parseFloat(f32, std.mem.span(v)) catch mix_std;
-    if (std.c.getenv("ZINC_XQ_SF")) |v| sfac = std.fmt.parseFloat(f32, std.mem.span(v)) catch sfac;
-    if (std.c.getenv("ZINC_XQ_MASSIVE")) |v| massive = std.fmt.parseFloat(f32, std.mem.span(v)) catch massive;
+    if (libc.getenv("ZINC_XQ_MIX")) |v| mix_std = std.fmt.parseFloat(f32, std.mem.span(v)) catch mix_std;
+    if (libc.getenv("ZINC_XQ_SF")) |v| sfac = std.fmt.parseFloat(f32, std.mem.span(v)) catch sfac;
+    if (libc.getenv("ZINC_XQ_MASSIVE")) |v| massive = std.fmt.parseFloat(f32, std.mem.span(v)) catch massive;
     const seed = env.int("ZINC_XQ_SEED", 1);
     const threads = @max(1, @min(ne, (std.Thread.getCpuCount() catch 2) / 2));
     const pool = try Pool.create(gpa, io, threads);

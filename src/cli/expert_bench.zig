@@ -15,14 +15,15 @@ const E = 64;
 const K = 8;
 const N = 512; // prefill chunk
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
+/// threads 0: the engine's default (os.defaultThreads); every logical CPU is timed too.
+pub fn run(io: std.Io, gpa: std.mem.Allocator, threads: usize, out: *std.Io.Writer) !u8 {
     var prng = std.Random.DefaultPrng.init(2);
     const rnd = prng.random();
     var bytes_e: usize = 0;
     const ls = try randomLayers(gpa, rnd, &bytes_e);
-    try decode.run(io, gpa, rnd, ls, H, I, K * bytes_e, out);
+    try decode.run(io, gpa, rnd, ls, H, I, K * bytes_e, threads, out);
     try rotCost(gpa, rnd, out);
-    try prefill(io, gpa, rnd, ls[0], out);
+    try prefill(io, gpa, rnd, ls[0], threads, out);
     return 0;
 }
 
@@ -82,7 +83,7 @@ fn rotCost(gpa: std.mem.Allocator, rnd: std.Random, out: *std.Io.Writer) !void {
 }
 
 /// The prefill expert phase of one 512-token chunk and layer, as moe.bpBatch runs it.
-fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, out: *std.Io.Writer) !void {
+fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, want: usize, out: *std.Io.Writer) !void {
     const G = comptime bpx.actGroups(H);
     const aqx = try gpa.alignedAlloc(i8, .@"64", N * H);
     const sumx = try gpa.alloc(i32, N * G);
@@ -119,7 +120,7 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
                     sc[i] = j.scx[t * G ..].ptr;
                     yp[i] = j.slot_y[slot * H ..].ptr;
                 }
-                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
+                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt], .prefill);
                 slots = slots[nt..];
             }
         }
@@ -147,14 +148,14 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
             bpx.gemm_min = gmin;
             const reps = 200;
             const t0 = Gpu.now();
-            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], cp[0..nt], I, yp[0..nt]);
+            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], cp[0..nt], I, yp[0..nt], .prefill);
             us[i] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / reps;
         }
         try out.print(" {d}: {d:.0}/{d:.0}", .{ nt, us[0], us[1] });
     }
     try out.print("\n", .{});
-    const os = @import("../sys/os.zig"); // a Mac: its performance cores, and all its cores
-    for ([_]usize{ if (os.darwin) os.defaultThreads() else 8, if (os.darwin) std.Thread.getCpuCount() catch 8 else 16 }) |threads| {
+    for (decode.threadCounts(want)) |threads| {
+        if (threads == 0) continue;
         const pool = try Pool.create(gpa, io, threads);
         defer pool.destroy();
         for ([_]usize{ bpx.max_tokens + 1, 2, 4, 8 }) |gmin| {

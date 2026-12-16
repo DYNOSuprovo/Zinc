@@ -1,8 +1,9 @@
 //! `zn pull` of a package (docs/23 stage 3): manifest and signature first, the signature
 //! checked before the manifest is parsed, then the free space, then the shards of the
 //! chosen components in parallel, each resumed from `shards/<sha>.part` and hashed as it
-//! streams, renamed only when its hash matches. The manifest is installed last, then a full
-//! `verify` writes the stamp. From a URL (Hugging Face or a mirror) or a directory.
+//! streams, renamed only when its hash matches. The manifest is installed last, then
+//! `verify` writes the stamp, re-hashing from disk only shards that were already present
+//! (the freshly downloaded ones were hash-checked while streaming). From a URL or a directory.
 const std = @import("std");
 const mf = @import("manifest.zig");
 const sign = @import("sign.zig");
@@ -33,6 +34,8 @@ pub const Options = struct {
     free: ?u64 = null, // free bytes at dest; null: ask the file system
     fetch: fetch.Options = .{},
     log: ?*std.Io.Writer = null,
+    /// Fires per shard the closing verify re-hashes from disk (tests count reads).
+    on_verify_rehash: ?*const fn (usize) void = null,
 };
 
 /// One package of a repository with several (`variants.json` at its root): best first.
@@ -45,10 +48,49 @@ pub fn minRamGib(experts_bytes: u64, ple_bytes: u64) f64 {
     return @as(f64, @floatFromInt(b)) / (1 << 30);
 }
 
-/// The best variant this machine has the RAM for, else the smallest (the last).
-pub fn choose(vs: []const Variant, ram_gib: f64) ?*const Variant {
-    for (vs) |*v| if (v.min_ram_gib <= ram_gib) return v;
+/// The best variant this machine has the RAM and disk for, else the smallest (the last).
+/// `bytes` is the variant's full package size; 0 means unknown (disk not considered).
+/// `have` bytes are already at the destination (a resumed pull), so only the remaining
+/// bytes must fit the free space.
+///
+/// The lite package (q4g32 PLE) is opt-in only (owner decision D3): it is never
+/// picked automatically until a real-model KL measurement says it is fine, so
+/// the automatic choice skips any variant named "lite" and takes the best
+/// other one that fits (the smallest non-lite, else the first variant). An
+/// explicit --variant lite still selects it (see `run`).
+pub fn isLite(v: *const Variant) bool {
+    return std.mem.eql(u8, v.name, "lite");
+}
+
+pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64, have: u64) ?*const Variant {
+    for (vs) |*v| {
+        if (isLite(v)) continue;
+        const disk_ok = v.bytes == 0 or v.bytes -| have + (1 << 30) <= free_bytes;
+        if (v.min_ram_gib <= ram_gib and disk_ok) return v;
+    }
+    for (vs) |*v| if (!isLite(v)) return v;
     return if (vs.len > 0) &vs[vs.len - 1] else null;
+}
+
+/// File at the destination recording the chosen variant, so a resumed pull stays on it.
+pub const marker_name = "variant";
+
+pub fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8 {
+    const path = std.fmt.allocPrint(a, "{s}/" ++ marker_name, .{dest}) catch return null;
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) catch return null;
+    const name = std.mem.trim(u8, raw, " \r\n");
+    return if (name.len == 0 or name.len > 64 or !safe(name)) null else name;
+}
+
+/// Bytes already at the destination: complete shards plus their `.part` resumes.
+pub fn haveBytes(io: std.Io, a: std.mem.Allocator, dest: []const u8) u64 {
+    const cwd = std.Io.Dir.cwd();
+    var d = cwd.openDir(io, std.fmt.allocPrint(a, "{s}/shards", .{dest}) catch return 0, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var it = d.iterate();
+    var tot: u64 = 0;
+    while (it.next(io) catch null) |en| tot += (d.statFile(io, en.name, .{}) catch continue).size;
+    return tot;
 }
 
 /// https://huggingface.co/REPO/resolve/REV/ for an "owner/name" id; a URL as given.
@@ -67,6 +109,8 @@ fn safe(s: []const u8) bool {
 
 pub const Result = struct {
     shards: usize = 0,
+    /// Shards the closing verify re-hashed from disk (already-present ones only).
+    rehashed: usize = 0,
     fetched: u64 = 0,
     absent: usize = 0,
     name_buf: [64]u8 = undefined,
@@ -84,6 +128,7 @@ const Job = struct {
     o: *const Options,
     m: *const mf.Manifest,
     todo: []const u32,
+    fresh: []bool, // per shard index: hash-checked against the manifest in this run
     shard_prefix: []const u8, // source path of shards, relative to the root
     next: std.atomic.Value(usize) = .init(0),
     done: std.atomic.Value(u64) = .init(0),
@@ -116,12 +161,12 @@ fn worker(j: *Job) void {
         const i = j.next.fetchAdd(1, .monotonic);
         if (i >= j.todo.len) return;
         _ = arena.reset(.retain_capacity);
-        shard(j, arena.allocator(), if (client) |*c| c else null, j.m.shards[j.todo[i]], buf) catch |e| return j.fail(e);
+        shard(j, arena.allocator(), if (client) |*c| c else null, j.m.shards[j.todo[i]], j.todo[i], buf) catch |e| return j.fail(e);
     }
 }
 
 /// One shard into dest/shards/<sha>, resumed from <sha>.part, kept only if its hash matches.
-fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, buf: []u8) !void {
+fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, idx: u32, buf: []u8) !void {
     const io = j.io;
     const cwd = std.Io.Dir.cwd();
     const final = try std.fmt.allocPrint(a, "{s}/shards/{s}", .{ j.o.dest, s.sha256 });
@@ -160,6 +205,9 @@ fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, buf: []u
         if (std.mem.eql(u8, &hex, s.sha256)) {
             try f.sync(io);
             try cwd.rename(part, cwd, final, io);
+            j.mu.lockUncancelable(io);
+            j.fresh[idx] = true;
+            j.mu.unlock(io);
             return;
         }
         // damaged: in what was there before (start over once) or in what came now
@@ -221,20 +269,30 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     const cp: ?*fetch.Client = if (client) |*c| c else null;
     var r: Result = .{};
 
+    // the destination exists before the variant is picked: its free space counts
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.dest}));
+    const free_at_dest = o.free orelse freeAt(a, o.dest);
+
     // the variant, if the source has several (they share root shards/)
     var prefix: []const u8 = "";
     if (try get(a, io, cp, o.source, "variants.json", 1 << 20)) |vj| {
         const vs = std.json.parseFromSliceLeaky(Variants, a, vj, .{ .ignore_unknown_fields = true }) catch return bad("variants.json is malformed");
         for (vs.variants) |v| if (!safe(v.path) or std.mem.startsWith(u8, v.path, "/")) return bad("variants.json names an unsafe path");
-        const v = if (o.variant) |name| for (vs.variants) |*v| {
+        // an explicit --variant wins, else the stored choice of an earlier pull, else choose()
+        const wanted = o.variant orelse storedVariant(io, a, o.dest);
+        const v = if (wanted) |name| for (vs.variants) |*v| {
             if (std.mem.eql(u8, v.name, name)) break v;
         } else {
             diag.set("no variant '{s}' in this repository", .{name});
             return error.NoVariant;
-        } else choose(vs.variants, o.ram_gib orelse 64) orelse return bad("variants.json lists none");
+        } else choose(vs.variants, o.ram_gib orelse 64, free_at_dest, haveBytes(io, a, o.dest)) orelse return bad("variants.json lists none");
         if (v.name.len == 0 or v.name.len > r.name_buf.len) return bad("variants.json: bad variant name");
         @memcpy(r.name_buf[0..v.name.len], v.name);
         r.name_len = v.name.len;
+        // record it at the destination before any shard moves, so an interrupted
+        // pull resumes on this variant instead of silently switching
+        try atomicWrite(io, a, o.dest, marker_name, v.name);
         prefix = try std.fmt.allocPrint(a, "{s}/", .{v.path});
     } else if (o.variant != null) return bad("this repository has one package, no variants");
 
@@ -254,8 +312,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     const use = try stamp.used(a, m, set);
 
     // what is left to fetch, and room for it
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.dest}));
     var todo: std.ArrayList(u32) = .empty;
     var need: u64 = 0;
     var total: u64 = 0;
@@ -270,14 +326,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
         need += s.bytes -| (if (part) |p| p.size else 0);
         try todo.append(a, @intCast(i));
     }
-    const free = o.free orelse freeAt(a, o.dest);
+    const free = free_at_dest;
     if (o.log) |w| try w.print("zn pull: {d} shards, {d:.2} GiB ({d:.2} GiB to fetch), {d:.1} GiB free{s}{s}\n", .{ r.shards, gib(total), gib(need), gib(free), if (r.name_len > 0) ", variant " else "", r.name_buf[0..r.name_len] });
     if (need + (1 << 30) > free) {
         diag.set("needs {d:.2} GiB + 1 GiB spare in '{s}', {d:.2} GiB free", .{ gib(need), o.dest, gib(free) });
         return error.NoSpace;
     }
 
-    var job: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = todo.items, .shard_prefix = "shards/" };
+    const fresh = try a.alloc(bool, m.shards.len);
+    @memset(fresh, false);
+    var job: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = todo.items, .fresh = fresh, .shard_prefix = "shards/" };
     const n_threads = @max(1, @min(o.jobs, todo.items.len));
     const threads = try a.alloc(std.Thread, n_threads);
     var started: usize = 0;
@@ -306,10 +364,39 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     }
     r.fetched = need;
 
-    // manifest last (its signature first), then a full verify writes the stamp
+    // manifest last (its signature first), then verify writes the stamp; shards hashed
+    // while streaming above are size-checked only, already-present ones re-hashed
     if (sig) |s| try atomicWrite(io, a, o.dest, sign.sig_name, s) else cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/" ++ sign.sig_name, .{o.dest})) catch {};
     try atomicWrite(io, a, o.dest, "manifest.json", raw);
-    _ = try zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0 }, o.log);
+    var damaged: ?u32 = null;
+    const rep = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged }, o.log) catch |e| {
+        // a final shard kept from an earlier run is damaged (bit-rot/edit): refetch that one shard and re-verify once
+        if (e != error.HashMismatch or damaged == null) return e;
+        const di = damaged.?;
+        const s = m.shards[di];
+        const fin = try std.fmt.allocPrint(a, "{s}/shards/{s}", .{ o.dest, s.sha256 });
+        cwd.deleteFile(io, fin) catch {};
+        fresh[di] = false;
+        const buf = try a.alloc(u8, 1 << 20);
+        // variants share the root shards/ (docs/23), as the job above fetched them
+        var j2: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = &.{}, .fresh = fresh, .shard_prefix = job.shard_prefix };
+        shard(&j2, a, cp, s, di, buf) catch |e2| {
+            // the damaged copy is gone, so a rerun fetches it like any missing shard
+            diag.set("shard {s} was damaged and could not be refetched ({s}); run it again to resume", .{ s.sha256, @errorName(e2) });
+            return e2;
+        };
+        r.fetched += s.bytes;
+        var damaged2: ?u32 = null;
+        const rep2 = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged2 }, o.log) catch |e2| {
+            // name the shard that failed this time (another may be damaged too)
+            const which = if (damaged2) |d2| m.shards[d2].sha256 else s.sha256;
+            diag.set("shard {s} is damaged; delete {s}/shards/{s} and pull again", .{ which, o.dest, which });
+            return e2;
+        };
+        r.rehashed = rep2.rehashed;
+        return r;
+    };
+    r.rehashed = rep.rehashed;
     return r;
 }
 
@@ -351,14 +438,25 @@ fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / (1 << 30);
 }
 
-test "variants: the best one the RAM allows, else the smallest; URLs" {
+test "variants: lite is never picked automatically; URLs" {
     const vs = [_]Variant{
-        .{ .name = "q8g32", .path = "q8g32", .min_ram_gib = minRamGib(13 << 30, 22 << 30) },
-        .{ .name = "q4g32", .path = "q4g32", .min_ram_gib = minRamGib(13 << 30, 11 << 30) },
+        .{ .name = "default", .path = "default", .bytes = 42 << 30, .min_ram_gib = minRamGib(13 << 30, 22 << 30) },
+        .{ .name = "lite", .path = "lite", .bytes = 31 << 30, .min_ram_gib = minRamGib(13 << 30, 11 << 30) },
     };
-    try std.testing.expectEqualStrings("q8g32", choose(&vs, 30).?.name);
-    try std.testing.expectEqualStrings("q4g32", choose(&vs, 24).?.name);
-    try std.testing.expectEqualStrings("q4g32", choose(&vs, 16).?.name);
+    const plenty: u64 = 1 << 40;
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, plenty, 0).?.name);
+    // owner D3: lite (q4g32 PLE) is opt-in only until a real-model KL measurement
+    // clears it: small RAM, small disk and "neither fits" all keep default here
+    // (the exact need check in run() then refuses a too-small disk) and lite is
+    // reachable only by an explicit --variant lite.
+    try std.testing.expectEqualStrings("default", choose(&vs, 24, plenty, 0).?.name);
+    try std.testing.expectEqualStrings("default", choose(&vs, 16, plenty, 0).?.name);
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, 35 << 30, 0).?.name);
+    // half of default (21 GiB) already there: the remaining 21+1 GiB fit in 35
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, 35 << 30, 21 << 30).?.name);
+    // neither fits: default (not lite), and the need check below refuses it
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, 1 << 30, 0).?.name);
+    try std.testing.expectEqual(null, choose(&.{}, 30, plenty, 0));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

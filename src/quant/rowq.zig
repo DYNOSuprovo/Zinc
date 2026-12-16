@@ -10,6 +10,7 @@
 //! rotation gains nothing (rows are already Gaussian).
 //! Symmetric g32 beat asymmetric g64 at the same 72 bytes per 128 values (8.6%).
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 
 pub const Codec = enum {
     q8g128,
@@ -310,10 +311,10 @@ fn advise(bytes: []const u8, how: enum { willneed, random }) void {
     const start = @intFromPtr(bytes.ptr) & ~(page - 1);
     const len = @intFromPtr(bytes.ptr) + bytes.len - start;
     const adv: u32 = switch (how) {
-        .willneed => std.posix.MADV.WILLNEED,
-        .random => std.posix.MADV.RANDOM,
+        .willneed => vmem.MADV.WILLNEED,
+        .random => vmem.MADV.RANDOM,
     };
-    std.posix.madvise(@ptrFromInt(start), len, adv) catch {};
+    vmem.madvise(@ptrFromInt(start), len, adv) catch {};
 }
 
 /// Relative RMS error of encoding then decoding rows (x: rows*cols values).

@@ -236,6 +236,14 @@ the -15% bar of section 4 on all three layers, and LUT on down clears it too.
 - `tcq3`, a format kind (`xmat.Kind.tcq3`, header code 0x83, file version 3 with the codebook
   in the header). `zn quant --gptq --bitplane --rotate --alloc tcq3,q4` writes it. `zn alloc`
   and `xerr` do not pick it: it is not in `Kind.all`.
+- A full file is ~35 min at 16K calibration tokens, so `--layers A-B` (0-based, both ends
+  included) builds it in chunks: the file is kept between runs and `FILE.progress` records the
+  plan (the header's bytes) and the layers done, so a rerun resumes where it stopped (the walk
+  still runs the layers before the chunk). Every chunk must use the same options: a resume
+  refuses a file or a record made with another plan or rotation. The header is written only
+  once the record lists every layer, so the loader refuses an unfinished file (its unwritten
+  layers would read as zero experts). A chunk that is already done walks nothing. The walk must
+  run on the same device in every chunk (the GPU trunk's walk differs slightly from the CPU's).
 - Quantizing: `gptq_grid.quantTcq3` (trellisSteps on H). The L=7 step Viterbi runs on 16-wide
   vectors and matches the scalar one bit for bit.
 - Kernels: the tcq3 C oracle, AVX-512 gemv and batched gemm, and the VRAM cache's `k_xc_mv`

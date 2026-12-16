@@ -1,9 +1,10 @@
 //! A fake Streamable HTTP MCP server on 127.0.0.1 for the tests (one request a connection).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 const Fake = @This();
 
-fd: std.c.fd_t,
+fd: libc.fd_t,
 port: u16,
 thread: std.Thread = undefined,
 stop_flag: std.atomic.Value(bool) = .init(false),
@@ -14,12 +15,12 @@ ponged: bool = false,
 bad: u32 = 0, // requests missing the session or version header
 
 pub fn start(f: *Fake) !void {
-    f.fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (std.c.bind(f.fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
-    _ = std.c.listen(f.fd, 16);
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-    _ = std.c.getsockname(f.fd, @ptrCast(&addr), &len);
+    f.fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (libc.bind(f.fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return error.BindFailed;
+    _ = libc.listen(f.fd, 16);
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(f.fd, @ptrCast(&addr), &len);
     f.port = std.mem.bigToNative(u16, addr.port);
     f.thread = try std.Thread.spawn(.{}, loop, .{f});
 }
@@ -27,9 +28,9 @@ pub fn start(f: *Fake) !void {
 pub fn stop(f: *Fake) void {
     f.stop_flag.store(true, .release);
     wake(f.port); // on macOS shutdown does not wake a blocked accept; a connection does
-    _ = std.c.shutdown(f.fd, 2);
+    _ = libc.shutdown(f.fd, 2);
     f.thread.join();
-    _ = std.c.close(f.fd);
+    _ = libc.close(f.fd);
 }
 
 fn wake(port: u16) void {
@@ -42,10 +43,10 @@ fn wake(port: u16) void {
 
 fn loop(f: *Fake) void {
     while (!f.stop_flag.load(.acquire)) {
-        const c = std.c.accept(f.fd, null, null);
+        const c = libc.accept(f.fd, null, null);
         if (c < 0) return;
         f.serve(c) catch {};
-        _ = std.c.close(c);
+        _ = libc.close(c);
     }
 }
 
@@ -58,20 +59,20 @@ fn header(head: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn writeAll(c: std.c.fd_t, s: []const u8) void {
-    _ = std.c.write(c, s.ptr, s.len);
+fn writeAll(c: libc.fd_t, s: []const u8) void {
+    _ = libc.write(c, s.ptr, s.len);
 }
 
-fn respond(c: std.c.fd_t, status: []const u8, extra: []const u8, ctype: []const u8, body: []const u8) void {
+fn respond(c: libc.fd_t, status: []const u8, extra: []const u8, ctype: []const u8, body: []const u8) void {
     var buf: [65536]u8 = undefined;
     writeAll(c, std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\n{s}Content-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, extra, ctype, body.len, body }) catch return);
 }
 
-fn serve(f: *Fake, c: std.c.fd_t) !void {
+fn serve(f: *Fake, c: libc.fd_t) !void {
     var buf: [65536]u8 = undefined;
     var n: usize = 0;
     const end = while (true) {
-        const k = std.c.read(c, buf[n..].ptr, buf.len - n);
+        const k = libc.read(c, buf[n..].ptr, buf.len - n);
         if (k <= 0) return;
         n += @intCast(k);
         if (std.mem.indexOf(u8, buf[0..n], "\r\n\r\n")) |e| break e;
@@ -79,7 +80,7 @@ fn serve(f: *Fake, c: std.c.fd_t) !void {
     const head = buf[0..end];
     const want = std.fmt.parseInt(usize, header(head, "content-length") orelse "0", 10) catch 0;
     while (n < end + 4 + want) {
-        const k = std.c.read(c, buf[n..].ptr, buf.len - n);
+        const k = libc.read(c, buf[n..].ptr, buf.len - n);
         if (k <= 0) return;
         n += @intCast(k);
     }
@@ -128,8 +129,8 @@ fn serve(f: *Fake, c: std.c.fd_t) !void {
     }
     const name = m.object.get("params").?.object.get("name").?.string;
     if (std.mem.eql(u8, name, "sleep")) {
-        var ts: std.c.timespec = .{ .sec = 1, .nsec = 0 };
-        _ = std.c.nanosleep(&ts, null);
+        var ts: libc.timespec = .{ .sec = 1, .nsec = 0 };
+        _ = libc.nanosleep(&ts, null);
         return;
     }
     respond(c, "200 OK", "", "application/json", try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"http {s}\"}}]}}}}", .{ i, name }));

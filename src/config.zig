@@ -2,6 +2,7 @@ const std = @import("std");
 
 /// Use the legacy data directory only when the new directory is absent.
 pub fn dataDirName(io: std.Io, home: []const u8) []const u8 {
+    if (@import("builtin").os.tag == .windows) return "zinc"; // home is %LOCALAPPDATA%
     const dir = std.Io.Dir.cwd().openDir(io, home, .{}) catch return ".zinc";
     defer dir.close(io);
     dir.access(io, ".zinc", .{}) catch |err| {

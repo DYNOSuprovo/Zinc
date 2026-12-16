@@ -2,6 +2,15 @@
 
 Branch `all-resident` (from `main` at 57bedc8), one RTX 4070 Ti SUPER 16 GB.
 
+## After the merge with origin/main bb136aa9
+
+Main's planner is authoritative. Kept from this branch: `ZINC_MIRROR_CTX` (tokens reserved for the mirror
+through main's borrow path; the ceiling `attn_cap` is unchanged), `ZINC_VRAM_LOG=1` (per-phase low watermark),
+and `ZINC_PREFILL_RELEASE=1` (free prefill's chunk buffers after every prefill; off by default, main frees them
+only after a raised chunk). Dropped (main has them or they change defaults): the 4K `mirror_start` seed and
+`attn_max`, headroom 192 MiB, `vram_keep` 96 MiB, serve's default-on mirror borrow. Items 1, 2, 3 and 5
+below describe the pre-merge branch.
+
 ## What changed
 
 1. **The attention mirror is reserved for a short context and grows on demand**

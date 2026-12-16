@@ -1,4 +1,6 @@
-# Zig build artifacts
+# Calibration corpora fetched on demand (tools/calib/mix_fetch.py; the 40K seed in calib/mix stays)
+calib/mix-fetch/
+*.gptq-stream/
 .zig-cache/
 zig-out/
 build/

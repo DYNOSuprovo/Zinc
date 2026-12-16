@@ -4,6 +4,8 @@
 //! times the streamed experts. ZINC_BENCH_TOKENS: chunk sizes (default 512,1024,2048);
 //! ZINC_BENCH_THREADS: CPU threads (default 8); ZINC_BENCH_BF16=1: bf16 trunk (else int8).
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const Gpu = @import("../engine/gpu.zig").Gpu;
 const Mat = @import("../engine/mat.zig").Mat;
 const Pool = @import("../engine/pool.zig").Pool;
@@ -29,7 +31,7 @@ const att = [_][2]usize{ .{ 8192, H }, .{ 512, H }, .{ 512, H }, .{ 640, H }, .{
 pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var ns_buf: [8]usize = undefined;
     const ns = sizes(&ns_buf);
-    const th: usize = if (std.c.getenv("ZINC_BENCH_THREADS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8 else 8;
+    const th: usize = if (libc.getenv("ZINC_BENCH_THREADS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8 else 8;
     const pool = try Pool.create(gpa, io, @max(1, th));
     defer pool.destroy();
     var prng = std.Random.DefaultPrng.init(3);
@@ -44,7 +46,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
 }
 
 fn sizes(buf: []usize) []usize {
-    const v = std.mem.span(std.c.getenv("ZINC_BENCH_TOKENS") orelse return dflt(buf));
+    const v = std.mem.span(libc.getenv("ZINC_BENCH_TOKENS") orelse return dflt(buf));
     var n: usize = 0;
     var it = std.mem.tokenizeScalar(u8, v, ',');
     while (it.next()) |s| if (n < buf.len) {
@@ -61,9 +63,9 @@ fn dflt(buf: []usize) []usize {
 
 fn loadAvg() []const u8 {
     var b: [64]u8 = undefined;
-    const f = std.c.fopen("/proc/loadavg", "r") orelse return "?";
-    defer _ = std.c.fclose(f);
-    const n = std.c.fread(&b, 1, b.len, f);
+    const f = libc.fopen("/proc/loadavg", "r") orelse return "?";
+    defer _ = libc.fclose(f);
+    const n = libc.fread(&b, 1, b.len, f);
     const s = std.mem.sliceTo(b[0..n], ' ');
     return std.heap.page_allocator.dupe(u8, s) catch "?";
 }
@@ -164,7 +166,7 @@ fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usiz
 }
 
 fn chain(gpu: *Gpu, common: []const Mat, own: []const Mat, n: usize, xd: u64, yd: u64) !f64 {
-    if (std.c.getenv("ZINC_BENCH_EACH") != null) for ([_][]const Mat{ common, own }) |set| for (set) |m| {
+    if (libc.getenv("ZINC_BENCH_EACH") != null) for ([_][]const Mat{ common, own }) |set| for (set) |m| {
         var b1: f64 = 1e9;
         var o1: [1]f32 = undefined;
         for (0..4) |_| {
@@ -223,7 +225,7 @@ fn cpuExperts(gpa: std.mem.Allocator, pool: *Pool, rnd: std.Random, ns: []const 
         try out.flush();
     }
     try out.writeAll("\n");
-    if (std.c.getenv("ZINC_BENCH_COLD")) |path| try cold(gpa, pool, rnd, bytes, lay, std.mem.span(path), ns, out);
+    if (libc.getenv("ZINC_BENCH_COLD")) |path| try cold(gpa, pool, rnd, bytes, lay, std.mem.span(path), ns, out);
 }
 
 /// ZINC_BENCH_COLD=FILE: the layer written to FILE and mapped, dropped from the page cache
@@ -231,25 +233,25 @@ fn cpuExperts(gpa: std.mem.Allocator, pool: *Pool, rnd: std.Random, ns: []const 
 /// page cache dropped the experts. FILE must be on a disk, not tmpfs.
 fn cold(gpa: std.mem.Allocator, pool: *Pool, rnd: std.Random, bytes: []const u8, lay: bpx.Layout, path: []const u8, ns: []const usize, out: *std.Io.Writer) !void {
     const p = try gpa.dupeSentinel(u8, path, 0);
-    const fd = std.c.open(p, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    const fd = libc.open(p, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o600));
     if (fd < 0) return out.writeAll("  cold: cannot create the file\n");
-    defer _ = std.c.close(fd);
-    defer _ = std.c.unlink(p);
+    defer _ = libc.close(fd);
+    defer _ = libc.unlink(p);
     var off: usize = 0;
     while (off < bytes.len) {
-        const w = std.c.write(fd, bytes[off..].ptr, @min(bytes.len - off, 64 << 20));
+        const w = libc.write(fd, bytes[off..].ptr, @min(bytes.len - off, 64 << 20));
         if (w <= 0) return out.writeAll("  cold: write failed\n");
         off += @intCast(w);
     }
-    _ = std.c.fsync(fd);
-    const map = std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch return out.writeAll("  cold: mmap failed\n");
-    defer std.posix.munmap(map);
+    _ = libc.fsync(fd);
+    const map = vmem.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch return out.writeAll("  cold: mmap failed\n");
+    defer vmem.munmap(map);
     const l = try bpx.layerAt(gpa, map, lay, 0, null);
     try out.writeAll("  same, from a cold mapped file:");
     for (ns) |n| {
         const cpu = try xb.Cpu.init(gpa, rnd, n);
         const b = try xb.chunk(gpa, rnd, n);
-        std.posix.madvise(map.ptr, map.len, std.posix.MADV.DONTNEED) catch {};
+        vmem.madvise(map.ptr, map.len, vmem.MADV.DONTNEED) catch {};
         if (@import("../sys/os.zig").linux) _ = posix_fadvise(fd, 0, 0, 4); // POSIX_FADV_DONTNEED
         const t0 = Gpu.now();
         cpu.run(pool, l, &b, 0, E);
@@ -363,18 +365,24 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                     t_split = @min(t_split, ms(t0));
                 }
             };
-            // groups and attend on the GPU (pf_attn select): the CPU picks none
+            // groups and attend on the GPU (pf_sel): the CPU picks none
             var t_gsel: f64 = 0;
             if (pa) |x| {
-                t_gsel = 1e9;
-                for (0..3) |_| {
-                    try B.syncStream(gpu.?.stream);
-                    const t0 = Gpu.now();
-                    try x.kvUp(0, &as, p0, n);
-                    try x.select(0, &as, p0, n, iq);
-                    try x.attend(0, p0, n, &.{}, &.{}, &.{}, od, 0);
-                    try B.syncStream(gpu.?.stream);
-                    t_gsel = @min(t_gsel, ms(t0));
+                const PfSel = @import("../engine/pf_sel.zig").PfSel;
+                var slot: ?*PfSel = null;
+                defer if (slot) |y| y.deinit();
+                // (cap tot: gr holds the largest chunk's groups too, and keysUp sends them all)
+                if (try PfSel.take(&slot, gpa, gpu.?, &c, &as, tot, n)) |y| {
+                    t_gsel = 1e9;
+                    for (0..3) |_| {
+                        try B.syncStream(gpu.?.stream);
+                        const t0 = Gpu.now();
+                        try x.kvUp(0, &as, p0, n);
+                        try y.select(0, gr, p0, n, iq, 0, n);
+                        try x.attendDev(0, p0, n, y.rows(0), od, 0);
+                        try B.syncStream(gpu.?.stream);
+                        t_gsel = @min(t_gsel, ms(t0));
+                    }
                 }
             }
             // the context's K/V sent again, as each slice did before it was kept (pf_attn take)
@@ -439,7 +447,7 @@ fn attendAll(gpa: std.mem.Allocator, pool: *Pool, c: *const Config, kr: *const R
                 const n_tok = pos + 1;
                 const ts = n_tok / 4 * 4;
                 const n_vis = ns * 4 + (n_tok - ts);
-                attn.attend(attn.Paged(u16), .of(j.kr, j.vr, j.c.num_kv_heads, j.c.head_dim), j.c, null, j.sel[t * j.kb ..][0..ns], n_tok, ts, j.q[t * d ..][0..d], j.w[b * j.wn ..][0 .. j.c.num_heads * n_vis], n_vis, j.o[t * d ..][0..d]);
+                attn.attend(attn.Paged(u16, .bf16), .of(j.kr, j.vr, j.c.num_kv_heads, j.c.head_dim), j.c, null, j.sel[t * j.kb ..][0..ns], n_tok, ts, j.q[t * d ..][0..d], j.w[b * j.wn ..][0 .. j.c.num_heads * n_vis], n_vis, j.o[t * d ..][0..d]);
             }
         }
     };

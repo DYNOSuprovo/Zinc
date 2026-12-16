@@ -1,4 +1,5 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const diag = @import("diag.zig");
 const safetensors = @import("../pack/safetensors.zig");
 const mat_zig = @import("mat.zig");
@@ -47,6 +48,23 @@ pub const Checkpoint = struct {
     /// package has no BF16 routed experts.
     files: std.StringHashMapUnmanaged([]const u8) = .empty,
     experts: ?Experts = null,
+    /// From a ZIR package (zir/mount.zig): the trunk disk cache must not rewrite
+    /// bytes the package already holds in the uploaded format.
+    package: bool = false,
+    /// The package experts' lazy window (src/zir/mount.zig), when multi-part: its
+    /// resident-page budget from --ram. Null: a single-part (whole-shard) experts.
+    experts_window: ?ExpertsWindow = null,
+
+    pub const ExpertsWindow = struct {
+        ptr: [*]const u8,
+        len: usize,
+        budget: usize,
+        /// File-backed [lo,hi) byte ranges relative to `ptr`, whole pages only
+        /// (mount.zig interiors): capResident may hand back only these; copied
+        /// edge pages are never released. Null: unknown parts (whole-page release
+        /// as before).
+        file_ranges: ?[]const [2]usize = null,
+    };
 
     pub const Experts = struct { bytes: []const u8, fingerprint: u64 };
 
@@ -57,7 +75,7 @@ pub const Checkpoint = struct {
     pub fn deinit(self: *Checkpoint) void {
         for (self.mappings.items) |m| {
             @import("filemap.zig").remove(m);
-            std.posix.munmap(m);
+            vmem.munmap(m);
         }
         self.arena.deinit();
         self.* = undefined;
@@ -95,12 +113,19 @@ pub const Checkpoint = struct {
         const st = try f.stat(io);
         if (st.size < 8) return Error.InvalidCheckpoint;
         const len: usize = @intCast(st.size);
-        last_stat = .{ st.size, @bitCast(@as(i64, @truncate(st.mtime.nanoseconds))), st.inode };
-        const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
-        errdefer std.posix.munmap(m);
+        last_stat = .{ st.size, @bitCast(@as(i64, @truncate(st.mtime.nanoseconds))), @as(u64, @bitCast(st.inode)) };
+        const m = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+        errdefer vmem.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);
         @import("filemap.zig").add(m, f.handle, 0);
         self.file_bytes += len;
+        return m;
+    }
+
+    /// mapFile for the experts file: its view gets the same viewAdvice as mount's.
+    pub fn mapFileExperts(self: *Checkpoint, io: std.Io, path: []const u8) ![]const u8 {
+        const m = try self.mapFile(io, path);
+        @import("filemap.zig").viewAdvice(@intFromPtr(m.ptr), m.len);
         return m;
     }
 
@@ -135,7 +160,11 @@ pub const Checkpoint = struct {
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, shard });
                 try self.addFile(io, path);
             }
-        } else |_| {
+        } else |e| {
+            if (e != error.FileNotFound) {
+                diag.set("cannot read {s}: {s}", .{ index_path, @errorName(e) });
+                return e;
+            }
             const path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors", .{dir});
             try self.addFile(io, path);
         }
@@ -200,7 +229,31 @@ pub const Checkpoint = struct {
     }
 };
 
-/// A safetensors file in memory: an 8-byte length, the header, then `payload` zero bytes.
+// A safetensors file in memory: an 8-byte length, the header, then `payload` zero bytes.
+test "mapFileExperts: ZINC_EXPERTS_RANDOM advises the experts view itself (smaps rr)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pg = std.heap.pageSize();
+    const io = std.testing.io;
+    const data = try std.testing.allocator.alloc(u8, 4 * pg);
+    defer std.testing.allocator.free(data);
+    @memset(data, 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.q4x", .data = data });
+    const filemap = @import("filemap.zig");
+    const saved = filemap.random_views;
+    defer filemap.random_views = saved;
+    for ([_]bool{ true, false }) |on| {
+        filemap.random_views = on;
+        var ck = Checkpoint.init(std.testing.allocator);
+        defer ck.deinit();
+        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/x.q4x", .{tmp.sub_path});
+        defer std.testing.allocator.free(path);
+        const m = try ck.mapFileExperts(io, path);
+        try std.testing.expectEqual(@as(?bool, on), filemap.randomAt(std.testing.allocator, @intFromPtr(m.ptr)));
+    }
+}
+
 fn testFile(a: std.mem.Allocator, header: []const u8, payload: usize) ![]u8 {
     const b = try a.alloc(u8, 8 + header.len + payload);
     std.mem.writeInt(u64, b[0..8], header.len, .little);
@@ -228,6 +281,24 @@ test "checkpoint: overflowing or empty shapes are errors, not panics" {
     try c2.addSafetensors(odd);
     try std.testing.expectError(Error.ShapeMismatch, c2.mat("s", &.{}));
     try std.testing.expectError(Error.ShapeMismatch, c2.mat("z", &.{ 4, 0 }));
+}
+
+test "checkpoint: an unreadable index is named, not treated as missing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "m/model.safetensors.index.json");
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/m", .{tmp.sub_path});
+    defer a.free(dir);
+    if (Checkpoint.openDir(io, a, dir)) |c| {
+        var cc = c;
+        cc.deinit();
+        return error.TestUnexpectedResult;
+    } else |e| {
+        try std.testing.expect(e != error.FileNotFound);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, diag.last, "model.safetensors.index.json") != null);
 }
 
 test "checkpoint index: shard names stay in the directory, tensors appear once" {

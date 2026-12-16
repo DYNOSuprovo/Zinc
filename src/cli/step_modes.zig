@@ -2,6 +2,7 @@
 //! expert deferral k = 0..4, and two streams in one batched round against ping-pong
 //! (batch_pp.zig). Rounds interleaved (the GPU and CPU are shared), medians.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const Defer = @import("../engine/defer.zig").Defer;
 const BatchDev = @import("../engine/batch_dev.zig").BatchDev;
@@ -33,7 +34,7 @@ pub fn deferSweep(gpa: std.mem.Allocator, model: *const engine.Model, st: *engin
     defer dev.dfr = keep;
     var fs: [5]?*Defer = @splat(null);
     defer for (fs) |f| if (f) |x| x.deinit(dev);
-    const th: usize = if (std.c.getenv("ZINC_DEFER_THREADS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
+    const th: usize = if (libc.getenv("ZINC_DEFER_THREADS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
     for (fs[1..], 1..) |*f, k| f.* = try Defer.create(gpa, k, 0, th);
     var t: [5][rounds]f64 = undefined;
     var e: [5][rounds]f64 = undefined;

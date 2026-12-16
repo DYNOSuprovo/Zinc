@@ -17,7 +17,10 @@ const context = "zinc zir manifest v1\x00";
 /// Public keys whose signatures `zn pull` and `zn zir verify` accept.
 /// TODO(owner): put the release public key here (`zn zir keygen` prints it). Until then
 /// nothing verifies and official pulls need --allow-unsigned. Never a key with a known seed.
-pub const trusted = [_][32]u8{};
+pub const trusted = [_][32]u8{
+    // the owner's release key (2026-12-10), public half; private: ~/.ssh/zinc_zir_signing on the build machine
+    .{ 0xfb, 0xf6, 0xdb, 0x6a, 0x11, 0xe4, 0x9e, 0x5a, 0x76, 0xcf, 0x49, 0x9b, 0x51, 0x6c, 0x13, 0xa9, 0x09, 0xf5, 0xd6, 0xca, 0x72, 0x99, 0xb4, 0x3f, 0x58, 0x74, 0x4a, 0x85, 0xe5, 0x53, 0x6e, 0xbf },
+};
 
 pub const Error = error{ Unsigned, BadSignature, UntrustedKey, BadKeyFile };
 
@@ -104,7 +107,7 @@ pub fn keygen(io: std.Io, a: std.mem.Allocator, path: []const u8) ![32]u8 {
         std.crypto.secureZero(u8, text);
         a.free(text);
     }
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer f.close(io);
     try f.writeStreamingAll(io, text);
     return kp.public_key.toBytes();
@@ -123,7 +126,7 @@ test "sign: good, tampered, untrusted, missing and malformed signatures" {
     try tt.expectEqual(keys[0], try check(m, s, &keys));
     try tt.expectError(Error.BadSignature, check("{\"format\":\"zir\"} \n", s, &keys));
     try tt.expectError(Error.UntrustedKey, check(m, s, &.{other.public_key.toBytes()}));
-    try tt.expectError(Error.UntrustedKey, check(m, s, &trusted)); // the placeholder list is empty
+    try tt.expectError(Error.UntrustedKey, check(m, s, &trusted)); // a test key is never in the release list
     try tt.expectError(Error.Unsigned, check(m, null, &keys));
     try tt.expectEqual(null, try require(m, null, &keys, true));
     try tt.expectError(Error.BadSignature, require("x", s, &keys, true)); // a bad one never passes

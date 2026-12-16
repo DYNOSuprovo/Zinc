@@ -3,6 +3,7 @@
 //! ZN_FUZZ_ITERS scales runs (default: a few hundred, CI time); ZN_FUZZ_SEED changes them.
 //! Each input runs under an allocation cap and a per-input leak check.
 const std = @import("std");
+const libc = @import("sys/pc.zig").c;
 const Value = std.json.Value;
 
 pub const Options = struct {
@@ -15,7 +16,7 @@ pub const Options = struct {
 };
 
 fn env(name: [*:0]const u8) ?u64 {
-    const s = std.c.getenv(name) orelse return null;
+    const s = libc.getenv(name) orelse return null;
     return std.fmt.parseInt(u64, std.mem.span(s), 10) catch null;
 }
 
@@ -28,6 +29,7 @@ pub const Capped = struct {
     back: std.mem.Allocator,
     cap: usize,
     live: usize = 0,
+    peak: usize = 0, // the most live at once
     breach: usize = 0, // the first over-cap request
 
     pub fn allocator(c: *Capped) std.mem.Allocator {
@@ -43,12 +45,14 @@ pub const Capped = struct {
         if (c.over(n)) return null;
         const r = c.back.rawAlloc(n, a, ra) orelse return null;
         c.live += n;
+        c.peak = @max(c.peak, c.live);
         return r;
     }
     fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
         const c: *Capped = @ptrCast(@alignCast(p));
         if (c.over(n) or !c.back.rawResize(m, a, n, ra)) return false;
         c.live = c.live - m.len + n;
+        c.peak = @max(c.peak, c.live);
         return true;
     }
     fn remap(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
@@ -56,6 +60,7 @@ pub const Capped = struct {
         if (c.over(n)) return null;
         const r = c.back.rawRemap(m, a, n, ra) orelse return null;
         c.live = c.live - m.len + n;
+        c.peak = @max(c.peak, c.live);
         return r;
     }
     fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
@@ -84,7 +89,7 @@ pub fn run(
         var rng = std.Random.DefaultPrng.init(base +% i *% 0x9E3779B97F4A7C15);
         const input = try mutate(gpa, rng.random(), seeds, o);
         defer gpa.free(input);
-        if (std.c.getenv("ZN_FUZZ_SAVE")) |dir| save(std.mem.span(dir), name, input);
+        if (libc.getenv("ZN_FUZZ_SAVE")) |dir| save(std.mem.span(dir), name, input);
         var c: Capped = .{ .back = gpa, .cap = o.cap };
         const s = std.Io.Clock.awake.now(std.testing.io);
         f(ctx, c.allocator(), input) catch |err| if (err == error.Invariant) {

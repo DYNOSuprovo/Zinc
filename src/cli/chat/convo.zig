@@ -3,6 +3,7 @@
 const std = @import("std");
 const chat = @import("../../tok/chat.zig");
 const think_level = @import("../../tok/think_level.zig");
+const msgs_zig = @import("../../tok/chat_msgs.zig");
 
 pub const Role = enum { user, assistant };
 
@@ -169,20 +170,19 @@ pub const Convo = struct {
             const o = mv.object;
             const role = str(o, "role") orelse return error.InvalidConversation;
             var m: Msg = .{ .role = .user, .content = "" };
-            if (o.get("content")) |cv| switch (cv) {
-                .string => |s| m.content = s,
-                .array => |arr| for (arr.items) |p| {
+            if (o.get("content")) |cv| {
+                // every text part, in order (a saved file may carry several)
+                m.content = try msgs_zig.flattenText(na, cv);
+                if (cv == .array) for (cv.array.items) |p| {
                     if (p != .object) continue;
-                    if (str(p.object, "text")) |t| m.content = t;
                     const iu = p.object.get("image_url") orelse continue;
                     const url = if (iu == .object) str(iu.object, "url") orelse continue else if (iu == .string) iu.string else continue;
                     const comma = std.mem.indexOfScalar(u8, url, ',') orelse continue;
                     if (!std.mem.startsWith(u8, url, "data:")) continue;
                     m.image = url[comma + 1 ..];
                     m.mime = url[5 .. std.mem.indexOfScalar(u8, url, ';') orelse comma];
-                },
-                else => {},
-            };
+                };
+            }
             if (std.mem.eql(u8, role, "system")) {
                 next.system = m.content;
                 continue;

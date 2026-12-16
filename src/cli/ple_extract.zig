@@ -2,6 +2,8 @@
 //! ~/.zinc/cache/ple, which the loader then reads instead of the checkpoint's
 //! zstd-compressed copy. The checkpoint is not touched.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const shutdown = @import("../sys/shutdown.zig");
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
@@ -28,7 +30,7 @@ const usage =
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     var dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
     var codec: ?rowq.Codec = .q8g32;
     var limit: ?usize = null;
@@ -46,9 +48,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             hot_max = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--format") or std.mem.eql(u8, a, "--codec")) {
             codec = if (std.mem.eql(u8, v, "bf16")) null else rowq.Codec.parse(v) orelse return bad(out);
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
-    if (i != args.len) return bad(out);
+    if (i != args.len) return badFlagFromArgs(out, args);
 
     // the checkpoint's own table: not load.model, which would point it at an extract
     var ckpt = load.open(io, gpa, dir) catch |e| blk: {
@@ -164,8 +166,8 @@ fn mapFile(io: std.Io, path: []const u8) ![]const u8 {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
     const len: usize = @intCast((try f.stat(io)).size);
-    const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
-    std.posix.madvise(m.ptr, m.len, std.posix.MADV.SEQUENTIAL) catch {};
+    const m = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+    vmem.madvise(m.ptr, m.len, vmem.MADV.SEQUENTIAL) catch {};
     return m;
 }
 
@@ -183,6 +185,14 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "ple-extract", flag, usage);
+}
+
+fn badFlagFromArgs(out: *std.Io.Writer, args: []const []const u8) !u8 {
+    return @import("cli_io.zig").badFlagFromArgs(out, "ple-extract", args, usage);
 }
 
 test {

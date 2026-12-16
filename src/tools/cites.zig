@@ -7,6 +7,27 @@ pub const Source = struct {
     url: []const u8, // exactly as shown to the model (fetch_url's allow list matches it)
     domain: []const u8 = "",
     date: []const u8 = "", // published, YYYY-MM-DD when known
+    /// "/zinc/favicon/<domain>" when that site's icon is cached, else null (absent in JSON).
+    icon: ?[]const u8 = null,
+
+    pub fn jsonStringify(s: Source, j: anytype) !void {
+        try j.beginObject();
+        try j.objectField("n");
+        try j.write(s.n);
+        try j.objectField("title");
+        try j.write(s.title);
+        try j.objectField("url");
+        try j.write(s.url);
+        try j.objectField("domain");
+        try j.write(s.domain);
+        try j.objectField("date");
+        try j.write(s.date);
+        if (s.icon) |ic| if (ic.len > 0) {
+            try j.objectField("icon");
+            try j.write(ic);
+        };
+        try j.endObject();
+    }
 };
 
 pub const Cites = struct {
@@ -22,13 +43,21 @@ pub const Cites = struct {
     pub fn add(c: *Cites, a: std.mem.Allocator, s: Source) !Source {
         const k = try key(a, s.url);
         for (c.keys.items, c.list.items) |x, *e| if (std.mem.eql(u8, x, k)) {
-            if (e.title.len == 0 or std.mem.eql(u8, e.title, e.url)) e.title = s.title;
-            if (e.date.len == 0) e.date = s.date;
+            // Copy: s may point into a worker arena freed after the round (the new-entry path dupes too).
+            if (e.title.len == 0 or std.mem.eql(u8, e.title, e.url)) e.title = try a.dupe(u8, s.title);
+            if (e.date.len == 0) e.date = try a.dupe(u8, s.date);
+            if (e.icon == null and s.icon != null) e.icon = try a.dupe(u8, s.icon.?);
             return e.*;
         };
         var n = s;
         n.n = c.next();
         if (n.domain.len == 0) n.domain = domain(s.url);
+        // Own the strings: a parallel call's arena dies with the call (loop.runRound).
+        n.title = try a.dupe(u8, n.title);
+        n.url = try a.dupe(u8, n.url);
+        n.domain = try a.dupe(u8, n.domain);
+        n.date = try a.dupe(u8, n.date);
+        if (n.icon) |ic| n.icon = try a.dupe(u8, ic);
         try c.list.append(a, n);
         try c.keys.append(a, k);
         return n;
@@ -50,6 +79,7 @@ pub const Cites = struct {
             o.n = g.n;
             if (o.domain.len == 0) o.domain = g.domain;
             if (o.date.len == 0) o.date = g.date;
+            if (o.icon == null) o.icon = g.icon;
         }
         if (search.len > 0) {
             const ns = try a.alloc(usize, out.len);
@@ -117,20 +147,27 @@ fn renumber(a: std.mem.Allocator, s: []const u8, from: []const usize, to: []cons
     return out.items;
 }
 
-/// Lower case, single spaces.
+/// Lower case, single spaces, punctuation dropped: a near-duplicate query
+/// ("Newest LLM research!" vs "newest llm research") is the same search.
 fn norm(buf: []u8, s: []const u8) []const u8 {
     var n: usize = 0;
-    var it = std.mem.tokenizeAny(u8, s, " \t\r\n");
-    while (it.next()) |w| {
-        if (n + w.len + 1 > buf.len) break;
-        if (n > 0) {
+    for (s) |ch| {
+        if (std.ascii.isAlphanumeric(ch)) {
+            if (n + 1 > buf.len) break;
+            buf[n] = std.ascii.toLower(ch);
+            n += 1;
+        } else if (n > 0 and buf[n - 1] != ' ') {
+            if (n + 1 > buf.len) break;
             buf[n] = ' ';
             n += 1;
         }
-        for (w, buf[n..][0..w.len]) |ch, *o| o.* = std.ascii.toLower(ch);
-        n += w.len;
     }
-    return buf[0..n];
+    return std.mem.trimEnd(u8, buf[0..n], " ");
+}
+
+/// `norm` into a caller buffer (the loop's same-round duplicate check).
+pub fn normQuery(buf: []u8, s: []const u8) []const u8 {
+    return norm(buf, s);
 }
 
 /// The host without "www.".
@@ -216,9 +253,40 @@ test "one number per page across calls; tracking and arXiv versions folded" {
     try std.testing.expectEqualStrings("example.com/a?id=3", try key(a, "https://example.com/a/?id=3&utm_medium=m&ref=hn"));
     try c.searched(a, "Newest  LLM research", &.{ 1, 2 });
     try std.testing.expectEqual(@as(usize, 2), c.repeated("newest llm RESEARCH").?.len);
+    try std.testing.expect(c.repeated("  newest LLM research!! ") != null); // punctuation/space near-duplicate
+    try std.testing.expect(c.repeated("newest, llm research.") != null);
+    try std.testing.expect(c.repeated("newest llm papers") == null);
     try std.testing.expect(c.repeated("other") == null);
     try std.testing.expectEqualStrings("newest llm research", c.lastQuery());
     try std.testing.expectEqualStrings("host.org", domain("https://user@host.org:8080/x"));
+}
+
+test "add: a known URL's filled-in title/date outlive the caller's arena" {
+    const a = std.testing.allocator;
+    var c: Cites = .{};
+    var turn_arena = std.heap.ArenaAllocator.init(a);
+    defer turn_arena.deinit();
+    const ta = turn_arena.allocator();
+    _ = try c.add(ta, .{ .title = "", .url = "https://example.org/p" });
+    var call_arena = std.heap.ArenaAllocator.init(a);
+    const ca = call_arena.allocator();
+    const title = try ca.dupe(u8, "Real Title");
+    const date = try ca.dupe(u8, "2026-01-02");
+    const title_ptr = title.ptr;
+    const date_ptr = date.ptr;
+    _ = try c.add(ta, .{ .title = title, .date = date, .url = "https://www.example.org/p" });
+    call_arena.deinit();
+    // Reuse the freed block and poison it: a borrowed slice would now read garbage
+    // (the allocator is the test one, so the arena's blocks come back to it).
+    const reuse = try a.alloc(u8, 64);
+    defer a.free(reuse);
+    @memset(reuse, 'X');
+    const e = c.list.items[0];
+    // The stored slices must not be the freed call-arena ones...
+    try std.testing.expect(e.title.ptr != title_ptr);
+    try std.testing.expect(e.date.ptr != date_ptr);
+    try std.testing.expectEqualStrings("Real Title", e.title);
+    try std.testing.expectEqualStrings("2026-01-02", e.date);
 }
 
 test "merge: a call's own numbers become the turn's; only its markers follow" {
@@ -238,4 +306,19 @@ test "merge: a call's own numbers become the turn's; only its markers follow" {
     try std.testing.expectEqualStrings("https://www.a.org", m.sources[1].url); // as shown
     try std.testing.expectEqual(@as(usize, 3), c.next());
     try std.testing.expectEqualStrings("q one", c.lastQuery());
+}
+
+test "icon: kept across calls, absent from JSON when none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cites = .{};
+    const m = try c.merge(a, "[1] A\n", "[1] A", &.{.{ .n = 1, .title = "A", .url = "https://a.org/", .icon = "/zinc/favicon/a.org" }}, "");
+    try std.testing.expectEqualStrings("/zinc/favicon/a.org", m.sources[0].icon.?);
+    const m2 = try c.merge(a, "[1] A\n", "[1] A", &.{.{ .n = 1, .title = "A", .url = "https://www.a.org/" }}, "");
+    try std.testing.expectEqualStrings("/zinc/favicon/a.org", m2.sources[0].icon.?); // the turn's entry fills it in
+    const js = try std.json.Stringify.valueAlloc(a, &.{.{ .n = 1, .title = "A", .url = "https://a.org/", .domain = "a.org" }}, .{});
+    try std.testing.expect(std.mem.indexOf(u8, js, "icon") == null);
+    const js2 = try std.json.Stringify.valueAlloc(a, m.sources, .{});
+    try std.testing.expect(std.mem.indexOf(u8, js2, "\"icon\":\"/zinc/favicon/a.org\"") != null);
 }

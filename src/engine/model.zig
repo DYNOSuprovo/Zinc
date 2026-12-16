@@ -8,6 +8,7 @@ const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
 
 const moe = @import("moe.zig");
+pub const moe_mod = moe; // moe.zig itself (routeBiased, ZINC_ROUTE_BIAS)
 const state = @import("state.zig");
 const prefill_zig = @import("prefill.zig");
 
@@ -43,6 +44,7 @@ pub const LayerHook = state.LayerHook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const dflash = @import("dflash.zig");
+pub const drafter = @import("drafter.zig");
 pub const spec_mix = @import("spec_mix.zig");
 pub const taps = @import("taps.zig");
 pub const Session = @import("session.zig").Session;
@@ -54,6 +56,7 @@ pub const placement = @import("placement.zig");
 pub const ram_budget = @import("ram_budget.zig");
 pub const placement_mac = @import("placement_mac.zig");
 pub const kv_room = @import("kv_room.zig");
+pub const gen_limit = @import("gen_limit.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
@@ -79,6 +82,9 @@ pub const startup = @import("startup.zig");
 pub const trunk_cache = @import("trunk_cache.zig");
 pub const warm = @import("warm.zig");
 pub const xtier = @import("xtier.zig");
+pub const xtier3 = @import("xtier3.zig");
+pub const willneed = @import("willneed.zig");
+pub const pf_warm = @import("pf_warm.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -466,17 +472,27 @@ pub const Model = struct {
         hyper.pre(c, st, &self.mixer, st.x[0..H], null);
         st.pos += 1;
         if (!want_logits) return null;
-        return self.head(st, output);
+        return self.headLogits(st, output);
     }
 
-    /// Logits from st.x: all of them, or only `output`'s allowed ids.
-    fn head(self: *const Model, st: *State, output: ?RestrictedOutput) []const f32 {
+    /// Logits from st.x: all of them, or only `output`'s allowed ids. Public for an
+    /// exact-retry reuse (session.zig: the state already holds the whole prompt).
+    pub fn headLogits(self: *const Model, st: *State, output: ?RestrictedOutput) []const f32 {
         const start = st.decodeNow();
         defer st.timeDecode(.head, start);
         const H = self.cfg.hidden_size;
-        if (self.qch) |*q| q.applyOne(st.x[0..H]);
+        // correct a copy in st.y, never st.x: a snapshot saved after this head read
+        // (Session.endPrompt) would otherwise hold the corrected x and a restored
+        // exact retry would apply the correction a second time
+        var x = st.x[0..H];
+        if (self.qch) |*q| {
+            if (qch_mod.enabled()) {
+                @memcpy(st.y[0..H], st.x[0..H]);
+                q.applyOne(st.y[0..H]);
+                x = st.y[0..H];
+            }
+        }
         if (output) |o| {
-            const x = st.x[0..H];
             if (st.gpu != null) {
                 // The GPU projects all rows. Keep only the allowed logits for sampling.
                 st.matvec(self.lm_head, x, st.logits);
@@ -487,7 +503,7 @@ pub const Model = struct {
             return o.logits;
         }
         const lg = st.logits[0..self.lm_head.rows]; // an MTP head's draft vocabulary: fewer
-        st.matvec(self.lm_head, st.x[0..H], lg);
+        st.matvec(self.lm_head, x, lg);
         return lg;
     }
 
@@ -513,7 +529,7 @@ pub const Model = struct {
         if (!want_logits) return null;
         const t0 = ttft.now();
         defer ttft.add(.head, t0);
-        return self.head(st, output);
+        return self.headLogits(st, output);
     }
 
     /// One chunk, with an optional full vocabulary row for each input token.
@@ -538,6 +554,8 @@ pub const Model = struct {
 };
 
 test {
+    _ = @import("gen_limit.zig");
+    _ = @import("ktune.zig");
     _ = @import("xtier.zig");
     _ = @import("xtier_plan.zig");
     _ = @import("xtier_model.zig");
@@ -546,19 +564,23 @@ test {
     _ = @import("qch_dev.zig");
     _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");
+    _ = @import("parity_gpu_test.zig");
     _ = @import("q6_kernel_test.zig");
     _ = @import("q6_dispatch_test.zig");
     _ = @import("attn_fit.zig");
+    _ = @import("long_cost.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
     _ = @import("dflash.zig");
+    _ = @import("drafter.zig");
     _ = @import("spec_mix.zig");
     _ = @import("dflash_test.zig");
     _ = @import("taps.zig");
     _ = @import("gdn_round.zig");
     _ = @import("gdn_tree_test.zig");
     _ = @import("round_x_test.zig");
+    _ = @import("pf_xcache_test.zig");
     _ = @import("chain_test.zig");
     _ = @import("spec_cost.zig");
     _ = @import("spec_route.zig");
@@ -568,10 +590,14 @@ test {
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
     _ = @import("xroute_test.zig");
+    _ = @import("route_test.zig");
     _ = @import("xslab.zig");
     _ = @import("xadapt.zig");
     _ = @import("determinism_test.zig");
     _ = @import("handoff_test.zig");
+    _ = @import("split_test.zig");
+    _ = @import("tlsplit.zig");
+    _ = @import("tlsplit_test.zig");
     _ = @import("defer.zig");
     _ = @import("defer_run.zig");
     _ = @import("defer_test.zig");
@@ -579,6 +605,7 @@ test {
     _ = @import("prefetch_test.zig");
     _ = @import("route_stats.zig");
     _ = @import("route_trace.zig");
+    _ = @import("predict_trace.zig");
     _ = @import("xslots.zig");
     _ = @import("xsim_test.zig");
     _ = @import("xshares.zig");
@@ -596,13 +623,19 @@ test {
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");
     _ = @import("xpf_test.zig");
+    _ = @import("xpf_stage_test.zig");
     _ = @import("xhot.zig");
     _ = @import("xpf_cost.zig");
     _ = @import("pf_attn_test.zig");
+    _ = @import("prefill_vram_test.zig");
+    _ = @import("pf_sel_test.zig");
+    _ = @import("needle_test.zig");
     _ = @import("ttft_test.zig");
     _ = @import("ple_drop_test.zig");
     _ = @import("ple_gpu_test.zig");
     _ = @import("filemap.zig");
+    _ = @import("willneed.zig");
+    _ = @import("pf_warm.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");

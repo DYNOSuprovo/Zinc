@@ -142,11 +142,14 @@
 		['temperature', 'Temperature', 'Randomness; 0 always picks the likeliest token.'],
 		['top_p', 'Top P', 'Sample from the smallest set of tokens this likely in total.'],
 		['top_k', 'Top K', 'Sample from this many likeliest tokens.'],
+		['presence_penalty', 'Presence penalty', 'Penalise tokens already used once; 1.5 is Qwen\u2019s anti-repetition default (0 with tools). Empty: model default.'],
+		['frequency_penalty', 'Frequency penalty', 'Penalise each reuse of a token. Empty: model default.'],
+		['repetition_penalty', 'Repetition penalty', 'Multiplicative penalty for reused tokens; 1 turns it off. Empty: off.'],
 		['max_tokens', 'Max reply tokens', 'Stop a reply at this length.']
 	].map(([key, label, help]) => ({ help, key, label, placeholder: 'Default', type: SettingsFieldType.INPUT }));
 	const API_KEY: SettingsFieldConfig[] = [
 		{
-			help: 'Only needed from addresses that are neither this machine nor Tailscale.',
+			help: 'Not needed on this machine. Tailscale devices chat without it; history, settings and files need it.',
 			key: SETTINGS_KEYS.API_KEY,
 			label: 'API Key',
 			type: SettingsFieldType.INPUT

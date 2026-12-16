@@ -10,7 +10,7 @@ const Rows = @import("../kv/pages.zig").Rows;
 const checkGroups = @import("disk_cache.zig").checkGroups;
 const shutdown = @import("../sys/shutdown.zig");
 
-pub const version = 1;
+pub const version = 2;
 const io_buf = 8 << 20; // bytes per read or write call
 
 const Header = extern struct {
@@ -26,7 +26,11 @@ const Header = extern struct {
 
 /// The K and V tables of AttnState.tables() a codec uses.
 fn kvIdx(codec: KvCodec) [2]usize {
-    return if (codec == .nvfp4) .{ 4, 5 } else .{ 0, 1 };
+    return switch (codec) {
+        .bf16 => .{ 0, 1 },
+        .nvfp4 => .{ 4, 5 },
+        .int8 => .{ 6, 7 },
+    };
 }
 
 /// Buffered writes to a file, or to a list (tests).
@@ -88,8 +92,8 @@ pub fn write(s: *Sink, snap: *const Snapshot, tokens: []const u32, variant: u64)
             try s.int(tokens.len);
             try s.rows(&kv[ki[0]]);
             try s.rows(&kv[ki[1]]);
-            try s.int(kv[6].len);
-            try s.rows(&kv[6]);
+            try s.int(kv[8].len);
+            try s.rows(&kv[8]);
             try s.put(std.mem.sliceAsBytes(l.tail));
             try s.int(l.tail_n);
         }

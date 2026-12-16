@@ -1,7 +1,11 @@
 # Balanced calibration mix
 
-Calibration text for re-quantizing Zinc's routed experts (`scripts/recal.sh`). Not embedded in the
-binary and not the default: `src/cli/calib.txt` stays until the mix is measured on the real model.
+Calibration text for re-quantizing Zinc's routed experts (`scripts/recal.sh`, and `zn compile`'s
+default). This in-repo copy is the 40K-token seed; the default token count is 131072 (docs/04:
+measured prose KL 0.161 default -> 0.145 full 40K -> 0.127 at 128K). Bigger corpora are fetched
+on demand (not kept in git): `tools/calib/mix_fetch.py calib/mix-fetch --tokens 262144` then
+`tools/calib/mix_build.py calib/mix-fetch TOKENIZER_JSON OUTDIR --tokens 262144`; the build
+records sources, licenses and per-source sha256 in manifest.tsv.
 
 Why: `zn quant` keeps the first `--tokens` (16384) tokens of the `--text` files, and the first 16384
 tokens of `calib.txt` are Zinc's design docs only (no Zig, no prose, no chat, no math).
@@ -19,6 +23,9 @@ tokens of `calib.txt` are Zinc's design docs only (no Zig, no prose, no chat, no
 
 Each file rotates its sub-types (by relative position), so any prefix is mixed. With `--tokens 16384`
 and these weights each file holds at least twice its share (room for `--balance 2`).
+
+Seed file sha256 (prefix): chat 6d160d83f766d7c4, code 1220080210371166, math 9b47d44870feb951,
+multi 2c67f89d6bc62895, prose 2ed8beded19261fb, tools 7946627b76cf9be2.
 
 ## Sources and licences (per segment: `manifest.tsv`)
 

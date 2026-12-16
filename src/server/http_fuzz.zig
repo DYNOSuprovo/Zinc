@@ -1,7 +1,9 @@
 //! Fuzz targets for the server: raw bytes over a socket, the router, and what the
 //! formatters make of arbitrary model output.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const fuzz = @import("../fuzz.zig");
+const ctl = @import("../tok/ctl.zig");
 const http = @import("http.zig");
 const responses = @import("responses.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -23,14 +25,14 @@ pub const req_seeds = [_][]const u8{
 /// Send `in`, half-close, and collect the reply while connection() runs (a reader thread,
 /// so a long reply cannot block it).
 pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 {
-    var fds: [2]std.c.fd_t = undefined;
-    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    if (libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
+    defer _ = libc.close(fds[1]);
     const Reader = struct {
-        fn run(fd: std.c.fd_t, out: *std.ArrayList(u8)) void {
+        fn run(fd: libc.fd_t, out: *std.ArrayList(u8)) void {
             var buf: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &buf, buf.len);
+                const n = libc.read(fd, &buf, buf.len);
                 if (n <= 0) return;
                 out.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch return;
             }
@@ -39,22 +41,40 @@ pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![
     var reply: std.ArrayList(u8) = .empty;
     errdefer reply.deinit(std.testing.allocator);
     // a socket pair holds 8 KiB on macOS (~200 on Linux): make room, or the write blocks
-    var have: c_int = 0;
-    var sz: std.c.socklen_t = @sizeOf(c_int);
-    _ = std.c.getsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&have), &sz);
-    const want: c_int = @intCast(@min(in.len + 65536, 8 << 20));
-    if (want > have) for ([2]u32{ std.c.SO.SNDBUF, std.c.SO.RCVBUF }, [2]std.c.fd_t{ fds[1], fds[0] }) |o, fd| {
-        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, o, std.mem.asBytes(&want), @sizeOf(c_int));
-    };
-    const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
-    var off: usize = 0;
-    while (off < in.len) { // the socket buffer holds any fuzz input whole
-        const n = std.c.write(fds[1], in[off..].ptr, in.len - off);
-        if (n <= 0) break;
-        off += @intCast(n);
+    // (Windows: the pair is loopback TCP with autotuned buffers)
+    if (@import("builtin").os.tag != .windows) {
+        var have: c_int = 0;
+        var sz: std.c.socklen_t = @sizeOf(c_int);
+        _ = std.c.getsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&have), &sz);
+        const want: c_int = @intCast(@min(in.len + 65536, 8 << 20));
+        if (want > have) for ([2]u32{ std.c.SO.SNDBUF, std.c.SO.RCVBUF }, [2]std.c.fd_t{ fds[1], fds[0] }) |o, fd| {
+            _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, o, std.mem.asBytes(&want), @sizeOf(c_int));
+        };
     }
-    _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+    // Written (and half-closed) before connection() runs, as a client that sent it all; but
+    // from a thread, since the buffer can be short of the input (setsockopt is capped by
+    // net.core.wmem_max): a write still blocked after 2 s lets connection() start reading.
+    // The reader starts after that: on Windows a shutdown() waits out a recv() in progress.
+    const Writer = struct {
+        fn run(fd: libc.fd_t, bytes: []const u8, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = libc.write(fd, bytes[off..].ptr, bytes.len - off);
+                if (n <= 0) break;
+                off += @intCast(n);
+            }
+            _ = libc.shutdown(fd, libc.SHUT.WR);
+        }
+    };
+    var written: std.atomic.Value(bool) = .init(false);
+    const w = try std.Thread.spawn(.{}, Writer.run, .{ fds[1], in, &written });
+    const t0 = std.Io.Clock.awake.now(std.testing.io);
+    while (!written.load(.acquire) and t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() < 2000)
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
     http.connection(a, cfg, fds[0]); // closes fds[0]
+    w.join();
     t.join();
     return reply.toOwnedSlice(std.testing.allocator);
 }
@@ -159,7 +179,9 @@ fn outputTokenizer(gpa: std.mem.Allocator) ![]u8 {
     return b.toOwnedSlice(gpa);
 }
 
-fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
+fn formatOne(_: void, a: std.mem.Allocator, raw: []const u8) !void {
+    const in = try ctl.markAlloc(a, raw); // its tags as control tokens, as a marked decode has them
+    defer a.free(in);
     for ([_]*const fn (std.mem.Allocator, []const u8) anyerror![]u8{ http.formatOpenAiResponse, http.formatAnthropicResponse }) |f| {
         const s = try f(a, in);
         defer a.free(s);
@@ -173,7 +195,7 @@ fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
     const r = try responses.format(a, in, true, null, &.{}, .{});
     defer a.free(r);
     try fuzz.expectJson(a, r);
-    if (http.parseToolCallAlloc(a, in)) |p| {
+    if (http.parseToolCallAlloc(a, raw)) |p| {
         defer p.deinit(a);
         try fuzz.expectJson(a, p.arguments);
     } else |_| {}
@@ -191,7 +213,7 @@ fn expectSse(a: std.mem.Allocator, s: []const u8) !void {
 
 test "an OpenAI SSE tool-call chunk is valid JSON (it closed the choice twice)" {
     const a = std.testing.allocator;
-    const s = try http.formatOpenAiSse(a, "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>");
+    const s = try http.formatOpenAiSse(a, ctl.marked("<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"));
     defer a.free(s);
     try std.testing.expect(std.mem.indexOf(u8, s, "\"tool_calls\":[{") != null);
     try expectSse(a, s);
@@ -202,7 +224,7 @@ test "a tool argument cut inside a character stays JSON, so Anthropic keeps it" 
     const p = try http.parseToolCallAlloc(a, "<function=f>\n<parameter=x\xe6>\nab\xe6\x97\n</parameter>\n</function>");
     defer p.deinit(a);
     try std.testing.expectEqualStrings("{\"x\xef\xbf\xbd\": \"ab\xef\xbf\xbd\"}", p.arguments);
-    const s = try http.formatAnthropicResponse(a, "<tool_call>\n<function=f>\n<parameter=x>\n\xff\n</parameter>\n</function>\n</tool_call>");
+    const s = try http.formatAnthropicResponse(a, ctl.marked("<tool_call>\n<function=f>\n<parameter=x>\n\xff\n</parameter>\n</function>\n</tool_call>"));
     defer a.free(s);
     try std.testing.expect(std.mem.indexOf(u8, s, "\"input\":{\"x\": \"\xef\xbf\xbd\"}") != null);
 }

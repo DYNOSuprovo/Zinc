@@ -1,5 +1,6 @@
 //! `zn service install|uninstall|status|print`: `zn serve` as a systemd user service.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const resid = @import("../sys/resid.zig");
 
@@ -64,17 +65,27 @@ const usage =
     \\
 ;
 
+/// systemd exists only on Linux; elsewhere `zn service` explains itself and writes nothing.
+pub fn supported(tag: std.Target.Os.Tag) bool {
+    return tag == .linux;
+}
+
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const bad = @backingInt(config.ExitCode.usage);
+    if (!supported(@import("builtin").os.tag)) {
+        try out.writeAll("zn service needs systemd (Linux). On macOS or Windows run `zn serve` (or use launchd / Task Scheduler)\n");
+        try out.flush();
+        return bad;
+    }
     if (args.len == 0) {
         try out.writeAll(usage);
         try out.flush();
         return bad;
     }
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
+    const n = libc.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
     // the port zn serve would take (ZINC_PORT, config.json), so zn chat/status find it
     var o: Opts = .{ .exe = if (n > 0) exe_buf[0..@intCast(n)] else "zn", .port = @import("running.zig").servePort(io, a, home), .env_file = try std.fmt.allocPrint(a, "{s}/serve.env", .{data}) };
     var start = true;
@@ -85,12 +96,24 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
             start = false;
             continue;
         }
-        if (i + 1 >= args.len) return bad;
+        if (i + 1 >= args.len) {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        }
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch return bad else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch return bad else return bad;
+        if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        } else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        } else {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        }
     }
-    const cfg_home = if (std.c.getenv("XDG_CONFIG_HOME")) |x| std.mem.span(x) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
+    const cfg_home = if (libc.getenv("XDG_CONFIG_HOME")) |x| std.mem.span(x) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
     const dir = try std.fmt.allocPrint(a, "{s}/systemd/user", .{cfg_home});
     const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, unit_name });
     const cmd = args[0];
@@ -117,8 +140,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         _ = systemctl(io, a, &.{ "status", "--no-pager", unit_name });
         try lingerHint(io, a, out);
     } else {
-        try out.writeAll(usage);
-        try out.flush();
+        _ = try @import("cli_io.zig").badFlag(out, "service", cmd, usage);
         return bad;
     }
     try out.flush();
@@ -127,10 +149,26 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
 
 /// User services stop at logout and start at login unless lingering is on.
 fn lingerHint(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !void {
-    const user = std.mem.span(std.c.getenv("USER") orelse return);
+    const user = std.mem.span(libc.getenv("USER") orelse return);
     const p = try std.fmt.allocPrint(a, "/var/lib/systemd/linger/{s}", .{user});
     if (std.Io.Dir.cwd().access(io, p, .{})) |_| return else |_| {}
     try out.print("  to start at boot without logging in:  loginctl enable-linger {s}\n", .{user});
+}
+
+test "service install --port x names the flag and returns 1 before writing" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u8, 1), try run(testing.io, arena.allocator(), &.{ "install", "--port", "x" }, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "unknown flag '--port'") != null);
+}
+
+test "supported: systemd only on Linux" {
+    try std.testing.expect(supported(.linux));
+    try std.testing.expect(!supported(.macos));
+    try std.testing.expect(!supported(.windows));
 }
 
 test "unit text: restart policy, journal, escaping" {

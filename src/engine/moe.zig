@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Config = @import("config.zig").Config;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
@@ -10,6 +11,7 @@ const matvec = mat.matvec;
 const State = @import("state.zig").State;
 const Pool = @import("pool.zig").Pool;
 const route_trace = @import("route_trace.zig");
+const predict_trace = @import("predict_trace.zig");
 const math = @import("math.zig");
 const sigmoid = math.sigmoid;
 const silu = math.silu;
@@ -31,9 +33,18 @@ pub const Moe = struct {
 
 const max_k = 64;
 
+/// Layers whose routed experts run BF16 despite a quantized file (`zn kld
+/// --bf16-layer`, paired attribution; empty off). Checked in step and batch.
+pub var bf16_layers: []const usize = &.{};
+
+fn layerIsBf16(li: usize) bool {
+    for (bf16_layers) |l| if (l == li) return true;
+    return false;
+}
+
 /// ZINC_BF16_DOWN=1: with a qmat experts file, down stays BF16 (measures down's share of the KL).
 pub fn bf16Down() bool {
-    if (bf16_down == null) bf16_down = std.c.getenv("ZINC_BF16_DOWN") != null;
+    if (bf16_down == null) bf16_down = libc.getenv("ZINC_BF16_DOWN") != null;
     return bf16_down.?;
 }
 pub var bf16_down: ?bool = null;
@@ -46,6 +57,12 @@ fn exp(x: f32) f32 {
 
 pub fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
     selectTopK(logits, sel);
+    weightsOf(c, logits, sel, wts);
+}
+
+/// route's weights for a chosen set (sel ascending): exp(l - max) over the chosen sum
+/// (norm_topk_prob) or over every logit's, in order, as route always did.
+pub fn weightsOf(c: *const Config, logits: []const f32, sel: []const u32, wts: []f32) void {
     var max_l: f32 = -std.math.inf(f32);
     for (logits) |l| max_l = @max(max_l, l);
     var denom: f32 = 0.0;
@@ -56,6 +73,70 @@ pub fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void
         for (logits) |l| denom += exp(l - max_l);
     }
     for (wts) |*wt| wt.* /= denom;
+}
+
+/// ZINC_ROUTE_BIAS=<eps> (0: off, the default): prefer an expert already in VRAM when the
+/// router nearly ties. eps is a relative bound on the router scores (probabilities): a
+/// resident expert outside the top-k swaps in for the weakest non-resident one inside it
+/// while p_resident >= (1 - eps) * p_weak inside, i.e. l_res - l_weak >= log(1 - eps) on
+/// the logits. Repeated (strongest resident against weakest non-resident, ties as
+/// selectTopK's) until neither side qualifies; sel stays ascending and the weights are
+/// renormalized as route's. Off until measured on the real model (zn kld --route-bias).
+/// route_bias_override is the test/kld seam over the env.
+pub var route_bias_override: ?f32 = null;
+var route_bias_env: ?f32 = null;
+
+pub fn clampRouteBias(e: f32) f32 {
+    if (!std.math.isFinite(e) or e < 0) return 0;
+    return @min(e, 0.99);
+}
+
+pub fn routeBiasEps() f32 {
+    if (route_bias_override) |e| return clampRouteBias(e);
+    if (route_bias_env == null) {
+        route_bias_env = if (std.c.getenv("ZINC_ROUTE_BIAS")) |v| clampRouteBias(std.fmt.parseFloat(f32, std.mem.span(v)) catch 0) else 0;
+    }
+    return route_bias_env.?;
+}
+
+/// The near-tie swaps of routeBiased on an ascending sel (logits form): at most k swaps,
+/// each replacing the weakest non-resident inside with the strongest resident outside
+/// while their logits differ by at least log(1 - eps) (lower expert id wins a resident
+/// tie, higher loses a weakness tie -- ad_bias in matvec.cu does the same). The number
+/// of swaps. eps <= 0 changes nothing.
+pub fn biasSwap(logits: []const f32, sel: []u32, resident: []const bool, eps: f32) usize {
+    if (eps <= 0 or sel.len == 0) return 0;
+    const thr = std.math.log1p(-eps); // < 0: l_res - l_weak >= thr keeps p_res >= (1-eps) p_weak
+    var swaps: usize = 0;
+    while (swaps < sel.len) : (swaps += 1) {
+        var weak: ?usize = null;
+        for (sel) |e| {
+            if (resident[e]) continue;
+            if (weak == null or logits[e] <= logits[weak.?]) weak = e;
+        }
+        const w = weak orelse break;
+        var best: ?usize = null;
+        for (0..logits.len) |e| {
+            if (!resident[e] or std.mem.indexOfScalar(u32, sel, @intCast(e)) != null) continue;
+            if (best == null or logits[e] > logits[best.?]) best = e;
+        }
+        const b = best orelse break;
+        if (logits[b] - logits[w] < thr) break;
+        for (sel) |*e| if (e.* == w) {
+            e.* = @intCast(b);
+        };
+        std.mem.sort(u32, sel, {}, std.sort.asc(u32));
+    }
+    return swaps;
+}
+
+/// route, then the near-tie resident swaps (resident[e] of this layer), weights redone
+/// for the swapped set; eps <= 0 is route bit for bit. Returns the swaps.
+pub fn routeBiased(c: *const Config, logits: []const f32, sel: []u32, wts: []f32, resident: []const bool, eps: f32) usize {
+    route(c, logits, sel, wts);
+    const n = biasSwap(logits, sel, resident, eps);
+    if (n > 0) weightsOf(c, logits, sel, wts);
+    return n;
 }
 
 pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, out: []f32) void {
@@ -69,6 +150,7 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     // the router and the shared expert's input projections read the same x: one GPU trip
     st.matvecs(&.{ m.router, m.sh_gate, m.sh_up, m.sh_scale }, x, &.{ logits, st.moe_sg[0..S], st.moe_su[0..S], &scale });
     st.timeDecode(.shared_router, start);
+    if (st.ptrace) predict_trace.noteDraftX(x);
     routed(c, st, m, li, x, logits, out);
     const shared_start = st.decodeNow();
     sharedOut(c, st, m, scale[0], st.moe_y[0..H], out);
@@ -82,7 +164,7 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
     st.timeDecode(.shared_router, router_start);
     const routed_start = st.decodeNow();
     defer st.timeDecode(.routed, routed_start);
-    runExperts(c, st, m, x, st.moe_sel[0..n], st.moe_w[0..n], out);
+    runExpertsLi(c, st, m, li, x, st.moe_sel[0..n], st.moe_w[0..n], out);
 }
 
 /// Route one token: st.moe_sel/moe_w[0..returned] get the experts and their weights (after
@@ -92,6 +174,16 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
     var sel = st.moe_sel[0..top_k];
     var wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
+    // ZINC_ROUTE_BIAS: devstep hands this layer's VRAM-resident set over (st.route_resident
+    // with st.bias_li == li) before routing; every other caller leaves it unset, no swaps.
+    if (routeBiasEps() > 0 and st.bias_li == li) {
+        const n = biasSwap(logits, sel, st.route_resident, routeBiasEps());
+        if (n > 0) {
+            weightsOf(c, logits, sel, wts);
+            st.bias_swaps += n;
+        }
+    }
+    st.bias_li = null;
     if (st.routes) |g| g.put(li, 1, sel, top_k);
 
     if (st.trace) |tr| {
@@ -110,6 +202,7 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
         wts = wts[0..kept];
     }
     if (route_trace.on()) route_trace.add(c.layer_kinds.len, c.num_experts, top_k, li, 1, top_k, sel.len, sel, wts);
+    if (st.ptrace) predict_trace.layer(li, st.x[0..c.hidden_size], sel, wts);
     return sel.len;
 }
 
@@ -142,12 +235,59 @@ test "prune keeps the heaviest expert, not the first in expert order" {
     try std.testing.expectEqual(@as(u32, 2), sel2[0]);
 }
 
+test "route bias eps=0 is route bit for bit, and eps>0 only swaps within the bound" {
+    var cfg: Config = undefined;
+    cfg.top_k = 3;
+    cfg.norm_topk_prob = true;
+    const logits = [_]f32{ 5, 4, 3.9, 3.8, 0, 0 };
+    const resident = [_]bool{ false, false, false, true, true, false };
+    var sel0: [3]u32 = undefined;
+    var w0: [3]f32 = undefined;
+    route(&cfg, &logits, &sel0, &w0);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, &sel0);
+    var sel: [3]u32 = undefined;
+    var w: [3]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), routeBiased(&cfg, &logits, &sel, &w, &resident, 0));
+    try std.testing.expectEqualSlices(u32, &sel0, &sel);
+    try std.testing.expectEqualSlices(u8, @ptrCast(&w0), @ptrCast(&w));
+    // eps=0.1: only expert 3 (logit 3.8) is within 10% of the weakest chosen non-resident
+    // (expert 2, 3.9): exp(-0.1)=0.905 < 0.9? no: 0.905 > 0.9, it swaps; expert 4 (0) never does
+    try std.testing.expectEqual(@as(usize, 1), routeBiased(&cfg, &logits, &sel, &w, &resident, 0.1));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, &sel);
+    var sum: f32 = 0;
+    for (w) |x| sum += x;
+    try std.testing.expect(@abs(sum - 1.0) < 1e-6);
+    for (sel, w) |e, x| try std.testing.expectEqual(exp(logits[e] - 5) / (exp(0) + exp(-1) + exp(-1.2)), x);
+    // too small an eps, or nobody resident outside: no swap
+    try std.testing.expectEqual(@as(usize, 0), routeBiased(&cfg, &logits, &sel, &w, &resident, 0.05));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, &sel);
+    const none = [_]bool{ false, false, false, false, false, false };
+    try std.testing.expectEqual(@as(usize, 0), routeBiased(&cfg, &logits, &sel, &w, &none, 0.5));
+    // two swaps at once, and the norm-off weights stay route's (over every logit)
+    cfg.norm_topk_prob = false;
+    const res2 = [_]bool{ false, true, true, false, false, true };
+    const l2 = [_]f32{ 5, 4.95, 4.9, 4.8, 4.7, 4.85 };
+    try std.testing.expectEqual(@as(usize, 1), routeBiased(&cfg, &l2, &sel, &w, &res2, 0.2));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 5 }, &sel);
+    var all: f32 = 0;
+    for (l2) |l| all += exp(l - 5);
+    for (sel, w) |e, x| try std.testing.expectEqual(exp(l2[e] - 5) / all, x);
+    // malformed eps clamps to off (see routeBiasEps)
+    try std.testing.expectEqual(@as(f32, 0), clampRouteBias(-1));
+    try std.testing.expectEqual(@as(f32, 0), clampRouteBias(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0.99), clampRouteBias(2));
+}
+
 /// out = sum of wts[i] * expert sel[i](x).
 pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
+    runExpertsLi(c, st, m, std.math.maxInt(usize), x, sel, wts, out);
+}
+
+fn runExpertsLi(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const I = c.moe_inter;
 
-    const q = !st.bf16_experts and m.q_gate_up != null;
+    const q = !st.bf16_experts and !layerIsBf16(li) and m.q_gate_up != null;
     // only the bf16 experts stream from disk; quantized ones are meant to stay in RAM, and the
     // 16 madvise calls a layer cost real time
     if (st.prefetch and !q and (m.bp == null or st.bf16_experts)) for (sel) |e| {
@@ -160,7 +300,7 @@ pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, s
     const y = st.moe_y[0..H];
     const t0 = Gpu.now();
     defer st.expert_ns += Gpu.now() - t0;
-    if (m.bp != null and !st.bf16_experts) {
+    if (m.bp != null and !st.bf16_experts and !layerIsBf16(li)) {
         bpStep(c, st, m.bp.?, sel, x);
         for (wts, 0..) |wt, i| axpy(wt, st.moe_y[i * H ..][0..H], out);
     } else if (st.pool) |pool| {
@@ -233,6 +373,11 @@ pub const Batch = struct {
     saq: []align(64) i8,
     ssum: []i32,
     ssc: []f32,
+    /// xtier: true only when the caller is a real prefill chunk (prefill.run,
+    /// prefill_dev.run, coldread_bench). Decode batches (spec rounds, defer_rows,
+    /// batch.zig multi-stream) leave it false, keeping origin/main's decode
+    /// behaviour: their uses join counts (the decay clock), not pfcounts.
+    prefill: bool = false,
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
@@ -314,6 +459,7 @@ pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const router_start = st.decodeNow();
     routeBatch(c, li, b, n);
+    if (st.ptrace) predict_trace.batchLayer(st.allocator, li, x, b.sel, b.wts, n);
     if (st.routes) |g| g.put(li, n, b.sel, c.top_k);
     st.timeDecode(.shared_router, router_start);
     batchChosen(c, st, m, li, b, n, x, out);
@@ -367,7 +513,7 @@ fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batc
         }
     }
 
-    const q = !st.bf16_experts and m.q_gate_up != null;
+    const q = !st.bf16_experts and !layerIsBf16(li) and m.q_gate_up != null;
     const W = matmat.W;
     const wgu: W = if (q) .{ .q = m.q_gate_up.? } else .{ .m = m.gate_up };
     const wdn: W = if (q and !bf16Down()) .{ .q = m.q_down.? } else .{ .m = m.down };
@@ -381,7 +527,7 @@ fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batc
 
     if (out_) |o| @memset(o[0 .. n * H], 0);
     const t0 = Gpu.now();
-    if (m.bp != null and !st.bf16_experts) {
+    if (m.bp != null and !st.bf16_experts and !layerIsBf16(li)) {
         bpBatch(c, st, m.bp.?, b, n, x, out_, 0, E);
     } else for (0..E) |e| {
         const out = out_.?;
@@ -437,19 +583,47 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
             expertBp(j.c, j.bp, j.sel[i], j.aq, j.sum, j.scale, j.st.moe_gu[i * 2 * j.c.moe_inter ..][0 .. 2 * j.c.moe_inter], j.st.moe_y[i * j.c.hidden_size ..][0..j.c.hidden_size]);
         }
     };
-    // (timed by the caller, moe.step)
-    if (parts == null) parts = if (std.c.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
-    if (parts.? > 1) {
-        // each expert's rows in parts (zn bench experts, 8 threads: 2 beat 1 and 4)
-        bpx.experts(st.pool, bp, sel, aq[0..H], sum[0..na], scale[0..na], c.moe_inter, H, parts.?, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
+    // (timed by the caller, moe.step) The default follows THIS call's pool and expert count.
+    const dp = defaultParts(st.pool, sel.len);
+    const np = if (libc.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch dp else dp;
+    if (np > 1) {
+        bpx.experts(st.pool, bp, sel, aq[0..H], sum[0..na], scale[0..na], c.moe_inter, H, np, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
         return;
     }
+    @import("xtier.zig").note(bp, sel); // residency tiers count uses (bpx.experts notes its own)
     var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0..na], .scale = scale[0..na] };
     if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
 }
 
-/// Row ranges per expert in decode (ZINC_EXPERT_PARTS, default 2; 1 = one task an expert).
-var parts: ?usize = null;
+/// Row ranges per expert in decode (ZINC_EXPERT_PARTS overrides).
+/// Spreads nc CPU misses across all pool threads (capped at 8 parts for 5+ threads,
+/// 4 for <= 4 threads) so 1-4 misses do not leave most cores idle.
+fn defaultParts(pool: ?*@import("pool.zig").Pool, nc: usize) usize {
+    const p = pool orelse return 1;
+    if (p.threads.len == 0 or nc == 0) return 1;
+    const nt = p.threads.len + 1;
+    if (nt <= 4) return @min(4, (8 + nc - 1) / nc);
+    return @max(2, @min(8, (nt + nc - 1) / nc));
+}
+
+test "audit-parts: decode parts follow this call's pool and expert count" {
+    const P = @import("pool.zig").Pool;
+    const g1 = try P.create(std.testing.allocator, std.testing.io, 1);
+    defer g1.destroy();
+    const g4 = try P.create(std.testing.allocator, std.testing.io, 4);
+    defer g4.destroy();
+    const g8 = try P.create(std.testing.allocator, std.testing.io, 8);
+    defer g8.destroy();
+    // 4 threads and 8 threads: nc 0..8 -> parts
+    const w4 = [_]usize{ 1, 4, 4, 3, 2, 2, 2, 2, 1 };
+    const w8 = [_]usize{ 1, 8, 4, 3, 2, 2, 2, 2, 2 };
+    for (w4, w8, 0..) |e4, e8, nc| {
+        try std.testing.expectEqual(e4, defaultParts(g4, nc));
+        try std.testing.expectEqual(e8, defaultParts(g8, nc));
+        try std.testing.expectEqual(@as(usize, 1), defaultParts(g1, nc));
+        try std.testing.expectEqual(@as(usize, 1), defaultParts(null, nc));
+    }
+}
 
 /// One expert: y = down(silu(gate) * up) with int8 activations.
 fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, gu: []f32, y: []f32) void {
@@ -491,6 +665,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
         b: *const Batch,
         e_lo: usize,
         ids: ?[]const u16,
+        pf: bool,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             const e = if (j.ids) |d| d[i] else j.e_lo + i;
@@ -503,6 +678,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
             var sc: [N][*]const f32 = undefined;
             var yp: [N][*]f32 = undefined;
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
+            if (slots.len > 0 and !j.pf) @import("xtier.zig").noteDecode(j.bp, @intCast(e));
             while (slots.len > 0) {
                 const nt = @min(slots.len, N);
                 for (slots[0..nt], 0..) |slot, s| {
@@ -512,12 +688,12 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
                     sc[s] = j.b.scx[t * g ..].ptr;
                     yp[s] = j.b.slot_y[slot * HH ..].ptr;
                 }
-                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt]);
+                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt], if (j.pf) .prefill else .decode);
                 slots = slots[nt..];
             }
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids, .pf = b.prefill };
     const split = ids == null and (if (st.pool) |pl| bpSplit(c, pl, bp, b, n, e_lo, e_hi) else false);
     if (!split) if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
     const out = out_ orelse return; // the caller sums slot_y
@@ -560,6 +736,7 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
         list: []const u16,
         per: usize,
         down: bool,
+        pf: bool,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             const HH = j.c.hidden_size;
@@ -571,7 +748,9 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
             const t0 = m.n_row_tiles * part / j.per;
             const t1 = m.n_row_tiles * (part + 1) / j.per;
             if (t0 == t1) return;
-            if (!j.down and part == 0) @import("xtier.zig").note(j.bp, &.{@as(u32, e)});
+            if (!j.down and part == 0) {
+                if (j.pf) @import("xtier.zig").notePrefill(j.bp, @as(u32, e)) else @import("xtier.zig").noteDecode(j.bp, @as(u32, e));
+            }
             const sub = m.tiles(t0, t1);
             const g = bpx.actGroups(HH);
             const g2 = bpx.actGroups(II);
@@ -598,7 +777,7 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
             if (nt >= bpx.gemm_min) bpx.xmat.gemm(&sub, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]) else for (0..nt) |s| bpx.xmat.gemv(&sub, ap[s], sp[s], sc[s], yp[s]);
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false, .pf = b.prefill };
     pl.run(na * per, &job, Job.work);
     const g2 = bpx.actGroups(I);
     for (list[0..na]) |e| for (b.order[b.start[e]..b.start[e + 1]]) |slot| {

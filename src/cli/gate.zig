@@ -1,5 +1,6 @@
 //! zn gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -10,12 +11,29 @@ pub const report = @import("gate_report.zig");
 
 const usage =
     \\usage: zn gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
-    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N]
+    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N] [--long] [--prefill N]
     \\  Compares the model with each REFS/<set>.logits (from zn kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
-    \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
+    \\  --long: like the flag says, long references (0-16K positions): wanted sets default to
+    \\  longprose/longneedle and every set is also judged per position bucket (0-1k, 1-4k,
+    \\  4-16k, 16k+) so loss that grows with context fails visibly. --long also reports
+    \\  buckets on short sets when combined with --thresholds naming them.
+    \\  A reference whose own perplexity on its text exceeds 100 (max_ref_ppl) is refused:
+    \\  it is stale or was not saved from the BF16 model over that text. Regenerate (docs/04).
+    \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run (incl. a refused reference).
+    \\  --route-bias EPS: ZINC_ROUTE_BIAS for this run (compare eps against the gates).
+    \\  --prefill N: the first N tokens go in as a prompt (the GPU-resident prefill, as serving
+    \\  runs it: st.trunk is set), the rest are scored step by step from the last of them.
     \\
 ;
+
+pub const long_sets = [_][]const u8{ "longprose", "longneedle" };
+
+fn textName(set: []const u8) []const u8 {
+    if (std.mem.eql(u8, set, "longprose")) return "long";
+    if (std.mem.eql(u8, set, "longneedle")) return "longneedle";
+    return set;
+}
 
 /// Compare the model with each reference, from a fresh state each. Caller frees the results.
 pub fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, fp: u64, refs: []const []const u8, progress: ?kld.Progress) ![]kld.Result {
@@ -50,11 +68,40 @@ pub fn pleCodec(model: *const engine.Model) []const u8 {
     return "bf16";
 }
 
-/// The trunk weights in VRAM: int8 or bf16 (gpu_opt picks by free VRAM; changes KL).
-pub fn gpuWeights(gpu: ?*engine.Gpu) []const u8 {
+/// The trunk weights in VRAM: bf16, int8, or tiered (hyper and GDN bf16 beside int8
+/// elsewhere; picks by free VRAM; changes KL). Only matrices resident on the GPU count:
+/// what upload left on the CPU is Meta.trunk_cpu_bytes.
+pub fn gpuWeights(model: *const engine.Model, gpu: ?*engine.Gpu) []const u8 {
     const g = gpu orelse return "n/a (cpu)";
-    for (g.regions.items) |r| if (r.q8) return "int8";
-    return "bf16";
+    var list: std.ArrayList(@import("../engine/mat.zig").Mat) = .empty;
+    defer list.deinit(g.gpa);
+    engine.offload.collect(g.gpa, &list, model, false) catch {
+        for (g.regions.items) |r| if (r.q8) return "int8";
+        return "bf16";
+    };
+    var saw_q8 = false;
+    var other_q8 = false;
+    var hg_bf16 = false;
+    for (list.items) |m| {
+        const q8 = g.residentQ8(m) orelse continue;
+        const c = engine.gpu_prec.classOf(model, m);
+        const hg = if (c) |cl| engine.gpu_prec.inList("hyper,gdn", cl) else false;
+        if (q8) {
+            saw_q8 = true;
+            if (!hg and c != .router) other_q8 = true;
+        } else if (hg) {
+            hg_bf16 = true;
+        }
+    }
+    if (!saw_q8) return "bf16";
+    if (other_q8 and hg_bf16) return "tiered";
+    return "int8";
+}
+
+/// --prefill N > 0 scores after the GPU prefill path, as serving does: st.trunk is set
+/// (kld.zig does the same). Without it the prefill runs on the host.
+pub fn setTrunkForPrefill(st: *engine.State, dev: ?*engine.devstep.Dev, prefill: usize) void {
+    if (prefill > 0) st.trunk = dev;
 }
 
 /// Size, header and samples across the file: cheap, and changes with any rebuild.
@@ -67,34 +114,62 @@ pub fn expertsFingerprint(bytes: []const u8) u64 {
 }
 
 fn commit(io: std.Io, arena: std.mem.Allocator) []const u8 {
-    if (std.c.getenv("ZINC_COMMIT")) |v| return std.mem.span(v);
+    if (libc.getenv("ZINC_COMMIT")) |v| return std.mem.span(v);
     const r = std.process.run(arena, io, .{ .argv = &.{ "git", "describe", "--always", "--dirty", "--abbrev=40" } }) catch return "unknown";
     const s = std.mem.trim(u8, r.stdout, " \n");
     return if (r.term == .exited and r.term.exited == 0 and s.len > 0) s else "unknown";
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto" } = .{};
+    const sc = engine.placement.current;
+    const sm = engine.placement.mtp_pending;
+    const sa = @import("../engine/attn_dev.zig").max_cap;
+    defer {
+        engine.placement.current = sc;
+        engine.placement.mtp_pending = sm;
+        @import("../engine/attn_dev.zig").max_cap = sa;
+    }
+    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto", route_bias: ?f32 = null, long: bool = false, prefill: usize = 0 } = .{};
+    // --long is a bare flag among pairs: pull it out first
+    var filtered: std.ArrayList([]const u8) = .empty;
+    defer filtered.deinit(gpa);
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--long")) o.long = true else try filtered.append(gpa, a);
+    }
+    const fargs = filtered.items;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var gpu_spec: gpu_opt.Spec = .{};
     var i: usize = 0;
-    while (i + 1 < args.len) : (i += 2) {
-        const a = args[i];
-        const v = args[i + 1];
+    while (i + 1 < fargs.len) : (i += 2) {
+        const a = fargs[i];
+        const v = fargs[i + 1];
         if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--refs")) o.refs = v else if (std.mem.eql(u8, a, "--json")) o.json = v else if (std.mem.eql(u8, a, "--thresholds")) o.th = v else if (std.mem.eql(u8, a, "--threads")) {
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
             o.gpu = v;
-        } else return bad(out);
+        } else if (std.mem.eql(u8, a, "--route-bias")) {
+            o.route_bias = engine.moe_mod.clampRouteBias(std.fmt.parseFloat(f32, v) catch return bad(out));
+        } else if (std.mem.eql(u8, a, "--prefill")) {
+            o.prefill = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else return badFlag(out, a);
     }
-    if (i != args.len or o.model == null or o.refs == null) return bad(out);
+    if (i != fargs.len or o.model == null or o.refs == null) return bad(out);
+    const saved_prefill = kld.prefill_n;
+    kld.prefill_n = o.prefill;
+    defer kld.prefill_n = saved_prefill;
 
-    const th: check.Thresholds = if (o.th) |p| blk: {
-        const txt = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1 << 20)) catch return failMsg(out, "cannot read '{s}'", p);
-        break :blk check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
-    } else .{};
+    const th: check.Thresholds = blk: {
+        var t: check.Thresholds = if (o.th) |p| blk2: {
+            const txt = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1 << 20)) catch return failMsg(out, "cannot read '{s}'", p);
+            break :blk2 check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
+        } else .{};
+        if (o.long and o.th == null) t.sets = &long_sets;
+        break :blk t;
+    };
 
+    if (o.route_bias) |e| engine.moe_mod.route_bias_override = e;
+    defer engine.moe_mod.route_bias_override = null;
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
@@ -127,6 +202,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (kld.refIds(r.*, model.cfg.vocab_size, fp) == null) return failMsg(out, "'{s}' is not reference logits for this model", p.*);
     }
 
+    // Refuse absurd references from the mapped files, before the model run.
+    for (names.items, paths, refs) |n, p, r| {
+        const rp = kld.refPplOf(r, model.cfg.vocab_size, fp) orelse return failMsg(out, "'{s}' is not reference logits for this model", p);
+        if (rp > th.max_ref_ppl or !std.math.isFinite(rp)) {
+            try out.print("zn gate: '{s}' (set '{s}') refused: the reference's own perplexity on its text is {d:.1} (limit {d:.0}) -- stale or wrong reference; regenerate with `zn kld --save` on the raw BF16 model over tools/gate/{s}.txt (see docs/04)\n", .{ p, n, rp, th.max_ref_ppl, textName(n) });
+            try out.flush();
+            return fail(out);
+        }
+    }
+
     var st = try engine.State.init(gpa, &model);
     defer st.deinit();
     const pool = try engine.Pool.create(gpa, io, threads);
@@ -135,13 +220,23 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     st.prefetch = true;
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
+    const trunk_cpu_bytes = gpu_opt.pending.missing;
     st.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
+    setTrunkForPrefill(&st, dev, o.prefill);
 
     const rs = try measure(gpa, &model, &st, fp, refs, .{ .io = io, .out = out });
     defer freeResults(gpa, rs);
+    for (rs, names.items, paths) |r, n, p| {
+        const rp = r.refPpl();
+        if (rp > th.max_ref_ppl or !std.math.isFinite(rp)) {
+            try out.print("zn gate: '{s}' (set '{s}') refused: the reference's own perplexity on its text is {d:.1} (limit {d:.0}) -- stale or wrong reference; regenerate with `zn kld --save` on the raw BF16 model over tools/gate/{s}.txt (see docs/04)\n", .{ p, n, rp, th.max_ref_ppl, textName(n) });
+            try out.flush();
+            return 4;
+        }
+    }
     const rep = try check.build(arena, gpa, names.items, paths, rs, &th);
     const meta: report.Meta = .{
         .commit = commit(io, arena),
@@ -152,9 +247,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .kv = @tagName(st.kv_codec),
         .ple = pleCodec(&model),
         .act8 = if (gpu) |g| (if (g.act8) "on" else "off") else "n/a (cpu)",
-        .gpu_weights = gpuWeights(gpu),
+        .gpu_weights = gpuWeights(&model, gpu),
+        .prefill = o.prefill,
+        .trunk_cpu_bytes = trunk_cpu_bytes,
         .gpu = if (gpu != null) o.gpu else "off",
         .threads = threads,
+        .route_bias = engine.moe_mod.routeBiasEps(),
         .thresholds_file = o.th orelse "built-in",
     };
     try report.writeText(out, &meta, &rep);
@@ -175,6 +273,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "gate", flag, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {

@@ -114,28 +114,48 @@ pub fn decodeRow(row: []const u8, out: []f32) void {
     decode(row[0 .. n / 2], row[n / 2 ..][0 .. n / blk], rowG(row), out);
 }
 
-const V16 = @Vector(16, f32);
+pub const V16 = @Vector(16, f32);
 
-/// The 16 E2M1 values of one block, unscaled.
-fn block(q: *const [blk / 2]u8) V16 {
-    var v: [blk]f32 = undefined;
-    for (q, 0..) |b, j| {
-        v[2 * j] = e2m1Decode(@truncate(b));
-        v[2 * j + 1] = e2m1Decode(@truncate(b >> 4));
+const U16 = @Vector(16, u32);
+
+/// The 16 E2M1 values of one block, unscaled: e2m1Decode's values built as f32 bits in
+/// SIMD lanes (exponent e = m >> 1, mantissa bit m & 1; e = 0 is 0 or 0.5), not one by one.
+pub fn block(q: *const [blk / 2]u8) V16 {
+    const b: @Vector(8, u8) = q.*;
+    const lo = b & @as(@Vector(8, u8), @splat(15));
+    const hi = b >> @as(@Vector(8, u3), @splat(4));
+    const c: @Vector(16, u8) = @shuffle(u8, lo, hi, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+    const u: U16 = c;
+    const m = u & @as(U16, @splat(7));
+    const e = m >> @as(@Vector(16, u5), @splat(1));
+    const mb = m & @as(U16, @splat(1));
+    const norm = ((e + @as(U16, @splat(126))) << @as(@Vector(16, u5), @splat(23))) | (mb << @as(@Vector(16, u5), @splat(22)));
+    const sub = mb * @as(U16, @splat(126 << 23));
+    const sign = (u & @as(U16, @splat(8))) << @as(@Vector(16, u5), @splat(28));
+    return @bitCast(@select(u32, e > @as(U16, @splat(0)), norm, sub) | sign);
+}
+
+test "block decodes every byte as e2m1Decode does, signed zeros included" {
+    for (0..256) |x| {
+        const q: [8]u8 = @splat(@intCast(x));
+        const v: [16]f32 = block(&q);
+        for (0..8) |j| {
+            try t.expectEqual(@as(u32, @bitCast(e2m1Decode(@truncate(x)))), @as(u32, @bitCast(v[2 * j])));
+            try t.expectEqual(@as(u32, @bitCast(e2m1Decode(@truncate(x >> 4)))), @as(u32, @bitCast(v[2 * j + 1])));
+        }
     }
-    return v;
 }
 
 /// a . decodeRow(row) without decoding the row to memory.
 pub fn dotRow(a: []const f32, row: []const u8) f32 {
     const n = a.len;
     const s = row[n / 2 ..][0 .. n / blk];
-    var sum: f32 = 0;
+    var acc: V16 = @splat(0); // one reduce a row, not one a block
     for (s, 0..) |sb, b| {
         const p = @as(V16, a[b * blk ..][0..blk].*) * block(row[b * blk / 2 ..][0 .. blk / 2]);
-        sum += @reduce(.Add, p) * fp8.decode(sb);
+        acc += p * @as(V16, @splat(fp8.decode(sb)));
     }
-    return sum * rowG(row);
+    return @reduce(.Add, acc) * rowG(row);
 }
 
 /// y += w * decodeRow(row).

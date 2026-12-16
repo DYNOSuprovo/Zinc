@@ -38,6 +38,8 @@ pub fn shardPath(buf: []u8, dir: []const u8, s: mf.Shard) ![]const u8 {
 
 pub const Report = struct {
     shards: usize = 0,
+    /// Shards actually re-hashed from disk (the rest were already hash-checked this run).
+    rehashed: usize = 0,
     bytes: u64 = 0,
     manifest_sha256: [64]u8 = undefined,
     /// Optional components of the manifest that are not installed.
@@ -46,7 +48,16 @@ pub const Report = struct {
 };
 
 /// `allow_missing`: an optional component (vision, mtp) may be left out whole.
-pub const Options = struct { allow_missing: bool = false };
+/// `fresh` (by shard index) marks shards hash-checked against the manifest in this
+/// run (e.g. hashed while downloading in pull): they are size-checked, not re-hashed.
+/// Empty hashes everything. `on_rehash` fires per shard hashed from disk (tests count reads).
+pub const Options = struct {
+    allow_missing: bool = false,
+    fresh: []const bool = &.{},
+    on_rehash: ?*const fn (usize) void = null,
+    /// Set to the shard index when `checkShard` finds a hash mismatch (pull refetches it).
+    damaged: ?*?u32 = null,
+};
 
 pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io.Writer) !Report {
     return verifyWith(io, gpa, dir, .{}, log);
@@ -76,9 +87,22 @@ pub fn verifyWith(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, o: Option
     for (use) |u| n += @intFromBool(u);
     const buf = try gpa.alloc(u8, 4 << 20);
     defer gpa.free(buf);
-    for (m.shards, use) |s, u| {
+    for (m.shards, use, 0..) |s, u, si| {
         if (!u) continue;
-        try checkShard(io, dir, s, buf);
+        if (o.fresh.len == m.shards.len and o.fresh[si]) {
+            try checkSize(io, dir, s);
+        } else {
+            if (o.on_rehash) |h| h(si);
+            checkShard(io, dir, s, buf) catch |e| {
+                if (e == error.HashMismatch) {
+                    if (o.damaged) |dp| {
+                        dp.* = @intCast(si);
+                    }
+                }
+                return e;
+            };
+            r.rehashed += 1;
+        }
         r.shards += 1;
         r.bytes += s.bytes;
         if (log) |w| {
@@ -90,6 +114,21 @@ pub fn verifyWith(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, o: Option
     if (mf.component(m, "experts")) |c| for (c.entries) |*e| if (e.kind == .q4zb) try checkExperts(io, dir, m, e);
     try stamp.write(io, gpa, dir, pkg.raw, m, set); // loading checks this instead of the hashes
     return r;
+}
+
+/// Existence and size only, for a shard already hash-checked this run.
+fn checkSize(io: std.Io, dir: []const u8, s: mf.Shard) !void {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try shardPath(&pb, dir, s);
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
+        diag.set("shard {s} is missing", .{s.sha256});
+        return error.MissingShard;
+    };
+    defer f.close(io);
+    if ((try f.stat(io)).size != s.bytes) {
+        diag.set("shard {s} has the wrong size", .{s.sha256});
+        return error.ShardSize;
+    }
 }
 
 fn checkShard(io: std.Io, dir: []const u8, s: mf.Shard, buf: []u8) !void {
@@ -133,7 +172,7 @@ fn checkExperts(io: std.Io, dir: []const u8, m: *const mf.Manifest, e: *const mf
     const h = std.mem.bytesToValue(bpx.Header, &hb);
     var fp: [16]u8 = undefined;
     _ = std.fmt.bufPrint(&fp, "{x:0>16}", .{h.fingerprint}) catch unreachable;
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != @as(u32, if (q.plan != null) 2 else 1) or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 3) or (h.version == 1) != (q.plan == null) or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or
         h.layers != q.layers or h.experts != q.experts or h.hidden != q.hidden or h.inter != q.inter or
         !std.mem.eql(u8, &fp, q.fingerprint)) return badExperts();
     // rotation and formats as the manifest says (validated: the layout parses)

@@ -42,5 +42,5 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 
 ## Known unknowns in the numbers
 
-- Measured now: decode best 30.9 tok/s, prefill 65 tok/s at 1,275 tokens, experts KL 0.108. Still estimates: anything at long context, any GPU expert cache, DDR5 GB/s at 6000 MT/s.
+- Measured night of 2026-12-08/09 (RTX 3070 Ti 8 GB + Ryzen 9700X + 30 GB DDR5, median of 3): short-context decode chat 84-88, code 82-85, prose 91-97 tok/s; agentic coding runs median 62-64 tok/s; prefill ~2,600 tok/s at 8K. (2026-12-06 then: decode best 30.9 tok/s, prefill 65 tok/s at 1,275 tokens; experts KL 0.108.) Still estimates: anything at long context, any GPU expert cache, DDR5 GB/s at 6000 MT/s.
 - ~~Expert-hit skew is still assumed, not measured.~~ Measured 2026-12-06: concentrated (open item 3). The cache hit rate at the planned size is still unmeasured; no VRAM for it here.

@@ -6,6 +6,8 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const File = std.Io.File;
 const fd_t = std.c.fd_t;
+const win = builtin.os.tag == .windows;
+const bw = @import("../sys/beneath_win.zig");
 
 const How = extern struct { flags: u64, mode: u64, resolve: u64 };
 const no_magiclinks = 0x02;
@@ -79,11 +81,13 @@ fn regular(io: std.Io, fd: fd_t) !File {
 }
 
 pub fn openRead(io: std.Io, dir: std.Io.Dir, rel: []const u8) !File {
+    if (win) return bw.openRead(io, dir, rel);
     return regular(io, try open2(dir.handle, rel, .read));
 }
 
 /// Create (or truncate) `rel`, making its parent directories, all beneath `dir`.
 pub fn create(io: std.Io, dir: std.Io.Dir, rel: []const u8) !File {
+    if (win) return bw.create(io, dir, rel);
     var i: usize = 0;
     while (std.mem.indexOfScalarPos(u8, rel, i, '/')) |s| : (i = s + 1) {
         if (s == i) continue;
@@ -102,6 +106,7 @@ pub fn create(io: std.Io, dir: std.Io.Dir, rel: []const u8) !File {
 }
 
 test "symlinks out of the directory and FIFOs are refused" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: symlinks need privilege, no FIFOs
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -1,4 +1,6 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const Format = engine.qmat.Format;
@@ -66,9 +68,12 @@ pub fn needRaw(ckpt: *const engine.Checkpoint, what: []const u8, out: *std.Io.Wr
 }
 
 /// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
+/// A missing model points at `zn pull` (the ready-made package), not only at `zn setup`.
 pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *engine.Checkpoint, out: *std.Io.Writer) !engine.Model {
     ckpt.* = open(io, gpa, dir) catch |e| {
+        const absent = !mount.isPackage(io, dir);
         try out.print("zn: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), engine.diag.last });
+        if (absent) try out.print("zn: no model there: `zn pull` downloads the ready-made package (no 104 GiB checkpoint or quant run needed), or `zn setup` for the raw checkpoint\n", .{});
         return e;
     };
     errdefer ckpt.deinit();
@@ -100,7 +105,7 @@ pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, 
 /// ZINC_PLE_CODEC=q8|q8g128|q4 (q8 is q8g32): BF16 PLE rows go through that codec as read,
 /// the values a package with those tables gives (so zn kld can compare without one).
 fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
-    const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
+    const v = std.mem.span(libc.getenv("ZINC_PLE_CODEC") orelse return);
     if (v.len == 0 or std.mem.eql(u8, v, "bf16")) return;
     const codec = rowq.Codec.parse(v) orelse {
         try out.print("zn: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
@@ -139,7 +144,7 @@ test extractCodecs {
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
 pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     return std.fmt.allocPrint(a, "{s}/{s}/cache/ple", .{ home, config.dataDirName(io, home) });
 }
 
@@ -147,7 +152,7 @@ pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
 /// for these rows (extractCodecs).
 fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
     var buf: [2]?rowq.Codec = undefined;
-    const codecs = extractCodecs(&buf, std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse ""));
+    const codecs = extractCodecs(&buf, std.mem.span(libc.getenv("ZINC_PLE_CODEC") orelse ""));
     const dir = pleDir(io, arena) catch return;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
     for (m.layers) |*l| if (l.ple) |*p| for (codecs) |codec| {
@@ -173,12 +178,12 @@ fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m:
 /// kept in RAM, and decode's read-ahead threads.
 fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
     var mb: usize = 512;
-    if (std.c.getenv("ZINC_PLE_CACHE_MB")) |v| {
+    if (libc.getenv("ZINC_PLE_CACHE_MB")) |v| {
         mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch {
             try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
             return error.InvalidArgument;
         };
-    } else if (engine.ram_budget.request != null) {
+    } else if (engine.ram_budget.effective() != null) {
         mb = try plePlanned(out);
     } else {
         const avail = availableRam(io);
@@ -198,7 +203,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
 /// else ~/.zinc/models/experts.q4x when it exists.
 pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
     if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const home = std.mem.span(libc.getenv("HOME") orelse return null);
     const p = std.fmt.allocPrint(arena, "{s}/{s}/models/experts.q4x", .{ home, config.dataDirName(io, home) }) catch return null;
     std.Io.Dir.cwd().access(io, p, .{}) catch return null;
     return p;
@@ -208,6 +213,8 @@ pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]c
 /// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
 /// has none, so it refuses that).
 pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    const saved_ram = engine.placement.ram_free;
+    defer engine.placement.ram_free = saved_ram;
     if (engine.placement.ram_free == null) engine.placement.ram_free = nonZero(availableRam(io));
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
@@ -224,7 +231,7 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint
 /// Map an experts file from `zn quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
 pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
-    const mapped = ckpt.mapFile(io, path) catch |e| {
+    const mapped = ckpt.mapFileExperts(io, path) catch |e| {
         try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
@@ -236,10 +243,12 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
 /// qch-train sets it: the experts' own outputs, without a correction head.
 pub var qch_off = false;
 
-/// The correction head `<experts>.qch` (engine/qch.zig), when present and ZINC_QCH is not 0.
+/// The correction head `<experts>.qch` (engine/qch.zig) beside the experts, when present.
+/// Loaded whenever present (except qch-train's qch_off): ZINC_QCH is read per forward
+/// (qch.zig enabled()), so kld paired mode can flip it between candidates.
 fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, xbytes: []const u8, out: *std.Io.Writer) !void {
     m.qch = null;
-    if (qch_off or !engine.qch_mod.enabled()) return;
+    if (qch_off) return;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const qp = std.fmt.bufPrint(&buf, "{s}.qch", .{path}) catch return;
     std.Io.Dir.cwd().access(io, qp, .{}) catch return;
@@ -251,13 +260,68 @@ fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const 
         try out.print("zn: '{s}' is not a correction head for these experts ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
         return e;
     };
-    try out.print("zn: correction head from {s}: rank {d}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "" });
+    try out.print("zn: correction head from {s}: rank {d}{s}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "", if (engine.qch_mod.enabled()) "" else " (ZINC_QCH=0: off)" });
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or
 /// mapped (zn bench model).
 pub var experts_mode: []const u8 = "none";
 pub var experts_bytes: []const u8 = &.{};
+
+/// The ledger's `experts` row (mem.zig): the RAM tier's resident part (a whole copy has
+/// tiers too), what a copy without them has moved, or locked file pages (not anonymous).
+fn expertsHeld() @import("../mem/mem.zig").Held {
+    const w = engine.warm;
+    const copying = w.busy(); // (a background copy: done_bytes have moved so far)
+    const moved = w.done_bytes.load(.acquire);
+    if (engine.xtier.current) |t| {
+        const r = t.resident.load(.acquire);
+        return .{ .bytes = if (copying) @min(r, moved) else r, .note = "RAM tier" };
+    }
+    if (std.mem.eql(u8, experts_mode, "ram")) return .{ .bytes = if (copying) moved else experts_bytes.len, .note = "copied" };
+    if (std.mem.eql(u8, experts_mode, "locked")) return .{ .bytes = experts_bytes.len, .anon = false, .note = "locked file pages" };
+    return .{ .bytes = 0, .anon = false, .note = "file-mapped: the page cache" };
+}
+
+test "ledger: the experts probe, for a tier, a copy under way and done, locked and mapped pages" {
+    const w = engine.warm;
+    const saved = .{ engine.xtier.current, w.phase.load(.monotonic), w.done_bytes.load(.monotonic), experts_mode, experts_bytes };
+    defer {
+        engine.xtier.current = saved[0];
+        w.phase.store(saved[1], .monotonic);
+        w.done_bytes.store(saved[2], .monotonic);
+        experts_mode = saved[3];
+        experts_bytes = saved[4];
+    }
+    const file: [4096]u8 = @splat(0);
+    experts_bytes = &file;
+    engine.xtier.current = null;
+    w.phase.store(.idle, .monotonic);
+    // mapped: the page cache's, not zn's anonymous bytes
+    experts_mode = "mapped";
+    try std.testing.expectEqual(@as(u64, 0), expertsHeld().bytes);
+    try std.testing.expect(!expertsHeld().anon);
+    // locked file pages: all of them, not anonymous
+    experts_mode = "locked";
+    try std.testing.expectEqual(@as(u64, 4096), expertsHeld().bytes);
+    try std.testing.expect(!expertsHeld().anon);
+    // a copy: what has moved while it runs, then all of it (anonymous)
+    experts_mode = "ram";
+    w.done_bytes.store(1000, .monotonic);
+    w.phase.store(.experts, .monotonic);
+    try std.testing.expectEqual(@as(u64, 1000), expertsHeld().bytes);
+    try std.testing.expect(expertsHeld().anon);
+    w.phase.store(.done, .monotonic);
+    try std.testing.expectEqual(@as(u64, 4096), expertsHeld().bytes);
+    // a RAM tier: its resident bytes, capped by what a copy has moved so far
+    var t: engine.xtier.Tiers = .{ .layers = &.{}, .counts = &.{}, .pfcounts = &.{}, .score = &.{}, .hot = &.{}, .expert_bytes = &.{}, .budget = .init(0), .span = &.{}, .max_hot = 0 };
+    t.resident.store(3000, .monotonic);
+    engine.xtier.current = &t;
+    try std.testing.expectEqualStrings("RAM tier", expertsHeld().note);
+    try std.testing.expectEqual(@as(u64, 3000), expertsHeld().bytes);
+    w.phase.store(.pending, .monotonic);
+    try std.testing.expectEqual(@as(u64, 1000), expertsHeld().bytes);
+}
 
 /// serve and chat set it: the experts copy into RAM (or fault in under their lock) after
 /// startup, in the background (engine/warm.zig); until then they are read from the file.
@@ -267,7 +331,15 @@ pub var background = false;
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
-    try ramBudget(mapped.len, out, true);
+    try ramBudget(m, mapped.len, out, true);
+    // A package's windowed experts (mount.zig): the plan is now known, so hand
+    // back whatever page past the budget a stray touch faulted in. Nothing is
+    // read or copied here; uncapped (no --ram), the window stays demand-faulted.
+    if (ckpt.experts_window) |w| {
+        var cw = w;
+        if (engine.ram_budget.current) |b| cw.budget = @intCast(b.experts);
+        mount.capResident(cw);
+    }
     const partial = if (engine.ram_budget.current) |b| b.experts < mapped.len else false; // no lock or floor over the budget
     const bg = background and builtinLinux() and !envIs("ZINC_WARM", "0");
     const locked = !partial and try lockExperts(mapped, out);
@@ -281,7 +353,9 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
         try out.writeAll("zn: experts copy to RAM in the background once serving starts\n");
     }
     experts_mode = if (locked) "locked" else if (floored) "cgroup" else if (later or bytes.ptr != mapped.ptr) "ram" else "mapped";
+    engine.warm.fully_resident = !std.mem.eql(u8, experts_mode, "mapped");
     experts_bytes = bytes;
+    @import("../mem/mem.zig").probe.set(.experts, expertsHeld);
     try out.print("zn: experts residency: {s}\n", .{experts_mode});
     if (std.mem.eql(u8, experts_mode, "mapped")) try out.print("\n{s}\n\n", .{engine.placement.not_resident});
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
@@ -290,8 +364,10 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
             return e;
         };
         if (bg or engine.ram_budget.current != null) try @import("load_tier.zig").setup(io, m, bytes, out);
-        const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
-        try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        const ver = std.mem.readInt(u32, bytes[4..8], .little);
+        const kern = @import("../cpu/kern.zig");
+        try bitplaneLine(out, path, ver, bytes.len, kern.label(kern.active()));
+        try tcq3Line(out, tcq3Layers(m), m.layers.len, kern.active());
         return bytes;
     }
     const l = engine.xfile.attach(m, bytes) catch |e| {
@@ -316,9 +392,9 @@ pub fn parseFormat(s: []const u8) ?Format {
 }
 
 /// Per-layer bitplane formats: a `zn alloc` plan file, or "GU,DN" for every layer.
-pub fn plan(io: std.Io, arena: std.mem.Allocator, spec: []const u8, layers: usize, out: *std.Io.Writer) !engine.bpx.Plan {
+pub fn plan(io: std.Io, arena: std.mem.Allocator, spec: []const u8, layers: usize, n_experts: usize, out: *std.Io.Writer) !engine.bpx.Plan {
     const text = std.Io.Dir.cwd().readFileAlloc(io, spec, arena, .limited(1 << 20)) catch spec;
-    return engine.xalloc.parsePlan(arena, text, layers) catch |e| {
+    return engine.xalloc.parsePlan(arena, text, layers, n_experts) catch |e| {
         try out.print("zn: '{s}' is neither a plan for {d} layers nor GU,DN (bp2|bp3|q4|q8)\n", .{ spec, layers });
         return e;
     };
@@ -333,6 +409,61 @@ pub fn name(f: Format) []const u8 {
     };
 }
 
+/// The bitplane experts line, naming the kernel family actually dispatched (kern.label).
+fn bitplaneLine(out: *std.Io.Writer, path: []const u8, ver: u32, len: usize, kernels: []const u8) !void {
+    const fmt = if (ver == 4) "per-expert formats (CPU only, not VRAM-cacheable)" else if (ver == 3) "per-layer formats (tcq3)" else if (ver == 2) "per-layer formats" else "gate_up 3-bit, down 4-bit";
+    try out.print("zn: experts from {s}: bitplane ({s}, {s} kernels), {d:.2} GiB\n", .{ path, fmt, kernels, @as(f64, @floatFromInt(len)) / (1 << 30) });
+}
+
+/// Layers with a tcq3 matrix (zn quant --alloc ... tcq3).
+fn tcq3Layers(m: *const engine.Model) usize {
+    var n: usize = 0;
+    for (m.layers) |l| if (l.moe.bp) |b| for (b.gu, b.dn) |g, d| if (g.kind == .tcq3 or d.kind == .tcq3) {
+        n += 1;
+        break;
+    };
+    return n;
+}
+
+/// Only an AVX-512 VBMI build has a tcq3 kernel: elsewhere those layers run the oracle.
+fn tcq3Line(out: *std.Io.Writer, n: usize, layers: usize, t: *const @import("../cpu/kern.zig").Table) !void {
+    const kern = @import("../cpu/kern.zig");
+    if (n == 0 or !kern.tcq3Slow(t)) return;
+    try out.print("zn: WARNING: {d} of {d} expert layers are tcq3, which has no {s} kernel: they run on the scalar path (slow)\n", .{ n, layers, kern.label(t) });
+}
+
+test "tcq3 layers without a tcq3 kernel are named at load" {
+    const kern = @import("../cpu/kern.zig");
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try tcq3Line(&w, 0, 40, &kern.scalar);
+    try tcq3Line(&w, 3, 40, &kern.scalar); // all scalar anyway: nothing to add
+    try std.testing.expectEqualStrings("", w.buffered());
+    if (@import("builtin").cpu.arch != .x86_64) return;
+    var f = @import("builtin").cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |x| f.removeFeature(@backingInt(x));
+    for ([_]std.Target.x86.Feature{ .avx2, .f16c, .ssse3 }) |x| f.addFeature(@backingInt(x));
+    try tcq3Line(&w, 0, 40, kern.x86.pickForTest(f).?);
+    try tcq3Line(&w, 3, 40, kern.x86.pickForTest(f).?);
+    try std.testing.expectEqualStrings("zn: WARNING: 3 of 40 expert layers are tcq3, which has no AVX2 kernel: they run on the scalar path (slow)\n", w.buffered());
+}
+
+test "the bitplane line names the kernels in use, not always AVX-512" {
+    const kern = @import("../cpu/kern.zig");
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try bitplaneLine(&w, "/m/e.q4x", 3, 3 << 30, kern.label(&kern.scalar));
+    try std.testing.expectEqualStrings("zn: experts from /m/e.q4x: bitplane (per-layer formats (tcq3), scalar kernels), 3.00 GiB\n", w.buffered());
+    if (@import("builtin").cpu.arch != .x86_64) return;
+    var f = @import("builtin").cpu.features;
+    for ([_]std.Target.x86.Feature{ .avx512f, .avx512bw, .avx512vnni, .gfni, .avx512vbmi }) |x| f.removeFeature(@backingInt(x));
+    for ([_]std.Target.x86.Feature{ .avx2, .f16c, .ssse3 }) |x| f.addFeature(@backingInt(x));
+    var w2: std.Io.Writer = .fixed(&buf);
+    try bitplaneLine(&w2, "/m/e.q4x", 1, 1 << 30, kern.label(kern.x86.pickForTest(f).?)); // ZINC_ISA=avx2's table
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "AVX2 kernels") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "AVX-512") == null);
+}
+
 /// When the lock fails: copy the experts into anonymous memory (2 MB pages where the kernel has
 /// them) and drop the file's page cache. File pages get unmapped and dropped under memory
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
@@ -344,12 +475,12 @@ pub fn name(f: Format) []const u8 {
 fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
-    const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    errdefer std.posix.munmap(raw);
+    const raw = try vmem.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    errdefer vmem.munmap(raw);
     const base = std.mem.alignForward(usize, @intFromPtr(raw.ptr), huge);
     const dst: [*]align(huge) u8 = @ptrFromInt(base);
     @import("../sys/os.zig").adviseLinux(dst, len, "HUGEPAGE");
-    std.posix.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, std.posix.MADV.SEQUENTIAL) catch {};
+    vmem.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, vmem.MADV.SEQUENTIAL) catch {};
     const t0 = monoSecs();
     // 8 threads take 64 MB chunks in turn: parallel faults keep the disk busy
     const Copy = struct {
@@ -360,7 +491,7 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
                 const n = @min(chunk, src.len - off);
                 @memcpy(d[off..][0..n], src[off..][0..n]);
                 // the copied part of the file's page cache is no longer needed
-                std.posix.madvise(@ptrCast(@alignCast(@constCast(src.ptr + off))), n, 21) catch {}; // MADV_PAGEOUT
+                vmem.madvise(@ptrCast(@alignCast(@constCast(src.ptr + off))), n, 21) catch {}; // MADV_PAGEOUT
             }
         }
     };
@@ -376,9 +507,10 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
     return dst[0..file.len];
 }
 
-/// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how.
-fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
-    const n = engine.ram_budget.request orelse return;
+/// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how
+/// (with the context it holds for `m`'s KV, when the model is known).
+fn ramBudget(m: ?*const engine.Model, len: usize, out: *std.Io.Writer, say: bool) !void {
+    const n = engine.ram_budget.effective() orelse return;
     var z = engine.placement.qwen4;
     z.experts_file = len;
     const b = engine.ram_budget.split(z, n, engine.placement.want.ctx, .{}) catch {
@@ -386,14 +518,69 @@ fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
         return error.RamBudgetTooSmall;
     };
     engine.ram_budget.current = b;
-    if (say) try engine.ram_budget.format(b, out);
+    if (say) try engine.ram_budget.format(b, if (m) |mm| engine.kv_room.budgetFit(mm) else null, out);
+}
+
+/// The trunk is in VRAM and its host copy released (gpu_opt.setup): re-split the
+/// budget without it so the freed bytes go to the experts share — now the tier
+/// (mapped tiers only; a copied set is whole already, setBudget would demote it)
+/// and the KV fit (kv_room.budgetFit reads `current`). Prints the new line.
+pub fn trunkReleased(out: *std.Io.Writer, m: *const engine.Model) !void {
+    if (!builtinLinux()) return; // Mat.dontNeed is Linux/mmap only: no pages freed elsewhere
+    const rb = engine.ram_budget;
+    const old = rb.current orelse return;
+    var z = engine.placement.qwen4;
+    z.experts_file = old.experts_file;
+    const b = rb.split(z, old.total, engine.placement.want.ctx, .{ .trunk_on_gpu = true }) catch return;
+    if (b.fixed == old.fixed) return;
+    rb.current = b;
+    if (std.mem.eql(u8, experts_mode, "mapped")) {
+        if (engine.xtier.current) |t| if (b.experts > old.experts) t.setBudget(b.experts);
+        try rb.format(b, engine.kv_room.budgetFit(m), out);
+    }
 }
 
 /// `--ram`'s PLE share in MB. serve attaches the experts first: their file's plan stays;
 /// gen and chat come here first and plan for the usual file (attach plans again).
 fn plePlanned(out: *std.Io.Writer) !usize {
-    if (engine.ram_budget.current == null) try ramBudget(engine.placement.qwen4.experts_file, out, false);
+    if (engine.ram_budget.current == null) try ramBudget(null, engine.placement.qwen4.experts_file, out, false);
     return engine.ram_budget.current.?.ple >> 20;
+}
+
+test "--ram: trunk on GPU re-splits (experts up by the freed trunk, line follows)" {
+    if (!builtinLinux()) return error.SkipZigTest; // trunkReleased: dontNeed frees pages on Linux only
+    const rb = engine.ram_budget;
+    const saved = .{ rb.request, rb.current, experts_mode };
+    defer rb.request, rb.current, experts_mode = saved;
+    defer if (engine.xtier.current) |t| t.setBudget(0);
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    rb.request = 12 << 30;
+    rb.current = null;
+    experts_mode = "mapped";
+    try ramBudget(null, engine.placement.qwen4.experts_file, &w, false);
+    const old = rb.current.?;
+    // a mapped tier at the old budget: it must come up by the trunk bytes
+    const tier_budget = old.experts;
+    const gpa = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var mdl = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer mdl.deinit();
+    try trunkReleased(&w, &mdl);
+    const b = rb.current.?;
+    // the trunk leaves `fixed`, down to the runtime floor (ram_budget.runtime_floor)
+    try std.testing.expectEqual(rb.runtime_floor, b.fixed);
+    const freed = old.fixed - b.fixed;
+    try std.testing.expectEqual(old.experts + freed, b.experts);
+    try std.testing.expectEqual(tier_budget, old.experts); // tier raised below when present
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "RAM budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "fixed 1.00 GB") != null);
+    // second call is a no-op (already re-split)
+    const again = rb.current.?;
+    try trunkReleased(&w, &mdl);
+    try std.testing.expectEqual(again.experts, rb.current.?.experts);
 }
 
 test "--ram: the PLE share keeps the plan made for the attached experts file" {
@@ -405,7 +592,7 @@ test "--ram: the PLE share keeps the plan made for the attached experts file" {
     rb.request = 24 << 30;
     rb.current = null;
     const file: u64 = 17 << 30; // not the usual file's size
-    try ramBudget(file, &w, false); // serve: the experts attached first
+    try ramBudget(null, file, &w, false); // serve: the experts attached first
     const mb = try plePlanned(&w);
     try std.testing.expectEqual(file, rb.current.?.experts_file);
     try std.testing.expectEqual(rb.current.?.ple >> 20, mb);
@@ -424,7 +611,7 @@ fn wantRam(io: std.Io, len: usize, out: *std.Io.Writer) bool {
     const avail = availableRam(io);
     engine.placement.ram_slack = ramSlack(io, avail);
     if (engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) return true;
-    if (std.c.getenv("ZINC_EXPERTS_RAM") == null) out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)}) catch {};
+    if (libc.getenv("ZINC_EXPERTS_RAM") == null) out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)}) catch {};
     return false;
 }
 
@@ -455,7 +642,7 @@ pub var floor_bytes: u64 = 0;
 /// Set our cgroup's floor if the route says so: writable, zn alone in it, the ancestors
 /// grant it (a `zn service` unit with MemoryMin=, or the scope main.zig re-ran us in).
 fn floorHere(len: usize, out: *std.Io.Writer) !bool {
-    if (!builtinLinux() or std.c.getenv("ZINC_NO_FLOOR") != null) return false;
+    if (!builtinLinux() or libc.getenv("ZINC_NO_FLOOR") != null) return false;
     const g = cgroup.Cg.self("") orelse return false;
     var f: resid.Facts = .{ .need = resid.need(len) };
     resid.here(&g, &f);
@@ -471,7 +658,7 @@ fn builtinLinux() bool {
 }
 
 fn envIs(key: [*:0]const u8, v: []const u8) bool {
-    return std.mem.eql(u8, std.mem.span(std.c.getenv(key) orelse return false), v);
+    return std.mem.eql(u8, std.mem.span(libc.getenv(key) orelse return false), v);
 }
 
 fn nonZero(x: u64) ?u64 {
@@ -542,7 +729,15 @@ fn monoSecs() f64 {
 /// pressure the kernel swaps other programs instead of evicting experts mid-token.
 /// ZINC_NO_MLOCK=1 skips it.
 fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
-    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_NO_MLOCK") != null) return false;
+    // Windows has no memlock limit to opt in with: ZINC_MLOCK=1 asks for VirtualLock
+    if (@import("builtin").os.tag == .windows) {
+        if (libc.getenv("ZINC_MLOCK") == null) return false;
+        const ok = @import("../sys/win_mem.zig").lock(@constCast(bytes.ptr), bytes.len);
+        try out.writeAll(if (ok) "zn: experts locked in RAM (VirtualLock)\n" else "zn: experts not locked (VirtualLock refused)\n");
+        try out.flush();
+        return ok;
+    }
+    if (@import("builtin").os.tag != .linux or libc.getenv("ZINC_NO_MLOCK") != null) return false;
     const MLOCK_ONFAULT = 1;
     const rc = std.os.linux.syscall3(.mlock2, @intFromPtr(bytes.ptr), bytes.len, MLOCK_ONFAULT);
     if (std.os.linux.errno(rc) == .SUCCESS) {

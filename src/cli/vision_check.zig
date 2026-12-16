@@ -16,13 +16,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             use_gpu = true;
             continue;
         }
-        if (i + 1 >= args.len) break;
+        if (i + 1 >= args.len) return badFlag(out, args[i]);
         const v = args[i + 1];
         if (std.mem.eql(u8, args[i], "--model")) model_dir = v else if (std.mem.eql(u8, args[i], "--ref")) ref_dir = v else if (std.mem.eql(u8, args[i], "--grid")) {
             var it = std.mem.splitScalar(u8, v, 'x');
             gh = try std.fmt.parseInt(usize, it.first(), 10);
             gw = try std.fmt.parseInt(usize, it.next() orelse return 1, 10);
-        } else continue;
+        } else return badFlag(out, args[i]);
         i += 1;
     }
     const md = model_dir orelse return usage(out);
@@ -87,4 +87,8 @@ fn usage(out: *std.Io.Writer) !u8 {
     try out.writeAll("usage: zn vision-check --model DIR --ref DIR [--grid GHxGW] [--gpu]\n");
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "vision-check", flag, "usage: zn vision-check --model DIR --ref DIR [--grid GHxGW] [--gpu]\n");
 }

@@ -26,6 +26,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
         try out.writeAll("zn kld: --xsens needs a bitplane experts file\n");
         return 4;
     }
+    // the attached file's formats: a per-expert file has no single layer format, and
+    // sens prices whole-layer perturbations, so refuse it rather than misprice
+    for (model.layers) |*l| {
+        const bp = l.moe.bp.?;
+        for (bp.gu, bp.dn) |g, d| {
+            if (g.kind != bp.gu[0].kind or d.kind != bp.dn[0].kind) {
+                try out.writeAll("zn kld: --xsens needs a per-layer experts file (this one mixes formats per expert)\n");
+                return 4;
+            }
+        }
+    }
     var base_gu = try arena.alloc(Kind, L);
     var base_dn = try arena.alloc(Kind, L);
     for (model.layers, 0..) |*l, li| {

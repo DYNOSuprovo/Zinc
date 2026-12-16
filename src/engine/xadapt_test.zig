@@ -2,6 +2,7 @@
 const std = @import("std");
 const t = std.testing;
 const hal = @import("../gpu/hal.zig");
+const mem = @import("../mem/mem.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const qwen4 = @import("model.zig");
 const offload = @import("offload.zig");
@@ -72,6 +73,10 @@ fn gen(w: *Wide, gpu: *Gpu, sched: []const Step) !Run {
 }
 
 test "adaptive VRAM: grow and shrink mid-generation keep the tokens; same schedule, same logits" {
+    // the device steps below may switch GPU routing on: leave the flags as found (the runner checks)
+    const xr = @import("xroute.zig");
+    const xr_saved = .{ xr.on, xr.pipe, xr.loop };
+    defer xr.on, xr.pipe, xr.loop = xr_saved;
     const gpu = Gpu.init(t.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
     if (hal.Backend.vmmGranularity() == 0) return error.SkipZigTest;
@@ -165,11 +170,111 @@ test "adaptive VRAM: a refused allocation shrinks on the step thread and retries
     defer hal.oom_hook = null;
     try t.expectError(error.GpuOom, hal.Backend.alloc(1 << 50));
     try t.expectEqual(@as(u32, 1), H.calls);
-    // growth leaves the attention mirror's planned room
+    // zn's other VRAM counts the attention mirror's planned room, past what it holds
     const old = placement.current;
     defer placement.current = old;
+    placement.current = null;
+    const without = xadapt.Adapt.others(x.heldBytes());
     placement.current = .{ .attn_bytes = 100 << 20 };
-    try t.expectEqual(@as(u64, (100 << 20) + placement.mtp_pending), a.reserve());
+    const mirror = mem.vram.getPtrConst(.mirror).get();
+    try t.expectEqual(without.plans + ((100 << 20) -| mirror), xadapt.Adapt.others(x.heldBytes()).plans);
+}
+
+/// A mocked card the ledger fills: free is what zn's accounts and `outside` leave of `total`.
+fn card(total: u64, outside: u64) xadapt.Vram {
+    const all = mem.vramHeld() + mem.kernels.load(.monotonic);
+    return .{ .total = total, .free = total -| outside -| all };
+}
+
+test "adaptive VRAM: the ledger's pool: our own VRAM takes the band, then the cache; outside goes through Ctl" {
+    const gpa = t.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.Backend.vmmGranularity() == 0) return error.SkipZigTest;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    xcache.slot_stride = 8 << 20; // 40 MiB a slot a layer (5 layers), up to 8 slots
+    xcache.slab_bytes = 2 << 20;
+    defer xcache.slot_stride = null;
+    defer xcache.slab_bytes = 64 << 20;
+    const x = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
+    defer x.deinit();
+    const Lin = struct {
+        var per: u64 = 0;
+        fn f(_: placement.Sizes, b: u64, _: placement.Want) placement.Split {
+            return .{ .slots = @intCast(@min(8, b / per)) };
+        }
+    };
+    Lin.per = x.layers * x.stride;
+    xadapt.policy = Lin.f;
+    defer xadapt.policy = placement.split;
+    const saved_plan = placement.current;
+    defer placement.current = saved_plan;
+    placement.current = null;
+    const a = try xadapt.Adapt.create(gpa, x, m, 0, .{});
+    defer a.destroy();
+    a.max_layers = 0;
+    a.setCap(0);
+    try t.expectEqual(xadapt.none, a.budget.load(.acquire)); // no budget before a poll
+    const own = mem.vram.getPtr(.streams); // stands in for streams' slots (ledger only)
+    const saved_own = own.*;
+    defer own.* = saved_own;
+    const all0 = mem.vramHeld() + mem.kernels.load(.monotonic);
+    const total = all0 + (1 << 30) + (400 << 20);
+    var out: u64 = 1 << 30;
+    const now0 = @import("../gov/governor.zig").nowMs();
+    a.ctl.calm_since = now0; // this test drives its own clock from here
+    // 400 MiB free at the start: under keep (512), nothing to grow (the owner's incident)
+    a.decide(now0, card(total, out));
+    while (a.work(true)) {}
+    try t.expectEqual(@as(usize, 0), x.quota);
+    // another program leaves: ~1 GiB free; growth waits for the calm, then leaves keep + band
+    out -= 664 << 20;
+    var now = now0 + 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expectEqual(@as(usize, 0), x.quota);
+    now += 6000;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    const grown = x.quota;
+    try t.expectEqual(@as(usize, 8), grown); // all of them: 320 of ~380 MiB granted
+    const shrinks = a.ctl.shrinks;
+    const held = x.heldBytes();
+    const keep: u64 = 512 << 20;
+    try t.expectEqual(@as(u64, 232 << 20), card(total, out).free - keep); // the band
+    // our own 60 MiB: inside the band, the cache holds
+    own.take(60 << 20);
+    now += 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expectEqual(grown, x.quota);
+    // 200 MiB more of ours, 28 past keep: the cache gives that, no margin, no Ctl cut
+    own.take(200 << 20);
+    const short = keep - card(total, out).free;
+    now += 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expect(x.quota < grown and held - x.heldBytes() < short + Lin.per);
+    try t.expect(card(total, out).free >= keep);
+    try t.expectEqual(shrinks, a.ctl.shrinks);
+    // ours freed: back at once, no calm to wait for
+    own.give(200 << 20);
+    own.give(60 << 20);
+    now += 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expectEqual(grown, x.quota);
+    // another program takes 300 MiB: Ctl cuts at once, with its margin
+    out += 300 << 20;
+    now += 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expect(x.quota < grown and a.ctl.shrinks == shrinks + 1);
+    try t.expect(card(total, out).free >= (512 + 128) << 20);
 }
 
 /// Every slot the cache holds, and every expert of a resident layer, as uploaded bytes

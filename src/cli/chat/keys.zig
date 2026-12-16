@@ -21,6 +21,10 @@ pub const Key = union(enum) {
     kill_word, // Ctrl+W, Alt+Backspace
     clear_screen, // Ctrl+L
     tab,
+    newline_ctrl, // Ctrl+J
+    history_search, // Ctrl+R
+    expand_last, // Ctrl+O
+    escape, // lone Esc
     interrupt, // Ctrl+C
     eof, // Ctrl+D
     paste_begin,
@@ -96,9 +100,13 @@ pub const Parser = struct {
         }
     }
 
-    /// No byte followed a lone ESC in time: it was the Escape key (ignored).
-    pub fn timeout(p: *Parser) void {
-        if (p.state == .esc) p.state = .ground;
+    /// A lone ESC in time: the Escape key.
+    pub fn timeout(p: *Parser) ?Key {
+        if (p.state == .esc) {
+            p.state = .ground;
+            return .escape;
+        }
+        return null;
     }
 
     pub fn pending(p: *const Parser) bool {
@@ -111,7 +119,8 @@ pub const Parser = struct {
                 p.state = .esc;
                 break :blk null;
             },
-            '\r', '\n' => .enter,
+            '\r' => .enter, // raw Enter; '\n' below is Ctrl+J (ICRNL off in term.Raw)
+            0x0a => .newline_ctrl,
             0x7f, 0x08 => .backspace,
             0x01 => .home,
             0x05 => .end,
@@ -124,9 +133,11 @@ pub const Parser = struct {
             0x17 => .kill_word,
             0x0c => .clear_screen,
             '\t' => .tab,
+            0x12 => .history_search, // Ctrl+R
+            0x0f => .expand_last, // Ctrl+O
             0x03 => .interrupt,
             0x04 => .eof,
-            0x00, 0x07, 0x0f, 0x11...0x14, 0x16, 0x18...0x1a, 0x1c...0x1f => null,
+            0x00, 0x07, 0x11, 0x13...0x14, 0x16, 0x18...0x1a, 0x1c...0x1f => null,
             0x20...0x7e => .{ .char = .{ .b = .{ b, 0, 0, 0 }, .n = 1 } },
             else => blk: {
                 const need = text.seqLen(b);
@@ -193,6 +204,10 @@ test "escape sequences, UTF-8 and paste marks" {
     try std.testing.expect(se[0] == .newline and se[1] == .newline and se[2] == .enter);
     var p: Parser = .{};
     try std.testing.expect(p.feed(0x1b) == null);
-    p.timeout();
+    try std.testing.expectEqual(Key.escape, p.timeout().?);
     try std.testing.expectEqualStrings("x", p.feed('x').?.bytes());
+    // Ctrl+J / Ctrl+R / Ctrl+O are their own keys, not swallowed
+    const extra = keysOf("\n\x12\x0f", &buf);
+    try std.testing.expectEqual(@as(usize, 3), extra.len);
+    try std.testing.expect(extra[0] == .newline_ctrl and extra[1] == .history_search and extra[2] == .expand_last);
 }
