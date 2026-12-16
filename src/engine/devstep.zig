@@ -296,6 +296,8 @@ pub const Dev = struct {
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (libc.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = libc.getenv("ZINC_NO_FUSE") != null;
+        // the MoE block's independent chains on side streams (CUDA's streams and graphs)
+        gpu.fork_on = libc.getenv("ZINC_MLP_FORK") != null and !hal.metal and !hal.vulkan() and !hal.hip;
         rms2048 = blk: {
             const v = libc.getenv("ZINC_RMS2048") orelse break :blk false;
             break :blk !std.mem.eql(u8, std.mem.span(v), "0");
@@ -1298,9 +1300,17 @@ pub const Dev = struct {
                 normed = try d.addInto(c, true, next);
                 continue;
             }
+            // ZINC_MLP_FORK: the shared expert and the experts' input on side streams,
+            // overlapping the routing. Their outputs are disjoint and read only after
+            // the join, so the step stays bit-identical.
+            const forking = gpu.fork_on and res and groute and d.dfr == null and st.taps == null and
+                !serial_shared and scale_done and (m.bp.?.rot == null or d.xc.?.rot != null) and
+                !hal.metal and !hal.vulkan() and !hal.hip;
             // routed as soon as the logits are made
             const tw = Gpu.now();
-            if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
+            if (groute) {
+                if (!forking) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob);
+            } else {
                 if (xr) |r| try xroute.drain(d, c, st, r);
                 if (res) try gpu.getWithPinned(d.host_xl[H..][0..E], off(d.xl, H), pinned_xl) else try gpu.getWithPinned(d.host_xl[0 .. H + E], d.xl, pinned_xl);
             }
@@ -1308,8 +1318,9 @@ pub const Dev = struct {
             // Submit the shared work before CPU routing or expert work. On GPU-routed resident
             // layers overlap independent Wave 1 launches [route | shared gate/up | expert rot]
             // and Wave 2 [shared down | routed gate/up] without inter-launch Vulkan barriers.
+            // Keep it in the current graph segment when routing and experts both stay on the GPU.
             const vk_overlap = hal.vulkan() and groute and !serial_shared;
-            if (!serial_shared and !vk_overlap) {
+            if (!serial_shared and !forking and !vk_overlap) {
                 try d.shared(c, m, scale_done);
                 if (!groute) try gpu.segEnd();
             }
@@ -1347,8 +1358,17 @@ pub const Dev = struct {
                     gpu.noBarrier();
                     try xc.runRouted(li, rin[0], rin[1], d.y);
                 } else {
-                    const rin = try expertIn(xc, m, d.xl);
-                    xc.setLayer(m.bp.?);
+                    var rin: [2]Ptr = undefined;
+                    const forked = forking and try forkMoe(d, c, m, xc, scale_done, &rin);
+                    if (!forked) {
+                        if (forking) { // no side stream or event: back to the serial order
+                            gpu.fork_on = false;
+                            try xc.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob);
+                            try d.shared(c, m, scale_done);
+                        }
+                        rin = try expertIn(xc, m, d.xl);
+                        xc.setLayer(m.bp.?);
+                    }
                     if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
                         var es: [xcache.max_hits]u32 = undefined;
                         for (sel, 0..) |e, i| es[i] = @intCast(e);
@@ -1482,6 +1502,23 @@ fn expertIn(xc: *xcache.XCache, m: anytype, x: Ptr) ![2]Ptr {
         return .{ xc.rot.?.xq, xc.rot.?.xs };
     }
     return xc.quantIn(x);
+}
+
+/// The MoE block's three independent chains overlapped (ZINC_MLP_FORK): the shared expert
+/// on side 0, the experts' input on side 1, the routing on the base, joined before the
+/// routed experts read them. False: no side stream or event, nothing launched (serial).
+fn forkMoe(d: *Dev, c: anytype, m: anytype, xc: *xcache.XCache, scale_done: bool, rin: *[2]Ptr) !bool {
+    const gpu = d.gpu;
+    gpu.fork(0) catch return false;
+    try d.shared(c, m, scale_done);
+    gpu.unfork();
+    try gpu.fork(1);
+    rin.* = try expertIn(xc, m, d.xl);
+    gpu.unfork();
+    xc.setLayer(m.bp.?);
+    try xc.route(Dev.off(d.xl, @intCast(c.hidden_size)), c.num_experts, c.top_k, c.norm_topk_prob);
+    try gpu.join();
+    return true;
 }
 
 /// n floats of page-locked host memory (ordinary memory if that fails).
