@@ -35,6 +35,22 @@ pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// ZINC_GDN_ROWS=0: the old multi-launch small-n GDN (the conv and norm launches and
+/// k_gdn_head_n128/k_gdn_head_t128) instead of the fused rows kernel; read once. Tests set it.
+pub var gdn_rows: ?bool = null;
+
+pub fn gdnRows() bool {
+    if (gdn_rows == null) gdn_rows = blk: {
+        const v = std.c.getenv("ZINC_GDN_ROWS") orelse break :blk true;
+        break :blk !std.mem.eql(u8, std.mem.span(v), "0");
+    };
+    return gdn_rows.?;
+}
+
+/// The fused rows kernel's shapes here: dk = dv = 128, K <= 8, on CUDA (not HIP/Vulkan/Metal).
+pub fn gdnRowsShape(c: anytype) bool {
+    return gdnRows() and hal.api == .cuda and !hal.hip and c.k_head_dim == 128 and c.v_head_dim == 128 and c.conv_kernel >= 1 and c.conv_kernel <= 8;
+}
 /// ZINC_RMS2048=1: the group-2048 fast paths in k_group_rms_q/k_add_rms_q/k_inject_rms_q
 /// (different reduction order than the loop; off by default so default numerics stay put).
 pub var rms2048 = false;
@@ -109,6 +125,7 @@ pub const Dev = struct {
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
+    krows: ?hal.Func = null, // k_gdn_conv_head_rowsn, likewise
     kc: ?[3]hal.Func = null, // chunkwise GDN: prep, state, out
     kc_st_120: bool = false, // k_gdn_state_tc120 (64 cols/block, dynamic smem)
     scr: Ptr = 0, // its scratch (W, U, L), grown on demand
@@ -211,6 +228,42 @@ pub const Dev = struct {
         d.* = .{}; // every field's default: nothing holds garbage from here on
         d.gpa = gpa;
         d.gpu = gpu;
+        d.owned = .empty;
+        d.cap = 0; // (d.* = undefined above drops the field defaults)
+        d.qd = null;
+        for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
+        d.pf = .{};
+        d.xc = null;
+        d.ahead = .{};
+        d.xpf = null;
+        d.xpf_off = false;
+        d.pfa = null;
+        d.gdn_on_dev = false;
+        d.kn = null;
+        d.k128 = null;
+        d.krows = null;
+        d.kc = null;
+        d.kt = null;
+        d.gdn_regs = false;
+        d.scr = 0;
+        d.scr_cap = 0;
+        d.ad = null;
+        d.ad_failed = false;
+        d.want_streams = false;
+        d.bank = 0;
+        d.vf = null;
+        d.dfr = null;
+        d.greedy_rounds = false;
+        d.k_argmax = null;
+        d.xr = null;
+        d.xr_off = false;
+        // everything deinit reads, empty until made (deinit also destroys d)
+        d.attn_norm = &.{};
+        d.mlp_norm = &.{};
+        d.gdn = &.{};
+        d.host_xl = &.{};
+        d.host_y = &.{};
+        d.pinned = .{ .{}, .{}, .{} };
         d.gdn_conv2d_on = if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         errdefer d.deinit();
         const A = struct {
@@ -732,6 +785,38 @@ pub const Dev = struct {
         if (!d.gdn_on_dev) {
             try d.gpu.put(gd.s, gs.s);
             try d.gpu.put(gd.hist, gs.hist);
+        }
+        // small n (a round's rows, a kept prefix at any n): one fused launch, the state
+        // read and written once; a tree commit (gdn_regs) takes it at any n so its
+        // arithmetic is the pass's (gdn_tree.run), as the register kernel's was.
+        if (n >= 1 and (n <= gdn_seq_max or d.gdn_regs) and gdnRowsShape(c)) {
+            if (d.krows == null) d.krows = try d.gpu.func("k_gdn_conv_head_rowsn");
+            var s = gd.s;
+            var rawp = raw;
+            var conv = gd.conv;
+            var hist = gd.hist;
+            var zz = zp;
+            var aa = ap;
+            var bb = bp;
+            var aexp = gd.a_exp;
+            var dtb = gd.dt_bias;
+            var nw = gd.norm;
+            var oo = op;
+            var snap: Ptr = 0;
+            var Ku: u32 = @intCast(c.conv_kernel);
+            var repu: u32 = @intCast(nv / nk);
+            var nn: u32 = @intCast(n);
+            var eps: f32 = c.rms_norm_eps;
+            var gsl: u32 = if (c.gate_act == .silu) 1 else 0;
+            var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+            var inplace: u64 = std.math.maxInt(u64);
+            var pr = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &snap, &Ku, &repu, &nn, &eps, &gsl, &qs, &inplace };
+            try d.gpu.launch(d.krows.?, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &pr);
+            if (!d.gdn_on_dev) {
+                try d.gpu.get(gs.s, gd.s);
+                try d.gpu.get(gs.hist, gd.hist);
+            }
+            return;
         }
         // three launches for the whole chunk: conv, the q/k norms, the recurrence
         var rawp = raw;

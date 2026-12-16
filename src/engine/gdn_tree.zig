@@ -5,7 +5,8 @@
 //! ReplaySSM's rollback as nothing to undo. ZINC_GDN_SNAP=1 keeps the old copies.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
-const Dev = @import("devstep.zig").Dev;
+const devstep = @import("devstep.zig");
+const Dev = devstep.Dev;
 const Ptr = hal.DevPtr;
 
 /// Most rows and branches a round can have (tree's bytes).
@@ -46,6 +47,33 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     const key_dim = nk * dk;
     const cd = 2 * key_dim + nv * dv;
     const gd = d.gdn[li].?;
+    // dk = dv = 128: one fused launch for the round (the state read only, reloaded at
+    // each branch; gdnRun's in-place rows is the same kernel, so a commit's outputs are
+    // the pass's to the bit). ZINC_GDN_ROWS=0 keeps the launches below.
+    if (n >= 1 and devstep.gdnRowsShape(c)) {
+        if (d.krows == null) d.krows = try d.gpu.func("k_gdn_conv_head_rowsn");
+        var s = gd.s;
+        var rawp = raw;
+        var conv = gd.conv;
+        var hist = gd.hist;
+        var zz = zp;
+        var aa = ap;
+        var bb = bp;
+        var aexp = gd.a_exp;
+        var dtb = gd.dt_bias;
+        var nw = gd.norm;
+        var oo = op;
+        var snap: Ptr = 0;
+        var Ku: u32 = @intCast(c.conv_kernel);
+        var repu: u32 = @intCast(nv / nk);
+        var nn: u32 = @intCast(n);
+        var eps: f32 = c.rms_norm_eps;
+        var gsl: u32 = if (c.gate_act == .silu) 1 else 0;
+        var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        var tw = tree;
+        var pr = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &snap, &Ku, &repu, &nn, &eps, &gsl, &qs, &tw };
+        return d.gpu.launch(d.krows.?, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &pr);
+    }
     if (d.kn == null) d.kn = .{ try d.gpu.func("k_gdn_conv_n"), try d.gpu.func("k_l2norm_n"), try d.gpu.func("k_gdn_head_n") };
     if (d.kt == null) d.kt = .{ try d.gpu.func("k_gdn_conv_t"), try d.gpu.func("k_gdn_head_t"), try d.gpu.func("k_gdn_head_t128") };
     const kt = d.kt.?;

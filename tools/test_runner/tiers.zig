@@ -63,6 +63,7 @@ const gpu = [_][]const u8{
     "ZINC_KV_VRAM_ONLY refuses",
     "concurrent streams under VRAM pressure",
     "GPU trunk",
+    "fused multi-row GDN",
     "device",
     "drafts kept and cut per request",
     "VRAM slot",

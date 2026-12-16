@@ -59,6 +59,7 @@ pub fn Rig(comptime s: Shape) type {
             x.d.gdn_on_dev = true;
             x.d.kn = null;
             x.d.k128 = null;
+            x.d.krows = null;
             x.d.kc = null;
             x.d.kt = null;
             x.d.k_gdn_keep = null;
@@ -90,6 +91,11 @@ pub fn Rig(comptime s: Shape) type {
             const off = devstep.Dev.off;
             x.d.gdn_regs = regs;
             defer x.d.gdn_regs = false;
+            // the old rounds' run: the pre-fusion kernels, not the fused rows kernel
+            // (which gdnRun now takes at small n the same with or without gdn_regs)
+            const was_rows = devstep.gdn_rows;
+            if (!regs) devstep.gdn_rows = false;
+            defer devstep.gdn_rows = was_rows;
             try x.d.gdnRun(c, 0, .{ .s = x.host_s, .hist = x.host_h }, n, off(b[6], r0 * cd), off(b[7], r0 * vd), off(b[8], r0 * s.nv), off(b[9], r0 * s.nv), off(b[10], r0 * vd), off(b[11], r0 * cd));
         }
 
