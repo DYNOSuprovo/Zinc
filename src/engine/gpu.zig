@@ -1260,10 +1260,12 @@ pub const Gpu = struct {
         self.resident_bytes += buf.len;
     }
 
-    /// ZINC_TRUNK_Q4=1, and every path a q4 weight takes has its kernels (same gate as Q6).
+    /// The 4-bit trunk: on by default on CUDA (unless ZINC_TRUNK_Q4=0 or ZINC_TRUNK_Q6=1),
+    /// opt-in elsewhere with ZINC_TRUNK_Q4=1, and every path a q4 weight takes has its kernels.
     pub fn trunkQ4Usable() bool {
-        const on = std.c.getenv("ZINC_TRUNK_Q4") orelse return false;
-        if (!std.mem.eql(u8, std.mem.span(on), "1")) return false;
+        const asked = trunkQ4Asked();
+        if (std.c.getenv("ZINC_TRUNK_Q4") != null and !asked) return false;
+        if (!asked and (envIs("ZINC_TRUNK_Q6", "1") or hal.api != .cuda or hal.hip)) return false;
         const why: ?[]const u8 = blk: {
             if (hal.metal or hal.hip) break :blk "only the CUDA and Vulkan backends have q4 kernels";
             if (!hal.vulkan() and envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
@@ -1272,10 +1274,15 @@ pub const Gpu = struct {
             break :blk null;
         };
         if (why) |w| {
-            std.debug.print("zn: ZINC_TRUNK_Q4=1 ignored: {s}\n", .{w});
+            if (asked) std.debug.print("zn: ZINC_TRUNK_Q4=1 ignored: {s}\n", .{w});
             return false;
         }
         return true;
+    }
+
+    /// ZINC_TRUNK_Q4=1 set explicitly (a fallback from the default is silent).
+    pub fn trunkQ4Asked() bool {
+        return envIs("ZINC_TRUNK_Q4", "1");
     }
 
     /// Float matrices of one encoding and width back to back in one buffer (as uploadQ8Many).
