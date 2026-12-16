@@ -219,7 +219,9 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
             var cpu = false;
             for (p.ss) |s| {
                 if (s.ga != null and s.ga.?.has(li)) {
-                    try s.ga.?.layerRange(li, 0, s.len, b.proj + s.o * pw * 4, bf.o + s.o * q_dim * 4);
+                    if (s.len > 1 and s.ga.?.rowsBatched()) {
+                        try s.ga.?.layerRows(li, s.len, b.proj + s.o * pw * 4, bf.o + s.o * q_dim * 4);
+                    } else try s.ga.?.layerRange(li, 0, s.len, b.proj + s.o * pw * 4, bf.o + s.o * q_dim * 4);
                 } else cpu = true;
             }
             if (cpu) {

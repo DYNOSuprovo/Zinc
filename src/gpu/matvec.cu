@@ -3850,6 +3850,108 @@ extern "C" __global__ void k_attn_combine_q(const float *part, const float *proj
     }
 }
 
+// ---- batched speculative-round rows (attn_dev.zig layerRows; CUDA only) ----
+// One launch a layer for a whole round: the grid gains a row dimension and each block
+// does exactly its row's per-row work above (same summation order inside a row), so the
+// out rows are bit-identical to the per-row loop. prep's open-group block is the
+// exception: one block takes every row in turn (the tail sum is sequential), all other
+// head blocks run per row in parallel. All rows' K/V and closed groups land (prep)
+// before any select/attend reads them, and each row's meta caps its visible tokens.
+
+template <bool NV4, bool F8>
+__device__ void ad_prep_rows(float *proj, float *q, void *K, void *V, void *groups, float *tail,
+    unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv, unsigned hd,
+    unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps, unsigned rb, unsigned proj_stride,
+    unsigned q_stride, unsigned meta_stride, unsigned stage_stride, unsigned nrows) {
+    unsigned b = blockIdx.x, t = blockIdx.y;
+    if (b == nh + nkv + ih) {
+        if (t > 0) return; // the one tail block takes the rows in turn
+        for (unsigned r = 0; r < nrows; r++)
+            ad_prep<NV4, F8>(proj + (size_t)r * proj_stride, q, K, V, groups, tail,
+                stage + (size_t)r * stage_stride, meta + (size_t)r * meta_stride, norms, nh, nkv, hd, rot,
+                ih, D, gsz, eps, rb);
+        return;
+    }
+    ad_prep<NV4, F8>(proj + (size_t)t * proj_stride, q + (size_t)t * q_stride, K, V, groups, tail,
+        stage + (size_t)t * stage_stride, meta + (size_t)t * meta_stride, norms, nh, nkv, hd, rot, ih, D,
+        gsz, eps, rb);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_attn_prep_rows(float *proj, float *q, void *K, void *V, void *groups,
+    float *tail, unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv, unsigned hd,
+    unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps, unsigned rb, unsigned flags,
+    unsigned proj_stride, unsigned q_stride, unsigned meta_stride, unsigned stage_stride, unsigned nrows) {
+    if (flags == 0)
+        ad_prep_rows<false, false>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, proj_stride, q_stride, meta_stride, stage_stride, nrows);
+    else if (flags == 1)
+        ad_prep_rows<true, false>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, proj_stride, q_stride, meta_stride, stage_stride, nrows);
+    else if (flags == 2)
+        ad_prep_rows<false, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, proj_stride, q_stride, meta_stride, stage_stride, nrows);
+    else
+        ad_prep_rows<true, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb, proj_stride, q_stride, meta_stride, stage_stride, nrows);
+}
+
+template <bool F8>
+__device__ void ad_score_rows(const void *groups, const float *iq, const unsigned *meta, float *scores, unsigned ih,
+    unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d, unsigned iq_stride, unsigned meta_stride,
+    unsigned scores_stride) {
+    unsigned t = blockIdx.y;
+    ad_score<F8>(groups, iq + (size_t)t * iq_stride, meta + (size_t)t * meta_stride,
+        scores + (size_t)t * scores_stride, ih, D, gsz, kb, inv_sqrt_d);
+}
+
+extern "C" __global__ void k_attn_score_rows(const float *groups, const float *iq, const unsigned *meta,
+    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d, unsigned iq_stride,
+    unsigned meta_stride, unsigned scores_stride) {
+    ad_score_rows<false>(groups, iq, meta, scores, ih, D, gsz, kb, inv_sqrt_d, iq_stride, meta_stride, scores_stride);
+}
+
+extern "C" __global__ void k_attn_score8_rows(const unsigned char *groups, const float *iq, const unsigned *meta,
+    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d, unsigned iq_stride,
+    unsigned meta_stride, unsigned scores_stride) {
+    ad_score_rows<true>(groups, iq, meta, scores, ih, D, gsz, kb, inv_sqrt_d, iq_stride, meta_stride, scores_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topk_rows(const float *scores, const unsigned *meta, unsigned *sel,
+    unsigned gsz, unsigned kb, unsigned scores_stride, unsigned meta_stride, unsigned sel_stride) {
+    unsigned t = blockIdx.x;
+    ad_topk(scores + (size_t)t * scores_stride, meta[(size_t)t * meta_stride] / gsz, sel + (size_t)t * sel_stride, kb);
+}
+
+template <bool NV4>
+__device__ void ad_attend_rows(const float *q, const void *K, const void *V, const unsigned *sel, const unsigned *meta,
+    float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale,
+    unsigned rb, unsigned q_stride, unsigned meta_stride, unsigned sel_stride, unsigned part_stride) {
+    unsigned t = blockIdx.z;
+    ad_attend<NV4>(q + (size_t)t * q_stride, K, V, sel + (size_t)t * sel_stride, meta + (size_t)t * meta_stride,
+        part + (size_t)t * part_stride, nh, nkv, hd, gsz, kb, chunk, scale, rb);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend_rows(const float *q, const unsigned short *K, const unsigned short *V,
+    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
+    unsigned kb, unsigned chunk, float scale, unsigned q_stride, unsigned meta_stride, unsigned sel_stride,
+    unsigned part_stride) {
+    ad_attend_rows<false>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, 0, q_stride, meta_stride, sel_stride, part_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend4_rows(const float *q, const unsigned char *K, const unsigned char *V,
+    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
+    unsigned kb, unsigned chunk, float scale, unsigned rb, unsigned q_stride, unsigned meta_stride, unsigned sel_stride,
+    unsigned part_stride) {
+    ad_attend_rows<true>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb, q_stride, meta_stride, sel_stride, part_stride);
+}
+
+extern "C" __global__ void k_attn_combine_rows(const float *part, const float *proj, float *out, unsigned splits,
+    unsigned hd, unsigned part_stride, unsigned proj_stride, unsigned out_stride) {
+    unsigned h = blockIdx.x, t = blockIdx.z;
+    const float *p = part + (size_t)t * part_stride + (size_t)h * splits * (hd + 2);
+    const float *g = proj + (size_t)t * proj_stride + h * 2 * hd + hd;
+    float M = ad_combine_max(p, splits, hd);
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
+        out[(size_t)t * out_stride + h * hd + i] = ad_combine_value(p, g[i], splits, hd, i, M);
+}
+
+// ---- decode attention over NVFP4 K/V and FP8 index keys (attn_dev.zig: nv4, f8) ----
 // ---- decode attention over NVFP4/int8 K/V and FP8 index keys (attn_dev.zig) ----
 
 // flags: 1 NVFP4 K/V (rb bytes a head row), 2 FP8 group keys, 4 int8 K/V (4|2 with FP8 keys).
