@@ -302,7 +302,7 @@ pub const Model = struct {
         }
 
         const n_threads = @min(@max(threads, 1), 4);
-        if (n_threads > 1) m.pool = try Pool.create(gpa, io, n_threads);
+        if (n_threads > 1) m.pool = try Pool.createPinned(gpa, io, n_threads, .off, false);
         return m;
     }
 
