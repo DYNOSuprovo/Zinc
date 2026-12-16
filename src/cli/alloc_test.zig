@@ -53,13 +53,14 @@ test "zn alloc workflow: errors, sensitivities, plan, mixed file" {
     // resumes: nothing left to run
     try cmd(kld, &out, &(.{ "--model", dir, "--experts", p(a, dir, "base.q4zb"), "--ref", p(a, dir, "ref"), "--xsens", p(a, dir, "sens.json"), "--xsens-layers", "1-2" } ++ common));
     try testing.expect(std.mem.indexOf(u8, out.written(), "4 runs done") != null and std.mem.indexOf(u8, out.written(), "layer 1") == null);
-    // a little more than the default plan's size, spent where the predictions say
+    // below the default bp3/q4 size (the 8 GB case, item 1): with cacheable-only
+    // options the allocator demotes cold layers instead of promoting past bp3/q4
     var l: engine.bpx.Layout = .{ .layers = 5, .experts = 8, .hidden = 128, .inter = 128 };
-    const budget = l.fileBytes() + 6 * engine.xalloc.unitBytes(l); // e.g. one layer to q4/q8
+    const budget = l.fileBytes() - 6 * engine.xalloc.unitBytes(l);
     const gib = try std.fmt.allocPrint(a, "{d:.12}", .{@as(f64, @floatFromInt(budget)) / (1 << 30)});
     try cmd(alloc, &out, &.{ "--errors", p(a, dir, "errs.json"), "--sens", p(a, dir, "sens.json"), "--budget-gib", gib, "--out", p(a, dir, "plan.json") });
     try testing.expect(std.mem.indexOf(u8, out.written(), "predicted KL") != null);
-    const plan = try engine.xalloc.parsePlan(a, try tmp.dir.readFileAlloc(io, "plan.json", a, .limited(1 << 16)), 5);
+    const plan = try engine.xalloc.parsePlan(a, try tmp.dir.readFileAlloc(io, "plan.json", a, .limited(1 << 16)), 5, 8);
     l.plan = plan;
     try testing.expect(l.fileBytes() <= budget);
     try testing.expect(!plan.legacy(5));
@@ -77,7 +78,7 @@ test "zn alloc refuses a bad budget and an error table with no layout, saying wh
     const a = ar.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const row = "{\"gate_up\":[1,1,1,1],\"down\":[1,1,1,1],\"gate_up_rtn\":[1,1,1,1],\"down_rtn\":[1,1,1,1]}";
+    const row = "{\"gate_up\":[1,1,1,1,1],\"down\":[1,1,1,1,1],\"gate_up_rtn\":[1,1,1,1,1],\"down_rtn\":[1,1,1,1,1]}";
     const table = "{{\"layers\":2,\"experts\":4,\"hidden\":{d},\"inter\":128,\"rotated\":false,\"samples\":1,\"rows\":[{s},{s}]}}";
     try tmp.dir.writeFile(io, .{ .sub_path = "ok.json", .data = try std.fmt.allocPrint(a, table, .{ 128, row, row }) });
     try tmp.dir.writeFile(io, .{ .sub_path = "odd.json", .data = try std.fmt.allocPrint(a, table, .{ 100, row, row }) });

@@ -54,7 +54,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             imatrix = v;
         } else if (std.mem.eql(u8, a, "--alloc")) {
             alloc = v;
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     if (i != argv.len or dir == null or (path == null) == (measure == null) or (alloc != null and !bitplane)) return bad(out);
 
@@ -91,7 +91,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
     if (bitplane) {
         var plan: engine.bpx.Plan = .{};
-        if (alloc) |spec| plan = load.plan(io, arena, spec, c.numLayers(), out) catch return fail(out);
+        if (alloc) |spec| plan = load.plan(io, arena, spec, c.numLayers(), c.num_experts, out) catch return fail(out);
         return writeBitplane(io, gpa, arena, pool, &model, if (cal) |*cb| cb else null, if (rotate) engine.rot.default_seed else null, &plan, path.?, out);
     }
     const l = engine.xfile.Layout.forModel(&model, gu, dn);
@@ -135,6 +135,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "quant", flag, usage);
 }
 
 fn measureLayer(gpa: std.mem.Allocator, pool: *engine.Pool, model: *const engine.Model, li: usize, out: *std.Io.Writer) !u8 {
@@ -183,7 +187,7 @@ fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, p
         return fail(out);
     }
     if (seed != null and cal != null) try out.writeAll("zn quant: --rotate ignores --imatrix (a diagonal importance is flat after the rotation)\n");
-    try out.print("zn quant: bitplane experts ({s}, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (plan.legacy(l.layers)) "gate_up 3-bit, down 4-bit" else "per-layer formats", if (seed != null) ", rotated" else if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
+    try out.print("zn quant: bitplane experts ({s}, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (plan.legacy(l.layers)) "gate_up 3-bit, down 4-bit" else if (plan.perExpert()) "per-expert formats (CPU only, not VRAM-cacheable)" else "per-layer formats", if (seed != null) ", rotated" else if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path});
     const cwd = std.Io.Dir.cwd();

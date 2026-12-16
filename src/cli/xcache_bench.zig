@@ -67,7 +67,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             model.bw = f;
         } else if (std.mem.eql(u8, a, "--total-ms")) {
             model.total_ms = f;
-        } else if (std.mem.eql(u8, a, "--tokens")) g.tokens = n else if (std.mem.eql(u8, a, "--seed")) g.seed = n else if (std.mem.eql(u8, a, "--walk")) g.walk = n else if (std.mem.eql(u8, a, "--head")) g.head = f else if (std.mem.eql(u8, a, "--lam-lo")) g.lam_lo = f else if (std.mem.eql(u8, a, "--lam-hi")) g.lam_hi = f else if (std.mem.eql(u8, a, "--s-lo")) g.s_lo = f else if (std.mem.eql(u8, a, "--s-hi")) g.s_hi = f else if (std.mem.eql(u8, a, "--mix")) g.mix = f else if (std.mem.eql(u8, a, "--stick")) g.stick = f else if (std.mem.eql(u8, a, "--topic-len")) g.topic_len = f else return usage(out);
+        } else if (std.mem.eql(u8, a, "--tokens")) g.tokens = n else if (std.mem.eql(u8, a, "--seed")) g.seed = n else if (std.mem.eql(u8, a, "--walk")) g.walk = n else if (std.mem.eql(u8, a, "--head")) g.head = f else if (std.mem.eql(u8, a, "--lam-lo")) g.lam_lo = f else if (std.mem.eql(u8, a, "--lam-hi")) g.lam_hi = f else if (std.mem.eql(u8, a, "--s-lo")) g.s_lo = f else if (std.mem.eql(u8, a, "--s-hi")) g.s_hi = f else if (std.mem.eql(u8, a, "--mix")) g.mix = f else if (std.mem.eql(u8, a, "--stick")) g.stick = f else if (std.mem.eql(u8, a, "--topic-len")) g.topic_len = f else return badFlag(out, a);
     }
     if (gen_path) |p| {
         const file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
@@ -93,7 +93,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     return 0;
 }
 
-/// VRAM the plan leaves unused past its 256 MB steps and min_slots (the experts could have it).
+/// VRAM the plan leaves unused past its 256 MB steps and min_slots (the experts could have it;
+/// the adaptive runtime's 1-7 slot / 64 MB-grain growth is xadapt's, not the plan's).
 fn leftover(p: placement.Plan) u64 {
     const v = p.vram orelse return 0;
     const used = p.trunk_bytes + placement.headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + (p.xcache_mb << 20);
@@ -123,6 +124,10 @@ fn seedOf(io: std.Io, gpa: std.mem.Allocator, path: []const u8, t: *const rt.Tra
     return sd;
 }
 var model: Model = .{};
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "bench xcache", flag, "usage: zn bench xcache --gen FILE [--tokens N --seed N --walk N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --slots N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X --gpu-us X --conv-us X] [--quick]\n");
+}
 
 fn usage(out: *std.Io.Writer) !u8 {
     try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --walk N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --slots N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X --gpu-us X --conv-us X] [--quick]\n");

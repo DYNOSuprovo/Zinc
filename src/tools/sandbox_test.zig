@@ -1,6 +1,8 @@
 //! The sandbox against the real bwrap (skipped when it cannot run here).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const sb = @import("sandbox.zig");
+const sf = @import("sandbox_files.zig");
 const t = std.testing;
 
 const Ws = struct {
@@ -26,6 +28,150 @@ fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
 }
 
+test "sandbox_files: the walk never follows a symlink, even swapped in after snapshot" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // renameat2 (RENAME_EXCHANGE) is Linux's
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "outside");
+    try tmp.dir.createDirPath(t.io, "root/sub");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside/f", .data = "outside secret" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root/sub/keep", .data = "keep" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(t.io, &root_buf)];
+    const root = try std.fmt.allocPrint(t.allocator, "{s}/root", .{base});
+    defer t.allocator.free(root);
+    const outside = try std.fmt.allocPrint(t.allocator, "{s}/outside", .{base});
+    defer t.allocator.free(outside);
+    var root_dir = try std.Io.Dir.cwd().openDir(t.io, root, .{ .iterate = true });
+    defer root_dir.close(t.io);
+    try root_dir.symLink(t.io, outside, "sub_link", .{});
+    // sub is a symlink to the outside dir from the start: snapshot must not see sub/f
+    try root_dir.deleteTree(t.io, "sub");
+    try root_dir.symLink(t.io, outside, "sub", .{});
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const snap = try sf.snapshot(sarena.allocator(), t.io, root);
+    if (snap.contains("sub/f")) return error.OutsideLeak;
+
+    // sub is a real dir at snapshot, then swapped for the symlink before changed()
+    try root_dir.deleteTree(t.io, "sub");
+    try root_dir.createDirPath(t.io, "sub");
+    try root_dir.writeFile(t.io, .{ .sub_path = "sub/keep", .data = "keep" });
+    const before = try sf.snapshot(sarena.allocator(), t.io, root);
+    // swap the real dir for the symlink atomically, between snapshot and changed
+    {
+        var nb: [256:0]u8 = undefined;
+        @memcpy(nb[0.."sub".len], "sub");
+        nb["sub".len] = 0;
+        var lb: [256:0]u8 = undefined;
+        @memcpy(lb[0.."sub_link".len], "sub_link");
+        lb["sub_link".len] = 0;
+        const rc = std.os.linux.renameat2(root_dir.handle, &nb, root_dir.handle, &lb, .{ .EXCHANGE = true });
+        try t.expect(std.os.linux.errno(rc) == .SUCCESS);
+    }
+    const ch = try sf.changed(t.allocator, t.io, root, before, 1 << 20);
+    defer sf.freeFiles(t.allocator, ch);
+    for (ch) |f| {
+        if (std.mem.eql(u8, f.name, "sub/f") or has(f.bytes, "outside secret")) return error.OutsideLeak;
+    }
+
+    // race: a thread flips sub <-> sub_link (symlink -> outside) while we snapshot;
+    // following the link at enter time would put sub/f (14 B, the outside size) in the map
+    try root_dir.writeFile(t.io, .{ .sub_path = "sub_link/f", .data = "inside!" });
+    // many entries first, so a walk lasts long enough for the flip to land mid-walk
+    try root_dir.createDirPath(t.io, "pad");
+    for (0..4000) |i| try root_dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(sarena.allocator(), "pad/f{d}", .{i}), .data = "x" });
+    const Flip = struct {
+        stop: *std.atomic.Value(bool),
+        fd: std.c.fd_t,
+        fn run(self: @This()) void {
+            var nb: [256:0]u8 = undefined;
+            @memcpy(nb[0.."sub".len], "sub");
+            nb["sub".len] = 0;
+            var lb: [256:0]u8 = undefined;
+            @memcpy(lb[0.."sub_link".len], "sub_link");
+            lb["sub_link".len] = 0;
+            while (!self.stop.load(.acquire)) {
+                _ = std.os.linux.renameat2(self.fd, &nb, self.fd, &lb, .{ .EXCHANGE = true });
+            }
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Flip.run, .{Flip{ .stop = &stop, .fd = root_dir.handle }});
+    defer th.join();
+    defer stop.store(true, .release);
+    for (0..60) |_| {
+        var s2 = try sf.snapshot(sarena.allocator(), t.io, root);
+        defer s2.deinit(sarena.allocator());
+        var it2 = s2.iterator();
+        while (it2.next()) |kv| {
+            if ((std.mem.eql(u8, kv.key_ptr.*, "sub/f") or std.mem.eql(u8, kv.key_ptr.*, "sub_link/f")) and kv.value_ptr.size == "outside secret".len) return error.OutsideLeak;
+        }
+    }
+}
+
+test "sandbox_files: a same-size rewrite with its mtime restored still shows in changed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "old!" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const before = try sf.snapshot(sarena.allocator(), t.io, root);
+    const st0 = try tmp.dir.statFile(t.io, "a.txt", .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "new!" });
+    const apath = try std.fs.path.join(t.allocator, &.{ root, "a.txt" });
+    defer t.allocator.free(apath);
+    var f = try std.Io.Dir.openFileAbsolute(t.io, apath, .{});
+    defer f.close(t.io);
+    try f.setTimestamps(t.io, .{ .access_timestamp = if (st0.atime) |at| .{ .new = at } else .unchanged, .modify_timestamp = .{ .new = st0.mtime } });
+    const ch = try sf.changed(t.allocator, t.io, root, before, 1 << 20);
+    defer sf.freeFiles(t.allocator, ch);
+    try t.expectEqual(@as(usize, 1), ch.len);
+    try t.expectEqualStrings("a.txt", ch[0].name);
+    try t.expectEqualStrings("new!", ch[0].bytes);
+}
+
+fn fdCount() !usize {
+    var d = try std.Io.Dir.cwd().openDir(t.io, "/proc/self/fd", .{ .iterate = true });
+    defer d.close(t.io);
+    var n: usize = 0;
+    var it = d.iterate();
+    while (try it.next(t.io)) |_| n += 1;
+    return n - 1; // not counting `d` itself
+}
+
+test "sandbox_files: a cut walk leaks no directory fds" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // many small subdirs (empty files are cheap, hardlinks hit btrfs's 64k cap):
+    // >max_walk entries, so the walk breaks at the limit with dirs still open
+    try tmp.dir.createDirPath(t.io, "a");
+    var nb: [32]u8 = undefined;
+    var fb: [32]u8 = undefined;
+    for (0..200) |d| {
+        const dn = try std.fmt.bufPrint(&nb, "a/d{d}", .{d});
+        try tmp.dir.createDirPath(t.io, dn);
+        for (0..600) |i| {
+            const fnm = try std.fmt.bufPrint(&fb, "{s}/f{d}", .{ dn, i });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = fnm, .data = "x" });
+        }
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const before_fds = try fdCount();
+    var cut = false;
+    _ = try sf.snapshotCut(sarena.allocator(), t.io, root, &cut);
+    try t.expect(cut);
+    try t.expectEqual(before_fds, try fdCount());
+}
+
 test "sandbox: hello in python and bash" {
     var w: Ws = undefined;
     try w.init();
@@ -47,13 +193,13 @@ test "sandbox: no network, not even the host's loopback" {
     try w.init();
     defer w.tmp.cleanup();
     // a listener on the host's 127.0.0.1
-    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    defer _ = std.c.close(fd);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    try t.expect(std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) == 0);
-    try t.expect(std.c.listen(fd, 1) == 0);
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-    _ = std.c.getsockname(fd, @ptrCast(&addr), &len);
+    const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(fd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try t.expect(libc.bind(fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) == 0);
+    try t.expect(libc.listen(fd, 1) == 0);
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(fd, @ptrCast(&addr), &len);
     const code = try std.fmt.allocPrint(t.allocator,
         \\import socket
         \\for host, port in (("1.1.1.1", 53), ("127.0.0.1", {d})):
@@ -71,7 +217,7 @@ test "sandbox: no $HOME, ~/.zinc or other files; the workspace is writable and r
     var w: Ws = undefined;
     try w.init();
     defer w.tmp.cleanup();
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/root");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/root");
     const code = try std.fmt.allocPrint(t.allocator,
         \\import os
         \\print("env", "HOME=" in open("/proc/1/environ").read())
@@ -238,7 +384,7 @@ test "sandbox: seccomp refuses namespaces, io_uring, keyrings, bpf, perf, ptrace
 }
 
 test "sandbox: the user scope caps memory across many processes" {
-    if (std.c.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
+    if (libc.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
     var w: Ws = undefined;
     try w.init();
     defer w.tmp.cleanup();
@@ -264,13 +410,15 @@ test "sandbox: the workspace quota stops writes until files are removed" {
     try t.expect(big.exit_code != 0);
     try t.expect((try w.tmp.dir.statFile(t.io, "big", .{})).size <= 1 << 20);
     try w.tmp.dir.deleteFile(t.io, "big");
-    var three = try w.run(.python, "for i in range(3): open(f'f{i}', 'wb').write(b'x' * 600_000)", L);
+    // a pause after each file: the quota is re-measured every 50 ms, and three quick writes could finish
+    // (exit 0) before the first measurement, so the test raced the clock under load (2026-12-09)
+    var three = try w.run(.python, "import time\nfor i in range(3):\n    open(f'f{i}', 'wb').write(b'x' * 600_000)\n    time.sleep(0.5)", L);
     defer three.deinit(t.allocator);
     try t.expect(three.exit_code != 0 and three.quota_full); // killed mid-run, past the quota
     var more = try w.run(.bash, "echo x > g", L);
     defer more.deinit(t.allocator);
     try t.expect(more.exit_code != 0 and more.quota_full);
-    var rm = try w.run(.bash, "rm f0 f1 f2 g", L); // still allowed: deleting
+    var rm = try w.run(.bash, "rm -f f0 f1 f2 g", L); // still allowed: deleting (-f: the kill may come before f2)
     defer rm.deinit(t.allocator);
     try t.expect(rm.exit_code == 0 and rm.quota_full);
     var ok = try w.run(.bash, "echo x > g && echo ok", L);

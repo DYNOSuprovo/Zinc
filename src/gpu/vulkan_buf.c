@@ -14,10 +14,22 @@ static Buf *find(uint64_t p) {
     return lo && p < bufs[lo - 1].addr + bufs[lo - 1].size ? &bufs[lo - 1] : NULL;
 }
 
+static Buf *find_by_map(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p;
+    for (size_t i = 0; i < nbufs; i++) {
+        if (!bufs[i].map) continue;
+        uintptr_t base = (uintptr_t)bufs[i].map;
+        if (a >= base && a + n <= base + bufs[i].size) return &bufs[i];
+    }
+    return NULL;
+}
+
 static bool make_buf(uint64_t bytes, bool host, Buf *o) {
     memset(o, 0, sizeof *o);
     bytes = (bytes + 255) & ~(uint64_t)255;
-    VkBufferCreateInfo bi = { ST_BUFFER_CREATE_INFO, NULL, 0, bytes, USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST | USAGE_DEVICE_ADDRESS, 0, 0, NULL };
+    uint32_t fams[2] = { qfam, xfer_fam };
+    VkBufferCreateInfo bi = { ST_BUFFER_CREATE_INFO, NULL, 0, bytes, USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST | USAGE_DEVICE_ADDRESS,
+                              xfer_fam != UINT32_MAX ? 1u : 0u, xfer_fam != UINT32_MAX ? 2u : 0u, xfer_fam != UINT32_MAX ? fams : NULL };
     if (vkCreateBuffer(dev, &bi, NULL, &o->buf) != 0) return false;
     VkMemoryRequirements rq;
     vkGetBufferMemoryRequirements(dev, o->buf, &rq);
@@ -92,15 +104,28 @@ void zinc_vk_buf_free(uint64_t p) {
     unlock(&mu);
 }
 
-/* ---- streams ---- */
-enum { NCB = 8, NWAIT = 8, FLUSH_AT = 64, STAGE_MAX = 64 << 20 };
+/* ---- streams & reusable command-buffer graphs ---- */
+enum { NCB = 8, NWAIT = 8, FLUSH_COMPUTE = 64, FLUSH_XFER = 256, STAGE_MAX = 64 << 20 };
+enum { OP_NONE = 0, OP_COMPUTE = 1, OP_TRANSFER = 2 };
 typedef struct { VkCommandBuffer cb; uint64_t value; } Cmd;
 typedef struct {
     VkCommandPool pool;
+    VkCommandBuffer cb;
+    VkSemaphore last_sem;
+    uint64_t last_val;
+    uint64_t xfer_lo, xfer_hi;
+    int n, last_op;
+    bool failed;
+} VkGraph;
+typedef struct {
+    VkCommandPool pool, xpool;
     VkSemaphore tl;
     uint64_t submitted;
-    Cmd ring[NCB];
-    int at, rec, n; /* ring slot recording (rec), commands in it */
+    Cmd ring[NCB], xring[NCB];
+    int at, rec, xat, xrec, n, last_op; /* ring slot recording (rec/xrec), commands in it, last op */
+    bool last_is_xfer, no_barrier;
+    uint64_t xfer_lo, xfer_hi;
+    VkGraph *cap; /* non-NULL while capturing a reusable command buffer */
     VkSemaphore wsem[NWAIT];
     uint64_t wval[NWAIT];
     int nw;
@@ -132,62 +157,312 @@ static bool wait_sem(VkSemaphore s, uint64_t v) {
     }
 }
 
-static void barrier(VkCommandBuffer cb, uint32_t dst_stage, uint32_t dst_access) {
-    VkMemoryBarrier mb = { ST_MEMORY_BARRIER, NULL, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE | ACCESS_HOST_WRITE, dst_access };
-    vkCmdPipelineBarrier(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER | STAGE_HOST, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
+static void barrier_ex(VkCommandBuffer cb, uint32_t src_stage, uint32_t src_access, uint32_t dst_stage, uint32_t dst_access) {
+    VkMemoryBarrier mb = { ST_MEMORY_BARRIER, NULL, src_access, dst_access };
+    vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
-/* the stream's recording command buffer, with a barrier after everything before it */
-static VkCommandBuffer cmd(Stream *s) {
+static void barrier(VkCommandBuffer cb, uint32_t dst_stage, uint32_t dst_access) {
+    barrier_ex(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER | STAGE_HOST, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE | ACCESS_HOST_WRITE, dst_stage, dst_access);
+}
+
+static bool flush(Stream *s);
+
+static VkCommandBuffer ensure_rec(Stream *s) {
+    if (s->cap) return s->cap->cb;
+    if (s->xrec >= 0 && !flush(s)) return NULL;
     if (s->rec < 0) {
         Cmd *c = &s->ring[s->at];
         if (c->value && !wait_sem(s->tl, c->value)) return NULL;
         vkResetCommandBuffer(c->cb, 0);
         VkCommandBufferBeginInfo bi = { ST_COMMAND_BUFFER_BEGIN_INFO, NULL, CB_ONE_TIME, NULL };
         vkBeginCommandBuffer(c->cb, &bi);
-        s->rec = s->at, s->at = (s->at + 1) % NCB, s->n = 0;
+        s->rec = s->at, s->at = (s->at + 1) % NCB, s->n = 0, s->last_op = OP_NONE, s->xfer_lo = s->xfer_hi = 0;
     }
-    VkCommandBuffer cb = s->ring[s->rec].cb;
-    barrier(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
-    s->n++;
+    return s->ring[s->rec].cb;
+}
+
+static VkCommandBuffer ensure_xrec(Stream *s) {
+    if (s->xrec < 0) {
+        Cmd *c = &s->xring[s->xat];
+        if (c->value && !wait_sem(s->tl, c->value)) return NULL;
+        vkResetCommandBuffer(c->cb, 0);
+        VkCommandBufferBeginInfo bi = { ST_COMMAND_BUFFER_BEGIN_INFO, NULL, CB_ONE_TIME, NULL };
+        vkBeginCommandBuffer(c->cb, &bi);
+        s->xrec = s->xat, s->xat = (s->xat + 1) % NCB, s->n = 0, s->last_op = OP_TRANSFER, s->xfer_lo = s->xfer_hi = 0;
+    }
+    return s->xring[s->xrec].cb;
+}
+
+/* compute dispatch on s (or its active graph capture), with minimal compute-only barriers */
+static VkCommandBuffer cmd_compute(Stream *s) {
+    VkCommandBuffer cb = ensure_rec(s);
+    if (!cb) return NULL;
+    bool skip = s->no_barrier;
+    s->no_barrier = false;
+    int *pn = s->cap ? &s->cap->n : &s->n;
+    int *pl = s->cap ? &s->cap->last_op : &s->last_op;
+    if (*pn == 0) {
+        barrier_ex(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER | STAGE_HOST,
+                   ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE | ACCESS_HOST_WRITE,
+                   STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
+    } else if (*pl == OP_COMPUTE) {
+        if (!skip) barrier_ex(cb, STAGE_COMPUTE_SHADER, ACCESS_SHADER_WRITE,
+                              STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
+    } else {
+        barrier_ex(cb, STAGE_TRANSFER | STAGE_COMPUTE_SHADER, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE,
+                   STAGE_COMPUTE_SHADER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE);
+    }
+    (*pn)++;
+    *pl = OP_COMPUTE;
     return cb;
 }
 
-static bool flush(Stream *s) {
-    if (s->rec < 0) return true;
-    VkCommandBuffer cb = s->ring[s->rec].cb;
-    barrier(cb, STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
-    vkEndCommandBuffer(cb);
+/* transfer copy on s (or capture); uses dedicated async DMA queue when idle on compute */
+static VkCommandBuffer cmd_copy(Stream *s, uint64_t dst, uint64_t src, uint64_t len) {
+    s->no_barrier = false;
+    if (!s->cap && xfer_queue && s->xpool && s->rec < 0) {
+        VkCommandBuffer cb = ensure_xrec(s);
+        if (!cb) return NULL;
+        if (s->n == 0) {
+            barrier_ex(cb, STAGE_TRANSFER | STAGE_HOST, ACCESS_TRANSFER_WRITE | ACCESS_HOST_WRITE,
+                       STAGE_TRANSFER, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+            s->xfer_lo = dst, s->xfer_hi = dst + len;
+        } else {
+            bool ov = (dst < s->xfer_hi && dst + len > s->xfer_lo) || (src && src < s->xfer_hi && src + len > s->xfer_lo);
+            if (ov) {
+                barrier_ex(cb, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE,
+                           STAGE_TRANSFER, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+                s->xfer_lo = dst, s->xfer_hi = dst + len;
+            } else {
+                if (dst < s->xfer_lo) s->xfer_lo = dst;
+                if (dst + len > s->xfer_hi) s->xfer_hi = dst + len;
+            }
+        }
+        s->n++;
+        s->last_op = OP_TRANSFER;
+        return cb;
+    }
+    VkCommandBuffer cb = ensure_rec(s);
+    if (!cb) return NULL;
+    int *pn = s->cap ? &s->cap->n : &s->n;
+    int *pl = s->cap ? &s->cap->last_op : &s->last_op;
+    uint64_t *lo = s->cap ? &s->cap->xfer_lo : &s->xfer_lo;
+    uint64_t *hi = s->cap ? &s->cap->xfer_hi : &s->xfer_hi;
+    if (*pn == 0) {
+        barrier_ex(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER | STAGE_HOST,
+                   ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE | ACCESS_HOST_WRITE,
+                   STAGE_TRANSFER, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+        *lo = dst, *hi = dst + len;
+    } else if (*pl == OP_COMPUTE) {
+        barrier_ex(cb, STAGE_COMPUTE_SHADER, ACCESS_SHADER_WRITE,
+                   STAGE_TRANSFER, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+        *lo = dst, *hi = dst + len;
+    } else {
+        bool ov = (dst < *hi && dst + len > *lo) || (src && src < *hi && src + len > *lo);
+        if (ov) {
+            barrier_ex(cb, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE,
+                       STAGE_TRANSFER, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+            *lo = dst, *hi = dst + len;
+        } else {
+            if (dst < *lo) *lo = dst;
+            if (dst + len > *hi) *hi = dst + len;
+        }
+    }
+    (*pn)++;
+    *pl = OP_TRANSFER;
+    return cb;
+}
+
+/* general command (timestamps) */
+static VkCommandBuffer cmd(Stream *s) {
+    VkCommandBuffer cb = ensure_rec(s);
+    if (!cb) return NULL;
+    int *pn = s->cap ? &s->cap->n : &s->n;
+    int *pl = s->cap ? &s->cap->last_op : &s->last_op;
+    barrier(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+    (*pn)++;
+    *pl = OP_NONE;
+    return cb;
+}
+
+static bool submit_cb(Stream *s, VkCommandBuffer cb, bool on_xfer, uint64_t *out_val) {
+    /* preserve in-stream order across compute <-> dedicated DMA queue switches */
+    VkSemaphore wsem[NWAIT + 1];
+    uint64_t wval[NWAIT + 1];
+    uint32_t stages[NWAIT + 1];
+    int nw = s->nw;
+    for (int i = 0; i < nw; i++) wsem[i] = s->wsem[i], wval[i] = s->wval[i], stages[i] = STAGE_ALL;
+    if (s->submitted > 0 && s->last_is_xfer != on_xfer) {
+        wsem[nw] = s->tl, wval[nw] = s->submitted, stages[nw] = STAGE_ALL;
+        nw++;
+    }
     uint64_t v = ++s->submitted;
-    uint32_t stages[NWAIT];
-    for (int i = 0; i < s->nw; i++) stages[i] = STAGE_ALL;
-    VkTimelineSemaphoreSubmitInfo ti = { ST_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, (uint32_t)s->nw, s->wval, 1, &v };
-    VkSubmitInfo si = { ST_SUBMIT_INFO, &ti, (uint32_t)s->nw, s->wsem, stages, 1, &cb, 1, &s->tl };
-    VkResult r = vkQueueSubmit(queue, 1, &si, (uint64_t)0);
-    s->rec = -1, s->nw = 0;
+    VkTimelineSemaphoreSubmitInfo ti = { ST_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, (uint32_t)nw, wval, 1, &v };
+    VkSubmitInfo si = { ST_SUBMIT_INFO, &ti, (uint32_t)nw, wsem, stages, 1, &cb, 1, &s->tl };
+    VkResult r = vkQueueSubmit(on_xfer ? xfer_queue : queue, 1, &si, (uint64_t)0);
+    s->nw = 0;
     if (r != 0) { /* nothing will signal v: no wait may hang on it */
         fprintf(stderr, "zn: Vulkan submit failed (%d)%s\n", r, r == -4 ? ": the device is lost (a kernel fault or hang)" : "");
         s->submitted--;
         return false;
     }
-    s->ring[(s->at + NCB - 1) % NCB].value = v;
+    s->last_is_xfer = on_xfer;
+    *out_val = v;
     return true;
 }
 
-/* submit at FLUSH_AT commands, or early when the GPU has run dry (so it starts) */
-static void after(Stream *s) {
+static bool flush(Stream *s) {
+    if (s->xrec >= 0) {
+        VkCommandBuffer cb = s->xring[s->xrec].cb;
+        barrier_ex(cb, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
+        vkEndCommandBuffer(cb);
+        int idx = s->xrec;
+        s->xrec = -1;
+        uint64_t v = 0;
+        if (!submit_cb(s, cb, true, &v)) return false;
+        s->xring[idx].value = v;
+        return true;
+    }
+    if (s->rec < 0) return true;
+    VkCommandBuffer cb = s->ring[s->rec].cb;
+    barrier_ex(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE,
+               STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
+    vkEndCommandBuffer(cb);
+    int idx = s->rec;
+    s->rec = -1;
+    uint64_t v = 0;
+    if (!submit_cb(s, cb, false, &v)) return false;
+    s->ring[idx].value = v;
+    return true;
+}
+
+/* submit at FLUSH_COMPUTE commands, or early on compute when the GPU has run dry */
+static void after_compute(Stream *s) {
+    if (s->cap) return;
     uint64_t done = 0;
-    if (s->n >= FLUSH_AT || (s->n >= eager && sem_value(s->tl, &done) == 0 && done >= s->submitted)) flush(s);
+    if (s->n >= FLUSH_COMPUTE || (s->n >= eager && sem_value(s->tl, &done) == 0 && done >= s->submitted)) flush(s);
+}
+
+/* transfers batch up to FLUSH_XFER (recordEvent/sync flushes the whole burst in one submit) */
+static void after_xfer(Stream *s) {
+    if (s->cap) return;
+    if (s->n >= FLUSH_XFER) flush(s);
+}
+
+bool zinc_vk_graphs_available(void) { return dev != NULL && !getenv("ZINC_VK_NO_GRAPHS"); }
+
+void zinc_vk_no_barrier(void *sp) {
+    if (!dev) return;
+    const char *e = getenv("ZINC_VK_OVERLAP");
+    if (e && strcmp(e, "0") == 0) return;
+    lock(&mu);
+    st(sp)->no_barrier = true;
+    unlock(&mu);
+}
+
+bool zinc_vk_capture_begin(void *sp) {
+    if (!dev) return false;
+    lock(&mu);
+    Stream *s = st(sp);
+    if (s->cap) { unlock(&mu); return false; }
+    s->no_barrier = false;
+    VkGraph *g = calloc(1, sizeof *g);
+    VkCommandPoolCreateInfo pi = { ST_COMMAND_POOL_CREATE_INFO, NULL, 0, qfam };
+    VkCommandBufferAllocateInfo ai = { ST_COMMAND_BUFFER_ALLOCATE_INFO, NULL, 0, 0, 1 };
+    VkCommandBufferBeginInfo bi = { ST_COMMAND_BUFFER_BEGIN_INFO, NULL, 0, NULL };
+    bool ok = g != NULL && vkCreateCommandPool(dev, &pi, NULL, &g->pool) == 0;
+    if (ok) {
+        ai.commandPool = g->pool;
+        ok = vkAllocateCommandBuffers(dev, &ai, &g->cb) == 0 && vkBeginCommandBuffer(g->cb, &bi) == 0;
+    }
+    if (ok) {
+        s->cap = g;
+    } else if (g) {
+        if (g->pool) vkDestroyCommandPool(dev, g->pool, NULL);
+        free(g);
+    }
+    unlock(&mu);
+    return ok;
+}
+
+bool zinc_vk_capture_end(void *sp, void **exec) {
+    if (exec) *exec = NULL;
+    if (!dev) return false;
+    lock(&mu);
+    Stream *s = st(sp);
+    VkGraph *g = s->cap;
+    s->cap = NULL;
+    if (!g) { unlock(&mu); return false; }
+    if (g->failed || g->n == 0) {
+        vkEndCommandBuffer(g->cb);
+        vkDestroyCommandPool(dev, g->pool, NULL);
+        free(g);
+        unlock(&mu);
+        return false;
+    }
+    barrier_ex(g->cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE,
+               STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
+    bool ok = vkEndCommandBuffer(g->cb) == 0;
+    if (!ok) {
+        vkDestroyCommandPool(dev, g->pool, NULL);
+        free(g);
+    } else if (exec) {
+        *exec = g;
+    }
+    unlock(&mu);
+    return ok;
+}
+
+bool zinc_vk_graph_launch(void *exec, void *sp) {
+    VkGraph *g = exec;
+    if (!dev || !g) return false;
+    lock(&mu);
+    Stream *s = st(sp);
+    bool ok = flush(s);
+    if (ok && g->last_val) {
+        uint64_t got = 0;
+        if (sem_value(g->last_sem, &got) != 0 || got < g->last_val) {
+            VkSemaphore sem = g->last_sem;
+            uint64_t val = g->last_val;
+            unlock(&mu);
+            ok = wait_sem(sem, val);
+            lock(&mu);
+        }
+    }
+    uint64_t v = 0;
+    if (ok) ok = submit_cb(s, g->cb, false, &v);
+    if (ok) g->last_sem = s->tl, g->last_val = v;
+    unlock(&mu);
+    return ok;
+}
+
+void zinc_vk_graph_destroy(void *exec) {
+    VkGraph *g = exec;
+    if (!dev || !g) return;
+    lock(&mu);
+    if (g->last_val) {
+        VkSemaphore sem = g->last_sem;
+        uint64_t val = g->last_val;
+        unlock(&mu);
+        wait_sem(sem, val);
+        lock(&mu);
+    }
+    vkDestroyCommandPool(dev, g->pool, NULL);
+    unlock(&mu);
+    free(g);
 }
 
 /* submit and wait; mu is held on entry and exit, released while waiting */
+static void prof_late(void); /* (vulkan_kern.c) */
 static bool sync_locked(Stream *s) {
     if (!flush(s)) return false;
     uint64_t v = s->submitted;
     unlock(&mu);
     bool ok = wait_sem(s->tl, v);
+    if (ok) prof_late();
     lock(&mu);
-    if (ok && s->submitted == v && s->rec < 0) s->stage_used = 0;
+    if (ok && s->submitted == v && s->rec < 0 && s->xrec < 0) s->stage_used = 0;
     return ok;
 }
 
@@ -202,6 +477,7 @@ static Stream *stream_new(void) {
     if (!dev) return NULL;
     Stream *s = calloc(1, sizeof *s);
     s->rec = -1;
+    s->xrec = -1;
     VkCommandPoolCreateInfo pi = { ST_COMMAND_POOL_CREATE_INFO, NULL, POOL_RESET_COMMAND_BUFFER, qfam };
     VkSemaphoreTypeCreateInfo ty = { ST_SEMAPHORE_TYPE_CREATE_INFO, NULL, SEMAPHORE_TIMELINE, 0 };
     VkSemaphoreCreateInfo si = { ST_SEMAPHORE_CREATE_INFO, &ty, 0 };
@@ -211,6 +487,19 @@ static Stream *stream_new(void) {
     ai.commandPool = s->pool;
     if (vkAllocateCommandBuffers(dev, &ai, cbs) != 0) return free(s), NULL;
     for (int i = 0; i < NCB; i++) s->ring[i].cb = cbs[i];
+    if (xfer_queue) {
+        VkCommandPoolCreateInfo xpi = { ST_COMMAND_POOL_CREATE_INFO, NULL, POOL_RESET_COMMAND_BUFFER, xfer_fam };
+        VkCommandBuffer xcbs[NCB];
+        if (vkCreateCommandPool(dev, &xpi, NULL, &s->xpool) == 0) {
+            ai.commandPool = s->xpool;
+            if (vkAllocateCommandBuffers(dev, &ai, xcbs) == 0) {
+                for (int i = 0; i < NCB; i++) s->xring[i].cb = xcbs[i];
+            } else {
+                vkDestroyCommandPool(dev, s->xpool, NULL);
+                s->xpool = 0;
+            }
+        }
+    }
     streams = realloc(streams, (size_t)(nstreams + 1) * sizeof *streams);
     streams[nstreams++] = s;
     return s;
@@ -242,6 +531,7 @@ void zinc_vk_stream_destroy(void *sp) {
         if (streams[i] == s) streams[i] = streams[--nstreams];
     Buf *b = s->stage.size ? find(s->stage.addr) : NULL;
     if (b) remove_buf(b);
+    if (s->xpool) vkDestroyCommandPool(dev, s->xpool, NULL);
     vkDestroyCommandPool(dev, s->pool, NULL);
     unlock(&mu);
     free(s);
@@ -275,13 +565,13 @@ bool zinc_vk_event_record(void *ep, void *sp) {
     Stream *s = st(sp);
     bool ok = true;
     if (e->timed) {
-        VkCommandBuffer cb = cmd(s);
+        VkCommandBuffer cb = (s->xrec >= 0 && xfer_ts_bits) ? s->xring[s->xrec].cb : cmd(s);
         if ((ok = cb != NULL)) {
             vkCmdResetQueryPool(cb, e->qp, 0, 1);
             vkCmdWriteTimestamp(cb, STAGE_BOTTOM, e->qp, 0);
         }
     }
-    if (s->rec >= 0) ok = ok && flush(s);
+    if (s->rec >= 0 || s->xrec >= 0) ok = ok && flush(s);
     e->sem = s->tl, e->value = s->submitted;
     unlock(&mu);
     return ok;

@@ -8,6 +8,7 @@ test {
     _ = @import("client.zig");
     _ = @import("tools.zig");
     _ = @import("recall.zig");
+    _ = @import("tasks.zig");
     _ = @import("record.zig");
     _ = @import("run.zig");
     _ = @import("manifest.zig");

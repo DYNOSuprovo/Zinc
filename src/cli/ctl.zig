@@ -1,8 +1,36 @@
 //! Plain `zn` (the main commands), `zn status` and `zn stop`.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const running = @import("running.zig");
 const hc = @import("hclient.zig");
 const rate = @import("chat/remote_info.zig").rate;
+const cli_io = @import("cli_io.zig");
+
+pub const no_args_usage = "usage: zn {s} (no arguments)\n";
+
+/// `zn status|stop|pause|resume --bogus`: message + usage + usage status, else null.
+pub fn badExtra(cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !?u8 {
+    if (args.len == 0) return null;
+    var u: [64]u8 = undefined;
+    const usage = try std.fmt.bufPrint(&u, no_args_usage, .{cmd});
+    return @as(?u8, try cli_io.badFlag(out, cmd, args[0], usage));
+}
+
+/// status/stop/power with the no-args check first; the valid path is unchanged.
+pub fn runStatus(io: std.Io, a: std.mem.Allocator, t: running.Target, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    if (try badExtra("status", args, out)) |c| return c;
+    return status(io, a, t, out);
+}
+
+pub fn runStop(io: std.Io, a: std.mem.Allocator, t: running.Target, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    if (try badExtra("stop", args, out)) |c| return c;
+    return stop(io, a, t, 60, out);
+}
+
+pub fn runPower(a: std.mem.Allocator, t: running.Target, pause: bool, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    if (try badExtra(if (pause) "pause" else "resume", args, out)) |c| return c;
+    return power(a, t, pause, out);
+}
 
 pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io.Writer) !void {
     const t = running.target(io, a, home);
@@ -19,6 +47,7 @@ pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io
         \\  zn claude|codex  run Claude Code or Codex on the local model
         \\  zn compile       build the model package
         \\  zn bench model   measure speed and quality here
+        \\  zn bench --share  one Markdown table to paste (system, placement, medians)
         \\
         \\  web UI: http://127.0.0.1:{d}   (when `zn serve` runs)
         \\  zn --help lists every command.
@@ -28,7 +57,7 @@ pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io
 }
 
 /// Who serves on the port, or would: the server's pid (from /health) or the pid file's.
-fn serverPid(io: std.Io, a: std.mem.Allocator, t: running.Target, h: ?std.json.ObjectMap) ?std.c.pid_t {
+fn serverPid(io: std.Io, a: std.mem.Allocator, t: running.Target, h: ?std.json.ObjectMap) ?libc.pid_t {
     if (h) |o| if (o.get("pid")) |p| if (p == .integer) return @intCast(p.integer);
     return switch (running.pidState(io, a, t)) {
         .live => |p| p,
@@ -41,12 +70,23 @@ fn int(o: std.json.ObjectMap, k: []const u8) i64 {
     return if (v == .integer) v.integer else 0;
 }
 
+/// The fetch-failure line for `power`: only a refused connection means no server;
+/// anything else (a read timeout surfaces as BadReply) means a live server that
+/// did not answer in time. `{d}` takes the port.
+pub fn powerError(e: anyerror) []const u8 {
+    return if (e == error.ConnectionRefused) "zn: no server on port {d}" else "zn: the server did not answer in 120 s";
+}
+
 /// `zn pause` / `zn resume`: POST /zinc/pause or /zinc/resume to the running server.
 pub fn power(a: std.mem.Allocator, t: running.Target, pause: bool, out: *std.Io.Writer) !u8 {
     const path = if (pause) "/zinc/pause" else "/zinc/resume";
     defer out.flush() catch {};
-    const r = hc.fetch(a, "POST", t.port, path, t.key, "", 120) catch {
-        try out.print("zn: no server on port {d}\n", .{t.port});
+    const r = hc.fetch(a, "POST", t.port, path, t.key, "", 120) catch |e| {
+        if (e == error.ConnectionRefused) {
+            try out.print(powerError(error.ConnectionRefused) ++ "\n", .{t.port});
+        } else {
+            try out.print("{s}\n", .{powerError(e)});
+        }
         return 1;
     };
     if (r.status != 200) {
@@ -58,13 +98,13 @@ pub fn power(a: std.mem.Allocator, t: running.Target, pause: bool, out: *std.Io.
 }
 
 /// VmRSS of the process in MiB.
-fn rssMib(pid: std.c.pid_t) ?u64 {
+fn rssMib(pid: libc.pid_t) ?u64 {
     var pb: [64]u8 = undefined;
-    const fd = std.c.open(std.fmt.bufPrintSentinel(&pb, "/proc/{d}/status", .{pid}, 0) catch return null, .{});
+    const fd = libc.open(std.fmt.bufPrintSentinel(&pb, "/proc/{d}/status", .{pid}, 0) catch return null, .{});
     if (fd < 0) return null;
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var buf: [8192]u8 = undefined; // /proc files report size 0: read, not stat
-    const n = std.c.read(fd, &buf, buf.len);
+    const n = libc.read(fd, &buf, buf.len);
     if (n <= 0) return null;
     const s = buf[0..@intCast(n)];
     const at = std.mem.indexOf(u8, s, "VmRSS:") orelse return null;
@@ -73,12 +113,12 @@ fn rssMib(pid: std.c.pid_t) ?u64 {
 }
 
 /// The process's GPU memory in MiB (nvidia-smi), or null.
-fn vramMib(a: std.mem.Allocator, io: std.Io, pid: std.c.pid_t) ?u64 {
+fn vramMib(a: std.mem.Allocator, io: std.Io, pid: libc.pid_t) ?u64 {
     const r = std.process.run(a, io, .{ .argv = &.{ "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits" }, .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } } }) catch return null;
     var lines = std.mem.splitScalar(u8, r.stdout, '\n');
     while (lines.next()) |l| {
         var f = std.mem.tokenizeAny(u8, l, ", ");
-        const p = std.fmt.parseInt(std.c.pid_t, f.next() orelse continue, 10) catch continue;
+        const p = std.fmt.parseInt(libc.pid_t, f.next() orelse continue, 10) catch continue;
         if (p == pid) return std.fmt.parseInt(u64, f.next() orelse return null, 10) catch null;
     }
     return null;
@@ -146,7 +186,7 @@ pub fn stop(io: std.Io, a: std.mem.Allocator, t: running.Target, wait_s: u32, ou
         try out.flush();
         return 1;
     }
-    if (std.c.kill(pid, .TERM) != 0) {
+    if (libc.kill(pid, .TERM) != 0) {
         try out.print("zn: cannot signal pid {d}\n", .{pid});
         try out.flush();
         return 1;
@@ -161,7 +201,42 @@ pub fn stop(io: std.Io, a: std.mem.Allocator, t: running.Target, wait_s: u32, ou
         return 1;
     }
     _ = running.pidState(io, a, t); // the file is stale now: remove it
-    try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
+    if (@import("builtin").os.tag == .windows)
+        try out.print(" stopped in {d:.1}s (Windows: ended without the graceful save; unsaved conversations are lost)\n", .{@as(f64, @floatFromInt(ms)) / 1000})
+    else
+        try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
     try out.flush();
     return 0;
+}
+
+test "ctl: powerError says 'no server' only for a refused connection" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("zn: no server on port 9999", blk: {
+        var b: [64]u8 = undefined;
+        break :blk try std.fmt.bufPrint(&b, powerError(error.ConnectionRefused), .{9999});
+    });
+    for ([_]anyerror{ error.BadReply, error.ConnectionResetByPeer, error.WriteFailed }) |e| {
+        try testing.expectEqualStrings("zn: the server did not answer in 120 s", powerError(e));
+    }
+}
+
+test "ctl: an unknown flag names the flag, shows usage, exits nonzero" {
+    const testing = std.testing;
+    for ([_][]const u8{ "status", "stop", "pause", "resume" }) |cmd| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const code = if (std.mem.eql(u8, cmd, "status"))
+            try runStatus(testing.io, testing.allocator, .{ .data = "", .unit = "" }, &.{"--bogus"}, &out.writer)
+        else if (std.mem.eql(u8, cmd, "stop"))
+            try runStop(testing.io, testing.allocator, .{ .data = "", .unit = "" }, &.{"--bogus"}, &out.writer)
+        else if (std.mem.eql(u8, cmd, "pause"))
+            try runPower(testing.allocator, .{ .data = "", .unit = "" }, true, &.{"--bogus"}, &out.writer)
+        else
+            try runPower(testing.allocator, .{ .data = "", .unit = "" }, false, &.{"--bogus"}, &out.writer);
+        try testing.expectEqual(@as(u8, @backingInt(@import("../config.zig").ExitCode.usage)), code);
+        var mb: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&mb, "zn {s}: unknown flag '--bogus'\n", .{cmd});
+        try testing.expect(std.mem.indexOf(u8, out.written(), want) != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn ") != null);
+    }
 }

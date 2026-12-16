@@ -4,6 +4,7 @@
 //! (the layers before PLE), then on cached rows as bf16 / q8 / q4 (ZINC_PLE_CODEC).
 //! Reads only the table, ~0.5 GB a rep. Args: [model dir] [chunk] [gap ms] [reps].
 const std = @import("std");
+const libc = @import("sys/pc.zig").c;
 const engine = @import("engine/model.zig");
 const ple = @import("engine/ple.zig");
 const Warm = @import("engine/ple_warm.zig").Warm;
@@ -15,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var args = init.minimal.args.iterate();
     _ = args.next();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     const dir = args.next() orelse try std.fmt.allocPrint(a, "{s}/.q4z/models/raw", .{home});
     const n = if (args.next()) |s| try std.fmt.parseInt(usize, s, 10) else 512;
     const gap = if (args.next()) |s| try std.fmt.parseInt(u64, s, 10) else 50;

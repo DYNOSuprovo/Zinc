@@ -40,20 +40,8 @@ fn osName(a: std.mem.Allocator, io: std.Io) ![]const u8 {
     return std.fmt.allocPrint(a, "{s} (Linux {s})", .{ pretty, kernel });
 }
 
-const Tm = extern struct {
-    sec: c_int,
-    min: c_int,
-    hour: c_int,
-    mday: c_int,
-    mon: c_int,
-    year: c_int,
-    wday: c_int,
-    yday: c_int,
-    isdst: c_int,
-    gmtoff: c_long,
-    zone: ?[*:0]const u8,
-};
-extern "c" fn localtime_r(t: *const i64, out: *Tm) ?*Tm;
+const Tm = @import("../sys/pc.zig").Tm;
+const localtime_r = @import("../sys/pc.zig").localtime_r;
 
 /// The local zone at `ms` (UTC where libc has no localtime_r). Strings live in `a`.
 pub fn zone(a: std.mem.Allocator, ms: i64) Zone {

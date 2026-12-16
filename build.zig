@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{
         .preferred_optimize_mode = .ReleaseFast,
     });
+    const strip = b.option(bool, "strip", "Strip debug symbols and skip debug compression for faster local builds") orelse false;
 
     const oracle_flags: []const []const u8 = &.{
         "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
@@ -19,6 +20,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     // the commit, for `zn bench model` records; "unknown" outside a git checkout
@@ -28,11 +30,16 @@ pub fn build(b: *std.Build) void {
         else => "unknown",
     };
     opts.addOption([]const u8, "commit", commit);
+    opts.addOption([]const u8, "version", @import("build.zig.zon").version); // `zn --version`
     lib.addOptions("build_info", opts);
     lib.addIncludePath(b.path("src"));
-    lib.linkSystemLibrary("dl", .{});
-    lib.linkSystemLibrary("m", .{});
-    lib.linkSystemLibrary("pthread", .{});
+    if (target.result.os.tag == .windows) {
+        for ([_][]const u8{ "ws2_32", "kernel32", "advapi32", "userenv" }) |l| lib.linkSystemLibrary(l, .{});
+    } else {
+        lib.linkSystemLibrary("dl", .{});
+        lib.linkSystemLibrary("m", .{});
+        lib.linkSystemLibrary("pthread", .{});
+    }
 
     lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_bp2_oracle.c"), .flags = oracle_flags });
     lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_bp3_oracle.c"), .flags = oracle_flags });
@@ -48,6 +55,8 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemm_bpx_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_q8_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_tcq_avx512.c"), .flags = native_flags });
+    // AVX2 expert kernels (x86-64 v3): only functions that still run without AVX-512
+    lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_avx2.c"), .flags = native_flags });
     // aarch64 kernels (empty elsewhere); kern.zig picks one at run time
     for ([_][]const u8{ "gemv_neon.c", "gemv_neon_dot.c", "gemv_neon_i8mm.c" }) |f|
         lib.addCSourceFile(.{ .file = b.path(b.fmt("src/cpu/{s}", .{f})), .flags = native_flags });
@@ -60,7 +69,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/gpu/vulkan_hal.c"), .flags = native_flags }); // empty on Apple
     // Wuffs PNG/JPEG decoder (vendored): its own flags, not -Werror
     lib.addCSourceFile(.{ .file = b.path("src/third_party/wuffs_image.c"), .flags = &.{ "-std=c99", "-O2" } });
-    if (target.result.cpu.arch == .x86_64) {
+    if (target.result.cpu.arch == .x86_64 and target.result.os.tag != .windows) { // SysV asm
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_q4_zen5.S"));
@@ -74,10 +83,13 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .imports = &.{.{ .name = "zinc", .module = lib }},
         }),
     });
+    // ELF: zlib-compress the debug sections (51 of 89 MB uncompressed); stack traces keep file:line
+    if (target.result.os.tag == .linux and !strip) exe.compress_debug_sections = .zlib;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -163,6 +175,35 @@ pub fn build(b: *std.Build) void {
     const lowram_run = b.addRunArtifact(lowram);
     lowram_run.addPassthruArgs();
     b.step("bench-lowram", "Synthetic low-RAM benches: PLE direct reads, expert tiers, resume, KV spill").dependOn(&lowram_run.step);
+
+    const vram_hold = b.addExecutable(.{
+        .name = "vram-hold",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/vram_hold.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zinc", .module = lib }},
+        }),
+    });
+    const vram_hold_run = b.addRunArtifact(vram_hold);
+    vram_hold_run.addPassthruArgs();
+    b.step("vram-hold", "Hold all but N MB of VRAM (deterministic pressure): zig build vram-hold -- <free_mb> [secs]").dependOn(&vram_hold_run.step);
+
+    const vram_frag = b.addExecutable(.{
+        .name = "vram-frag",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/vram_frag.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zinc", .module = lib }},
+        }),
+    });
+    const vram_frag_run = b.addRunArtifact(vram_frag);
+    vram_frag_run.addPassthruArgs();
+    b.step("vram-frag", "Fragment VRAM into holes, then try a grow: zig build vram-frag -- [hole_mb] [grow_mb] [count]").dependOn(&vram_frag_run.step);
+    b.step("bench-vram-frag", "bench-vram-frag: run vram-frag (the GPU-visible alias)").dependOn(&vram_frag_run.step);
 
     const grammar_bench = b.addExecutable(.{
         .name = "bench-grammar",
@@ -266,6 +307,8 @@ pub fn build(b: *std.Build) void {
     // tiers (tools/test_runner/tiers.zig, docs/TESTING.md): one binary, the runner picks the tests
     const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("tools/test_runner/runner.zig"), .mode = .server };
     const tests = b.addTest(.{ .root_module = lib, .filters = filters, .test_runner = runner });
+    // some tests keep MiBs on the stack (as Linux's main thread allows); Windows reserves 1 MiB
+    if (target.result.os.tag == .windows) tests.stack_size = 64 << 20;
     // the CLI against a spawned `zn serve` of the tiny model (needs the binary's path)
     const exe_path = b.addOptions();
     exe_path.addOptionPath("zn_exe", exe.getEmittedBin());
@@ -285,10 +328,31 @@ pub fn build(b: *std.Build) void {
     T.tier("test-e2e", "End-to-end tier: forked serve, eval, shutdown", &.{"e2e"}, true);
     T.tier("test-all", "Every test: the push gate", &.{"all"}, true);
 
+    // The matvec instances are generated from the descriptors (mv_gen.zig); the PTX steps
+    // take the generated list as an input, and check-mvspec fails when it is stale.
+    const mvspec = b.addExecutable(.{
+        .name = "gen-mvspec",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_mv_spec.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "mvspec", .module = b.createModule(.{ .root_source_file = b.path("src/gen_mv_spec.zig") }) },
+            },
+        }),
+    });
+    const mvspec_run = b.addRunArtifact(mvspec);
+    b.step("gen-mvspec", "Generate src/gpu/mv_spec_instances.inc from the model descriptors").dependOn(&mvspec_run.step);
+    const mvspec_check = b.addRunArtifact(mvspec);
+    mvspec_check.addArg("--check");
+    b.step("check-mvspec", "Fail if src/gpu/mv_spec_instances.inc is stale").dependOn(&mvspec_check.step);
+
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
     nvcc.addFileInput(b.path("src/gpu/mv_spec.cuh"));
+    nvcc.addFileInput(b.path("src/gpu/mv_spec_instances.inc"));
     nvcc.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
     nvcc.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
     nvcc.addFileInput(b.path("src/gpu/vision.cu"));
@@ -298,20 +362,26 @@ pub fn build(b: *std.Build) void {
     const nvcc80 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_80", "-O3" });
     nvcc80.addFileArg(b.path("src/gpu/matvec_sm80.cu"));
     nvcc80.addArgs(&.{ "-o", "src/gpu/matvec_sm80.ptx" });
+    // compute_120 (Blackwell+): 256-bit streaming loads/stores, wider dynamic-smem TC/GDN/expert tiles; loaded on cc >= 12.0
+    const nvcc120 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_120", "-O3" });
+    nvcc120.addFileArg(b.path("src/gpu/matvec_sm120.cu"));
+    nvcc120.addArgs(&.{ "-o", "src/gpu/matvec_sm120.ptx" });
     // compute_61 (Pascal) and PTX ISA 6.4 for old drivers: CUDA 13 nvcc dropped sm_61, clang has it
     const env = b.graph.environ_map;
     const clang = b.addSystemCommand(&.{ env.get("CLANG") orelse "clang++", "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_61", "--cuda-feature=+ptx64", "-O3", "-S", "-Wno-unknown-cuda-version" });
     clang.addArg(b.fmt("--cuda-path={s}", .{env.get("CUDA_PATH") orelse "/opt/cuda"}));
     clang.addFileArg(b.path("src/gpu/matvec.cu"));
     clang.addFileInput(b.path("src/gpu/mv_spec.cuh"));
+    clang.addFileInput(b.path("src/gpu/mv_spec_instances.inc"));
     clang.addFileInput(b.path("src/gpu/mm_skinny.cuh"));
     clang.addFileInput(b.path("src/gpu/gdn_tree.cuh"));
     clang.addFileInput(b.path("src/gpu/vision.cu"));
     clang.addFileInput(b.path("src/gpu/xexact.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
-    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
+    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx, matvec_sm120.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);
     ptx.dependOn(&nvcc80.step);
+    ptx.dependOn(&nvcc120.step);
     ptx.dependOn(&clang.step);
 
     // The SPIR-V is committed too; this rebuilds it with glslc (shaderc; GLSLC=path).
@@ -365,7 +435,7 @@ const Tests = struct {
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE", "ZINC_VK_PROF", "ZINC_VK_PROF_SKIP", "ZINC_VK_ISA" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});

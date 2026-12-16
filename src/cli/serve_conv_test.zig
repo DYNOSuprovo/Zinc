@@ -1,7 +1,7 @@
 //! SIGINT during a batched stream saves the conversation; a restarted server restores it
 //! for the next turn (the tiny model in forked `zn serve` children, HOME in a temp dir).
 const std = @import("std");
-const c = std.c;
+const c = @import("../sys/pc.zig").c;
 const st = @import("serve_stop_test.zig");
 const waitExit = @import("../sys/shutdown_test.zig").waitExit;
 
@@ -46,6 +46,7 @@ fn warmTokens(a: std.mem.Allocator, port: u16) !u64 {
 }
 
 test "serve: SIGINT mid batched stream saves the conversation; a restart restores it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

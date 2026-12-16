@@ -57,7 +57,7 @@ pub fn handle(a: std.mem.Allocator, store: *cs.Store, method: []const u8, target
             if (!@import("conv_live.zig").running(s.id)) for (c.msgs.items) |*m| if (m.object.getPtr("streaming")) |v| {
                 v.* = .{ .bool = false };
             };
-            return try json(a, "200 OK", .{ .id = c.id, .title = c.title, .created = c.created, .updated = c.updated, .messages = c.msgs.items });
+            return try json(a, "200 OK", .{ .id = c.id, .title = c.title, .created = c.created, .updated = c.updated, .messages = c.msgs.items, .compactions = try compactionInfo(a, c.compactions.items) });
         }
         if (eq(u8, method, "PATCH")) {
             const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return try fail(a, "400 Bad Request", "body must be JSON");
@@ -71,12 +71,41 @@ pub fn handle(a: std.mem.Allocator, store: *cs.Store, method: []const u8, target
         }
         return null;
     }
+    if (eq(u8, s.rest, "/rewind") and eq(u8, method, "POST")) {
+        // claims the conversation like /compact (409 while a reply is written);
+        // takes the newest compaction back; all: true takes every one
+        const lv = @import("conv_live.zig");
+        if (lv.running(s.id)) return try fail(a, "409 Conflict", "a reply is being written in this conversation");
+        const b = lv.claim(s.id) orelse return try fail(a, "409 Conflict", "a reply is being written in this conversation");
+        defer lv.finish(b);
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, if (body.len == 0) "{}" else body, .{}) catch return try fail(a, "400 Bad Request", "body must be JSON");
+        const all = v == .object and (if (v.object.get("all")) |x| x == .bool and x.bool else false);
+        var c = store.load(a, s.id) catch |e| return try notFound(a, e);
+        @import("compact_run.zig").forget(s.id);
+        var n: usize = 0;
+        while (try @import("compact_run.zig").rewind(a, store, &c)) |_| {
+            n += 1;
+            if (!all) break;
+        }
+        return try json(a, "200 OK", .{ .rewound = n });
+    }
     if (eq(u8, s.rest, "/export") and eq(u8, method, "GET")) {
         const c = store.load(a, s.id) catch |e| return try notFound(a, e);
         if (eq(u8, try param(a, query, "format"), "md")) return .{ .status = "200 OK", .content_type = "text/markdown; charset=utf-8", .body = try cio.exportMd(a, &c) };
         return .{ .status = "200 OK", .body = try cio.exportJson(a, &c) };
     }
     return null;
+}
+
+/// Compactions as clients see them: where they cut and what they saved, summary text included.
+fn compactionInfo(a: std.mem.Allocator, comps: []const std.json.Value) ![]const std.json.Value {
+    var out: std.ArrayList(std.json.Value) = .empty;
+    for (comps) |r| {
+        var o: std.json.ObjectMap = .empty;
+        inline for (.{ "id", "through", "tokens_before", "tokens_after", "time", "dropped", "lines", "summary" }) |k| if (r.object.get(k)) |v| try o.put(a, k, v);
+        try out.append(a, .{ .object = o });
+    }
+    return out.items;
 }
 
 fn notFound(a: std.mem.Allocator, e: anyerror) !Reply {

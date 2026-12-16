@@ -93,10 +93,12 @@ test "the GPTQ walk measures every format's held-out error and writes a mixed pl
         _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .min_tokens = 4, .rot_seed = seed, .errors = &t, .err_samples = 8 }, .{ .bpx = l }, &sink, null);
         for (t.rows) |r| {
             try testing.expect(r.held_tokens > 0);
-            for (0..xerr.nk - 1) |k| {
+            for (0..xerr.nk - 2) |k| {
                 try testing.expect(r.gate_up[k] > r.gate_up[k + 1] and r.down[k] > r.down[k + 1]);
                 try testing.expect(r.gate_up_rtn[k] > r.gate_up_rtn[k + 1]);
             }
+            // tcq3 (last column) prices below bp3 at the same bytes, the trellis edge
+            try testing.expect(r.gate_up[xerr.index(.tcq3)] < r.gate_up[xerr.index(.bp3)]);
         }
         try bpx.attach(&f.model, bytes);
         try testing.expectEqual(bpx.Kind.bp2, f.model.layers[0].moe.bp.?.gu[0].kind);
@@ -152,4 +154,114 @@ test "a mixed-format experts file loads, decodes and prefills; legacy plans keep
     _ = try bpx.fill(testing.allocator, null, &f.model, null, false, &sink, null);
     try testing.expectEqualSlices(u8, old, new);
     try testing.expectEqual(@as(u32, 1), std.mem.bytesToValue(bpx.Header, new[0..@sizeOf(bpx.Header)]).version);
+}
+
+test "bitplane chunks: the loader refuses the file until the header, then it is one run's bytes" {
+    const gpa = testing.allocator;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const L = f.model.layers.len;
+    const seed: u64 = @import("rot.zig").default_seed;
+    var prng = std.Random.DefaultPrng.init(78);
+    const ids = try a.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(f.model.cfg.vocab_size));
+    var st = try qwen4.State.init(gpa, &f.model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    const l = bpx.Layout.forModel(&f.model);
+    const one = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(one, 0);
+    var s1: bpx.MemSink = .{ .bytes = one };
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .rot_seed = seed }, .{ .bpx = l }, &s1, null);
+    const two = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(two, 0);
+    var s2: bpx.MemSink = .{ .bytes = two };
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .rot_seed = seed, .layers = .{ 0, 2 } }, .{ .bpx = l }, &s2, null);
+    try testing.expectError(error.BadExpertsFile, bpx.attach(&f.model, two)); // layers 2+ are still zero
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .rot_seed = seed, .layers = .{ 2, L } }, .{ .bpx = l }, &s2, null);
+    // every layer is in: the header is still the caller's to write (its record lists every layer)
+    const hs = @sizeOf(bpx.Header);
+    try testing.expect(std.mem.allEqual(u8, two[0..hs], 0));
+    try testing.expectError(error.BadExpertsFile, bpx.attach(&f.model, two));
+    var hb: [gl.header_max]u8 = undefined;
+    @memcpy(two[0..hs], gl.header(.{ .rot_seed = seed }, .{ .bpx = l }, @import("xfile.zig").fingerprint(&f.model), &hb));
+    try testing.expectEqualSlices(u8, one, two);
+    try bpx.attach(&f.model, two);
+}
+
+test "per-expert plan: v4 round-trip, mixed GPTQ file with tcq3 experts, hot experts priced by traffic" {
+    const gpa = testing.allocator;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const L = f.model.layers.len;
+    const E = f.model.cfg.num_experts;
+    const truth = try f.logits(false, true);
+    var plan: bpx.Plan = .{};
+    const gu_e = try a.alloc(bpx.Kind, L * E);
+    const dn_e = try a.alloc(bpx.Kind, L * E);
+    const gu_cycle = [_]bpx.Kind{ .bp3, .bp2, .tcq3, .q4 };
+    const dn_cycle = [_]bpx.Kind{ .q4, .bp3, .q8, .bp2 };
+    for (0..L) |li| {
+        for (0..E) |e| {
+            gu_e[li * E + e] = gu_cycle[e % 4];
+            dn_e[li * E + e] = dn_cycle[e % 4];
+        }
+    }
+    plan.gu_e = gu_e;
+    plan.dn_e = dn_e;
+    for (0..L) |li| {
+        plan.gu[li] = gu_cycle[0];
+        plan.dn[li] = dn_cycle[0];
+    }
+    var prng = std.Random.DefaultPrng.init(0x51);
+    const ids = try a.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(f.model.cfg.vocab_size));
+    var st = try qwen4.State.init(gpa, &f.model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    var lay = bpx.Layout.forModel(&f.model);
+    lay.plan = plan;
+    const bytes = try a.alignedAlloc(u8, .@"64", lay.fileBytes());
+    @memset(bytes, 0);
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .min_tokens = 4, .rot_seed = @import("rot.zig").default_seed }, .{ .bpx = lay }, &sink, null);
+    // fill writes header + kind table itself (item 3)
+    const h = std.mem.bytesToValue(bpx.Header, bytes[0..@sizeOf(bpx.Header)]);
+    try testing.expectEqual(@as(u32, 4), h.version);
+    try bpx.attach(&f.model, bytes);
+    for (f.model.layers, 0..) |layer, li| {
+        for (0..E) |e| {
+            try testing.expectEqual(gu_e[li * E + e], layer.moe.bp.?.gu[e].kind);
+            try testing.expectEqual(dn_e[li * E + e], layer.moe.bp.?.dn[e].kind);
+        }
+        try testing.expect(!bpx.cacheable(layer.moe.bp.?));
+        try testing.expect(layer.moe.bp.?.cacheable_ != null and layer.moe.bp.?.cacheable_.? == false);
+    }
+    const one = try f.logits(false, false);
+    const all = try f.logits(true, false);
+    try testing.expect(f.meanKl(one, all) < 1e-3);
+    try testing.expect(f.meanKl(truth, one) < 0.35);
+    var t: xerr.Table = .{ .layers = L, .experts = E, .hidden = 128, .inter = 128, .rotated = true, .samples = 2, .per_expert = try a.alloc(xerr.PerExpert, L * E), .rows = try a.alloc(xerr.Row, L) };
+    var dead_sink: bpx.MemSink = .{ .bytes = &.{} };
+    _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .min_tokens = 4, .rot_seed = @import("rot.zig").default_seed, .errors = &t, .err_samples = 2, .write = false }, .{ .bpx = lay }, &dead_sink, null);
+    var n_measured: usize = 0;
+    var total_count: usize = 0;
+    for (t.per_expert.?) |pe| {
+        total_count += pe.count;
+        if (pe.measured) n_measured += 1;
+    }
+    try testing.expect(total_count > 0 and n_measured > 0);
+    const pred = try @import("xalloc.zig").predictor(a, &t, null, null);
+    const uni: bpx.Plan = .uniform(.tcq3, .q4);
+    const mixed_kl = pred.totalE(&plan, L, E);
+    const uni_kl = pred.totalE(&uni, L, E);
+    try testing.expect(mixed_kl != uni_kl);
+    const base: bpx.Plan = .uniform(.bp3, .q4);
+    const e_total = pred.totalE(&base, L, E);
+    const e_layer = pred.total(&base);
+    try testing.expect(@abs(e_total - e_layer) < 0.05 * @abs(e_layer));
 }

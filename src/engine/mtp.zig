@@ -1,5 +1,6 @@
 //! Qwen4 multi-token prediction with a separate one-layer decoder and KV cache.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("model.zig");
 const Mat = @import("mat.zig").Mat;
 const math = @import("math.zig");
@@ -10,6 +11,8 @@ const quantize = @import("quantize.zig");
 const trunk_cache = @import("trunk_cache.zig");
 const mtp_x = @import("mtp_x.zig");
 const lowrank = @import("lowrank_head.zig");
+const predict_trace = @import("predict_trace.zig");
+const mem = @import("../mem/mem.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -20,6 +23,10 @@ pub const Mtp = struct {
     hidden_norm: []const f32,
     // The open QSA group's sum after each entry, so truncation can put it back.
     tails: std.ArrayList(f32) = .empty,
+    /// The ledger's account for tails (a slot's head: drafts, server/drafts.zig; null: not
+    /// counted) and the capacity counted there.
+    tails_acct: ?mem.Ram = null,
+    tails_held: usize = 0,
     /// Its own device step on the GPU (useGpu, when every matrix fits), or null.
     dev: ?*engine.devstep.Dev = null,
     owned: std.ArrayList([]u8) = .empty, // quantizeExperts' rows
@@ -36,6 +43,10 @@ pub const Mtp = struct {
     bp_bytes: ?[]align(64) u8 = null,
     bp: ?@import("bpx.zig").Layer = null,
     hold: ?*mtp_x.Hold = null,
+    /// The plan reserved the head's experts VRAM (placement.mtp_x): taken at load and
+    /// re-taken while there is room, never given back by Hold's window.
+    x_planned: bool = false,
+    x_failed: bool = false, // its experts failed to load after their room was given: not again
     /// Why drafts run on the host (null: its own device step); said by `where`.
     host_why: ?[]const u8 = "no GPU",
     /// Host drafts' head (ZINC_MTP_LOWRANK): the low-rank head's candidates, k a shard, scored
@@ -50,6 +61,11 @@ pub const Mtp = struct {
     lr_agree: u64 = 0,
     head_ns: u64 = 0,
     host_drafts: u64 = 0,
+    /// ZINC_MTP_CHAIN: drafts chain in VRAM (setChain): each draft's final streams stay in
+    /// d.streams, the fuse norms them there, and only the logits row (or the id) comes down.
+    chain: bool = false,
+    hidden_stale: bool = false, // state.streams is behind the device streams (hidden pulls)
+    last_id: u32 = 0, // the last chained draft's logits index (k_argmax)
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
@@ -77,6 +93,21 @@ pub const Mtp = struct {
         };
     }
 
+    /// tails' capacity into its account (it only grows; freeTails gives it back).
+    fn noteTails(self: *Mtp) void {
+        const a = self.tails_acct orelse return;
+        const now = self.tails.capacity * @sizeOf(f32);
+        mem.ram.getPtr(a).resize(self.tails_held, now);
+        self.tails_held = now;
+    }
+
+    /// tails freed, and given back to their account.
+    pub fn freeTails(self: *Mtp) void {
+        if (self.tails_acct) |a| mem.ram.getPtr(a).resize(self.tails_held, 0);
+        self.tails_held = 0;
+        self.tails.deinit(self.state.allocator);
+    }
+
     pub fn deinit(self: *Mtp) void {
         if (self.dev) |d| d.deinit();
         if (self.state.gpu) |g| self.dropGpu(g);
@@ -86,7 +117,7 @@ pub const Mtp = struct {
         if (self.hold) |h| self.state.allocator.destroy(h);
         if (self.lr) |*l| l.deinit(self.state.allocator);
         self.state.allocator.free(self.lr_full);
-        self.tails.deinit(self.state.allocator);
+        self.freeTails();
         self.state.deinit();
         self.decoder.deinit();
     }
@@ -105,9 +136,13 @@ pub const Mtp = struct {
         if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
         self.host_why = "its upload failed";
-        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
+        const was = gpu.weights;
+        gpu.weights = .mtp; // the ledger's account (mem.zig)
+        defer gpu.weights = was;
+        const keep = engine.placement.keepBytes(); // the operator's VRAM for other programs
+        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true, .acct = .mtp, .reserve = (512 << 20) + keep }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
-            if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
+            if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20) + keep) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
         }
         if (self.dev != null) {
@@ -115,7 +150,7 @@ pub const Mtp = struct {
             return;
         }
         self.host_why = "ZINC_MTP_HOST";
-        if (std.c.getenv("ZINC_MTP_HOST") != null) return;
+        if (libc.getenv("ZINC_MTP_HOST") != null) return;
         self.host_why = "not all its matrices fit in VRAM";
         if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !engine.devstep.allResident(gpu, &self.decoder)) return;
         // (moe.bp is null here: not the main model's expert cache plan)
@@ -126,21 +161,65 @@ pub const Mtp = struct {
         if (engine.placement.current) |p| if (p.mtp_cap > 0) {
             d.ad_cap = p.mtp_cap;
         };
-        d.want_streams = true; // chained drafts read them
+        d.ad_no_keys = true; // no keys-only layer, no lazy long grant (nothing releases its grant)
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
+        self.setChain(chainEnv()) catch {
+            d.chain_hid = false;
+            d.want_streams = true; // chained drafts read them
+            self.chain = false;
+        };
         if (self.bp == null) return;
-        // only where the plan put them (not the attention mirror's room); taken once rounds
-        // draft, so both states get timed
+        // only where the plan put them (not the attention mirror's room, and not under
+        // ZINC_MTP_XHOST); without a plan (a bench, a test) Hold decides alone. Taken
+        // once rounds draft, so both states get timed.
         if (!xPlanned()) return;
         self.hold = self.state.allocator.create(mtp_x.Hold) catch return;
         self.hold.?.* = .{};
+        self.x_planned = mtp_x.planned();
+        if (self.x_planned) self.takeExperts(); // planned: between steps, not after 128 rounds
     }
 
     /// The plan has room for the head's experts in VRAM (and ZINC_MTP_XHOST is unset).
     pub fn xPlanned() bool {
-        if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
-        return if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
+        return mtp_x.planned();
+    }
+
+    /// ZINC_MTP_CHAIN: the chained-draft path ("0" turns it off; on by default on CUDA, Vulkan, and HIP).
+    fn chainEnv() bool {
+        const v = std.c.getenv("ZINC_MTP_CHAIN") orelse return true;
+        return !std.mem.eql(u8, std.mem.span(v), "0");
+    }
+
+    /// Whether drafts chain in VRAM: the chain flag and a device step.
+    pub fn chainOn(self: *const Mtp) bool {
+        return self.chain and self.dev != null;
+    }
+
+    /// Turn the chained-draft path on (its norm weights go to VRAM once) or off. Tests call
+    /// it directly; useGpu follows ZINC_MTP_CHAIN.
+    pub fn setChain(self: *Mtp, on: bool) !void {
+        const d = self.dev orelse {
+            self.chain = false;
+            return;
+        };
+        const hal = @import("../gpu/hal.zig");
+        if (on and hal.metal) { // k_rms_w is not on Metal yet
+            d.chain_hid = false;
+            d.want_streams = true;
+            self.chain = false;
+            return;
+        }
+        if (on and d.hid_norm == 0) {
+            const p = try d.gpu.allocFor(.mtp, self.hidden_norm.len);
+            errdefer d.gpu.freeDev(p);
+            try d.gpu.put(p, self.hidden_norm);
+            try d.owned.append(d.gpa, p);
+            d.hid_norm = p;
+        }
+        d.chain_hid = on and d.hid_norm != 0;
+        d.want_streams = !d.chain_hid;
+        self.chain = d.chain_hid;
     }
 
     /// One line: where drafts run, and once it has run, its attention and experts.
@@ -150,7 +229,7 @@ pub const Mtp = struct {
         try out.writeAll("zn: MTP head: its own device step");
         const q4 = self.decoder.layers[0].moe.q_gate_up != null;
         const on = if (d.ad) |a| !a.off and a.cap > 0 else false;
-        if (self.prof.entries > 0) try out.print(", attention on the {s}, routed experts {s}", .{ if (on) "GPU" else "CPU", if (self.expertsHeld()) "in VRAM" else if (q4) "on the CPU (4-bit)" else "on the CPU" });
+        if (self.prof.entries > 0) try out.print(", attention on the {s}, routed experts {s}", .{ if (on) "GPU" else "CPU", if (self.expertsHeld()) "in VRAM" else if (self.x_planned) "on the host (no room yet)" else if (q4) "on the CPU (4-bit)" else "on the CPU" });
         try out.writeAll("\n");
     }
 
@@ -168,12 +247,21 @@ pub const Mtp = struct {
         return if (self.dev) |d| d.xc != null else false;
     }
 
-    /// The experts into VRAM if there is room (else asked for: the cache shrinks); between steps.
+    /// The experts into VRAM if there is room, the expert cache giving it back when it holds
+    /// enough (else asked for: the cache does not grow into it); between steps.
     pub fn takeExperts(self: *Mtp) void {
         const d = self.dev orelse return;
         const bp = self.bp orelse return;
-        if (d.xc != null or !mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
-        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch return;
+        // (rows a device step cannot hold never ask the cache for room)
+        if (d.xc != null or self.x_failed or !d.gpu.act8 or !@import("bpx.zig").cacheable(bp)) return;
+        if (!mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
+        // failed with the room free: each retry would cut the cache again once it regrew
+        // (a calm), so the head drafts with the host's rows from here
+        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch |e| {
+            self.x_failed = true;
+            std.debug.print("zn: MTP head: its experts stay on the host ({s})\n", .{@errorName(e)});
+            return;
+        };
         self.decoder.layers[0].moe.bp = bp; // (the device step's resident path needs it)
     }
 
@@ -185,6 +273,10 @@ pub const Mtp = struct {
 
     /// After each speculative round (drafted: it had drafts): hold or give back the experts.
     pub fn roundDone(self: *Mtp, drafted: bool) void {
+        if (self.x_planned) { // the plan's room: (re)take it, and leave Hold out of it
+            if (!self.expertsHeld()) self.takeExperts();
+            return;
+        }
         const h = self.hold orelse return;
         switch (h.round(drafted, self.expertsHeld())) {
             .keep => if (engine.placement.mtp_want.load(.monotonic) > 0) self.takeExperts(), // waiting for room
@@ -199,7 +291,12 @@ pub const Mtp = struct {
         const m = try compactRows(self.state.allocator, self.state.pool, self.main_head, ids);
         errdefer self.state.allocator.free(m.data);
         try self.owned.append(self.state.allocator, @constCast(m.data));
-        if (self.state.gpu) |g| try g.upload(m); // (after useGpu)
+        if (self.state.gpu) |g| { // (after useGpu)
+            const was = g.weights;
+            g.weights = .mtp;
+            defer g.weights = was;
+            try g.upload(m);
+        }
         self.decoder.lm_head = m;
         self.vocab = ids;
     }
@@ -289,8 +386,15 @@ pub const Mtp = struct {
         };
     }
 
-    /// Final draft HC streams for chaining. Valid until the next draft call.
-    pub fn hidden(self: *const Mtp) []const f32 {
+    /// Final draft HC streams for chaining. Valid until the next draft call. On the chain
+    /// path they stay in VRAM until asked for: one download, then the host copy is current.
+    pub fn hidden(self: *Mtp) ![]const f32 {
+        if (self.hidden_stale) {
+            if (self.dev) |d| {
+                try d.gpu.getWithPinned(self.state.streams, d.streams, false);
+                self.hidden_stale = false;
+            }
+        }
         return self.state.streams;
     }
 
@@ -342,6 +446,7 @@ pub const Mtp = struct {
         }
         const d = c.idx_head_dim;
         try self.tails.ensureUnusedCapacity(st.allocator, n * d);
+        self.noteTails();
         const p0 = st.pos;
         const tail0 = try st.allocator.dupe(f32, st.layers[0].attn.?.tail);
         defer st.allocator.free(tail0);
@@ -362,21 +467,51 @@ pub const Mtp = struct {
     }
 
     fn append(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize, want_logits: bool) !?[]const f32 {
+        return self.appendAt(state_hidden, token, pos, want_logits, false);
+    }
+
+    /// append with the streams chained in VRAM: the last draft's final streams are the input.
+    /// argmax_only: the step argmaxes the logits row on the device and sets last_id.
+    fn appendChain(self: *Mtp, token: u32, pos: usize, want_logits: bool, argmax_only: bool) !?[]const f32 {
+        return self.appendAt(null, token, pos, want_logits, argmax_only);
+    }
+
+    fn appendAt(self: *Mtp, state_hidden: ?[]const f32, token: u32, pos: usize, want_logits: bool, argmax_only: bool) !?[]const f32 {
         const st = &self.state;
         const c = &self.decoder.cfg;
         if (pos != st.pos) return error.InvalidPosition;
-        if (state_hidden.len != st.streams.len) return error.InvalidHiddenSize;
+        if (state_hidden) |h| {
+            if (h.len != st.streams.len) return error.InvalidHiddenSize;
+        } else if (self.dev == null) return error.InvalidHiddenSize; // the chain runs on a device step
         if (token >= c.vocab_size) return error.TokenOutOfRange;
 
         try self.tails.ensureUnusedCapacity(st.allocator, c.idx_head_dim);
+        self.noteTails();
         errdefer self.rewind(pos);
-        const logits = if (self.dev) |d| try self.devAppend(d, state_hidden, token, want_logits) else blk: {
-            self.fuse(state_hidden, token, st.streams);
+        const logits = if (self.dev) |d| try self.devAppend(d, state_hidden, token, want_logits, argmax_only) else blk: {
+            self.fuse(state_hidden.?, token, st.streams);
+            predict_trace.draft_open = st.ptrace;
+            predict_trace.draft_x_fresh = false;
             _ = try self.decoder.stepFromStreams(st, token, false, null);
+            predict_trace.draft_open = false;
             break :blk if (want_logits) try self.hostHead() else null;
         };
         self.tails.appendSliceAssumeCapacity(st.layers[0].attn.?.tail);
         return logits;
+    }
+
+    /// One chained draft: the previous draft's streams stay in d.streams. want_row: the
+    /// logits row comes down (for the confidence); otherwise k_argmax picks on the device
+    /// and only the 4-byte id comes down.
+    pub const ChainDraft = struct { id: u32, index: usize, logits: ?[]const f32 = null };
+    pub fn draftChain(self: *Mtp, token: u32, pos: usize, want_row: bool) !ChainDraft {
+        const lg = try self.appendChain(token, pos, true, !want_row);
+        if (lg) |row| {
+            const j = @as(usize, sampler.argmax(row));
+            return .{ .id = if (self.vocab) |v| v[j] else @as(u32, @intCast(j)), .index = j, .logits = row };
+        }
+        const i = self.last_id;
+        return .{ .id = if (self.vocab) |v| v[i] else i, .index = i };
     }
 
     /// The low-rank head of rank r over the head's lm_head rows (after setVocab).
@@ -411,7 +546,8 @@ pub const Mtp = struct {
     }
 
     /// append on the head's device step: the norms here, the fusion and the layer there.
-    fn devAppend(self: *Mtp, d: *engine.devstep.Dev, state_hidden: []const f32, token: u32, want_logits: bool) !?[]const f32 {
+    /// state_hidden null: the chain path, the streams already in d.streams.
+    fn devAppend(self: *Mtp, d: *engine.devstep.Dev, state_hidden: ?[]const f32, token: u32, want_logits: bool, argmax_only: bool) !?[]const f32 {
         const c = &self.decoder.cfg;
         const st = &self.state;
         const now = engine.Gpu.now;
@@ -431,17 +567,35 @@ pub const Mtp = struct {
         }
         self.decoder.embed.row(token, st.x);
         math.rmsNorm(st.x, self.embedding_norm, c.rms_norm_eps);
-        @memcpy(st.hc_normed, state_hidden);
-        math.rmsNorm(st.hc_normed, self.hidden_norm, c.rms_norm_eps);
+        var fin: engine.devstep.Dev.Fuse = undefined;
+        if (state_hidden) |h| {
+            @memcpy(st.hc_normed, h);
+            math.rmsNorm(st.hc_normed, self.hidden_norm, c.rms_norm_eps);
+            fin = .{ .emb = st.x[0..c.hidden_size], .hid = st.hc_normed, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden };
+        } else {
+            fin = .{ .emb = st.x[0..c.hidden_size], .hid = &.{}, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden, .hid_dev = true };
+        }
         if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st); // after a truncation
         p.host_ns += now() - w0;
-        return d.stepFused(&self.decoder, st, token, want_logits, null, .{ .emb = st.x[0..c.hidden_size], .hid = st.hc_normed, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden });
+        const r = if (argmax_only) blk: {
+            d.greedy_step = true;
+            defer d.greedy_step = false;
+            break :blk try d.stepFused(&self.decoder, st, token, true, null, fin);
+        } else try d.stepFused(&self.decoder, st, token, want_logits, null, fin);
+        if (d.chain_hid) self.hidden_stale = true; // the streams stayed in VRAM
+        if (argmax_only) self.last_id = d.step_id;
+        return r;
     }
 
     /// The draft: the argmax over the draft vocabulary (all of it without one).
     pub fn draftNext(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) !u32 {
         const i = sampler.argmax(try self.draftLogits(state_hidden, token, pos));
-        return if (self.vocab) |v| v[i] else i;
+        const out: u32 = if (self.vocab) |v| v[i] else @intCast(i);
+        if (self.state.ptrace) {
+            predict_trace.mtpDraft(out, self.state.pos - 1, try self.hidden(), if (predict_trace.draft_x_fresh) predict_trace.draft_x[0..self.decoder.cfg.hidden_size] else null);
+            predict_trace.draft_x_fresh = false;
+        }
+        return out;
     }
 };
 
@@ -620,12 +774,12 @@ test "tiny MTP loads BF16, matches scalar fusion, and replays after truncation" 
         _ = try model.step(&main_state, inputs[pos], false);
         try referenceFusion(a, &model, &ckpt, main_state.streams, next, ref_state.streams);
         mtp.fuse(main_state.streams, next, mtp.state.streams);
-        for (mtp.hidden(), ref_state.streams) |got, want| try testing.expectApproxEqAbs(want, got, 1e-6);
+        for (try mtp.hidden(), ref_state.streams) |got, want| try testing.expectApproxEqAbs(want, got, 1e-6);
 
         const expected = (try mtp.decoder.stepFromStreams(&ref_state, next, true, null)).?;
         const got = try mtp.draftLogits(main_state.streams, next, pos);
         try testing.expectEqual(model.cfg.vocab_size, got.len);
-        try testing.expectEqual(model.cfg.hidden_size * model.cfg.hc_count, mtp.hidden().len);
+        try testing.expectEqual(model.cfg.hidden_size * model.cfg.hc_count, (try mtp.hidden()).len);
         for (got, expected) |logit, want| {
             try testing.expect(std.math.isFinite(logit));
             try testing.expectApproxEqAbs(want, logit, 1e-6);
@@ -633,7 +787,7 @@ test "tiny MTP loads BF16, matches scalar fusion, and replays after truncation" 
         const saved = try a.dupe(f32, got);
         if (pos == 0) initial_logits = saved;
         // Run a chained branch, then recover the exact teacher-forced cache.
-        _ = try mtp.draftNext(mtp.hidden(), sampler.argmax(saved), pos + 1);
+        _ = try mtp.draftNext(try mtp.hidden(), sampler.argmax(saved), pos + 1);
         try mtp.truncate(pos);
         try testing.expectEqual(sampler.argmax(expected), try mtp.draftNext(main_state.streams, next, pos));
         try testing.expectEqualSlices(f32, saved, mtp.state.logits);
@@ -767,4 +921,192 @@ test "compact q8 rows score as the full matrix's rows" {
     @import("mat.zig").matvec(m, &x, &got);
     @import("mat.zig").matvecGather(lm, &x, &ids, &want);
     for (got, want) |g, e| try testing.expectApproxEqAbs(e, g, 0.02 * @sqrt(@as(f32, H)));
+}
+
+test "k_rms_w on the GPU equals math.rmsNorm bit for bit" {
+    const hal = @import("../gpu/hal.zig");
+    if (hal.metal) return @import("../testkit.zig").skip("k_rms_w is not on Metal", .{});
+    const Gpu = @import("gpu.zig").Gpu;
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});
+    defer gpu.deinit();
+    const f = try gpu.func("k_rms_w");
+    var prng = std.Random.DefaultPrng.init(0x51);
+    const r = prng.random();
+    const eps: f32 = 1e-6;
+    // one launch and its bits against the host norm
+    const Check = struct {
+        fn run(g: *Gpu, k: @import("../gpu/hal.zig").Func, x: []const f32, w: []const f32, want: []const f32, e: f32) !void {
+            const dx = try g.allocF32(x.len);
+            defer g.freeDev(dx);
+            const dw = try g.allocF32(w.len);
+            defer g.freeDev(dw);
+            const dout = try g.allocF32(x.len);
+            defer g.freeDev(dout);
+            try g.put(dx, x);
+            try g.put(dw, w);
+            var xp = dx;
+            var wp = dw;
+            var op = dout;
+            var n: u32 = @intCast(x.len);
+            var ep = e;
+            var p = [_]?*anyopaque{ &xp, &wp, &op, &n, &ep };
+            try g.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+            const got = try g.gpa.alloc(f32, x.len);
+            defer g.gpa.free(got);
+            try g.get(got, dout);
+            for (got, want) |gv, wv| try testing.expectEqual(@as(u32, @bitCast(wv)), @as(u32, @bitCast(gv)));
+        }
+    };
+    for ([_]usize{ 2048, 8192 }) |n| {
+        const x = try gpa.alloc(f32, n);
+        defer gpa.free(x);
+        const w = try gpa.alloc(f32, n);
+        defer gpa.free(w);
+        for (0..8) |_| {
+            for (x) |*v| v.* = r.floatNorm(f32);
+            for (w) |*v| v.* = 1 + r.floatNorm(f32);
+            const want = try gpa.dupe(f32, x);
+            defer gpa.free(want);
+            math.rmsNorm(want, w, eps);
+            try Check.run(gpu, f, x, w, want, eps);
+        }
+    }
+    // the exact hidden streams of a tiny-model draft, with the head's own norm weights
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(arena.allocator(), model.cfg));
+    var mtp = try Mtp.init(gpa, &model, &ckpt);
+    defer mtp.deinit();
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    const toks = [_]u32{ 231, 101, 88, 175, 303, 257 };
+    for (toks, 0..) |t, pos| {
+        _ = try model.step(&st, t, false);
+        const want = try gpa.dupe(f32, st.streams);
+        defer gpa.free(want);
+        math.rmsNorm(want, mtp.hidden_norm, model.cfg.rms_norm_eps);
+        try Check.run(gpu, f, st.streams, mtp.hidden_norm, want, model.cfg.rms_norm_eps);
+        _ = try mtp.draftLogits(st.streams, t, pos);
+        const hid = try mtp.hidden();
+        const want2 = try gpa.dupe(f32, hid);
+        defer gpa.free(want2);
+        math.rmsNorm(want2, mtp.hidden_norm, model.cfg.rms_norm_eps);
+        try Check.run(gpu, f, hid, mtp.hidden_norm, want2, model.cfg.rms_norm_eps);
+    }
+}
+
+test "chained MTP drafts on the GPU match the host chain, draft by draft" {
+    const hal = @import("../gpu/hal.zig");
+    if (hal.metal) return @import("../testkit.zig").skip("the MTP chain is not on Metal", .{});
+    const Gpu = @import("gpu.zig").Gpu;
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    try gpu.uploadQ8(model.lm_head);
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(a, model.cfg));
+    var heads: [2]Mtp = undefined;
+    for (&heads) |*h| h.* = try Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    for (&heads) |*h| h.useGpu(gpu);
+    if (heads[0].dev == null) return @import("../testkit.zig").noGpu("the MTP head has no device step", .{});
+    try heads[0].setChain(false); // the host chain, exactly as before
+    try heads[1].setChain(true); // the chained one
+    try testing.expect(heads[1].chainOn());
+
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    const w = st.streams.len;
+    const prompt = [_]u32{ 231, 101, 88, 175, 303, 257, 283, 173 };
+    var hid: [prompt.len][]f32 = undefined;
+    for (prompt, 0..) |t, i| {
+        _ = try model.step(&st, t, false);
+        hid[i] = try a.dupe(f32, st.streams);
+    }
+    // the prompt's teacher-forced entries: entry pos pairs position pos's streams with pos+1
+    for (0..prompt.len - 1) |pos| for (&heads) |*h| try h.feed(hid[pos], prompt[pos + 1], pos);
+    try testing.expectEqual(prompt.len - 1, heads[0].state.pos);
+    try testing.expectEqual(heads[0].state.pos, heads[1].state.pos);
+
+    const Chain = struct {
+        fn run(hs: []Mtp, first: []const f32, pending: u32, depth: usize, want_row: bool) !void {
+            const p0 = hs[0].state.pos;
+            try testing.expectEqual(p0, hs[1].state.pos);
+            var tok: u32 = pending;
+            for (0..depth) |n| {
+                const pos = p0 + n;
+                if (n == 0) {
+                    const la = try hs[0].draftLogits(first, tok, pos);
+                    const lb = try hs[1].draftLogits(first, tok, pos);
+                    try testing.expectEqualSlices(f32, la, lb);
+                    tok = sampler.argmax(la);
+                    try testing.expectEqual(tok, sampler.argmax(lb));
+                } else {
+                    const h = try hs[0].hidden();
+                    const la = try hs[0].draftLogits(h, tok, pos);
+                    const rb = try hs[1].draftChain(tok, pos, want_row);
+                    if (want_row) try testing.expectEqualSlices(f32, la, rb.logits.?);
+                    try testing.expectEqual(sampler.argmax(la), rb.id);
+                    tok = rb.id;
+                }
+                try testing.expectEqual(pos + 1, hs[0].state.pos);
+                try testing.expectEqual(pos + 1, hs[1].state.pos);
+                try testing.expectEqualSlices(f32, try hs[0].hidden(), try hs[1].hidden());
+            }
+            try hs[0].truncate(p0 + 1);
+            try hs[1].truncate(p0 + 1);
+            try testing.expectEqual(hs[0].state.pos, hs[1].state.pos);
+        }
+    };
+    try Chain.run(&heads, hid[prompt.len - 1], 11, 8, true);
+    // a round where the verifier accepted a few rows, fed into both heads
+    const acc = [_]u32{ 44, 55, 66 };
+    const hb = try a.alloc(f32, acc.len * w);
+    for (0..acc.len) |i| @memcpy(hb[i * w ..][0..w], hid[i]);
+    for (&heads) |*h| try h.feedBatch(hb, &acc);
+    try testing.expectEqual(heads[0].state.pos, heads[1].state.pos);
+    try Chain.run(&heads, hid[2], 77, 6, true);
+    try Chain.run(&heads, hid[1], 99, 5, false); // the id-only (k_argmax) chain
+
+    // trips: the host chain brings back streams and logits; the chained one only logits
+    const p0 = heads[0].state.pos;
+    const t0 = gpu.trips;
+    var tok: u32 = 5;
+    for (0..8) |n| {
+        const lg = try heads[0].draftLogits(if (n == 0) hid[0] else try heads[0].hidden(), tok, p0 + n);
+        tok = sampler.argmax(lg);
+    }
+    // g.trips counts the synchronizing gets; a host chain's streams copy is a raw
+    // backend copy the counter does not count, so count it here: one a draft.
+    const trips_host = gpu.trips - t0 + 8;
+    try heads[0].truncate(p0 + 1);
+    const t1 = gpu.trips;
+    tok = 5;
+    for (0..8) |n| {
+        if (n == 0) {
+            const lg = try heads[1].draftLogits(hid[0], tok, p0);
+            tok = sampler.argmax(lg);
+        } else tok = (try heads[1].draftChain(tok, p0 + n, true)).id;
+    }
+    const trips_chain = gpu.trips - t1;
+    try heads[1].truncate(p0 + 1);
+    std.debug.print("MTP chain, 8 drafts: host chain {d} round trips, chained {d}\n", .{ trips_host, trips_chain });
+    try testing.expect(trips_chain < trips_host);
 }

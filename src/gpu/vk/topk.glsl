@@ -14,23 +14,27 @@ uint warpBallot(bool f) {
     return (gl_SubgroupInvocationID & 32) != 0 ? b.y : b.x;
 }
 
-// exclusive count of flag over the workgroup before this thread; total: the whole count
-uint scan(bool flag, out uint total) {
+// exclusive sum of per-thread count c over the workgroup; total: the whole sum
+uint scanc(uint c, out uint total) {
     uint ln = TID.x & 31, w = TID.x >> 5;
-    uint m = warpBallot(flag);
-    if (ln == 0) ws[w] = bitCount(m);
+    uint x = c;
+    for (uint o = 1; o < 32; o <<= 1) {
+        uint t = subgroupShuffleUp(x, o);
+        if (ln >= o) x += t;
+    }
+    if (ln == 31) ws[w] = x;
     barrier();
     if (w == 0) {
-        uint v = ln < (BDIM.x >> 5) ? ws[ln] : 0, x = v;
+        uint v = ln < (BDIM.x >> 5) ? ws[ln] : 0, s = v;
         for (uint o = 1; o < 32; o <<= 1) {
-            uint t = subgroupShuffleUp(x, o);
-            if (ln >= o) x += t;
+            uint t = subgroupShuffleUp(s, o);
+            if (ln >= o) s += t;
         }
-        ws[ln] = x - v;
-        if (ln == 31) ws[32] = x;
+        ws[ln] = s - v;
+        if (ln == 31) ws[32] = s;
     }
     barrier();
-    uint r = ws[w] + bitCount(m & ((1u << ln) - 1));
+    uint r = ws[w] + (x - c);
     total = ws[32];
     barrier();
     return r;
@@ -53,14 +57,27 @@ void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
             if ((k & mask) == pre) atomicAdd(hist[(k >> sh) & 255], 1u);
         }
         barrier();
-        if (tid == 0) {
-            uint cum = 0, d = 255;
-            for (; d > 0; d--) {
-                if (cum + hist[d] >= need) break;
-                cum += hist[d];
+        // warp 0 sums 8 buckets per lane from 255 down, scans across 32 lanes, then walks 8
+        if (tid < 32u) {
+            uint d0 = 255u - tid * 8u;
+            uint ls = 0u;
+            for (uint j = 0u; j < 8u; j++) ls += hist[d0 - j];
+            uint cum = ls;
+            for (uint o = 1u; o < 32u; o <<= 1) {
+                uint t = subgroupShuffleUp(cum, o);
+                if (tid >= o) cum += t;
             }
-            s_need = need - cum;
-            s_pre = pre | (d << sh);
+            uint prev = cum - ls;
+            if ((prev < need && cum >= need) || (tid == 31u && cum < need)) {
+                uint acc = prev, d = d0;
+                for (uint j = 0u; j < 8u; j++) {
+                    d = d0 - j;
+                    if (acc + hist[d] >= need) break;
+                    acc += hist[d];
+                }
+                s_need = need - acc;
+                s_pre = pre | (d << sh);
+            }
         }
         barrier();
         need = s_need;
@@ -69,13 +86,39 @@ void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
         barrier();
     }
     uint outn = 0, eq_seen = 0;
-    for (uint base = 0; base < n; base += BDIM.x) {
-        uint i = base + tid, k = i < n ? ad_ord(sc.v[i]) : 0, eq_tot, tk_tot;
-        bool gt = i < n && k > pre, eq = i < n && k == pre;
-        uint er = scan(eq, eq_tot);
-        bool take = gt || (eq && eq_seen + er < need);
-        uint tr = scan(take, tk_tot);
-        if (take) so.v[outn + tr] = i;
+    for (uint base = 0; base < n; base += BDIM.x * 4u) {
+        uint i0 = base + tid * 4u;
+        uint gt_m = 0u, eq_m = 0u, eq_c = 0u;
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = i0 + j;
+            if (i < n) {
+                uint k = ad_ord(sc.v[i]);
+                if (k > pre) gt_m |= 1u << j;
+                else if (k == pre) {
+                    eq_m |= 1u << j;
+                    eq_c++;
+                }
+            }
+        }
+        uint eq_tot, tk_tot;
+        uint er = scanc(eq_c, eq_tot);
+        uint tk_m = gt_m;
+        uint e_at = eq_seen + er;
+        for (uint j = 0u; j < 4u; j++) {
+            if (((eq_m >> j) & 1u) != 0u) {
+                if (e_at < need) tk_m |= 1u << j;
+                e_at++;
+            }
+        }
+        uint tk_c = bitCount(tk_m);
+        uint tr = scanc(tk_c, tk_tot);
+        uint w_at = outn + tr;
+        for (uint j = 0u; j < 4u; j++) {
+            if (((tk_m >> j) & 1u) != 0u) {
+                so.v[w_at] = i0 + j;
+                w_at++;
+            }
+        }
         outn += tk_tot;
         eq_seen += eq_tot;
     }

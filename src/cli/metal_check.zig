@@ -53,6 +53,7 @@ pub const Ctx = struct {
 
 /// `zn metal-check [--bench]`: --bench times the expert phase on the GPU and the CPU (metal_bench.zig).
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    for (args) |arg| if (!std.mem.eql(u8, arg, "--bench")) return @import("cli_io.zig").badFlag(out, "metal-check", arg, "usage: zn metal-check [--bench]\n");
     const bench = args.len > 0 and std.mem.eql(u8, args[0], "--bench");
     if (!hal.metal) {
         try out.writeAll("zn metal-check: Metal is only on macOS\n");

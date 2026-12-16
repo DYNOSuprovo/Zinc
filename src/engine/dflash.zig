@@ -751,6 +751,9 @@ const DevSide = struct {
         d.host_out = &.{};
         d.host_emb = &.{};
         errdefer d.deinit(df);
+        const was = gpu.weights;
+        gpu.weights = .mtp; // the ledger's account for drafters (mem.zig), as the plan counts it
+        defer gpu.weights = was;
         inline for (.{ .{ "rms", "k_group_rms" }, .{ "silu", "k_silu_mul" }, .{ "conv", "k_df_conv" }, .{ "rope", "k_df_rope" }, .{ "ring", "k_df_ring" }, .{ "attn", "k_df_attn" }, .{ "topk", "k_df_topk" } }) |e|
             @field(d.k, e[0]) = try gpu.func(e[1]);
         const bf16 = df.bf16;
@@ -801,7 +804,7 @@ const DevSide = struct {
 
     fn alloc(d: *DevSide, n: usize) !Ptr {
         try d.owned.ensureUnusedCapacity(std.heap.page_allocator, 1);
-        const p = try d.gpu.allocF32(n);
+        const p = try d.gpu.allocFor(.mtp, n);
         d.owned.appendAssumeCapacity(p);
         return p;
     }
@@ -928,7 +931,10 @@ const DevSide = struct {
         for (0..B) |r| df.embed.row(if (r == 0) anchor else c.mask, d.host_emb[r * H ..][0..H]);
         try gpu.put(d.x, d.host_emb);
         const win = if (c.window > 0) c.window else df.slots;
+        // Vulkan k_df_attn keeps a fixed shared tile (smem 0); the CUDA twin stages scores
+        // in extern shared memory sized nk_max*4, so only Vulkan may pass 0.
         const nk_max = @min(p - @min(p, df.lo), win) + B;
+        const attn_smem: u32 = if (hal.vulkan()) 0 else @intCast(nk_max * 4);
         for (df.w.layers, 0..) |*l, li| {
             const v = d.vecs[6 * li ..][0..6];
             try d.norm(d.x, v[0], d.hn, B, H, c.eps);
@@ -957,7 +963,7 @@ const DevSide = struct {
                 var causal: u32 = @intFromBool(c.causal);
                 var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
                 var pa = [_]?*anyopaque{ &pq, &pkb, &pvb, &pkr, &pvr, &po, &nh, &nkv, &hd, &pp, &lo, &sl, &w, &bb, &causal, &scale };
-                try gpu.launch(d.k.attn, .{ @intCast(B), @intCast(c.heads), 1 }, .{ @intCast(c.head_dim), 1, 1 }, @intCast(nk_max * 4), &pa);
+                try gpu.launch(d.k.attn, .{ @intCast(B), @intCast(c.heads), 1 }, .{ @intCast(c.head_dim), 1, 1 }, attn_smem, &pa);
             }
             try gpu.mmDev(l.o, B, d.ao, d.ob);
             try d.convSide(c, d.ob, v[4], 1, d.x, true);

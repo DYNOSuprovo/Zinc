@@ -1,6 +1,8 @@
 //! Machine facts for `zn bench model`: /proc and /sys (sysctl on macOS), read soft (missing: 0 or "").
 const std = @import("std");
 const os = @import("../sys/os.zig");
+const vmem = @import("../sys/vmem.zig");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Proc = struct { name: []const u8 = "", pid: u32 = 0, rss_mib: u64 = 0 };
 
@@ -43,7 +45,7 @@ pub fn populate(b: []const u8) void {
     const page = std.heap.pageSize();
     const start = std.mem.alignBackward(usize, @intFromPtr(b.ptr), page);
     const p: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(start);
-    if (std.posix.madvise(p, @intFromPtr(b.ptr) + b.len - start, 22)) |_| return else |_| {}
+    if (vmem.madvise(p, @intFromPtr(b.ptr) + b.len - start, 22)) |_| return else |_| {}
     var sum: u8 = 0;
     var i: usize = 0;
     while (i < b.len) : (i += page) sum +%= @as(*const volatile u8, &b[i]).*;
@@ -118,7 +120,7 @@ pub fn mem(io: std.Io) [4]u64 {
 /// The `n` other processes holding the most RAM.
 pub fn topRss(a: std.mem.Allocator, io: std.Io, n: usize) []Proc {
     var all: std.ArrayList(Proc) = .empty;
-    const self: u32 = @intCast(std.c.getpid());
+    const self: u32 = @intCast(libc.getpid());
     if (os.darwin) return biggest(macAll(a, self), n);
     var d = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return &.{};
     defer d.close(io);
@@ -166,7 +168,7 @@ fn macAll(a: std.mem.Allocator, self: u32) []Proc {
 pub fn zincEnv(a: std.mem.Allocator) []const []const u8 {
     var l: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
-    while (std.c.environ[i]) |e| : (i += 1) {
+    while (libc.environ[i]) |e| : (i += 1) {
         const s = std.mem.span(e);
         if (std.mem.startsWith(u8, s, "ZINC_")) l.append(a, s) catch break;
     }

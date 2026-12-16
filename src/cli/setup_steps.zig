@@ -5,10 +5,17 @@ const fsinfo = @import("fsinfo.zig");
 const chk = @import("doctor_check.zig");
 const ecfg = @import("../engine/config.zig");
 
-/// Docs and source, not the KL or gate texts (tools/calib/make.py).
+/// Docs and source, not the KL or gate texts (tools/calib/make.py). The fallback when
+/// calib/mix is not fetched (see mixTexts in compile.zig).
 pub const calib_text = @embedFile("calib.txt");
-/// What the measured GPTQ run used (docs/22: 787 s on 8 Zen 5 cores).
-pub const calib_tokens = "16384";
+/// The balanced mix at 128K tokens measured best on the real model (docs/04,
+/// night/RESULTS.md H2: prose 0.161 -> 0.145 -> 0.127 over default -> 40K -> 128K).
+/// That is a fetched corpus: the in-repo calib/mix seed is ~40K tokens (MANIFEST.md),
+/// so a default run over it alone reads 40K, not 128K.
+pub const calib_tokens = "131072";
+pub const mix_tokens = "131072";
+/// Shares of --tokens for calib/mix (scripts/recal.sh's weights).
+pub const mix_weights = [_][]const u8{ "prose:3", "chat:3", "code:4", "math:2", "tools:2", "multi:1" };
 
 fn size(io: std.Io, path: []const u8) ?u64 {
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;

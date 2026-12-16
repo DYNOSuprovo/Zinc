@@ -3,6 +3,7 @@
 const std = @import("std");
 const tools = @import("../tools/tools.zig");
 const loop = tools.loop;
+const chat_msgs = @import("../tok/chat_msgs.zig");
 const Value = std.json.Value;
 
 pub const max_urls = 3;
@@ -24,7 +25,7 @@ pub fn input(a: std.mem.Allocator, env: loop.Env, o: *loop.Outcome, root: *std.j
     if (env.reg.find("fetch_url") != null) {
         // every URL the user wrote may be fetched later without the injection gate
         var all: [64][]const u8 = undefined;
-        const text = userText(last.object);
+        const text = try userText(a, last.object);
         for (pastedUrls(text, &all)) |u| try o.allowUrl(u);
         var urls: [max_urls][]const u8 = undefined;
         for (pastedUrls(text, &urls)) |u| {
@@ -53,13 +54,9 @@ pub fn input(a: std.mem.Allocator, env: loop.Env, o: *loop.Outcome, root: *std.j
     }
 }
 
-/// The text parts of a message's content.
-fn userText(m: std.json.ObjectMap) []const u8 {
-    const c = m.get("content") orelse return "";
-    if (c == .string) return c.string;
-    if (c != .array) return "";
-    for (c.array.items) |p| if (p == .object) if (p.object.get("text")) |t| if (t == .string) return t.string;
-    return "";
+/// Every text part of the message, in order, exactly as sent.
+fn userText(a: std.mem.Allocator, m: std.json.ObjectMap) ![]const u8 {
+    return chat_msgs.flattenText(a, m.get("content"));
 }
 
 /// Up to `out.len` distinct http(s) URLs in `text`, trailing punctuation dropped.

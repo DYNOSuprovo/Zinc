@@ -47,7 +47,7 @@ pub fn measure(mtp: *Mtp, rd: *data.Reader, win: *data.Window, list: []const u32
                 a.hits[j] += 1;
                 j += 1;
                 if (j == depth or p + 1 + j >= n) break;
-                d = try mtp.draftNext(mtp.hidden(), d, p + j);
+                d = try mtp.draftNext(try mtp.hidden(), d, p + j);
             }
             try mtp.truncate(p + 1);
         }

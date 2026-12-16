@@ -4,5 +4,6 @@
  "code_mean_kl": { "target": 0.030, "fail": 0.040 },
  "top1": { "target": 0.935, "fail": 0.920 },
  "top5": { "target": 0.996, "fail": 0.993 },
+ "max_ref_ppl": 100,
  "sets": ["prose", "code", "tools", "math"]
 }

@@ -1,6 +1,7 @@
 //! Terminal look shared by serve's startup, request lines and chat: color only on a TTY
 //! (NO_COLOR and pipes get plain ASCII), the three glyphs with ASCII fallbacks.
 const std = @import("std");
+const libc = @import("pc.zig").c;
 
 /// Set by --ascii-only / --ascii-output: plain glyphs even on a UTF-8 terminal.
 pub var force_ascii = false;
@@ -21,11 +22,15 @@ pub const Style = struct {
     color: bool = false,
     uni: bool = false,
 
-    pub fn detect(fd: c_int) Style {
-        if (std.c.isatty(fd) != 1) return .{};
-        const term = std.mem.span(std.c.getenv("TERM") orelse "");
-        const color = !no_color and std.c.getenv("NO_COLOR") == null and term.len > 0 and !std.mem.eql(u8, term, "dumb");
+    pub fn detect(fd: libc.fd_t) Style {
+        if (!libIsatty(fd)) return .{};
+        const term = std.mem.span(libc.getenv("TERM") orelse "");
+        const color = !no_color and libc.getenv("NO_COLOR") == null and term.len > 0 and !std.mem.eql(u8, term, "dumb");
         return .{ .color = color, .uni = color and !force_ascii and utf8Locale() };
+    }
+
+    fn libIsatty(fd: libc.fd_t) bool {
+        return libc.isatty(fd) == 1;
     }
 
     fn glyph(s: Style, k: Kind) []const u8 {
@@ -117,14 +122,14 @@ test "plain style has ASCII glyphs and no escapes" {
 /// One write to stderr. std.debug.print panics in a `zn` child whose ZINC_PARENT_PID was
 /// unset (sys/child.zig leaves holes in the environment block it reads).
 pub fn writeErr(text: []const u8) void {
-    _ = std.c.write(2, text.ptr, text.len);
+    _ = libc.write(2, text.ptr, text.len);
 }
 
 /// Tests only: with ZINC_UI_DEMO=FILE, append "@@TAG@@ text @@END@@" to FILE (for captures).
 pub fn demo(tag: []const u8, text: []const u8) void {
-    const path = std.c.getenv("ZINC_UI_DEMO") orelse return;
-    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+    const path = libc.getenv("ZINC_UI_DEMO") orelse return;
+    const fd = libc.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(libc.mode_t, 0o644));
     if (fd < 0) return;
-    defer _ = std.c.close(fd);
-    for ([_][]const u8{ "@@", tag, "@@\n", text, "@@END@@\n" }) |part| _ = std.c.write(fd, part.ptr, part.len);
+    defer _ = libc.close(fd);
+    for ([_][]const u8{ "@@", tag, "@@\n", text, "@@END@@\n" }) |part| _ = libc.write(fd, part.ptr, part.len);
 }

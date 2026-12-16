@@ -1,6 +1,7 @@
 //! Finding the running server: its port and key, /health, the background pid file and the
 //! systemd user service.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const config = @import("../config.zig");
 const hc = @import("hclient.zig");
 
@@ -16,7 +17,7 @@ pub const Target = struct {
 };
 
 fn env(name: [*:0]const u8) ?[]const u8 {
-    const v = std.mem.span(std.c.getenv(name) orelse return null);
+    const v = std.mem.span(libc.getenv(name) orelse return null);
     return if (v.len > 0) v else null;
 }
 
@@ -38,6 +39,13 @@ pub fn servePort(io: std.Io, a: std.mem.Allocator, home: []const u8) u16 {
     if (env("ZINC_PORT")) |p| return std.fmt.parseInt(u16, p, 10) catch 8080;
     const data = std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) }) catch return 8080;
     return jsonInt(a, readFile(io, a, data, "config.json"), "port") orelse 8080;
+}
+
+/// A count of seconds config.json gives `key` (null: none, or not a count).
+pub fn configSecs(io: std.Io, a: std.mem.Allocator, home: []const u8, key: []const u8) ?u64 {
+    const data = std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) }) catch return null;
+    const v = jsonField(a, readFile(io, a, data, "config.json"), key) orelse return null;
+    return if (v == .integer) std.math.cast(u64, v.integer) else null;
 }
 
 fn readFile(io: std.Io, a: std.mem.Allocator, dir: []const u8, name: []const u8) []const u8 {
@@ -96,9 +104,10 @@ pub fn ensureKey(io: std.Io, a: std.mem.Allocator, data: []const u8) !?[]const u
     const sep = if (old.len > 0 and old[old.len - 1] != '\n') "\n" else "";
     const text = try std.fmt.allocPrint(a, "{s}{s}ZINC_API_KEY={x}\n", .{ old, sep, rnd });
     std.Io.Dir.cwd().createDirPath(io, data) catch {};
-    const f = try std.Io.Dir.cwd().createFile(io, p, .{ .permissions = .fromMode(0o600) });
+    const win = @import("builtin").os.tag == .windows;
+    const f = try std.Io.Dir.cwd().createFile(io, p, .{ .permissions = if (win) .default_file else .fromMode(0o600) });
     defer f.close(io);
-    _ = std.c.fchmod(f.handle, 0o600);
+    if (!win) _ = libc.fchmod(f.handle, 0o600); // Windows: %LOCALAPPDATA% is the user's own
     try f.writeStreamingAll(io, text);
     return p;
 }
@@ -121,20 +130,21 @@ pub fn pidPath(a: std.mem.Allocator, t: Target) []const u8 {
 }
 
 /// A live `zn serve` process (not a zombie, not a reused pid).
-pub fn alive(pid: std.c.pid_t) bool {
+pub fn alive(pid: libc.pid_t) bool {
     if (pid <= 0) return false;
     const os = @import("../sys/os.zig");
+    if (@import("builtin").os.tag == .windows) return @import("../sys/win_proc.zig").isZn(pid);
     if (os.darwin) { // no /proc: sysctl KERN_PROCARGS2
         var b: [4096]u8 = undefined;
         return isServe(os.procArgs(pid, &b) orelse return false);
     }
     var p: [64]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&p, "/proc/{d}/cmdline", .{pid}, 0) catch return false;
-    const fd = std.c.open(path, .{});
+    const fd = libc.open(path, .{});
     if (fd < 0) return false;
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var buf: [4096]u8 = undefined;
-    const n = std.c.read(fd, &buf, buf.len);
+    const n = libc.read(fd, &buf, buf.len);
     if (n <= 0) return false; // a zombie has no command line
     return isServe(buf[0..@intCast(n)]);
 }
@@ -144,13 +154,13 @@ pub fn isServe(cmdline: []const u8) bool {
     return std.mem.indexOf(u8, cmdline, "\x00serve\x00") != null;
 }
 
-pub const PidState = union(enum) { none, stale: std.c.pid_t, live: std.c.pid_t };
+pub const PidState = union(enum) { none, stale: libc.pid_t, live: libc.pid_t };
 
 /// The pid file's process; a stale file (its process gone) is removed.
 pub fn pidState(io: std.Io, a: std.mem.Allocator, t: Target) PidState {
     const path = pidPath(a, t);
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64)) catch return .none;
-    const pid = std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, raw, " \n"), 10) catch 0;
+    const pid = std.fmt.parseInt(libc.pid_t, std.mem.trim(u8, raw, " \n"), 10) catch 0;
     if (alive(pid)) return .{ .live = pid };
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
     return .{ .stale = pid };
@@ -159,6 +169,7 @@ pub fn pidState(io: std.Io, a: std.mem.Allocator, t: Target) PidState {
 // --- the systemd user service ---
 
 pub fn serviceInstalled(io: std.Io, t: Target) bool {
+    if (!@import("service.zig").supported(@import("builtin").os.tag)) return false;
     std.Io.Dir.cwd().access(io, t.unit, .{}) catch return false;
     return true;
 }
@@ -225,7 +236,7 @@ test "a stale pid file is removed; our own process is not a server" {
     try std.testing.expectEqual(PidState{ .stale = 2147483000 }, pidState(io, a, t));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "serve.pid", .{}));
     // a live process that is not `zn serve` (this test runner) does not count
-    const me = try std.fmt.allocPrint(a, "{d}", .{std.c.getpid()});
+    const me = try std.fmt.allocPrint(a, "{d}", .{libc.getpid()});
     try tmp.dir.writeFile(io, .{ .sub_path = "serve.pid", .data = me });
     try std.testing.expect(pidState(io, a, t) == .stale);
     try std.testing.expect(!serviceInstalled(io, t));

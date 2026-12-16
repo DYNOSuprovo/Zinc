@@ -5,11 +5,13 @@
 //! layer and attention's norms, cache rows and group keys run on the CPU around their own
 //! copies; the indexer's selection and attention on the GPU when its K/V fit (pf_attn.zig).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const Hyper = @import("hyper.zig").Hyper;
-const Dev = @import("devstep.zig").Dev;
+const devstep = @import("devstep.zig");
+const Dev = devstep.Dev;
 const prefill = @import("prefill.zig");
 const hyper = @import("hyper.zig");
 const attn = @import("attn.zig");
@@ -17,8 +19,11 @@ const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
 const xc = @import("xpf_cost.zig");
 const PfAttn = @import("pf_attn.zig").PfAttn;
+const PfSel = @import("pf_sel.zig").PfSel;
 const ttft = @import("ttft.zig");
 const pp = @import("pf_prof.zig");
+const xcache = @import("xcache.zig");
+const bpx = @import("bpx.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 const grid = Dev.grid;
@@ -55,10 +60,18 @@ pub const Bufs = struct {
         return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy, &b.qkv, &b.rsel, &b.rw };
     }
 
-    /// [buffer, host]: buffers kept in another's VRAM, their uses never overlapping (normed
-    /// and gate live inside pre; raw from the GDN projections to the core, qkv inside it,
-    /// pq in attention layers only). ~96 KB a token less: longer chunks fit.
-    const aliases = [_][2]usize{ .{ 1, 7 }, .{ 3, 21 }, .{ 12, 7 } };
+    /// [buffer, host]: buffers kept in another's VRAM, their uses never overlapping (normed,
+    /// rank and gate live inside pre; raw from GDN projections to the core, qkv inside it,
+    /// z in GDN only, pq/pk/pv/pi in prefill attention only; logits/sg/su/shy stay separate
+    /// because batch_pp overlaps one half's MoE with the other half's trunk).
+    const aliases = [_][2]usize{
+        .{ 1, 7 }, // normed -> raw
+        .{ 3, 21 }, // gate -> qkv
+        .{ 12, 7 }, // pq -> raw
+        .{ 13, 21 }, // pk -> qkv
+        .{ 15, 8 }, // pi -> z
+        .{ 2, 14 }, // rank -> pv
+    };
 
     fn aliased(i: usize) bool {
         for (aliases) |a| if (a[0] == i) return true;
@@ -75,14 +88,29 @@ pub const Bufs = struct {
 
     pub fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
         if (n <= b.cap) return;
-        b.free(d);
-        errdefer b.free(d); // a partial set: drop what was made
-        for (b.all(), allocSizes(c), 0..) |p, sz, i| {
-            if (!aliased(i)) p.* = try d.gpu.allocF32(n * sz);
+        // alloc-before-free: a refused grow keeps the old set (contents are scratch).
+        var np: [24]Ptr = @splat(0);
+        for (b.all(), allocSizes(c), 0..) |_, sz, i| {
+            if (aliased(i)) continue;
+            np[i] = d.gpu.allocFor(.prefill, n * sz) catch |e| {
+                hal.noteGrowFail("prefill_dev.ensure", n * sz * 4);
+                for (np) |q| if (q != 0) d.gpu.freeDev(q);
+                return e;
+            };
         }
+        b.free(d);
         const ps = b.all();
+        for (ps, np) |p, q| p.* = q;
         for (aliases) |a| ps[a[0]].* = ps[a[1]].*;
         b.cap = n;
+    }
+
+    /// VRAM ensure(n) has yet to take: a whole new set past `cap` (made before the old goes).
+    pub fn growBytes(b: *const Bufs, c: anytype, n: usize) u64 {
+        if (n <= b.cap) return 0;
+        var need: u64 = 0;
+        for (allocSizes(c)) |sz| need += 4 * sz * n;
+        return need;
     }
 
     /// Floats a token each buffer takes (0: aliased; hosts sized for their guests).
@@ -109,27 +137,154 @@ pub const Bufs = struct {
 
 /// hyper.pre for n tokens: x gets the mixed inputs, inj the inject weights if wanted.
 pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool) !void {
+    return preAdd(d, b, c, h, norm, n, with_inject, null);
+}
+
+pub const PendingInj = struct { y: Ptr, shy: Ptr = 0, scale: Ptr = 0 };
+
+pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool, pending: ?PendingInj) !void {
     const gpu = d.gpu;
     var H: u32 = @intCast(c.hidden_size);
     var hc: u32 = @intCast(c.hc_count);
-    var nn: u32 = @intCast(n);
+    const nn: u32 = @intCast(n);
     var streams = b.streams;
     var nrm = norm;
     var normed = b.normed;
     var eps: f32 = c.rms_norm_eps;
-    var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
-    try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+    // each multiply's int8 x made by the kernel before it (Gpu.rowsQ), as the step does
+    const nq = if (H % 64 == 0) try gpu.rowsQ(b.normed, H * hc, n) else null; // (each group in 64s)
+    if (nq) |q| {
+        var xq = q.xq;
+        var xs = q.xs;
+        if (pending) |pj| {
+            if (!hal.metal) {
+                if (H == 2048 and hc == 4 and injRms4Enabled()) {
+                    const aligned32 = streams % 32 == 0 and pj.y % 32 == 0 and (pj.shy == 0 or pj.shy % 32 == 0) and nrm % 32 == 0 and normed % 32 == 0 and xq % 8 == 0;
+                    if (aligned32 and gpu.mod120 != null and !d.k_inj_rms_q4_120_off) {
+                        if (d.k_inj_rms_q4_120 == null) {
+                            d.k_inj_rms_q4_120 = (gpu.func120("k_inject_rms_q4_120") catch null) orelse blk: {
+                                d.k_inj_rms_q4_120_off = true;
+                                break :blk null;
+                            };
+                        }
+                        if (d.k_inj_rms_q4_120) |kf120| {
+                            var py = pj.y;
+                            var pshy = pj.shy;
+                            var psc = pj.scale;
+                            var pinj = b.inj;
+                            var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &eps };
+                            try gpu.launch(kf120, .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+                            return preAfterNorm(d, b, c, h, n, with_inject);
+                        }
+                    }
+                    if (!d.k_inj_rms_q4_off) {
+                        if (d.k_inj_rms_q4 == null) {
+                            d.k_inj_rms_q4 = gpu.func("k_inject_rms_q4") catch null;
+                            if (d.k_inj_rms_q4 == null) d.k_inj_rms_q4_off = true;
+                        }
+                        if (d.k_inj_rms_q4) |kf4| {
+                            var py = pj.y;
+                            var pshy = pj.shy;
+                            var psc = pj.scale;
+                            var pinj = b.inj;
+                            var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &eps };
+                            try gpu.launch(kf4, .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+                            return preAfterNorm(d, b, c, h, n, with_inject);
+                        }
+                    }
+                }
+                if (d.k_inj_rms_q == null) d.k_inj_rms_q = gpu.func("k_inject_rms_q") catch null;
+                if (d.k_inj_rms_q) |kf| {
+                    var py = pj.y;
+                    var pshy = pj.shy;
+                    var psc = pj.scale;
+                    var pinj = b.inj;
+                    var fast: u32 = @intFromBool(devstep.rms2048);
+                    var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
+                    try gpu.launch(kf, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+                    return preAfterNorm(d, b, c, h, n, with_inject);
+                }
+            }
+            try finishPending(d, b, c, n, pj);
+        }
+        var fast: u32 = @intFromBool(devstep.rms2048);
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
+        try gpu.launch(d.k.rms_q, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+    } else {
+        if (pending) |pj| try finishPending(d, b, c, n, pj);
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
+        try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+    }
+    return preAfterNorm(d, b, c, h, n, with_inject);
+}
+
+pub fn finishPending(d: *Dev, b: *Bufs, c: anytype, n: usize, pj: PendingInj) !void {
+    const H = c.hidden_size;
+    if (pj.shy != 0) {
+        if (!hal.metal) {
+            if (d.k_moe_inj_n == null) d.k_moe_inj_n = d.gpu.func("k_moe_inject_n") catch null;
+            if (d.k_moe_inj_n) |kf| {
+                var st = b.streams;
+                var py = pj.y;
+                var pshy = pj.shy;
+                var psc = pj.scale;
+                var pinj = b.inj;
+                var Hu: u32 = @intCast(H);
+                var hcu: u32 = @intCast(c.hc_count);
+                var nn: u32 = @intCast(n);
+                var pa = [_]?*anyopaque{ &st, &py, &pshy, &psc, &pinj, &Hu, &hcu, &nn };
+                try d.gpu.launch(kf, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+                return;
+            }
+        }
+        var y = pj.y;
+        var shy = pj.shy;
+        var sc = pj.scale;
+        var Hu: u32 = @intCast(H);
+        var nn: u32 = @intCast(n);
+        var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
+        try d.gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+    }
+    try inject(d, b, c, n);
+}
+
+fn preAfterNorm(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, n: usize, with_inject: bool) !void {
+    const gpu = d.gpu;
+    var H: u32 = @intCast(c.hidden_size);
+    var hc: u32 = @intCast(c.hc_count);
+    var nn: u32 = @intCast(n);
+    var normed = b.normed;
     if (with_inject) try gpu.mmDevEach(&.{ h.down, h.inject.? }, n, b.normed, &.{ b.rank, b.inj }) else try gpu.mmDev(h.down, n, b.normed, b.rank);
     var rank = b.rank;
     var nr: u32 = @intCast(c.hc_lowrank * n);
     var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
-    var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
-    try gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
-    try gpu.mmDev(h.up, n, b.rank, b.gate);
-    var gate = b.gate;
-    var x = b.x;
-    var p3 = [_]?*anyopaque{ &normed, &gate, &x, &H, &hc, &nn };
-    try gpu.launch(d.k.mix, grid(H * nn), .{ 256, 1, 1 }, 0, &p3);
+    const want_q = with_inject and H % 64 == 0;
+    if (!try gpu.hcUpMixPrefill(h.up, n, b.rank, b.normed, b.x, want_q, c.hc_count, inv_hc)) {
+        if (try gpu.rowsQ(b.rank, c.hc_lowrank, n)) |q| {
+            var xq = q.xq;
+            var xs = q.xs;
+            var p2 = [_]?*anyopaque{ &rank, &xq, &xs, &nr, &inv_hc };
+            try gpu.launch(d.k.rank_q, .{ (nr / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        } else {
+            var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
+            try gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+        }
+        try gpu.mmDev(h.up, n, b.rank, b.gate);
+        var gate = b.gate;
+        var x = b.x;
+        // (not the mixer's: q.apply changes its x before the lm_head)
+        const mq = if (want_q) try gpu.rowsQ(b.x, H, n) else null;
+        if (mq) |q| {
+            if (d.k_mix_qn == null) d.k_mix_qn = try gpu.func("k_mix_qn");
+            var xq = q.xq;
+            var xs = q.xs;
+            var p3 = [_]?*anyopaque{ &normed, &gate, &x, &xq, &xs, &H, &hc, &nn };
+            try gpu.launch(d.k_mix_qn.?, .{ (H * nn / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        } else {
+            var p3 = [_]?*anyopaque{ &normed, &gate, &x, &H, &hc, &nn };
+            try gpu.launch(d.k.mix, grid(H * nn), .{ 256, 1, 1 }, 0, &p3);
+        }
+    }
     if (with_inject) {
         var inj = b.inj;
         var p4 = [_]?*anyopaque{ &inj, &hc, &nn };
@@ -161,9 +316,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const E = c.num_experts;
     const gpu = d.gpu;
     const t_setup = ttft.now();
-    split_off = if (std.c.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-    gsel_off = !PfAttn.gpuSelect();
-    route_off = if (std.c.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    split_off = if (libc.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    route_off = if (libc.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    embed_gpu_off = if (libc.getenv("ZINC_PF_EMBED_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();
@@ -175,7 +330,43 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // decode's attention mirror is rebuilt from the host after every prefill (push marks it
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
+    // unmap empty or barely-populated decode cache slabs during prefill so chunkPlan gets 4K chunks without lending lm_head
+    var xc_slabs: usize = 0;
+    if (tokens.len >= 512 and @import("xadapt.zig").active == null) if (d.xc) |xc_| {
+        const empty = xc_.s.fills == 0;
+        const sparse = tokens.len >= 2048 and xc_.s.fills <= 32;
+        const tight = tokens.len >= 2048 and @import("placement.zig").avail(gpu) < (2400 << 20);
+        if (!xc_.region.fixed and xc_.region.mapped > 0 and xc_.s.n_pending == 0 and (empty or sparse or tight)) {
+            const prev = xc_.region.mapped;
+            hal.Backend.syncStream(gpu.stream) catch {};
+            if (xc_.fstream != null) hal.Backend.syncStream(xc_.fstream) catch {};
+            if (xc_.region.resize(0)) |_| {
+                if (!empty) {
+                    for (0..xc_.s.total()) |sl| xc_.s.evict(sl);
+                }
+                xc_slabs = prev;
+            } else |_| {}
+        }
+    };
     const b = &d.pf;
+    defer if (xc_slabs > 0) {
+        const xc_ = d.xc.?;
+        xc_.region.resize(xc_slabs) catch {
+            gpu.dropSlots();
+            b.free(d);
+            gpu.dropBq();
+            d.dropScratch();
+            xc_.region.resize(xc_slabs) catch {};
+        };
+        if (xc_.region.mapped < xc_slabs) {
+            const cap_slots = xc_.region.bytes() / xc_.stride;
+            var nres_c: usize = 0;
+            for (xc_.res) |p| nres_c += @intFromBool(p != 0);
+            const non_res = xc_.layers -| nres_c;
+            const q = if (non_res > 0) cap_slots / non_res else 0;
+            xc_.setQuota(nres_c, q) catch {};
+        }
+    };
     const plan = chunkPlan(m, st, d, tokens.len, @max(1, per_in), gpu.lendable(m.lm_head));
     var per = plan.per;
     // the lm_head's VRAM to the expert ring for the prompt (its bytes wait on the host; back
@@ -189,7 +380,18 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         gpu.restore(l) catch restoreFailed(gpu, m);
     };
     // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
-    // halved while short (another process, the desktop); none at all: the caller's host path
+    // halved while short (another process, the desktop); none at all: the caller's host path.
+    // Plan first: mirrors and the expert cache give back what the chunk has yet to take
+    // before it allocates (the oom_hook shrinks once here, not on a mid-chunk refusal); what
+    // is held (buffers, a mirror, a kept slice's K/V) is not asked for again (D5).
+    {
+        const need = fitBytes(d, b, c, @min(tokens.len, per));
+        const free = @import("placement.zig").avail(gpu);
+        if (need > free) {
+            if (hal.oom_hook) |h| _ = h(@intCast(need - free));
+            if (d.ad) |a| a.dropMirror();
+        }
+    }
     while (true) {
         if (fit(d, b, c, @min(tokens.len, per))) |_| break else |e| {
             if (e != error.GpuOom) return e;
@@ -201,6 +403,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
     // raised chunks' buffers go back to decode afterwards (int8 slots may point into them),
     // the GEMMs' F16 copy and the GDN scratch too (~50 KB a token: ~200 MB at 4096)
     defer if (per > per_in and b.cap > per_in) {
@@ -209,6 +412,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         gpu.dropBq();
         d.dropScratch();
     };
+    var xrx: @import("pf_xcache.zig").Scratch = .{}; // short chunks' cached experts (B4)
+    defer xrx.deinit(d, arena.allocator());
     const row = prefill.row;
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
@@ -217,29 +422,51 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const own = st.streams;
     defer st.streams = own;
     // the GDN state goes up once and comes back once (was 4 MB a layer a chunk); on an error
-    // too, so a disconnect between chunks keeps a consistent state to resume from
+    // too, so a disconnect between chunks keeps a consistent state to resume from.
+    // pull any decode-resident PLE rings before d.push invalidates d.ple_state; during prefill
+    // PLE rings stay resident in VRAM across chunks and are pulled once on exit/error.
+    try d.plePull(st);
     try d.push(st);
     pp.begin(gpu.stream);
     defer pp.report(tokens.len);
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
+    errdefer d.plePull(st) catch {};
     // attention first: it takes more off the CPU than the streamed experts
     const ahead = st.pf_ahead;
+    const total = st.pos + tokens.len + ahead;
+    // at long context decode's mirror (rebuilt after the prompt anyway) gives up its VRAM
+    if (total > long_from) if (d.ad) |x| x.dropMirror();
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
-    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0) else 0) else 0;
-    // decode's expert cache (serve) gives back what attention's K/V and the ring want
+    const n_res = resCount(m, d);
+    const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytesRes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0, n_res < m.layers.len, false) else 0) else 0;
+    // decode's expert cache (serve) gives back what attention's K/V (with the reserve it sizes
+    // its slots by), the selection's keys and the ring have yet to take: not a kept copy (D5)
     if (hal.oom_hook) |h| if (tokens.len >= 1024) {
         var n_attn: usize = 0;
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
-        const want = PfAttn.slotBytes(c, n_attn, n_attn, st.pos + tokens.len + ahead, @min(tokens.len, per)) + (300 << 20) + leave;
-        const free = gpu.freeVram();
+        const n = @min(tokens.len, per);
+        const sel = if (st.kv_f32 or st.trace != null) null else PfSel.takeBytes(d.pfs, st, gpu, c, n_attn, total, n);
+        const kv = if (PfAttn.force_gather or st.kv_f32 or (st.kv_codec != .bf16 and st.kv_codec != .nvfp4)) null else PfAttn.takeBytes(d.pfa, st, gpu, c, n_attn, total, n);
+        // (the reserve whenever either makes a new copy, even one smaller than the old)
+        const want = (kv orelse 0) + (sel orelse 0) + leave + (if (kv != null or sel != null) @as(u64, 300 << 20) else 0);
+        const free = @import("placement.zig").avail(gpu);
         if (want > free) _ = h(want - free);
     };
-    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per), leave) catch null;
+    // the selection first: index keys are 1/16 of K/V's bytes and take the most CPU time
+    const pfs = if (st.kv_f32 or st.trace != null or tokens.len + ahead < PfAttn.min_tokens) null else PfSel.take(&d.pfs, st.allocator, gpu, c, st, total, @min(tokens.len, per)) catch null;
+    defer if (ahead == 0 or pfs == null) dropSel(st);
+    errdefer dropSel(st);
+    const pfa = if (PfAttn.force_gather or st.kv_f32 or (st.kv_codec != .bf16 and st.kv_codec != .nvfp4) or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, total, @min(tokens.len, per), leave) catch null;
     // kept for the prompt's next slice, else its VRAM back to decode
     defer if (ahead == 0 or pfa == null) dropKept(st);
     errdefer dropKept(st);
+    // the context's K/V does not fit (or is NVFP4): each layer gathers what its groups need
+    // (gathered K/V reads BF16 or NVFP4 rows: an int8 or f32 KV takes the CPU's attend)
+    const gather_ok = !st.kv_f32 and (st.kv_codec == .bf16 or st.kv_codec == .nvfp4);
+    const pfg = if (pfa == null and pfs != null and gather_ok) PfAttn.initGather(st.allocator, gpu, c, total, @min(tokens.len, per)) catch null else null;
+    defer if (pfg) |x| x.deinit();
     const kb = c.idx_budget / @max(1, c.idx_group);
     const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
     const psel = stage orelse try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
@@ -249,10 +476,12 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
     defer if (warming) warm.stop();
+    var xw: @import("pf_warm.zig").Warm = .{}; // CPU-path experts read ahead at route
+    defer xw.stop();
     var done: usize = 0;
     ttft.add(.setup, t_setup);
     ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
-    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, experts {s}, streamer {d} slots{s}, lm_head lent {d} MB ({d} ms down)\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else "CPU", if (plan.stream) "streamed" else "on the CPU (planned)", if (xp) |x| x.R else 0, if (xp) |x| (if (x.carve) " in the lm_head's VRAM" else "") else "", if (lent) |l| l.host.len >> 20 else 0, lend_ns / 1_000_000 });
+    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, experts {s}, streamer {d} slots{s}, lm_head lent {d} MB ({d} ms down)\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else if (pfg != null) "GPU (gather)" else "CPU", if (plan.stream) "streamed" else "on the CPU (planned)", if (xp) |x| x.R else 0, if (xp) |x| (if (x.carve) " in the lm_head's VRAM" else "") else "", if (lent) |l| l.host.len >> 20 else 0, lend_ns / 1_000_000 });
     while (done < tokens.len) {
         if (warming) warm.advance(done);
         const t_chunk = ttft.now();
@@ -260,21 +489,33 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const chunk = tokens[done..@min(tokens.len, done + per)];
         const n = chunk.len;
         const p0 = st.pos;
-        embedChunk(st, m.embed, chunk, p0, ch.streams, H, c.hc_count);
-        try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+        try embedToGpu(d, st, m.embed, chunk, p0, ch.streams, b.x, b.streams, H, c.hc_count);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
-        // (a short tail whose copy would cost more than the CPU's experts: on the CPU)
-        const on_gpu = if (xp) |x| n >= x.min_tokens and streamPays(x, c, n) and try x.begin(n) else false;
-        if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d}\n", .{ done, n, if (on_gpu) xp.?.eg else 0, E });
+        const gpu_prep = pfa != null and pfs != null and attn.batched(n) and !st.kv_f32 and st.kv_codec != .int8 and pfa.?.canGpuPrep() and pfs.?.canGpuPrep(c.rotary_dim);
+        if (gpu_prep) {
+            const r2 = c.rotary_dim / 2;
+            for (0..n) |t| st.ropeAt(st.pos3(p0 + t), tab[t * 2 * r2 ..][0..r2], tab[t * 2 * r2 + r2 ..][0..r2]);
+            try pfa.?.setTab(tab, n);
+        }
+        // (a short tail whose copy would cost more than the CPU's experts: on the CPU; resident layers still run on GPU)
+        const want_stream = if (xp) |x| x.spans.len > 0 and n >= x.min_tokens and streamPays(x, c, n) else false;
+        const want_res = if (xp) |x| x.n_res > 0 and n >= x.min_tokens else false;
+        const on_gpu = if (xp) |x| (want_stream or want_res) and try x.beginMode(n, want_stream) else false;
+        if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d} ({d} layers resident)\n", .{ done, n, if (on_gpu and want_stream and xp.?.ring != 0) xp.?.eg else 0, E, if (on_gpu) xp.?.n_res else 0 });
+        var pending_inj: ?PendingInj = null;
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
-                try gpu.get(ch.streams[0 .. n * H4], b.streams);
-                try plePart(c, st, d, b, p, &ls.ple.?, &ch, chunk);
-                try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+                if (pending_inj) |pj| {
+                    try finishPending(d, b, c, n, pj);
+                    pending_inj = null;
+                    pp.mark(.hyper);
+                }
+                try plePart(c, st, d, b, p, &ls.ple.?, li, &ch, chunk);
                 pp.mark(.ple);
             }
-            try pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+            try preAdd(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true, pending_inj);
+            pending_inj = null;
             if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
             pp.mark(.hyper);
             switch (layer.kind) {
@@ -294,29 +535,51 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.mmDevEach(&.{ a.q, a.k, a.v, a.idx }, n, b.x, &.{ b.pq, b.pk, b.pv, b.pi });
                     pp.mark(.attn_mm);
                     const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
-                    if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
-                    try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
-                    try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
-                    try gpu.get(ch.iq[0 .. n * idn], b.pi);
+                    const gsel = pfs != null and attn.batched(n);
                     const t0 = @import("gpu.zig").Gpu.now();
-                    if (on_dev) {
-                        try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
-                        ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
-                        pp.mark(.attn_cpu);
-                        try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
-                        try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
+                    if (on_dev and gsel and gpu_prep and try pfa.?.kvPrep(li, &ls.attn.?, p0, n, b.pk, b.pv, a.k_norm1p)) {
+                        try pfa.?.qprep(b.pq, a.q_norm1p, &.{}, n);
+                        const ginfo = try pfs.?.prepAndSelectDev(li, &ls.attn.?, p0, n, b.pi, pfa.?.tab, pfa.?.nrmIdxQ(), pfa.?.nrmIdxK(), a.idx_q1p, a.idx_k1p, pfa.?.rot, pfa.?.eps, st, ch.iq[0 .. n * idn]);
+                        try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
+                        st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
+                        pp.mark(.attn);
+                        try gpu.mmDev(a.o, n, b.o, b.y);
+                        pp.mark(.attn_mm);
+                        try pfa.?.kvFetchHost(li, &ls.attn.?, st.allocator, p0, n);
+                        try pfs.?.fetchGroupsHost(li, &ls.attn.?, st.allocator, p0, n, b.pi, st, ginfo, ch.iq[0 .. n * idn]);
+                        st.pos = p0 + n - 1;
+                        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
                     } else {
-                        try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
-                        try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                        if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
+                        try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
+                        try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
+                        try gpu.get(ch.iq[0 .. n * idn], b.pi);
+                        if (on_dev) {
+                            try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
+                            ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
+                            pp.mark(.attn_cpu);
+                            try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
+                            if (gsel) { // groups and attention all on the GPU
+                                try pfa.?.kvUp(li, &ls.attn.?, p0, n);
+                                try pfs.?.select(li, &ls.attn.?.groups, p0, n, ch.iq[0 .. n * idn], 0, n);
+                                try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
+                            } else try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
+                        } else if (gsel) { // the GPU's groups; gathered K/V on the GPU, else the CPU
+                            var gb: GatherBy = .{ .s = pfs.?, .x = pfg, .out = b.o, .nv4 = st.kv_codec == .nvfp4, .pool = st.pool };
+                            if (!try attn.chunkBy(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim], &gb))
+                                try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                        } else {
+                            try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
+                            try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                        }
+                        st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
+                        pp.mark(.attn);
+                        try gpu.mmDev(a.o, n, b.o, b.y);
+                        pp.mark(.attn_mm);
                     }
-                    st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
-                    pp.mark(.attn);
-                    try gpu.mmDev(a.o, n, b.o, b.y);
-                    pp.mark(.attn_mm);
                 },
             }
-            try inject(d, b, c, n);
-            try pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+            try preAdd(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = b.y });
             pp.mark(.hyper);
             const mo = &layer.moe;
             try gpu.mmDevEach(&.{ mo.router, mo.sh_gate, mo.sh_up, mo.sh_scale }, n, b.x, &.{ b.logits, b.sg, b.su, b.scale });
@@ -327,39 +590,58 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
             try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
             pp.mark(.moe_mm);
-            if (on_gpu and xp.?.has(li)) {
+            if (on_gpu and xp.?.hasRes(li)) {
+                try routedOnGpuRes(c, st, xp.?, &ch, b, li, n);
+            } else if (on_gpu and want_stream and xp.?.ring != 0 and xp.?.has(li)) {
                 try routedOnGpu(c, st, mo, xp.?, &ch, b, li, n);
+            } else if (n <= 255 and @import("pf_xcache.zig").usable(d, c, st, mo, li) and xrx.ok(d, arena.allocator(), H, @min(255, tokens.len, per))) {
+                // short chunk: the VRAM cache's hits beside the CPU's misses (B4), same bits
+                try gpu.get(ch.xs[0 .. n * H], b.x);
+                try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+                if (!st.bf16_experts) if (mo.bp) |bp| if (st.pool) |pl| @import("pf_xcache.zig").warm(&xw, pl.io, d.xc.?, li, bp, ch.mb.logits[0 .. n * E], n, c.top_k); // not what VRAM serves
+                const tm = @import("gpu.zig").Gpu.now();
+                _ = try @import("pf_xcache.zig").run(d, c, st, mo, li, n, &ch, b, &xrx.rx.?);
+                st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+                pp.mark(.xcpu);
             } else {
                 try gpu.get(ch.xs[0 .. n * H], b.x);
                 try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+                if (!st.bf16_experts) if (mo.bp) |bp| if (st.pool) |pl| xw.layer(pl.io, li, bp, ch.mb.logits[0 .. n * E], n, c.top_k);
                 const tm = @import("gpu.zig").Gpu.now();
                 moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
                 st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
                 try gpu.put(b.y, ch.ys[0 .. n * H]);
                 pp.mark(.xcpu);
             }
-            var y = b.y;
-            var shy = b.shy;
-            var sc = b.scale;
-            var Hu: u32 = @intCast(H);
-            var nn: u32 = @intCast(n);
-            var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-            try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
-            try inject(d, b, c, n);
+            if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+                pending_inj = .{ .y = b.y, .shy = b.shy, .scale = b.scale };
+            } else {
+                try finishPending(d, b, c, n, .{ .y = b.y, .shy = b.shy, .scale = b.scale });
+                pp.mark(.hyper);
+            }
+        }
+        if (pending_inj) |pj| {
+            try finishPending(d, b, c, n, pj);
             pp.mark(.hyper);
         }
         if (st.taps) |tp| try tp.fetch(gpu, n);
-        try gpu.get(ch.streams[0 .. n * H4], b.streams);
-        pp.mark(.out);
-        pp.fold();
-        if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
-        st.streams = row(ch.streams, n - 1, H4);
-        hyper.pre(c, st, &m.mixer, st.x[0..H], null);
-        @memcpy(own, st.streams);
+        if (sink) |s| {
+            try gpu.get(ch.streams[0 .. n * H4], b.streams);
+            pp.mark(.out);
+            pp.fold();
+            s.put(chunk, ch.streams[0 .. n * H4]);
+            @memcpy(own, row(ch.streams, n - 1, H4));
+        } else {
+            try gpu.get(own[0..H4], b.streams + (n - 1) * H4 * 4);
+            pp.mark(.out);
+            pp.fold();
+        }
         st.streams = own;
+        if (done + n >= tokens.len or st.chunk_hook != null) hyper.pre(c, st, &m.mixer, st.x[0..H], null);
         st.pos = p0 + n;
         done += n;
         if (st.chunk_hook) |h| { // (other streams may step meanwhile: mm_bf16's sums for them)
+            try d.plePull(st);
             gpu.bf_tc = false;
             defer gpu.bf_tc = true;
             try h.f(h.ctx);
@@ -378,6 +660,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         };
         if (ttft.on()) std.debug.print("prefill: lm_head back in VRAM in {d} ms\n", .{(ttft.now() - t0) / 1_000_000});
     }
+    try d.plePull(st);
     try d.pull(st);
 }
 
@@ -385,26 +668,158 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
 /// not resident, loudly, rather than reading what the ring left there).
 fn restoreFailed(gpu: anytype, m: *const Model) void {
     gpu.failed = true;
+    @import("../gpu/hal.zig").noteRetired(error.GpuTransferFailed); // the lm_head could not go back up
     gpu.drop(m.lm_head);
     std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
 }
 
-/// prefill.plePart with its two projections on the device (the tensor cores for bf16): x
-/// takes the embeddings, normed and y the keys and values (all free until pre).
-fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, ch: *prefill.Chunk, chunk: []const u32) !void {
+/// prefill.plePart on the GPU: streams stay in VRAM (no 434 MB/chunk PCIe roundtrip);
+/// only the gathered embeddings and the tiny conv ring cross PCIe. Falls back to CPU if needed.
+fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, li: usize, ch: *prefill.Chunk, chunk: []const u32) !void {
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
     const E = c.ple_embed_dim;
     const n = chunk.len;
-    if (E > H or d.gpu.find(p.key) == null or d.gpu.find(p.value) == null) return prefill.plePart(c, st, p, ps, ch, chunk);
+    const gpu = d.gpu;
+    if (E > H or gpu.find(p.key) == null or gpu.find(p.value) == null) {
+        const synced = try d.plePullLayer(st, li);
+        try gpu.get(ch.streams[0 .. n * H4], b.streams);
+        prefill.plePart(c, st, p, ps, ch, chunk);
+        if (synced) try d.plePushLayer(st, li);
+        try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+        return;
+    }
     const t0 = @import("gpu.zig").Gpu.now();
     defer st.prof.ple += @import("gpu.zig").Gpu.now() - t0;
     @import("ple.zig").gatherChunk(c, st, p, ps, chunk, ch.emb[0 .. n * E]);
-    try d.gpu.put(b.x, ch.emb[0 .. n * E]);
-    try d.gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
-    try d.gpu.get(ch.pkey[0 .. n * H4], b.normed);
-    try d.gpu.get(ch.pval[0 .. n * H], b.y);
+    try gpu.put(b.x, ch.emb[0 .. n * E]);
+    try gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
+    if (!hal.metal and p.kernel <= 16 and !d.k_ple_pf_off) {
+        const fresh = d.pledev[li] == null;
+        if (d.pleLayer(c, p, ps, li)) |pd| {
+            if (d.k_ple_pf == null) {
+                const k0 = gpu.func("k_ple_norms_n") catch null;
+                const k1 = gpu.func("k_ple_conv_n") catch null;
+                const k2 = gpu.func("k_ple_ring_n") catch null;
+                if (k0 != null and k1 != null and k2 != null) d.k_ple_pf = .{ k0.?, k1.?, k2.? } else d.k_ple_pf_off = true;
+            }
+            if (d.k_ple_pf) |kp| {
+                try d.pleClaim(st, pd, ps, fresh);
+                var p_st = b.streams;
+                var p_key = b.normed;
+                var p_val = b.y;
+                var p_k1p = pd.key1p;
+                var p_q1p = pd.query1p;
+                var p_c1p = pd.conv1p;
+                var p_cin = b.gate; // aliased to qkv (H4 floats/tok), free before GDN/attn
+                var Hu: u32 = @intCast(H);
+                var hcu: u32 = @intCast(c.hc_count);
+                var eps: f32 = c.rms_norm_eps;
+                var pn = [_]?*anyopaque{ &p_st, &p_key, &p_val, &p_k1p, &p_q1p, &p_c1p, &p_cin, &Hu, &hcu, &eps };
+                try gpu.launch(kp[0], .{ @intCast(n), hcu, 1 }, .{ 256, 1, 1 }, 0, &pn);
+
+                var p_cw = pd.convw;
+                var p_ring = pd.ring;
+                var next0: u32 = @intCast(ps.next);
+                var frames: u32 = @intCast(pd.frames);
+                var H4u: u32 = @intCast(H4);
+                var Ku: u32 = @intCast(p.kernel);
+                var dil: u32 = @intCast(p.dilation);
+                var nu: u32 = @intCast(n);
+                var pc = [_]?*anyopaque{ &p_st, &p_key, &p_cin, &p_cw, &p_ring, &next0, &frames, &H4u, &Ku, &dil, &nu };
+                try gpu.launch(kp[1], .{ @intCast((H4 + 255) / 256), @intCast((n + 7) / 8), 1 }, .{ 256, 1, 1 }, 0, &pc);
+
+                const keep: u32 = @intCast(@min(n, pd.frames));
+                var pr = [_]?*anyopaque{ &p_cin, &p_ring, &next0, &frames, &H4u, &nu };
+                try gpu.launch(kp[2], .{ @intCast((H4 + 255) / 256), keep, 1 }, .{ 256, 1, 1 }, 0, &pr);
+
+                ps.next = (ps.next + n) % pd.frames;
+                return;
+            }
+        } else |_| {}
+    }
+    const synced = try d.plePullLayer(st, li);
+    try gpu.get(ch.streams[0 .. n * H4], b.streams);
+    try gpu.get(ch.pkey[0 .. n * H4], b.normed);
+    try gpu.get(ch.pval[0 .. n * H], b.y);
     @import("ple.zig").coreChunk(c, p, ps, st.pool, ch.streams[0 .. n * H4], ch.pkey[0 .. n * H4], ch.pval[0 .. n * H], n, ch.gate[0 .. n * H4]);
+    if (synced) try d.plePushLayer(st, li);
+    try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+}
+
+/// Gather compact token embeddings (BF16 raw = 8x smaller upload, F32 = 4x smaller) into b.x
+/// and broadcast to all hc streams on the GPU; falls back to embedChunk when disabled or unsupported.
+fn embedToGpu(d: *Dev, st: *const State, table: @import("mat.zig").Mat, chunk: []const u32, p0: usize, scratch: []f32, bx: Ptr, bstreams: Ptr, H: usize, hc: usize) !void {
+    const gpu = d.gpu;
+    const n = chunk.len;
+    const gpu_on = !hal.metal and !embed_gpu_off and !d.k_embed_pf_off and n <= 65535;
+    if (gpu_on) {
+        if (d.k_embed_pf == null) {
+            const k0 = gpu.func("k_embed_bf16_expand") catch null;
+            const k1 = gpu.func("k_embed_f32_expand") catch null;
+            if (k0 != null and k1 != null) d.k_embed_pf = .{ k0.?, k1.? } else d.k_embed_pf_off = true;
+        }
+        if (d.k_embed_pf) |ke| {
+            const per_task = 16;
+            const tasks = (n + per_task - 1) / per_task;
+            if (table.enc == .bf16 and st.spans.items.len == 0 and st.weight_probe == null) {
+                const raw = std.mem.sliceAsBytes(scratch)[0 .. n * H * 2];
+                const Ctx = struct {
+                    table: @import("mat.zig").Mat,
+                    chunk: []const u32,
+                    raw: []u8,
+                    H: usize,
+                    fn work(x: *anyopaque, k: usize) void {
+                        const j: *@This() = @ptrCast(@alignCast(x));
+                        const rb = j.H * 2;
+                        for (k * per_task..@min(j.chunk.len, (k + 1) * per_task)) |t| {
+                            @memcpy(j.raw[t * rb ..][0..rb], j.table.rowsView(j.chunk[t], 1).data);
+                        }
+                    }
+                };
+                var ctx: Ctx = .{ .table = table, .chunk = chunk, .raw = raw, .H = H };
+                if (st.pool) |pl| pl.run(tasks, &ctx, Ctx.work) else for (0..tasks) |k| Ctx.work(&ctx, k);
+                try gpu.segEnd();
+                try hal.Backend.upload(bx, raw, gpu.stream);
+                var ps = bx;
+                var pd = bstreams;
+                var Hu: u32 = @intCast(H);
+                var hcu: u32 = @intCast(hc);
+                var nu: u32 = @intCast(n);
+                var pa = [_]?*anyopaque{ &ps, &pd, &Hu, &hcu, &nu };
+                try gpu.launch(ke[0], .{ @intCast((H + 255) / 256), nu, 1 }, .{ 256, 1, 1 }, 0, &pa);
+                return;
+            }
+            const compact = scratch[0 .. n * H];
+            const Ctx = struct {
+                st: *const State,
+                table: @import("mat.zig").Mat,
+                chunk: []const u32,
+                p0: usize,
+                out: []f32,
+                H: usize,
+                fn work(x: *anyopaque, k: usize) void {
+                    const j: *@This() = @ptrCast(@alignCast(x));
+                    for (k * per_task..@min(j.chunk.len, (k + 1) * per_task)) |t| {
+                        j.st.embed(j.table, j.chunk[t], j.p0 + t, j.out[t * j.H ..][0..j.H]);
+                    }
+                }
+            };
+            var ctx: Ctx = .{ .st = st, .table = table, .chunk = chunk, .p0 = p0, .out = compact, .H = H };
+            if (st.pool) |pl| if (st.weight_probe == null) pl.run(tasks, &ctx, Ctx.work) else for (0..tasks) |k| Ctx.work(&ctx, k) else for (0..tasks) |k| Ctx.work(&ctx, k);
+            try gpu.put(bx, compact);
+            var ps = bx;
+            var pd = bstreams;
+            var Hu: u32 = @intCast(H);
+            var hcu: u32 = @intCast(hc);
+            var nu: u32 = @intCast(n);
+            var pa = [_]?*anyopaque{ &ps, &pd, &Hu, &hcu, &nu };
+            try gpu.launch(ke[1], .{ @intCast((H + 255) / 256), nu, 1 }, .{ 256, 1, 1 }, 0, &pa);
+            return;
+        }
+    }
+    embedChunk(st, table, chunk, p0, scratch, H, hc);
+    try gpu.put(bstreams, scratch[0 .. n * H * hc]);
 }
 
 /// The chunk's embedding rows into each token's hc streams. The table's rows fault in from
@@ -434,30 +849,29 @@ fn embedChunk(st: *const State, table: @import("mat.zig").Mat, chunk: []const u3
     for (0..tasks) |k| Ctx.work(&ctx, k);
 }
 
+/// VRAM fit(d, b, c, n) has yet to take: past what is held, a whole new set of the buffers,
+/// the F16 copy (its scales a sixteenth) and the GDN scratch (each made before the old goes).
+fn fitBytes(d: *const Dev, b: *const Bufs, c: anytype, n: usize) u64 {
+    const bq = 2 * n * c.hidden_size * c.hc_count;
+    const scr = Dev.scratchLen(c.num_v_heads, n);
+    return b.growBytes(c, n) + (if (bq > d.gpu.bcap) bq + bq / 16 else 0) + (if (scr > d.scr_cap) 4 * scr else 0);
+}
+
 /// The buffers for chunks of n, the GEMMs' input copy (F16 of the widest input) and the GDN
 /// core's scratch; on a refusal the buffers go back.
 fn fit(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
+    if (hal.ctxDead()) return error.NoVramForPrefill; // a dead context: the host path
     errdefer b.free(d);
     try b.ensure(d, c, n);
     try d.gpu.ensureBq(2 * n * c.hidden_size * c.hc_count);
     try d.gdnScratch(c.num_v_heads, n);
 }
 
-/// Groups and attention of a chunk prepared (queries on the GPU, qprep): groups picked on
-/// the GPU; or on the CPU, staged (pinned), in two parts: the second half's groups are
-/// picked while the GPU attends the first.
+/// Groups (on the CPU: ZINC_PF_GSEL=0, or tracing) and GPU attention of a chunk prepared
+/// (queries on the GPU, qprep); staged (pinned), in two parts: the second half's groups
+/// are picked while the GPU attends the first.
 fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize, p0: usize, n: usize, iq: []const f32, sel: []u32, out: Ptr, staged: bool) !void {
     const kb = c.idx_budget / c.idx_group;
-    if (!gsel_off) { // the groups on the GPU too: nothing waits on the CPU
-        try x.kvUp(li, as, p0, n);
-        try x.select(li, as, p0, n, iq);
-        try x.attend(li, p0, n, &.{}, &.{}, &.{}, out, 0);
-        if (st.trace != null) { // the last token's groups for the trace
-            try x.gpu.get(@ptrCast(sel[0..kb]), x.sd + 4 * (n - 1) * kb);
-            attn.traceGroups(c, st, li, sel[0..@min((p0 + n) / c.idx_group, kb)]);
-        }
-        return;
-    }
     const h = if (staged and n >= 128 and !split_off) n / 2 else n;
     try x.kvUp(li, as, p0, n); // all of it first: K/V from pageable RAM may wait on the stream
     var at: usize = 0;
@@ -475,10 +889,55 @@ pub var pin: ?usize = null;
 pub var lend_min: usize = 1024;
 /// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
 var split_off = false;
-/// ZINC_PF_GSEL=0: attention's groups picked on the CPU (A/B).
-var gsel_off = false;
 /// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
 var route_off = false;
+/// ZINC_INJ_RMS4=1 opt-in: k_inject_rms_q4 (and its sm_120 twin) sum in a different
+/// order than the loop path, so both stay off until the env asks for them. preAdd reads
+/// injRms4Enabled() directly: round/batch calls never set inj_rms4_off, and its stale
+/// false default let them run the fast kernels whatever the env said.
+pub fn injRms4Enabled() bool {
+    const v = libc.getenv("ZINC_INJ_RMS4") orelse return false;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+/// ZINC_PF_EMBED_GPU=0: disable compact GPU embed expand (A/B).
+var embed_gpu_off = false;
+
+/// attn.chunkBy's picker at long context: the GPU's groups (pf_sel), then attention over
+/// gathered K/V (pf_attn's gather mode) when their union fits.
+const GatherBy = struct {
+    s: *PfSel,
+    x: ?*PfAttn,
+    out: Ptr,
+    nv4: bool,
+    pool: ?*@import("pool.zig").Pool = null,
+    pub fn chunkSel(g: *GatherBy, li: usize, groups: anytype, p0: usize, n: usize, iq: []const f32, sel: []u32) !void {
+        return g.s.chunkSel(li, groups, p0, n, iq, sel);
+    }
+    pub fn attend(g: *GatherBy, li: usize, as: *const attn.AttnState, p0: usize, n: usize, q: []const f32, sel: []const u32) !bool {
+        _ = li;
+        const x = g.x orelse return false;
+        return x.gatherAttendPool(g.pool, as, g.nv4, p0, n, q, sel, g.out);
+    }
+};
+
+/// Context past which a prefill frees decode's mirror first.
+pub var long_from: usize = 16384;
+
+/// A retired conversation's long-context mirror grant back to the planner.
+pub fn releaseLong(st: *const State) void {
+    const d = st.trunk orelse return;
+    const a = d.ad orelse return;
+    if (a.st == st) a.releaseLong();
+}
+
+/// Free the selection's device keys kept for st's next slice.
+pub fn dropSel(st: *const State) void {
+    const d = st.trunk orelse return;
+    const x = d.pfs orelse return;
+    if (x.owner != @as(*const anyopaque, st)) return;
+    x.deinit();
+    d.pfs = null;
+}
 
 /// Free attention's device K/V kept for st's next slice (a prompt cut short).
 pub fn dropKept(st: *const State) void {
@@ -516,6 +975,42 @@ const Prof = struct {
 /// Whether k_route_n picks the experts (ad_route holds 32 a token; ZINC_PF_ROUTE=0: no).
 pub fn gpuRoutes(k: usize) bool {
     return !route_off and k <= 32;
+}
+
+fn routedOnGpuRes(c: anytype, st: *State, x: *xpf.XPf, ch: *prefill.Chunk, b: *Bufs, li: usize, n: usize) !void {
+    const H = c.hidden_size;
+    const E = c.num_experts;
+    const gpu = x.gpu;
+    const k = c.top_k;
+    if (!gpuRoutes(k)) {
+        try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+        moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]);
+    } else {
+        var pl = b.logits;
+        var Eu: u32 = @intCast(E);
+        var ku: u32 = @intCast(k);
+        var norm: u32 = @intFromBool(c.norm_topk_prob);
+        var ps = b.rsel;
+        var pw = b.rw;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &norm, &ps, &pw };
+        try gpu.launch(try gpu.func("k_route_n"), .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(@ptrCast(ch.mb.sel[0 .. n * k]), b.rsel);
+        try gpu.get(ch.mb.wts[0 .. n * k], b.rw);
+        moe.sortSlots(&ch.mb, n * k, E);
+    }
+    const rtr = @import("route_trace.zig");
+    if (rtr.on()) rtr.add(c.layer_kinds.len, E, k, li, n, k, k, ch.mb.sel, ch.mb.wts);
+    pp.mark(.route);
+    const tm = @import("gpu.zig").Gpu.now();
+    defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+    var used: usize = 0;
+    if (ttft.on()) for (0..E) |e| {
+        used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
+    };
+    try x.launchRes(li, &ch.mb, n, b.x);
+    ttft.experts(used, E, 0);
+    try x.finish(n, b.y, false);
+    pp.mark(.xsum);
 }
 
 fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *prefill.Chunk, b: *Bufs, li: usize, n: usize) !void {
@@ -582,10 +1077,11 @@ fn layerMs(xs: ?*const xpf.XPf, c: anytype, n: usize, stream: bool) f64 {
     var id: [1024]u16 = undefined;
     @memset(u[0..E], 1 / @as(f32, @floatFromInt(E)));
     for (id[0..E], 0..) |*v, e| v.* = @intCast(e);
-    if (!stream) return xc.layerMs(k, s, u[0..E], n, 0, 0);
+    if (!stream) return xc.layerMs(k, s, u[0..E], n, 0, 0, 0);
     const pe = @max(1, @min(E, if (xpf.Opts.fromEnv()) |o| o.piece else 32));
-    const eg = xc.pick(k, s, u[0..E], id[0..E], n, pe, .id);
-    return xc.layerMs(k, s, u[0..E], n, eg, xc.runsOf(id[0..E], eg, pe));
+    const held = if (xs) |x| x.heldMean() else 0; // a cache at the plan's streamer: its held experts off the copy term
+    const eg = xc.pick(k, s, u[0..E], id[0..E], n, pe, .id, held);
+    return xc.layerMs(k, s, u[0..E], n, eg, xc.runsOf(id[0..E], eg, pe), xc.heldShare(held, eg));
 }
 
 /// Modelled ms of a prompt of n_tok in chunks of per, every layer.
@@ -616,6 +1112,17 @@ const lend_ms_per_gb: f64 = 200;
 /// run the prompt (experts streamed or on the CPU, the lm_head lent to the ring or not) gets
 /// its largest chunk; the least modelled time wins. ZINC_PF_LEND=0|1 and ZINC_XPF=0 pin
 /// those choices. `head`: bytes the lm_head would lend (0: none).
+fn resCount(m: *const Model, d: *const Dev) usize {
+    if (hal.metal) return 0;
+    const xc_ = d.xc orelse return 0;
+    const c = &m.cfg;
+    var n: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        if (xc_.resident(li) and xpf.layerEligible(l.moe.bp, c.num_experts, c.hidden_size, c.moe_inter)) n += 1;
+    }
+    return n;
+}
+
 fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize, head: usize) Plan {
     const lend_env: ?bool = if (std.c.getenv("ZINC_PF_LEND")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else null;
     const can_lend = head > 0 and (lend_env orelse true) and n_tok >= lend_min;
@@ -634,10 +1141,13 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     var n_attn: usize = 0;
     for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
     const held = if (d.pfa) |x| PfAttn.slotBytes(c, x.slots, n_attn, x.cap, x.n_cap) else 0;
+    const held_sel = if (d.pfs) |x| PfSel.bytes(c, n_attn, x.cap, x.n_cap) else 0;
     // (with decode's expert cache: what it gives back on a refusal, hal.oom_hook)
     const cache = if (hal.oom_hook != null) if (@import("xadapt.zig").active) |a| a.x.heldBytes() else 0 else 0;
-    const free = d.gpu.freeVram() + d.pf.cap * buf + held + cache;
+    const free = @import("placement.zig").avail(d.gpu) + d.pf.cap * buf + held + held_sel + cache;
     const layers = m.layers.len;
+    const n_res = resCount(m, d);
+    const need_ring = n_res < layers;
     // (none fits: the caller's chunk, the streamer and attention asking for themselves)
     var best: Plan = .{ .per = per, .stream = can_stream };
     var best_ms = std.math.inf(f64);
@@ -645,18 +1155,20 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     for ([_]bool{ true, false }) |stream| {
         if (stream and !can_stream) continue;
         for ([_]bool{ false, true }) |lend| {
-            if (lend and !(stream and can_lend)) continue;
+            if (lend and !(stream and can_lend and need_ring)) continue;
             const lent: usize = if (lend) head else 0;
             for (0..cands.len + 1) |i| {
                 const cand = if (i < cands.len) cands[i] else per; // (the caller's last)
                 if (i < cands.len and cand <= per) continue;
                 // attention at its least (a slot of K/V: layers take turns sending theirs up)
                 const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
-                const xp = if (stream and cand >= opts.?.min_tokens) streamDriverBytes(c, cand, lent) else 0;
+                const sel = PfSel.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, cand);
+                const xp = if (stream and cand >= opts.?.min_tokens) streamDriverBytesRes(c, cand, lent, need_ring, false) else 0;
                 // (attention leaves 300 MB free; 50 MB of slack)
-                if (cand * tok + xp + kv + (350 << 20) > free) continue;
+                if (cand * tok + xp + kv + sel + (350 << 20) > free) continue;
                 const n = @min(cand, n_tok);
-                var ms = promptMs(d.xpf, c, n_tok, n, layers, stream);
+                const eff_layers = if (stream) layers - n_res else layers;
+                var ms = promptMs(d.xpf, c, n_tok, n, eff_layers, stream);
                 if (lend) ms += lend_ms_per_gb * @as(f64, @floatFromInt(head)) / 1e9;
                 if (ms < best_ms) {
                     best_ms = ms;
@@ -674,13 +1186,19 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
 /// (xpf.acquire's carving: ring and work buffers there if they fit, else the ring alone):
 /// a layer of ring, its work buffers, and the 300 MB it leaves free.
 fn streamDriverBytes(c: anytype, n: usize, lent: usize) u64 {
+    return streamDriverBytesRes(c, n, lent, true, true);
+}
+
+fn streamDriverBytesRes(c: anytype, n: usize, lent: usize, with_ring: bool, with_reserve: bool) u64 {
     const H = c.hidden_size;
     const I = c.moe_inter;
-    const ring = c.num_experts * expertBytes(c);
-    const act = n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
+    const ring = if (with_ring) c.num_experts * expertBytes(c) else 0;
+    const gu_b: usize = if (2 * I <= H) 0 else 8 * I;
+    const act = n * (H + H / 16 + c.top_k * (gu_b + I + I / 16 + 4 * H + 16));
+    const res: u64 = if (with_reserve) (300 << 20) else 0;
     if (ring + act + 8 * 256 <= lent) return 0;
-    if (ring <= lent) return act + (300 << 20);
-    return ring + act + (300 << 20);
+    if (with_ring and ring / 2 <= lent) return act + res;
+    return ring + act + res;
 }
 
 /// The expert streamer for chunks of up to `cap` tokens (made on first use), or null: the
@@ -689,14 +1207,16 @@ fn streamDriverBytes(c: anytype, n: usize, lent: usize) u64 {
 fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts or d.xpf_off) return null;
     const o = xpf.Opts.fromEnv() orelse return null;
+    const n_res = resCount(m, d);
     if (cap < o.min_tokens) return null;
+    const res_opt: ?xpf.XPf.Res = if (n_res > 0) .{ .ptrs = d.xc.?.res, .stride = d.xc.?.slot_bytes, .off = d.xc.?.off } else null;
     if (d.xpf) |x| {
         // (experts attached again since: its spans are stale)
-        const same = for (m.layers, 0..) |*l, li| {
+        const same = if (x.spans.len == 0) true else for (m.layers, 0..) |*l, li| {
             if (x.has(li)) break if (l.moe.bp) |bp| x.spans[0][0].ptr == bp.gu[0].data else false;
         } else false;
         const rewarm = x.unpinned_warm and !@import("warm.zig").pinUnsafe(); // can pin now
-        if (x.cap >= cap and same and !rewarm) return x;
+        if (x.cap >= cap and same and !rewarm and x.matchesRes(res_opt)) return x;
         x.deinit();
         d.xpf = null;
     }
@@ -705,7 +1225,8 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (m.layers.len > layers.len) return null;
     for (m.layers, layers[0..m.layers.len]) |*l, *o2| o2.* = if (l.moe.bp) |bp| bp else null;
     const io: ?std.Io = if (st.pool) |p| p.io else null;
-    d.xpf = xpf.XPf.init(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o) catch |e| blk: {
+    const want_ring = cap >= o.min_tokens;
+    d.xpf = xpf.XPf.initRes(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o, res_opt, want_ring) catch |e| blk: {
         @import("diag.zig").set("{s}", .{@errorName(e)});
         break :blk null;
     };
@@ -716,8 +1237,56 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
         return null;
     };
     x.min_tokens = o.min_tokens;
-    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} of {d} a layer, {d} slots of {d} ({d} MB), {s}\n", .{ x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.reg != null) "pinned in place" else "through a pinned ring" });
+    attachCache(x, d, m); // held experts copy device-to-device (B3); null: as before
+    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} layers resident, {d} streamed ({d} of {d} a layer, {d} slots of {d} ({d} MB), {s}, copy {d:.1} GB/s{s})\n", .{ x.n_res, x.spans.len, x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.spans.len == 0) "all resident" else if (x.reg != null) "pinned in place" else "through a pinned ring", x.cost.copy_gbs, if (xpf.measured_copy_gbs != null) " measured" else "" });
     return x;
+}
+
+/// The decode cache (d.xc) as the streamer sees it: experts it holds copy
+/// device-to-device into the ring instead of re-streaming from RAM (audit B3, ~25% of
+/// a copy-bound layer on a small card). Only when the slot layout is the streamer's:
+/// same H/I/E, slot bytes equal to one expert's four spans, spans at the slot's
+/// offsets (bits square: streamer BP3/Q4, cache widest bits BP3/Q4). Else null, and
+/// the streamer copies exactly as before.
+fn attachCache(x: *xpf.XPf, d: *Dev, m: *const Model) void {
+    const cs = cacheSrc(d, m, x) orelse {
+        x.attachCache(null);
+        return;
+    };
+    x.attachCache(cs);
+}
+
+fn cacheSrc(d: *Dev, m: *const Model, x: *const xpf.XPf) ?xpf.CacheSrc {
+    // opt-in until measured (review-b19): the cost credit moves the GPU/CPU split, so prefill bits change vs main
+    const on = if (libc.getenv("ZINC_XPF_REUSE")) |v| std.mem.span(v)[0] == '1' else false;
+    if (!on) return null;
+    const xcch = d.xc orelse return null;
+    const c = &m.cfg;
+    if (xcch.hidden != x.H or xcch.inter != x.I or xcch.experts != x.E) return null;
+    var xb: usize = 0;
+    for (x.per) |p| xb += p;
+    if (xcch.slot_bytes != xb) return null;
+    var co: usize = 0;
+    for (x.per, xcch.off) |p, o| {
+        if (o != co) return null;
+        co += p;
+    }
+    if (c.num_experts == 0 or xcch.layers != m.layers.len) return null;
+    const Ad = struct {
+        fn held(ctx: *anyopaque, li: usize, e: usize) ?Ptr {
+            const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return a.held(li, e);
+        }
+        fn share(ctx: *anyopaque, li: usize) f32 {
+            const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return a.heldShare(li); // occupancy (landed slots), not the quota
+        }
+        fn ready(ctx: *anyopaque) anyerror!void {
+            const a: *xcache.XCache = @ptrCast(@alignCast(ctx));
+            return a.waitFills();
+        }
+    };
+    return .{ .ctx = xcch, .held = Ad.held, .held_share = Ad.share, .ready = Ad.ready };
 }
 
 test "chunk buffers that run out of memory partway are all freed" {
@@ -749,8 +1318,22 @@ test "the plan's yardstick at the real shape: streaming pays at any chunk; a len
     // 11K tokens: 4 chunks of 3072 streamed beat 11 of 1024, and the CPU's experts at 4096
     try testing.expect(promptMs(null, c, 11089, 3072, 40, true) < promptMs(null, c, 11089, 1024, 40, true));
     try testing.expect(promptMs(null, c, 11089, 1024, 40, true) < promptMs(null, c, 11089, 4096, 40, false));
-    // the bf16 lm_head (1017 MB) holds a layer's ring and its buffers at 2048; int8's the ring
+    // the bf16 lm_head (1017 MB) holds a layer's ring and its buffers at 2048; with gu aliased
+    // into yk, int8's 500 MB holds both at 2048 and holds the ring at 4096
     try testing.expectEqual(@as(u64, 0), streamDriverBytes(c, 2048, 1017 << 20));
+    try testing.expectEqual(@as(u64, 0), streamDriverBytes(c, 2048, 500 << 20));
     const ring = 256 * expertBytes(c);
-    try testing.expectEqual(streamDriverBytes(c, 2048, 0) - ring, streamDriverBytes(c, 2048, 500 << 20));
+    try testing.expectEqual(streamDriverBytes(c, 4096, 0) - ring, streamDriverBytes(c, 4096, 500 << 20));
+}
+
+test "chunkPlan/leave keep exactly one 300MB reserve (PR75 e7c391ee double-count fix)" {
+    const testing = std.testing;
+    const c = .{ .hidden_size = 2048, .moe_inter = 512, .top_k = 8, .num_experts = 256 };
+    // the no-reserve form must be exactly the with-reserve form minus 300MB (or 0 when lent covers it)
+    const with_res = streamDriverBytesRes(c, 2048, 0, true, true);
+    const no_res = streamDriverBytesRes(c, 2048, 0, true, false);
+    try testing.expectEqual(with_res -| (300 << 20), no_res);
+    const with_res2 = streamDriverBytesRes(c, 2048, 500 << 20, true, true);
+    const no_res2 = streamDriverBytesRes(c, 2048, 500 << 20, true, false);
+    try testing.expectEqual(with_res2 -| (300 << 20), no_res2);
 }
