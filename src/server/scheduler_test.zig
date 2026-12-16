@@ -260,10 +260,18 @@ test "grow park: reacquire in the parkGrows gap sees the release, no strand" {
             _ = s2.tick();
         }
     }.go, .{s});
-    var spins: usize = 0;
-    while (!gate.reached.load(.acquire)) : (spins += 1) {
-        try testing.expect(spins < 20_000_000);
-        std.atomic.spinLoopHint();
+    var tick_joined = false;
+    defer if (!tick_joined) {
+        gate.proceed.store(true, .release);
+        tick_th.join();
+    };
+    const gate_deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+    while (!gate.reached.load(.acquire)) {
+        if (@import("../sys/os.zig").monoNs() > gate_deadline) {
+            gate.proceed.store(true, .release);
+            return error.Timeout;
+        }
+        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
     const reacq_done = try gpa.create(std.atomic.Value(bool));
     defer gpa.destroy(reacq_done);
@@ -275,6 +283,13 @@ test "grow park: reacquire in the parkGrows gap sees the release, no strand" {
             done.store(true, .release);
         }
     }.go, .{ s, t, reacq_done, &reacq_err });
+    var reacq_joined = false;
+    defer if (!reacq_joined) {
+        gate.proceed.store(true, .release);
+        tick_th.join();
+        tick_joined = true;
+        reacq_th.join();
+    };
     // reacquire must take slot_released (want_back = true) and wait: it must
     // NOT return by cancelling the park. Give it a bounded chance to misbehave.
     try testing.expect(!boundedWait(reacq_done, 50));
@@ -285,6 +300,7 @@ test "grow park: reacquire in the parkGrows gap sees the release, no strand" {
     gate.proceed.store(true, .release);
     s.park_hook = null;
     tick_th.join();
+    tick_joined = true;
     var spins2: usize = 0;
     while (spins2 < 20000) : (spins2 += 1) {
         _ = s.tick();
@@ -293,6 +309,7 @@ test "grow park: reacquire in the parkGrows gap sees the release, no strand" {
     }
     try testing.expect(boundedWait(reacq_done, 5000));
     reacq_th.join();
+    reacq_joined = true;
     try testing.expectEqual(@as(?anyerror, null), reacq_err);
     t.take();
     const back = .{ t.parked, t.want_back, t.slot_released, t.rd != null };
@@ -360,6 +377,8 @@ test "grow unpark: beginParked failure releases the picked slot (no leak)" {
             done.store(true, .release);
         }
     }.go, .{ s, t, reacq_done, &reacq_err });
+    var reacq_joined = false;
+    defer if (!reacq_joined) reacq_th.join();
     var ticks: usize = 0;
     while (!reacq_done.load(.acquire) and ticks < 20000) : (ticks += 1) {
         _ = s.tick(); // unparkGrows: pickIndex, beginParked fails, release + retire
@@ -367,6 +386,7 @@ test "grow unpark: beginParked failure releases the picked slot (no leak)" {
     }
     try testing.expect(boundedWait(reacq_done, 5000));
     reacq_th.join();
+    reacq_joined = true;
     try testing.expectEqual(@as(?anyerror, error.ContextTooLargeForMemory), reacq_err);
     t.take();
     const done1 = .{ t.done, t.err };

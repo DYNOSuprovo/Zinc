@@ -861,6 +861,63 @@ test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged len
     }
 }
 
+test "gdnRun with ZINC_GDN_CONV2D on and off gives identical bits" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6e6);
+    const r = prng.random();
+    const devstep = model_zig.devstep;
+    const c = .{ .num_k_heads = 2, .k_head_dim = 128, .num_v_heads = 4, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const n = 200;
+    const vd = 4 * 128;
+    const cd = 2 * 2 * 128 + vd;
+    var bufs: [12]hal.DevPtr = @splat(0);
+    defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+    const host = [_][]f32{
+        try gdnFill(a, r, 4 * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1), try gdnFill(a, r, cd * 4, 0.5),
+        try gdnFill(a, r, 4, 0.5),              try gdnFill(a, r, 4, 0.5),    try gdnFill(a, r, 128, 1),
+        try gdnFill(a, r, n * cd, 1),           try gdnFill(a, r, n * vd, 1), try gdnFill(a, r, n * 4, 1),
+        try gdnFill(a, r, n * 4, 1),
+    };
+    for (host[3]) |*x| x.* = @abs(x.*);
+    for (host, 0..) |v, i| {
+        bufs[i] = try gpu.allocF32(v.len);
+        try gpu.put(bufs[i], v);
+    }
+    bufs[10] = try gpu.allocF32(n * vd);
+    bufs[11] = try gpu.allocF32(n * cd);
+    var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){.{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] }};
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.gdn = &gds;
+    d.gdn_on_dev = false;
+    d.kn = null;
+    d.k128 = null;
+    d.kc = null;
+    d.scr = 0;
+    d.scr_cap = 0;
+    d.gdn_regs = false;
+    defer if (d.scr != 0) gpu.freeDev(d.scr);
+    var o: [2][]f32 = undefined;
+    var s: [2][]f32 = undefined;
+    for (0..2) |w| {
+        d.gdn_conv2d_on = w == 1;
+        d.k_gdn_conv2d = null;
+        d.k_gdn_conv2d_off = false;
+        const gs = .{ .s = try a.dupe(f32, host[0]), .hist = try a.dupe(f32, host[1]) };
+        try d.gdnRun(c, 0, gs, n, bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11]);
+        o[w] = try a.alloc(f32, n * vd);
+        try gpu.get(o[w], bufs[10]);
+        s[w] = gs.s;
+    }
+    try testing.expectEqualSlices(u32, @ptrCast(o[0]), @ptrCast(o[1]));
+    try testing.expectEqualSlices(u32, @ptrCast(s[0]), @ptrCast(s[1]));
+    try testing.expect(!gpu.failed);
+}
+
 test "gdnRun default does not pick the TF32 tc80 kernels (PR75 afd1918d)" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -1802,6 +1859,59 @@ test "a streams update and the next norm in one launch match the separate launch
     }
 }
 
+test "k_group_rms_q at group 2048 keeps the loop path's bits by default" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xadd6);
+    const H = 2048;
+    const xh = try a.alloc(f32, H);
+    const wh = try gdnFill(a, prng.random(), H, 1);
+    const xp = try gpu.allocF32(H);
+    defer gpu.freeDev(xp);
+    const wp = try gpu.allocF32(H);
+    defer gpu.freeDev(wp);
+    try gpu.put(wp, wh);
+    const outq = try gpu.allocF32(H);
+    defer gpu.freeDev(outq);
+    const outr = try gpu.allocF32(H);
+    defer gpu.freeDev(outr);
+    const sl = (try gpu.slotFor(outq, H)) orelse return error.SkipZigTest;
+    var eps: f32 = 1e-6;
+    var group: u32 = H;
+    var wmod: u32 = 1;
+    var ndiff: usize = 0;
+    for (0..64) |trial| {
+        _ = trial;
+        for (xh) |*v| v.* = prng.random().float(f32) * 2 - 1;
+        try gpu.put(xp, xh);
+        var px = xp;
+        var pw = wp;
+        var pq = outq;
+        var pxq = sl.xq;
+        var pxs = sl.xs;
+        var fast: u32 = 0;
+        var p1 = [_]?*anyopaque{ &px, &pw, &pq, &pxq, &pxs, &group, &eps, &wmod, &fast };
+        try gpu.launch(try gpu.func("k_group_rms_q"), .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+        var por = outr;
+        var p2 = [_]?*anyopaque{ &px, &pw, &por, &group, &eps, &wmod };
+        try gpu.launch(try gpu.func("k_group_rms"), .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
+        try gpu.segEnd();
+        const got = try a.alloc(f32, 2 * H);
+        defer a.free(got);
+        try gpu.get(got[0..H], outq);
+        try gpu.get(got[H..], outr);
+        for (got[0..H], got[H..]) |x, y| {
+            if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) ndiff += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ndiff);
+    try testing.expect(!gpu.failed);
+}
+
 test "ZINC_FUSE_BENCH=1: time the fused decode GDN and layer-boundary launches" {
     if (libc.getenv("ZINC_FUSE_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
@@ -2732,6 +2842,43 @@ test "autotune inside an open graph segment does not sync the capturing stream" 
     try testing.expectEqual(@as(@TypeOf(gpu.mode), .capturing), gpu.mode);
     try gpu.segEnd();
     try testing.expect(!gpu.failed);
+}
+
+test "Vulkan graph replay after its buffer is freed does not run" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!hal.vulkan() or !hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    const k = try gpu.func("k_add");
+    const x = try gpu.allocF32(4);
+    defer gpu.freeDev(x);
+    try gpu.put(x, &.{ 1, 2, 3, 4 });
+    const y = try gpu.allocF32(4);
+    var py = y;
+    var px = x;
+    var n: u32 = 4;
+    var params = [_]?*anyopaque{ &py, &px, &n };
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd(); // segment 0 captured: y += x
+    var got: [4]f32 = undefined;
+    try gpu.get(&got, y);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &got);
+    // A buffer free drops every recorded graph (its address may be recycled), so
+    // the next step re-records instead of replaying. Never relaunch with a freed
+    // pointer: even the fresh capture would fault the device (observed: the
+    // wait after it timed out x3 and the device was lost for the next test).
+    const z = try gpu.allocF32(4);
+    gpu.freeDev(z); // unrelated free: still drops the graph that baked y's address
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd();
+    try std.testing.expect(gpu.replays == 0);
+    try gpu.get(&got, y);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got); // re-recorded, ran on y
+    gpu.freeDev(y); // the segment referencing a freed buffer is gone, not replayable
+    try std.testing.expect(gpu.segs.items.len == 0);
 }
 
 test "a refused scratch grow is logged once and keeps the old scratch working" {

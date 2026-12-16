@@ -18,6 +18,7 @@ const batch_round = @import("batch_round.zig");
 const round_x = @import("round_x.zig");
 const row = prefill.row;
 const grid = Dev.grid;
+const qch = @import("qch.zig");
 
 /// Graph banks (Gpu.stepBeginAt), in disjoint ranges: the device step 0 and 1, an MTP
 /// head's steps head_bank and head_bank + 1, then chains, cuts and two-branch trees.
@@ -156,7 +157,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 try prefill_dev.finishPending(d, b, c, n, pj);
                 pending = null;
             }
-            try gpu.get(ch.streams[0 .. n * H4], b.streams);
+            try gpu.getWithPinned(ch.streams[0 .. n * H4], b.streams, v.pinned[0].host_ptr != null);
             for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
             try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         }
@@ -227,18 +228,26 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     }
     // every position's logits, the new KV rows and the streams: one wait
     try prefill_dev.preAdd(d, b, c, &m.mixer, d.mixer_norm, n, false, pending);
-    if (d.qd) |q| try q.apply(gpu, b.x, n);
+    if (d.qd) |q| if (qch.enabled()) try q.apply(gpu, b.x, n);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
     if (ga) |a| try a.sendRound(n);
     if (st.taps) |tp| try tp.fetch(gpu, n);
-    try gpu.get(ch.streams[0 .. n * H4], b.streams);
+    // the final streams only leave the device when a drafter takes them (streams):
+    // for lookup/greedy rounds the download was a full sync for data nobody reads
+    // (st.streams is read only through that same accept hook, as the taps below,
+    // and the plain step that follows a round rewrites it wholesale). The segEnd is
+    // not optional either way: the async downloads below must stay behind the
+    // buffered launches (the get used to provide it; without it they overtake).
+    if (streams != null) try gpu.getWithPinned(ch.streams[0 .. n * H4], b.streams, v.pinned[0].host_ptr != null) else try gpu.segEnd();
     if (d.greedy_rounds) {
         try hal.Backend.download(std.mem.sliceAsBytes(v.host_ids[0..n]), v.ids, gpu.stream);
     } else try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
     if (d.xc) |x| try x.flushFills();
-    if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
-    @memcpy(st.streams, row(ch.streams, n - 1, H4));
+    if (streams) |out| {
+        @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
+        @memcpy(st.streams, row(ch.streams, n - 1, H4));
+    }
     st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows
 }
 
