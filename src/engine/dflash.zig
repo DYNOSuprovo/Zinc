@@ -15,8 +15,9 @@
 //! of the final hidden state gives the target lm_head's top-k candidates for position p+s and
 //! the selector's gate; the walk picks one candidate a row, each scored given the one before.
 //! The drafter's own weights, the K/V rings and the block run on the GPU (int8 weights, or
-//! BF16 with ZINC_DFLASH_BF16=1); the two codebooks and the walk stay on the host. Without a
-//! GPU the same forward runs on the CPU in f32 (the reference the GPU path is tested against).
+//! BF16 when the startup plan has room for them); the two codebooks and the walk stay on the
+//! host. Without a GPU the same forward runs on the CPU in f32 (the reference the GPU path is
+//! tested against).
 const std = @import("std");
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
@@ -260,7 +261,7 @@ pub const DFlash = struct {
     embed: Mat, // the target's
     lm_head: Mat,
     pool: ?*Pool = null,
-    bf16: bool = false, // the GPU side's matrices in BF16, not int8 (ZINC_DFLASH_BF16=1)
+    bf16: bool = false, // the GPU side's matrices in BF16, not int8 (the startup plan's choice)
     taps: Taps,
     slots: usize, // ring rows per layer: position q at q % slots
     dev: ?*DevSide = null,
@@ -280,7 +281,7 @@ pub const DFlash = struct {
     dump: ?*Dump = null,
 
     /// dir holds config.json and model.safetensors. embed and lm_head are the target's.
-    pub fn load(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, embed: Mat, lm_head: Mat, target_layers: usize) !*DFlash {
+    pub fn load(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, embed: Mat, lm_head: Mat, target_layers: usize, bf16: bool) !*DFlash {
         const self = try gpa.create(DFlash);
         errdefer gpa.destroy(self);
         self.* = undefined;
@@ -295,6 +296,7 @@ pub const DFlash = struct {
         errdefer self.ckpt.deinit();
         try self.ckpt.addFile(io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }));
         try self.setup(embed, lm_head, target_layers);
+        self.bf16 = bf16;
         if (std.c.getenv("ZINC_DFLASH_DUMP")) |d| {
             self.dump = try gpa.create(Dump);
             self.dump.?.* = .{ .io = io, .dir = std.mem.span(d) };
