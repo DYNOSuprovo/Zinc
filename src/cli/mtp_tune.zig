@@ -105,11 +105,7 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    var o = parse(arena, args) orelse {
-        try out.writeAll(usage);
-        try out.flush();
-        return 1;
-    };
+    var o = parse(arena, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "mtp-tune", args, usage, &.{ "--collect-only", "--model", "--mtp", "--out", "--data", "--experts", "--text", "--steps", "--lr", "--minutes", "--patience", "--accept-windows", "--lora", "--window", "--topk", "--tokens", "--threads", "--gpu" });
     const dpath = o.data orelse try std.fmt.allocPrint(arena, "{s}.data", .{o.out.?});
     if (o.threads == 0) o.threads = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     const pool = try engine.Pool.create(gpa, io, o.threads);
@@ -350,4 +346,15 @@ test "mtp-tune: collection resumes after the windows on disk" {
     const got = try tmp.dir.readFileAlloc(io, "d.bin", gpa, .unlimited);
     defer gpa.free(got);
     try std.testing.expectEqualSlices(u8, whole, got);
+}
+
+test "mtp-tune: an unknown flag names the flag, shows usage, exits nonzero" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var out: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, ar.allocator(), &.{"--bogus"}, &out.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn mtp-tune: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn mtp-tune ") != null);
 }

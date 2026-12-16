@@ -5,7 +5,7 @@
 #include <cpuid.h>
 #include <immintrin.h>
 #endif
-#include <dlfcn.h>
+#include "sys/dl.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -13,11 +13,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef _WIN32
+#include "sys/hw_probe_win.h"
+#else
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
-#include <time.h>
-#include <unistd.h>
+#endif
 
 #if defined(__APPLE__)
 /* no THP, no affinity, no posix_fadvise / O_DIRECT, no pthread barriers */
@@ -61,6 +65,7 @@ double zinc_now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+#ifndef _WIN32 /* hw_probe_win.c */
 void zinc_pin_thread_cpu(int cpu_id) {
 #if defined(__APPLE__)
     (void)cpu_id; /* no affinity on macOS: ask for the performance cores instead */
@@ -80,6 +85,8 @@ bool zinc_set_high_priority(int target_nice, int *out_actual_nice) {
     return ok;
 }
 
+#endif
+
 void zinc_probe_cpu_flags(ZincCpuFlags *out) {
     memset(out, 0, sizeof(*out));
 #if defined(__x86_64__) || defined(__i386__)
@@ -96,6 +103,7 @@ void zinc_probe_cpu_flags(ZincCpuFlags *out) {
 #endif
 }
 
+#ifndef _WIN32 /* hw_probe_win.c */
 void zinc_probe_hugepages(ZincHugepageProbe *out) {
     memset(out, 0, sizeof(*out));
     FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
@@ -170,6 +178,8 @@ void zinc_probe_storage(ZincStorageProbe *out, bool run_bench) {
     unlink(path);
     free(buf);
 }
+
+#endif
 
 typedef struct {
     double *a;
@@ -377,11 +387,36 @@ void zinc_probe_cuda(ZincCudaProbe *out, bool run_bench) {
     if (cuCtxCreate(&ctx, 0, dev) != 0) { dlclose(lib); return; }
 
     size_t vfree = 0, vtotal = 0;
+    CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
     if (cuMemGetInfo(&vfree, &vtotal) == 0) {
         out->gpu_available = true;
         out->vram_total_bytes = vtotal;
         out->vram_free_bytes  = vfree;
         out->vram_used_bytes  = vtotal > vfree ? vtotal - vfree : 0;
+        cuCtxSetCurrent = (CUresult (*)(CUcontext))dlsym(lib, "cuCtxSetCurrent");
+    }
+    /* every card, for zn doctor (a context each; destroyed below in passes) */
+    {
+        int n = count < 16 ? count : 16;
+        out->dev_count = n;
+        CUcontext *ctxs = (CUcontext *)calloc((size_t)n, sizeof(CUcontext));
+        for (int i = 0; i < n; i++) {
+            CUdevice d = 0;
+            if (cuDevGet(&d, i) != 0) continue;
+            auto *e = &out->devs[i];
+            if (cuDevName) cuDevName(e->name, (int)sizeof(e->name), d);
+            if (cuDevAttr) { cuDevAttr(&e->cc_major, 75, d); cuDevAttr(&e->cc_minor, 76, d); }
+            if (i == 0 && ctx) { e->vram_total_bytes = vtotal; e->vram_free_bytes = vfree; continue; }
+            if (ctxs && cuCtxCreate(&ctxs[i], 0, d) == 0) {
+                size_t f = 0, t = 0;
+                if (cuMemGetInfo(&f, &t) == 0) { e->vram_free_bytes = f; e->vram_total_bytes = t; }
+            }
+        }
+        if (ctxs) {
+            for (int i = 0; i < n; i++) if (ctxs[i] && cuCtxDestroy) cuCtxDestroy(ctxs[i]);
+            free(ctxs);
+        }
+        if (cuCtxSetCurrent && ctx) cuCtxSetCurrent(ctx);
     }
 
     if (run_bench && out->gpu_available && cuMemAlloc && cuMemFree && cuMemHostAlloc && cuMemFreeHost && cuH2D && cuCtxSync) {
@@ -417,3 +452,7 @@ void zinc_probe_cuda(ZincCudaProbe *out, bool run_bench) {
     if (cuCtxDestroy && ctx) cuCtxDestroy(ctx);
     dlclose(lib);
 }
+
+#ifdef _WIN32
+#include "sys/hw_probe_win.c"
+#endif

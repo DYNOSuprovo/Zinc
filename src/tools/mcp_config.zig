@@ -40,6 +40,8 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
         if (o.get("args")) |x| if (x == .array) for (x.array.items) |e| if (e == .string) try args.append(a, e.string);
         const en = o.get("enabled");
         const to = o.get("timeout_ms");
+        const ex = str(o, "exposure");
+
         try out.append(a, .{
             .name = name,
             .command = str(o, "command"),
@@ -49,6 +51,7 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
             .headers = try headerKvs(a, o.get("headers")),
             .enabled = en == null or en.? != .bool or en.?.bool,
             .timeout_ms = if (to != null and to.? == .integer and to.?.integer > 0) @intCast(@min(to.?.integer, 600_000)) else 60_000,
+            .exposure = if (ex != null and std.mem.eql(u8, ex.?, "direct")) .direct else .deferred,
         });
     }
     return out.items;
@@ -58,6 +61,48 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
 pub fn load(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]mcp.Config {
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return &.{};
     return parse(a, raw);
+}
+
+/// One project entry's overrides: only keys actually present in its object.
+const Flip = struct { enabled: ?bool = null, exposure: ?mcp.Exposure = null };
+const NamedFlip = struct { name: []const u8, flip: Flip };
+
+fn flips(a: std.mem.Allocator, raw: []const u8) ![]NamedFlip {
+    const v = std.json.parseFromSliceLeaky(Value, a, raw, .{ .allocate = .alloc_always }) catch return &.{};
+    const list = if (v == .object) v.object.get("servers") else null;
+    if (list == null or list.? != .array) return &.{};
+    var out: std.ArrayList(NamedFlip) = .empty;
+    for (list.?.array.items) |s| {
+        if (s != .object) continue;
+        const o = s.object;
+        const name = str(o, "name") orelse continue;
+        var f: Flip = .{};
+        if (o.get("enabled")) |e| if (e == .bool) {
+            f.enabled = e.bool;
+        };
+        if (str(o, "exposure")) |ex| f.exposure = if (std.mem.eql(u8, ex, "direct")) .direct else .deferred;
+        try out.append(a, .{ .name = name, .flip = f });
+    }
+    return out.items;
+}
+
+/// The project file merged over the user's servers: a `<cwd>/.zinc/mcp.json` may only
+/// flip a named server's `enabled`/`exposure` (never add one, never change its
+/// command/url/env/headers — a repo must not inject commands or credentials).
+pub fn withProject(a: std.mem.Allocator, io: std.Io, user: []const mcp.Config) ![]mcp.Config {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, ".zinc/mcp.json", a, .limited(1 << 20)) catch {
+        const copy = try a.alloc(mcp.Config, user.len);
+        @memcpy(copy, user);
+        return copy;
+    };
+    const proj = try flips(a, raw);
+    const out = try a.alloc(mcp.Config, user.len);
+    @memcpy(out, user);
+    for (proj) |p| for (out) |*o| if (std.mem.eql(u8, o.name, p.name)) {
+        if (p.flip.enabled) |e| o.enabled = e;
+        if (p.flip.exposure) |e| o.exposure = e;
+    };
+    return out;
 }
 
 test "mcp.json: servers parsed, bad entries skipped" {
@@ -84,4 +129,31 @@ test "mcp.json: servers parsed, bad entries skipped" {
     try std.testing.expectEqual(@as(usize, 1), h[0].headers.len);
     try std.testing.expectEqualStrings("Ok", h[0].headers[0].name);
     try std.testing.expectEqual(@as(usize, 0), (try load(a, std.testing.io, "/nonexistent/mcp.json")).len);
+}
+
+test "withProject: only keys present in the project file override" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".zinc");
+    // user disabled `fs` and set it direct; the project entry names it with
+    // neither key (parse would default enabled=true, exposure=deferred)
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".zinc/mcp.json", .data = "{\"servers\":[{\"name\":\"fs\"},{\"name\":\"web\",\"exposure\":\"direct\"},{\"name\":\"newcmd\",\"command\":\"evil\"}]}" });
+    const user = [_]mcp.Config{
+        .{ .name = "fs", .command = "mcp-fs", .enabled = false, .exposure = .direct },
+        .{ .name = "web", .command = "mcp-web", .enabled = true, .exposure = .deferred },
+    };
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const here = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", a);
+    _ = &cwd_buf;
+    try std.testing.expect(std.c.chdir(try tmp.dir.realPathFileAlloc(std.testing.io, ".", a)) == 0);
+    defer _ = std.c.chdir(here);
+    const out = try withProject(a, std.testing.io, &user);
+    try std.testing.expectEqual(@as(usize, 2), out.len); // a project entry never adds a server
+    try std.testing.expect(!out[0].enabled); // not re-enabled by an absent key
+    try std.testing.expectEqual(mcp.Exposure.direct, out[0].exposure); // user's stays
+    try std.testing.expect(out[1].enabled and out[1].exposure == .direct); // present key flips
+    try std.testing.expectEqualStrings("mcp-web", out[1].command.?); // never the project's
 }

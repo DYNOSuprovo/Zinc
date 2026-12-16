@@ -68,7 +68,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (eq(a, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
-        } else return bad(out);
+        } else return badFlag(out, a);
     }
     if (i != args.len or dir == null or path == null) return bad(out);
     const cwd = std.Io.Dir.cwd();
@@ -176,6 +176,10 @@ fn bad(out: *std.Io.Writer) !u8 {
     try out.writeAll(usage);
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "calib-gen", flag, usage);
 }
 
 fn fail(out: *std.Io.Writer) !u8 {

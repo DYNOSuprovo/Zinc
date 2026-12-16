@@ -8,6 +8,7 @@ const View = @import("view.zig").View;
 const Chat = @import("repl.zig").Chat;
 const History = ed_zig.History;
 const shutdown = @import("../../sys/shutdown.zig");
+const files = @import("files.zig");
 
 pub fn oneShot(c: *Chat, msg: []const u8) !u8 {
     c.send(msg) catch |e| {
@@ -40,6 +41,8 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     c.disp.poll_now = .{ .ctx = &poller, .f = term.Poller.answerNowCheck };
     defer c.disp.poll = null;
     defer c.disp.poll_now = null;
+    c.disp.ask = .{ .f = readApproval, .ctx = &poller };
+    defer c.disp.ask = null;
 
     var ed = ed_zig.Editor.init(c.gpa, &hist);
     defer ed.deinit();
@@ -69,6 +72,25 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     }
 }
 
+/// Read one approval answer (raw bytes): echo, Enter to send, Esc/Ctrl+C cancels
+/// (deny), 60 s timeout (deny). Output goes to stdout (the prompt's writer) so the
+/// echoed answer sits under the approval line.
+fn readApproval(ctx: *anyopaque, out: ?*std.Io.Writer) anyerror![]const u8 {
+    const p: *term.Poller = @ptrCast(@alignCast(ctx));
+    var buf: [64]u8 = undefined;
+    // typeahead queued during the reply is the user's words already: take a line from it
+    if (p.typeahead.items.len > 0) {
+        if (std.mem.indexOfAny(u8, p.typeahead.items, "\r\n")) |at| {
+            const line = p.typeahead.items[0..at];
+            const take = @min(line.len, buf.len - 1);
+            @memcpy(buf[0..take], line[0..take]);
+            p.typeahead.replaceRangeAssumeCapacity(0, at + 1, &.{});
+            return buf[0..take];
+        }
+    }
+    return term.readApprovalLine(p.fd, out, &buf);
+}
+
 /// Edit one line; returns .submit, .eof or .cancel.
 fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, list: *std.ArrayList([]const u8)) !ed_zig.Action {
     const out = c.disp.out;
@@ -88,7 +110,18 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
             const n = term.readSome(0, &buf, if (ed.parser.pending()) 40 else -1, &eof);
             if (n == 0) {
                 if (eof) return .eof;
-                ed.parser.timeout();
+                if (ed.parser.timeout()) |tk| {
+                    if (try ed.apply(tk) == .escape) {
+                        // Esc at the prompt clears the line (like Ctrl+C once)
+                        try ed.setLine("");
+                        view.cursor_row = 0;
+                        try view.draw(out, ed.line(), ed.cur);
+                        try out.flush();
+                    } else if (ed.searching) {
+                        try view.draw(out, ed.line(), ed.cur);
+                        try out.flush();
+                    }
+                }
                 if (!term.resized()) continue;
                 view.width = term.width(1); // SIGWINCH: redraw at the new width now
                 try view.draw(out, ed.line(), ed.cur);
@@ -125,7 +158,24 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 },
                 .complete => {
                     var cbuf: [256]u8 = undefined;
-                    if (try cmds.complete(ed.line(), &cbuf, list, c.gpa)) |s| {
+                    if (files.atWord(ed.line(), ed.cur)) |aw| {
+                        const listing = files.gitFiles(c.io, c.gpa, ".") orelse files.listDir(c.io, c.gpa, ".") catch "";
+                        defer if (listing.len > 0) c.gpa.free(listing);
+                        var fbuf: [512]u8 = undefined;
+                        if (try files.completeWord(listing, aw.word, &fbuf, list, c.gpa)) |done| {
+                            var nl: [600]u8 = undefined;
+                            const joined = std.fmt.bufPrint(&nl, "{s}{s}{s}", .{ ed.line()[0..aw.start], "@", done }) catch done;
+                            // keep the tail after the completed word
+                            const tail = ed.line()[ed.cur..];
+                            const full = std.fmt.bufPrint(&cbuf, "{s}{s}", .{ joined, tail }) catch joined;
+                            try ed.setLine(full);
+                        } else if (list.items.len > 1) {
+                            try view.finish(out, ed.line());
+                            try out.writeAll("\x1b[2m");
+                            for (list.items) |n| try out.print("{s}  ", .{n});
+                            try out.writeAll("\x1b[0m\n");
+                        }
+                    } else if (try cmds.complete(ed.line(), &cbuf, list, c.gpa)) |s| {
                         try ed.setLine(s);
                     } else if (list.items.len > 1) {
                         try view.finish(out, ed.line());
@@ -133,6 +183,18 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                         for (list.items) |n| try out.print("{s}  ", .{n});
                         try out.writeAll("\x1b[0m\n");
                     }
+                },
+                .search => {
+                    // Ctrl+R: redraw with the match (query shown in the line itself via editor)
+                    view.searching = ed.searching;
+                    view.search_query = ed.search_query.items;
+                },
+                .expand => {
+                    try view.finish(out, ed.line());
+                    try c.disp.expandLast();
+                },
+                .escape => {
+                    try ed.setLine("");
                 },
                 .clear_screen => {
                     try out.writeAll("\x1b[H\x1b[2J");

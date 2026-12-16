@@ -18,7 +18,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     var src_arg: []const u8 = "evals";
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 2) {
-        if (std.mem.eql(u8, args[i], "--only")) only = args[i + 1] else if (std.mem.eql(u8, args[i], "--data")) src_arg = args[i + 1] else return usage(out);
+        if (std.mem.eql(u8, args[i], "--only")) only = args[i + 1] else if (std.mem.eql(u8, args[i], "--data")) src_arg = args[i + 1] else return badFlag(out, args[i]);
     }
     if (i != args.len) return usage(out);
     const dir = try ev.evalsDir(io, a);
@@ -153,4 +153,8 @@ fn usage(out: *std.Io.Writer) !u8 {
     try out.writeAll("usage: zn eval check [--only gsm8k,humanevalplus,livecodebench,bfcl,ruler] [--data DIR]\n");
     try out.flush();
     return 1;
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "eval check", flag, "usage: zn eval check [--only gsm8k,humanevalplus,livecodebench,bfcl,ruler] [--data DIR]\n");
 }

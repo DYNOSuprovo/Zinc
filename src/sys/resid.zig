@@ -2,6 +2,7 @@
 //! allows), a cgroup floor (our own cgroup, or a systemd user scope zn re-runs in), a copy
 //! into anonymous memory (swappable under extreme pressure), else file-mapped.
 const std = @import("std");
+const libc = @import("pc.zig").c;
 const cgroup = @import("cgroup.zig");
 
 pub const Route = enum { lock, floor_here, rescope, copy, mapped };
@@ -33,9 +34,9 @@ pub fn need(file: u64) u64 {
 /// The memlock limit covers `bytes` (root has no limit that matters).
 pub fn lockFits(bytes: u64) bool {
     if (@import("builtin").os.tag != .linux) return false;
-    if (std.c.geteuid() == 0) return true;
-    var lim: std.c.rlimit = undefined;
-    return std.c.getrlimit(.MEMLOCK, &lim) == 0 and lim.cur >= bytes;
+    if (libc.geteuid() == 0) return true;
+    var lim: libc.rlimit = undefined;
+    return libc.getrlimit(.MEMLOCK, &lim) == 0 and lim.cur >= bytes;
 }
 
 /// The user manager's cgroup ("/user.slice/user-1000.slice/user@1000.service") from ours,
@@ -74,7 +75,7 @@ fn levelShort(g: *const cgroup.Cg, p: []const u8, need_b: u64) bool {
 
 /// Our own cgroup's facts: writable and ours alone, and the ancestors' floor.
 pub fn here(g: *const cgroup.Cg, f: *Facts) void {
-    f.here_ok = g.writable() and g.sole(std.c.getpid());
+    f.here_ok = g.writable() and g.sole(libc.getpid());
     f.here_floor = g.ancestorFloor(g.path());
 }
 

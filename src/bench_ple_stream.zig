@@ -3,7 +3,11 @@
 //! decode tokens with the checkpoint's pages dropped before each mode, then (given a
 //! partial `zn ple-extract --rows N` file) random row reads, checkpoint vs extract.
 //! Args: [model dir] [chunks] [decode tokens] [gap ms] [extract file] [extract rows].
+//! chunks 0: the hash-only parts alone (no table reads, no pages dropped), with misses a
+//! decode token and a verify round, and a draft's rows read a step early (docs/36).
 const std = @import("std");
+const vmem = @import("sys/vmem.zig");
+const libc = @import("sys/pc.zig").c;
 const linux = std.os.linux;
 const engine = @import("engine/model.zig");
 const ple = @import("engine/ple.zig");
@@ -21,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     io = init.io;
     var args = init.minimal.args.iterate();
     _ = args.next();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const dir = args.next() orelse try std.fmt.allocPrint(a, "{s}/models/raw", .{data});
     const chunks = if (args.next()) |s| try std.fmt.parseInt(usize, s, 10) else 16;
@@ -85,6 +89,8 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("  {d} MB: {d:.1}%\n", .{ mb, pct(hits, n) });
     }
+    try draftModel(a, c, p, toks, rb);
+    if (chunks == 0) return;
 
     const n_pre = @min(toks.len, chunks * 512);
     const pre = toks[0..n_pre];
@@ -132,6 +138,63 @@ pub fn main(init: std.process.Init) !void {
     try extractBench(a, p, path, ext_rows);
 }
 
+/// Rows a decode step must read (not cached when it starts) with a 512 MB row cache: today
+/// (posted at step start), summed over verify rounds of 2 and 4 tokens (no read-ahead
+/// today), and with a draft's rows read a step early: right with chance `acc` (an MTP-like
+/// acceptance), else a random stream token's rows, read in vain.
+fn draftModel(a: std.mem.Allocator, c: *const engine.Config, p: *const ple.Ple, toks: []const u32, rb: usize) !void {
+    std.debug.print("rows a step must read, 512 MB cache (mean | p50 p90 p99 | steps over 8):\n", .{});
+    const miss = try a.alloc(u8, toks.len);
+    var zero: [ple.max_row_bytes]u8 = @splat(0);
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    for ([_]f32{ 0, 0.5, 0.8 }) |acc| {
+        const cc = (try ple.RowCache.create(512 << 20, rb, 0)).?;
+        defer cc.destroy();
+        var h: [ple.max_hist]u32 = @splat(0);
+        const hn = h[0 .. c.ngram_size - 1];
+        var wasted: usize = 0;
+        for (toks, 0..) |t, i| {
+            var m: u8 = 0;
+            var ids = ple.RowIds.init(c, p, hn, t);
+            while (ids.next()) |r| if (!cc.has(r)) {
+                m += 1;
+                cc.put(r, zero[0..rb]);
+            };
+            miss[i] = m;
+            ple.push(hn, t);
+            if (acc == 0 or i + 1 == toks.len) continue;
+            const ok = rnd.float(f32) < acc;
+            const d = if (ok) toks[i + 1] else toks[rnd.uintLessThan(usize, toks.len)];
+            var di = ple.RowIds.init(c, p, hn, d);
+            while (di.next()) |r| if (!cc.has(r)) {
+                cc.put(r, zero[0..rb]);
+                wasted += @intFromBool(!ok);
+            };
+        }
+        for ([_]usize{ 1, 2, 4 }) |k| {
+            if (acc > 0 and k > 1) continue;
+            const n = toks.len / k;
+            const sums = try a.alloc(u16, n);
+            for (sums, 0..) |*s, j| {
+                s.* = 0;
+                for (miss[j * k ..][0..k]) |m| s.* += m;
+            }
+            var mean: f64 = 0;
+            var over: usize = 0;
+            for (sums) |s| {
+                mean += @floatFromInt(s);
+                over += @intFromBool(s > 8);
+            }
+            std.mem.sort(u16, sums, {}, std.sort.asc(u16));
+            const what = if (k > 1) "round of" else if (acc > 0) "draft-ahead, acc" else "decode, today";
+            std.debug.print("  {s} {d}: {d:.2} | {d} {d} {d} | {d:.1}%", .{ what, if (k > 1) @as(f32, @floatFromInt(k)) else acc, mean / @as(f64, @floatFromInt(n)), sums[n / 2], sums[n * 9 / 10], sums[n * 99 / 100], pct(over, n) });
+            if (acc > 0) std.debug.print("; {d:.2} rows a token read in vain", .{@as(f64, @floatFromInt(wasted)) / @as(f64, @floatFromInt(toks.len))});
+            std.debug.print("\n", .{});
+        }
+    }
+}
+
 /// Mean ms a chunk gathering `pre` 512 at a time, pages dropped first; with read-ahead
 /// threads given `layers_ms` before each chunk (the layers before PLE) if not null.
 fn prefill(m: *const engine.Model, st: *engine.State, p: *ple.Ple, ps: *ple.PleState, pre: []const u32, emb: []f32, layers_ms: ?u64) !f64 {
@@ -161,7 +224,7 @@ fn extractBench(a: std.mem.Allocator, p: *ple.Ple, path: []const u8, rows: usize
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     try files.append(a, f.handle);
     const len: usize = @intCast((try f.stat(io)).size);
-    const map = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    const map = try vmem.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
     const rb = p.shards[0].rowBytes();
     const n_sh = rows / p.rows_per_shard;
     if (n_sh == 0 or len < pf.header_size + n_sh * p.rows_per_shard * rb) return error.ExtractTooShort;

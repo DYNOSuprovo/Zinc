@@ -281,10 +281,65 @@ package first once `official_repo` (`cli/zir_pull.zig`) is set; it is empty unti
 **Variants.** A repository may hold several packages: `variants.json` at its root,
 `{"variants":[{"name","path","bytes","min_ram_gib"}]}`, best first; each `path/manifest.json`
 (and `.sig`), all sharing the root `shards/` (identical shards, such as the experts, are stored
-once). `zn pull` takes the first whose `min_ram_gib` fits the machine's total RAM, else the
-last (smallest); `--variant NAME` overrides. `min_ram_gib` = experts + half the PLE table +
-placement's 4 GiB margin (`pull.minRamGib`): the experts in RAM as `zn plan` wants them, and
-half the PLE table cacheable. So a 30 GB machine takes q8g32 PLE and a 16 GB one q4g32.
+once). `zn pull` takes the first whose `min_ram_gib` fits the machine's total RAM *and* whose
+`bytes` + 1 GiB fits the free disk at the destination, else the last (smallest); `--variant NAME`
+overrides. `bytes` is the sum of the variant's manifest shards, so a variant that cannot fit
+alone falls through to a smaller one even when its `need` (after resumed `.part` files) would.
+`min_ram_gib` = experts + half the PLE table + placement's 4 GiB margin (`pull.minRamGib`):
+the experts in RAM as `zn plan` wants them, and half the PLE table cacheable.
+
+**`lite` is opt-in only (owner decision D3).** The lite package (q4g32 PLE) is not
+picked automatically until a real-model KL measurement says it is fine: `zn pull`,
+`zn setup` (CLI and web) and `zn doctor` never choose it on their own — boxes under
+~24 GiB get the default package with q8g32 PLE, and the exact need check then
+refuses a too-small disk. `lite` is reachable only with an explicit `--variant lite`
+(and in the web setup only as an explicit choice; the wizard offers just the one
+automatic variant today). `pull.choose` skips any variant named `lite`.
+
+**Published variants.** Two are ready to publish (defined in `cli/zir_pull.zig`
+`published_variants`; sizes modelled from the checkpoint headers and the measured macpkg
+below, exact numbers from each build's own manifest at publish time). Both share the trunk:
+int8 (`q8r64`) trunk + lm_head, BF16 embed, the owner's `experts-mix128k.q4x` (12.97 GiB,
+GPTQ + Hadamard rotation, per-layer plan: `experts.rot1`/`experts.plan1`), and the MTP head
+(`mtp.safetensors` + its `.vocab`, 1.60 GiB) as the optional `mtp` component.
+
+| variant | PLE | vision | total package | `min_ram_gib` |
+|---|---|---|---|---|
+| `default` | `q8g32` + 1% BF16 hot rows (19.67 GiB rows + 0.21 GiB hot) | yes (0.83 GiB) | 41,969,395,588 B = 39.09 GiB (41.97 GB) | 27.2 |
+| `lite` | `q4g32` + 1% BF16 hot rows (10.73 GiB rows + 0.21 GiB hot) | no | 30,836,023,716 B = 28.72 GiB (30.84 GB); 27.12 GiB without the MTP component | 22.4 |
+
+`lite`'s PLE is the macpkg's table measured: its shards sum to 29,118,646,880 B (27.12 GiB)
+with no vision and no MTP; adding the MTP component (1.60 GiB) gives the 28.72 GiB above.
+A 16 GB machine cannot hold the 12.97 GiB experts plus placement's 4 GiB margin alongside
+any cacheable PLE share, so `lite`'s 22.4 GiB `min_ram_gib` does not gate it in either;
+with the D3 rule above `zn pull` takes `default` (or refuses on disk) and the experts
+stay file-mapped rather than copied.
+`--no-vision`/`--no-mtp` at pull time shrink either variant further (the `mtp`/`vision`
+shards are simply not fetched; `default` then matches `lite`'s footprint apart from PLE).
+
+**Build commands** (for the night runner; they read the real 104 GiB checkpoint and are
+not run by tests). Revision `f0e908ccd78b6138c1282bf95c45c3750c72a148` is the upstream commit
+the raw directory's files record ambiguously (see Provenance), so it is passed explicitly:
+
+```sh
+# default: q8g32 PLE with 1% hot rows BF16 (the builder's default), vision, MTP
+zn zir build --model ~/.zinc/models/raw --experts ~/.zinc/models/experts-mix128k.q4x \
+  --out ~/zir-pkg/default --mtp ~/.zinc/models/mtp.safetensors \
+  --ple-codec q8g32 \
+  --repo OBLITERATUS/Qwen4-35B-A3B-OBLITERATED --revision f0e908ccd78b6138c1282bf95c45c3750c72a148
+# lite: q4g32 PLE with 1% hot rows BF16, no vision, MTP
+zn zir build --model ~/.zinc/models/raw --experts ~/.zinc/models/experts-mix128k.q4x \
+  --out ~/zir-pkg/lite --mtp ~/.zinc/models/mtp.safetensors \
+  --no-vision --ple-codec q4g32 \
+  --repo OBLITERATUS/Qwen4-35B-A3B-OBLITERATED --revision f0e908ccd78b6138c1282bf95c45c3750c72a148
+```
+
+No `--ple-hot` flag: the CLI default is `hot.auto` (1% of rows BF16, `ple.hot1`), which is
+what the sizes above assume (0.21 GiB of hot rows in each). `--ple-hot 0` would keep none and
+shrink each by that much; `--mtp FILE` picks up `FILE.vocab` when it exists (it does for
+`mtp.safetensors`).
+
+**Publish checklist** (owner; nothing here uploads until `--yes`):
 
 **Trust model.** The publisher signs a package with an Ed25519 key kept offline:
 `zn zir keygen FILE` writes the seed (mode 0600, never overwrites; never commit it), `zn zir
@@ -307,9 +362,39 @@ build; `zir verify --allow-unsigned` (once signed by a key zn does not trust yet
 refuses); `kld`; `zir keygen` outside the repository; `zir sign`; `publish` (dry run); add the
 public key to `sign.trusted` and rebuild zn; `publish --yes`.
 
+1. Keygen once, outside every repository (mode 0600, never overwrites):
+   `zn zir keygen ~/.zinc/zir-release.key` — keep the seed offline; only the printed public
+   key goes into `src/zir/sign.zig` `trusted`.
+2. Build both variants (above), verify each unsigned (`zn zir verify --allow-unsigned DIR`),
+   sign each (`zn zir sign --key ~/.zinc/zir-release.key DIR`), and run the quality gate:
+   `zn kld --model DIR --ref <bf16-ref>` for each variant (record the KL; the existing
+   104 GiB checkpoint and `experts-mix128k.q4x` stay the source of truth for `--save`).
+3. Add the public key to `sign.trusted`, rebuild zn (`zig build --release=fast`), and set
+   `official_repo` in `cli/zir_pull.zig` to the final repository id; rebuild again.
+4. Private first, under the staging name (the real name waits for the owner's rename
+   decision): `zn zir publish --repo bybrooklyn/<name>-Qwen4-35B-A3B --private --variant default ~/zir-pkg/default`
+   then the same with `--variant lite ~/zir-pkg/lite`. Dry-run first (no `--yes`), check the
+   printed `variants.json` entries (`bytes` and `min_ram_gib` come from each manifest), then
+   re-run with `--yes`. Upload `shards/` once: both variants share the root `shards/` (the
+   experts file is stored once); publish prints the shared upload for each, so run it for the
+   first variant and reuse the repo for the second.
+5. Verify the private repo end to end: `HF_TOKEN=… zn pull bybrooklyn/<name>-Qwen4-35B-A3B --variant lite`
+   and `--variant default` on a machine with no checkpoint, then `zn chat`/`zn serve`.
+6. At launch: make the repository public (`hf repos` visibility, or re-publish without
+   `--private` to the final name), confirm `zn pull` with no arguments works, and only then
+   announce. Rollback/pin: `--revision <commit>` on either repo.
+
 Tests (`pull_test.zig`, an in-process HTTP server with Range and faults; no network): install
 and a second run that fetches nothing; a shard cut mid-body resumes with Range on the next run
 and within a run; a damaged shard is refused and not kept, a garbage part is refetched; missing,
 untrusted and tampered signatures; `--no-vision --no-mtp`; a mirror directory with variants;
-no space. CLI: keygen (0600, no overwrite), sign, verify against the empty trust list, publish
-dry run. Fuzzing malformed manifests (`manifest_fuzz.zig`) covers the parser.
+no space. `pull --from DIR` end to end: a directory mirror (the built tree moved aside, one
+shard's `.part` pre-seeded with garbage) downloads, hash-checks, verifies and stamps, then
+mounts; `mount_test.zig` drives the same pull through `load.model` and `gen.run` with no
+checkpoint named, and checks the missing-model hint names `zn pull`. CLI: keygen (0600, no
+overwrite), sign, verify against the empty trust list, publish dry run. Fuzzing malformed
+manifests (`manifest_fuzz.zig`) covers the parser.
+
+Needs a real-model check (night runner): the two build commands above; `zn kld --model PKG
+--ref <bf16-ref>` per variant; and a pull of the private repo to a clean `~/.zinc/models/zir`
+followed by `zn serve` with no checkpoint on the machine.

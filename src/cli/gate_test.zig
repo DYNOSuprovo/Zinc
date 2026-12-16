@@ -8,6 +8,31 @@ const kld = @import("kld.zig");
 const gate = @import("gate.zig");
 const check = gate.check;
 
+test "long gate texts are held out from calib.txt (no shared 200-char window)" {
+    const t = testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const calib = cwd.readFileAlloc(io, "src/cli/calib.txt", a, .limited(4 << 20)) catch return error.SkipZigTest;
+    // long: --tokens 16384 needs ~57KB at ~3.5 chars/token; longneedle: 32768 needs ~115KB.
+    const want = [_]struct { path: []const u8, min: usize }{ .{ .path = "tools/gate/long.txt", .min = 57_000 }, .{ .path = "tools/gate/longneedle.txt", .min = 115_000 } };
+    for (want) |w| {
+        const text = cwd.readFileAlloc(io, w.path, a, .limited(1 << 20)) catch return error.SkipZigTest;
+        try t.expect(text.len >= w.min);
+        try t.expect(std.mem.startsWith(u8, text, "# Held-out"));
+        try t.expect(std.mem.indexOf(u8, text, "Project Gutenberg") != null);
+        // body only (past the header lines): no 200-char window may appear in calib.txt
+        const body = std.mem.indexOf(u8, text, "\n\n") orelse continue;
+        const b = text[body + 2 ..];
+        var i: usize = 0;
+        while (i + 200 <= b.len) : (i += 1) {
+            try t.expect(std.mem.indexOf(u8, calib, b[i .. i + 200]) == null);
+        }
+    }
+}
+
 const Tiny = struct {
     bytes: []align(64) u8,
     ckpt: engine.Checkpoint,
@@ -142,7 +167,9 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
         .kv = "bf16",
         .ple = gate.pleCodec(&noisy.model),
         .act8 = "n/a (cpu)",
-        .gpu_weights = gate.gpuWeights(null),
+        .gpu_weights = gate.gpuWeights(&noisy.model, null),
+        .prefill = 2048,
+        .trunk_cpu_bytes = 1 << 30,
         .gpu = "off",
         .threads = 1,
         .thresholds_file = "built-in",
@@ -173,6 +200,37 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     defer t.deinit();
     try gate.report.writeText(&t.writer, &meta, &bad);
     try testing.expect(std.mem.indexOf(u8, t.written(), "gate FAILED") != null);
+    try testing.expect(std.mem.indexOf(u8, t.written(), "prefill 2048") != null);
+    try testing.expect(std.mem.indexOf(u8, t.written(), "1.00 GiB of the trunk on the CPU: not what serve runs") != null);
+    try testing.expectEqual(@as(i64, 2048), o.get("prefill").?.integer);
+    try testing.expectEqual(@as(i64, 1 << 30), o.get("trunk_cpu_bytes").?.integer);
+}
+
+test "gate --prefill sets st.trunk through the helper run calls (GPU tier)" {
+    const gpa = testing.allocator;
+    const Gpu = engine.Gpu;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var base: Tiny = undefined;
+    {
+        base.bytes = try gpa.alignedAlloc(u8, .@"64", tiny.model.len);
+        @memcpy(base.bytes, tiny.model);
+        base.ckpt = engine.Checkpoint.init(gpa);
+        try base.ckpt.addSafetensors(base.bytes);
+        base.model = try engine.Model.init(gpa, &base.ckpt, tiny.config);
+    }
+    defer base.deinit(gpa);
+    _ = try engine.offload.upload(gpu, &base.model, .{ .reserve = 0 });
+    const dev = try engine.devstep.Dev.init(gpa, gpu, &base.model);
+    defer dev.deinit();
+    var st = try engine.State.init(gpa, &base.model);
+    defer st.deinit();
+    gate.setTrunkForPrefill(&st, dev, 64);
+    try testing.expect(st.trunk == dev);
+    var st2 = try engine.State.init(gpa, &base.model);
+    defer st2.deinit();
+    gate.setTrunkForPrefill(&st2, dev, 0);
+    try testing.expect(st2.trunk == null);
 }
 
 fn join(a: std.mem.Allocator, root: []const u8, sub: []const u8) ![]const u8 {
@@ -202,7 +260,8 @@ test "zn gate on disk: exit 0 with the sets it has, 2 when the default four are 
     try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = tiny.model });
     try d.writeFile(io, .{ .sub_path = "refs/code.logits", .data = refs[0] });
     try d.writeFile(io, .{ .sub_path = "refs/prose.logits", .data = refs[1] });
-    try d.writeFile(io, .{ .sub_path = "two.json", .data = "{\"sets\":[\"code\",\"prose\"]}" });
+    try d.writeFile(io, .{ .sub_path = "two.json", .data = "{\"sets\":[\"code\",\"prose\"],\"max_ref_ppl\":1000000000000}" });
+    try d.writeFile(io, .{ .sub_path = "def.json", .data = "{\"max_ref_ppl\":1000000000000}" });
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const common = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--gpu", "off", "--threads", "2" };
 
@@ -217,6 +276,144 @@ test "zn gate on disk: exit 0 with the sets it has, 2 when the default four are 
     try testing.expectEqual(@as(usize, 2), doc.object.get("sets").?.array.items.len);
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &common, &out.writer));
+    // default thresholds: the tiny model's own perplexity here exceeds 100, so the
+    // stale-reference refusal fires before the missing-set verdict (exit 4: cannot run)
+    try testing.expectEqual(@as(u8, 4), try gate.run(io, gpa, a, &common, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "refused") != null);
+    // with the refusal limit raised, the default four sets are wanted: tools/math fail it
+    out.clearRetainingCapacity();
+    const default_args = common ++ [_][]const u8{ "--thresholds", try join(a, root, "def.json") };
+    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &default_args, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "missing set 'tools': FAIL") != null);
+}
+
+fn join2(a: std.mem.Allocator, root: []const u8, sub: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ root, sub });
+}
+
+test "zn gate refuses a stale reference (absurd own perplexity) and buckets long sets" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var base: Tiny = undefined;
+    try Tiny.init(gpa, &base, 0);
+    defer base.deinit(gpa);
+    const fp = engine.xfile.fingerprint(&base.model);
+    var refs: [2][]u8 = undefined;
+    try saveRefs(gpa, &base.model, fp, &refs);
+    defer for (refs) |r| gpa.free(r);
+
+    const d = tmp.dir;
+    try d.createDirPath(io, "model");
+    try d.createDirPath(io, "refs");
+    try d.writeFile(io, .{ .sub_path = "model/config.json", .data = tiny.config });
+    try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = tiny.model });
+    try d.writeFile(io, .{ .sub_path = "refs/code.logits", .data = refs[0] });
+    try d.writeFile(io, .{ .sub_path = "refs/longprose.logits", .data = refs[1] });
+    try d.writeFile(io, .{ .sub_path = "strict.json", .data = "{\"sets\":[\"code\"],\"max_ref_ppl\":100}" });
+    try d.writeFile(io, .{ .sub_path = "loose.json", .data = "{\"sets\":[\"longprose\",\"longneedle\"],\"max_ref_ppl\":1000000000000}" });
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    // the tiny model's perplexity on its golden tokens is far past 100: refused, exit 4
+    const strict = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--thresholds", try join(a, root, "strict.json"), "--gpu", "off", "--threads", "2" };
+    // only the code set wanted, but every .logits in the dir is checked: refusal names a set
+    try testing.expectEqual(@as(u8, 4), try gate.run(io, gpa, a, &strict, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "refused") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "zn kld --save") != null);
+
+    // --long with a permissive limit: buckets appear, longneedle missing fails.
+    // loose.json names both long sets; the default --long sets apply only without --thresholds
+    out.clearRetainingCapacity();
+    const long_args = [_][]const u8{ "--long", "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--thresholds", try join(a, root, "loose.json"), "--json", try join(a, root, "long.json"), "--gpu", "off", "--threads", "2" };
+    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &long_args, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "[0-1k]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "missing set 'longneedle': FAIL") != null);
+    const json = try d.readFileAlloc(io, "long.json", a, .limited(1 << 20));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const sets = doc.object.get("sets").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sets.len);
+    const bk = sets[0].object.get("buckets").?.array.items;
+    try testing.expect(bk.len >= 1);
+    try testing.expectEqualStrings("0-1k", bk[0].object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 42), bk[0].object.get("positions").?.integer);
+    _ = sets[0].object.get("ppl_ref_own").?.float;
+    _ = join2;
+}
+
+test "gate --prefill 64: report shows it, first scored position is 63, verdict unchanged, prefill_n restored" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var base: Tiny = undefined;
+    try Tiny.init(gpa, &base, 0);
+    defer base.deinit(gpa);
+    const fp = engine.xfile.fingerprint(&base.model);
+    // 86 tokens (the golden tokens twice), so a 64-token prefill leaves positions to score
+    const gt = try goldenTokens(gpa);
+    defer gpa.free(gt);
+    const toks = try gpa.alloc(u32, gt.len * 2);
+    defer gpa.free(toks);
+    @memcpy(toks[0..gt.len], gt);
+    @memcpy(toks[gt.len..], gt);
+    var refs: [2][]u8 = undefined;
+    for (&refs, 0..) |*o, idx| {
+        if (idx == 1) std.mem.reverse(u32, toks);
+        var st = try engine.State.init(gpa, &base.model);
+        defer st.deinit();
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        errdefer w.deinit();
+        _ = try kld.save(&base.model, &st, toks, fp, &w.writer, null);
+        o.* = try w.toOwnedSlice();
+    }
+    defer for (refs) |r| gpa.free(r);
+
+    // direct measure: the first scored position is the prefill's last token (63)
+    kld.prefill_n = 64;
+    defer kld.prefill_n = 0;
+    {
+        var st = try engine.State.init(gpa, &base.model);
+        defer st.deinit();
+        const rs = try gate.measure(gpa, &base.model, &st, fp, &refs, null);
+        defer gate.freeResults(gpa, rs);
+        try testing.expectEqual(@as(usize, 63), rs[0].first_pos);
+        try testing.expectEqual(@as(usize, 63), rs[1].first_pos);
+    }
+    kld.prefill_n = 0;
+
+    const d = tmp.dir;
+    try d.createDirPath(io, "model");
+    try d.createDirPath(io, "refs");
+    try d.writeFile(io, .{ .sub_path = "model/config.json", .data = tiny.config });
+    try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = tiny.model });
+    try d.writeFile(io, .{ .sub_path = "refs/code.logits", .data = refs[0] });
+    try d.writeFile(io, .{ .sub_path = "refs/prose.logits", .data = refs[1] });
+    try d.writeFile(io, .{ .sub_path = "two.json", .data = "{\"sets\":[\"code\",\"prose\"],\"max_ref_ppl\":1000000000000}" });
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const common = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--thresholds", try join(a, root, "two.json"), "--gpu", "off", "--threads", "2" };
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try testing.expectEqual(@as(u8, 0), try gate.run(io, gpa, a, &common, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "85 positions") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "gate PASSED") != null);
+
+    out.clearRetainingCapacity();
+    const pre_args = common ++ [_][]const u8{ "--prefill", "64" };
+    try testing.expectEqual(@as(u8, 0), try gate.run(io, gpa, a, &pre_args, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "prefill 64") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "22 positions") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "gate PASSED") != null);
+    try testing.expectEqual(@as(usize, 0), kld.prefill_n);
 }

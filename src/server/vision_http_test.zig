@@ -1,6 +1,7 @@
 //! Images through `zn serve` as the llama.cpp web UI sends them: a large PNG screenshot as a
 //! data URL in an OpenAI stream with return_progress, on the tiny model and a tiny encoder.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -80,14 +81,14 @@ const tok_json =
 
 /// One connection: the request written from a thread (it is larger than the socket buffer).
 fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 {
-    var fds: [2]std.c.fd_t = undefined;
-    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    if (libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
+    defer _ = libc.close(fds[1]);
     const W = struct {
-        fn run(fd: std.c.fd_t, bytes: []const u8) void {
+        fn run(fd: libc.fd_t, bytes: []const u8) void {
             var off: usize = 0;
             while (off < bytes.len) {
-                const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+                const n = libc.write(fd, bytes[off..].ptr, bytes.len - off);
                 if (n <= 0) return;
                 off += @intCast(n);
             }
@@ -97,10 +98,10 @@ fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 
     var reply: std.ArrayList(u8) = .empty;
     errdefer reply.deinit(a);
     const R = struct {
-        fn run(fd: std.c.fd_t, out: *std.ArrayList(u8), al: std.mem.Allocator) void {
+        fn run(fd: libc.fd_t, out: *std.ArrayList(u8), al: std.mem.Allocator) void {
             var buf: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &buf, buf.len);
+                const n = libc.read(fd, &buf, buf.len);
                 if (n <= 0) return;
                 out.appendSlice(al, buf[0..@intCast(n)]) catch return;
             }
@@ -233,20 +234,20 @@ test "with the scheduler an image encode waits for its pause (pool, GPU, image c
     const req = try uiRequest(gpa, b64);
     defer gpa.free(req);
     s.pause(); // as a decode tick would hold it
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
     const t = try std.Thread.spawn(.{}, http.connection, .{ gpa, cfg, fds[0] });
     var off: usize = 0;
-    while (off < req.len) off += @intCast(std.c.write(fds[1], req[off..].ptr, req.len - off));
-    var pfd = [_]std.c.pollfd{.{ .fd = fds[1], .events = std.c.POLL.IN, .revents = 0 }};
-    const early = std.c.poll(&pfd, 1, 300); // nothing while paused, not even the headers
+    while (off < req.len) off += @intCast(libc.write(fds[1], req[off..].ptr, req.len - off));
+    var pfd = [_]libc.pollfd{.{ .fd = fds[1], .events = libc.POLL.IN, .revents = 0 }};
+    const early = libc.poll(&pfd, 1, 300); // nothing while paused, not even the headers
     s.unpause();
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(gpa);
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         if (n <= 0) break;
         try reply.appendSlice(gpa, buf[0..@intCast(n)]);
     }

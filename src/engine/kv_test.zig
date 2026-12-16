@@ -19,12 +19,16 @@ fn argmax(x: []const f32) usize {
 
 /// Teacher-forces `tokens` through a BF16 and an NVFP4 state; returns the worst per-position
 /// KL and checks the mean and greedy agreement.
-const Mode = enum { f32, bf16, nvfp4 };
+const Mode = enum { f32, bf16, nvfp4, int8 };
 
 fn initMode(gpa: std.mem.Allocator, model: *const Model, m: Mode) !State {
     var st = try State.init(gpa, model);
     st.kv_f32 = m == .f32;
-    st.kv_codec = if (m == .nvfp4) .nvfp4 else .bf16;
+    st.kv_codec = switch (m) {
+        .nvfp4 => .nvfp4,
+        .int8 => .int8,
+        else => .bf16,
+    };
     return st;
 }
 
@@ -104,6 +108,48 @@ fn check(z: Stats, n: usize) !void {
     try testing.expect(z.gap < 0.5);
 }
 
+test "int8 kv: logits stay close to bf16 kv (tolerance, not exact)" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    var model = try loadTiny(gpa, &ckpt);
+    defer model.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("tokens").?.array.items;
+    const golden = try gpa.alloc(u32, items.len);
+    defer gpa.free(golden);
+    for (golden, items) |*t, v| t.* = @intCast(v.integer);
+    const z = try compare(gpa, &model, golden, "golden", .bf16, .int8);
+    // int8 rows carry ~0.5% RMS error (vs ~9.5% NVFP4, ~0.1% BF16): mean KL far below
+    // NVFP4's ~1e-3, no greedy flip across a wide gap. Bounds are loose: the tiny
+    // model's random weights make single positions swing by indexer ties.
+    try testing.expect(z.mean < 1e-3);
+    try testing.expect(z.max < 0.15);
+    try testing.expect(z.same * 10 >= golden.len * 9);
+    try testing.expect(z.gap < 0.5);
+    var long: [300]u32 = undefined;
+    for ([_]u64{4}) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        for (&long) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+        const r = try compare(gpa, &model, &long, "random", .bf16, .int8);
+        try testing.expect(r.mean < 1e-3 and r.max < 0.15);
+    }
+    // bytes a token at the real shapes, and the tiny model's
+    try testing.expectEqual(@as(usize, 1152), attn.kvBytesPerToken(.int8, 256, 2));
+    try testing.expectEqual(@as(usize, 2048), attn.kvBytesPerToken(.bf16, 256, 2));
+    try testing.expectEqual(@as(usize, 144), attn.kvBytesPerToken(.int8, 32, 2));
+    // a pooled run matches the plain one bit for bit (same stored bytes)
+    var plain = try initMode(gpa, &model, .int8);
+    defer plain.deinit();
+    var pooled = try initMode(gpa, &model, .int8);
+    defer pooled.deinit();
+    const pool = try model_zig.Pool.create(gpa, testing.io, 3);
+    defer pool.destroy();
+    pooled.pool = pool;
+    for (long) |tok| try testing.expectEqualSlices(f32, (try model.step(&plain, tok, true)).?, (try model.step(&pooled, tok, true)).?);
+}
+
 test "nvfp4 kv: snapshot restore continues identically; bytes per token" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);
@@ -167,6 +213,31 @@ fn run(gpa: std.mem.Allocator, model: *const Model, m: Mode, toks: []const u32, 
     } else for (toks, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(&st, t, true)).?);
 }
 
+test "snapshot: spans past pos are not recorded" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    var model = try loadTiny(gpa, &ckpt);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    const emb = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    try st.addImage(10, 1, 2, emb);
+    _ = try model.prefill(&st, &.{ 11, 22, 33, 44 }, false, null);
+    try testing.expectEqual(@as(usize, 4), st.pos);
+    var snap = try Snapshot.init(gpa, &st);
+    defer snap.deinit();
+    try snap.save(&st);
+    try testing.expectEqual(@as(usize, 0), snap.spans_len);
+    // at pos 11 the image at 10 has been reached, so it counts
+    _ = try model.prefill(&st, &.{ 7, 7, 7, 7, 7, 7, 7 }, false, null);
+    try snap.save(&st);
+    try testing.expectEqual(@as(usize, 1), snap.spans_len);
+}
+
 test "paged kv: 4-token pages give the logits of 256-token pages" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);
@@ -184,7 +255,7 @@ test "paged kv: 4-token pages give the logits of 256-token pages" {
     defer gpa.free(want);
     const got = try gpa.alloc(f32, toks.len * V);
     defer gpa.free(got);
-    for ([_]Mode{ .f32, .bf16, .nvfp4 }) |m| for ([_]bool{ false, true }) |chunked| for ([_]?*model_zig.Pool{ null, pool }) |pl| {
+    for ([_]Mode{ .f32, .bf16, .nvfp4, .int8 }) |m| for ([_]bool{ false, true }) |chunked| for ([_]?*model_zig.Pool{ null, pool }) |pl| {
         pages.default_shift = 8;
         try run(gpa, &model, m, &toks, chunked, pl, want);
         pages.default_shift = 2;
@@ -217,6 +288,7 @@ fn active(as: *attn.AttnState, m: Mode) *pages.Rows {
         .f32 => &as.kf,
         .bf16 => &as.k,
         .nvfp4 => &as.k4,
+        .int8 => &as.k8,
     };
 }
 
@@ -235,7 +307,7 @@ test "paged kv: snapshots and forks share pages, copy tails on write, reset free
     const want = try gpa.alloc(f32, (toks.len - n0) * V);
     defer gpa.free(want);
 
-    for ([_]Mode{ .f32, .bf16, .nvfp4 }) |m| {
+    for ([_]Mode{ .f32, .bf16, .nvfp4, .int8 }) |m| {
         const base = live();
         var st = try initMode(gpa, &model, m);
         defer st.deinit();

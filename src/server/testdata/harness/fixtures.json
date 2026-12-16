@@ -1,0 +1,60 @@
+[
+ {
+  "name": "pi-codemode",
+  "api": "openai",
+  "route": "/v1/chat/completions",
+  "note": "pi OpenAI chat: codemode tool result in two text parts (script header, then console output), joined by pi with an empty-string separator (pi-ai openai-completions convertMessages). Part 2 must reach the prompt.",
+  "request": "{\"model\": \"qwen4\", \"stream\": false, \"max_tokens\": 1, \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"codemode\", \"description\": \"Run a JavaScript script that calls the other tools.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}}}], \"messages\": [{\"role\": \"system\", \"content\": \"You are a coding agent.\"}, {\"role\": \"user\", \"content\": \"List the zig files.\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"call_pi_1\", \"type\": \"function\", \"function\": {\"name\": \"codemode\", \"arguments\": \"{\\\"code\\\":\\\"return await tools.bash({command:\\\\\\\"find . -name '*.zig'\\\\\\\"})\\\"}\"}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_pi_1\", \"content\": [{\"type\": \"text\", \"text\": \"Script completed\\nWall time 0.2 seconds\\nOutput:\\n\"}, {\"type\": \"text\", \"text\": \"<console_output>\\nsrc/main.zig\\nsrc/lib.zig\\n</console_output>\\n\"}]}]}",
+  "prompt": "GOLDEN_PI_CODEMODE",
+  "expect_texts": ["Script completed", "Wall time 0.2 seconds", "Output:", "<console_output>", "src/main.zig", "src/lib.zig"],
+  "expect_order": ["codemode", "Script completed", "<console_output>", "src/main.zig"],
+  "expect_absent": []
+ },
+ {
+  "name": "pi-tool-result-parts",
+  "api": "openai",
+  "route": "/v1/chat/completions",
+  "note": "pi OpenAI chat: plain tool results split into two text parts each, answered out of order (reorderToolResults puts them back in call order).",
+  "request": "{\"model\": \"qwen4\", \"stream\": false, \"max_tokens\": 1, \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}}], \"messages\": [{\"role\": \"user\", \"content\": \"What files are here?\"}, {\"role\": \"assistant\", \"content\": \"Checking both.\", \"tool_calls\": [{\"id\": \"call_a\", \"type\": \"function\", \"function\": {\"name\": \"bash\", \"arguments\": \"{\\\"command\\\":\\\"ls src\\\"}\"}}, {\"id\": \"call_b\", \"type\": \"function\", \"function\": {\"name\": \"bash\", \"arguments\": \"{\\\"command\\\":\\\"ls docs\\\"}\"}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_b\", \"content\": [{\"type\": \"text\", \"text\": \"docs/\\n\"}, {\"type\": \"text\", \"text\": \"docs/29.md\\n\"}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_a\", \"content\": [{\"type\": \"text\", \"text\": \"src/\\n\"}, {\"type\": \"text\", \"text\": \"src/main.zig\\n\"}]}]}",
+  "prompt": "GOLDEN_PI_TOOL_RESULT_PARTS",
+  "expect_texts": ["docs/\n", "docs/29.md\n", "<|im_start|>tool\nsrc/\n", "src/main.zig\n"],
+  "expect_order": ["bash", "src/main.zig", "docs/29.md"],
+  "expect_absent": []
+ },
+ {
+  "name": "claude-code",
+  "api": "anthropic",
+  "route": "/v1/messages",
+  "note": "Claude Code Anthropic: billing-header system block (dropped, never repeated), thinking block with signature, tool_use, nested tool_result content blocks [text, text], trailing user text, default adaptive thinking (budget_tokens 63999).",
+  "request": "{\"model\": \"qwen4\", \"max_tokens\": 8192, \"stream\": false, \"thinking\": {\"type\": \"enabled\", \"budget_tokens\": 63999}, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc_version=2.1.123; cc_entrypoint=cli; cch=9a8b7;\"}, {\"type\": \"text\", \"text\": \"You are Claude Code, an interactive agent that helps users with software engineering tasks. Be concise.\"}], \"tools\": [{\"name\": \"Bash\", \"description\": \"Run a shell command.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}], \"messages\": [{\"role\": \"user\", \"content\": \"Show the top of src/main.zig.\"}, {\"role\": \"assistant\", \"content\": [{\"type\": \"thinking\", \"thinking\": \"I need the first lines of the file.\", \"signature\": \"EaYBCkYICxgCIkD2eXaKw==\"}, {\"type\": \"text\", \"text\": \"Reading the top of the file.\"}, {\"type\": \"tool_use\", \"id\": \"toolu_1\", \"name\": \"Bash\", \"input\": {\"command\": \"head -20 src/main.zig\", \"description\": \"Show the file head\"}}]}, {\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"toolu_1\", \"content\": [{\"type\": \"text\", \"text\": \"const std = @import(\\\"std\\\");\\n\"}, {\"type\": \"text\", \"text\": \"pub fn main() !void {}\\n\"}]}, {\"type\": \"text\", \"text\": \"Summarise those two lines.\"}]}]}",
+  "prompt": "GOLDEN_CLAUDE_CODE",
+  "expect_texts": ["I need the first lines of the file.", "Reading the top of the file.", "const std = @import(\"std\");", "pub fn main() !void {}", "Summarise those two lines."],
+  "expect_order": ["I need the first lines of the file.", "Reading the top of the file.", "const std = @import(\"std\");", "pub fn main() !void {}", "Summarise those two lines."],
+  "expect_absent": ["billing-header", "cc_version", "EaYBCkYICxg"],
+  "expect_think_tokens": 63999
+ },
+ {
+  "name": "codex",
+  "api": "responses",
+  "route": "/v1/responses",
+  "note": "Codex Responses API: instructions, input_text/output_text parts, reasoning item with summary text, function_call/function_call_output pair.",
+  "request": "{\"model\": \"qwen4\", \"stream\": false, \"max_output_tokens\": 1, \"instructions\": \"You are Codex, a coding agent. Be brief.\", \"reasoning\": {\"effort\": \"high\"}, \"tools\": [{\"type\": \"function\", \"name\": \"exec_command\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\"}}, \"required\": [\"cmd\"]}}], \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"Run ls and report.\"}]}, {\"type\": \"reasoning\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"I should list the directory first.\"}], \"encrypted_content\": null}, {\"type\": \"function_call\", \"call_id\": \"call_codex_1\", \"name\": \"exec_command\", \"arguments\": \"{\\\"cmd\\\":\\\"ls\\\"}\"}, {\"type\": \"message\", \"role\": \"assistant\", \"content\": [{\"type\": \"output_text\", \"text\": \"Running ls now.\"}]}, {\"type\": \"function_call_output\", \"call_id\": \"call_codex_1\", \"output\": \"main.zig\\nlib.zig\\n\"}]}",
+  "prompt": "GOLDEN_CODEX",
+  "expect_texts": ["You are Codex", "Run ls and report.", "I should list the directory first.", "Running ls now.", "main.zig"],
+  "expect_order": ["I should list the directory first.", "Running ls now.", "main.zig"],
+  "expect_absent": [],
+  "expect_effort": "high"
+ },
+ {
+  "name": "opencode",
+  "api": "openai",
+  "route": "/v1/chat/completions",
+  "note": "opencode OpenAI chat: system prompt, assistant text + tool_calls history, two-part tool result, explicit reasoning_effort low (budget from think_level, not the prompt line).",
+  "request": "{\"model\": \"qwen4\", \"stream\": false, \"max_tokens\": 1, \"reasoning_effort\": \"low\", \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}}], \"messages\": [{\"role\": \"system\", \"content\": \"You are opencode, a coding agent. Answer concisely.\"}, {\"role\": \"user\", \"content\": \"Read README.md.\"}, {\"role\": \"assistant\", \"content\": \"Reading it now.\", \"tool_calls\": [{\"id\": \"call_oc_1\", \"type\": \"function\", \"function\": {\"name\": \"read\", \"arguments\": \"{\\\"filePath\\\":\\\"README.md\\\"}\"}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_oc_1\", \"content\": [{\"type\": \"text\", \"text\": \"<file>\\nREADME.md\\n</file>\\n\"}, {\"type\": \"text\", \"text\": \"# Zinc\\n\\nA fast inference engine.\\n\"}]}]}",
+  "prompt": "GOLDEN_OPENCODE",
+  "expect_texts": ["Reading it now.", "<file>", "A fast inference engine."],
+  "expect_order": ["Reading it now.", "<file>", "A fast inference engine."],
+  "expect_absent": [],
+  "expect_effort": "low"
+ }
+]

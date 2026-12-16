@@ -1,4 +1,5 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Config = @import("config.zig").Config;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
@@ -106,6 +107,9 @@ pub const PleState = struct {
 };
 
 pub fn step(c: *const Config, st: *State, p: *const Ple, ps: *PleState, token: u32) void {
+    // a GPU PLE step may hold this state's rings in VRAM (devstep.zig): bring them back
+    // first (a no-op unless they are resident for this state)
+    if (st.dev orelse st.trunk) |d| d.plePull(st) catch {};
     const H = c.hidden_size;
     gather(c, st, p, ps, token, st.ple_emb);
     // one GPU round trip for both (same input)
@@ -173,7 +177,7 @@ pub var drop: ?bool = null;
 /// larger than RAM does not fill the page cache and push a mapped experts file out (a cold
 /// expert layer costs a short prompt ~40+ ms, zn bench prefill ZINC_BENCH_COLD).
 pub fn dropRow(p: *const Ple, r: usize) void {
-    if (drop == null) drop = if (std.c.getenv("ZINC_PLE_DROP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    if (drop == null) drop = if (libc.getenv("ZINC_PLE_DROP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     if (drop.?) @import("filemap.zig").drop(rowBytes(p, r));
 }
 
@@ -278,6 +282,37 @@ pub fn prefetch(c: *const Config, p: *const Ple, ps: *const PleState, token: u32
     }
 }
 
+/// ZINC_PLE_ROUND_AHEAD=1 (or this, true): verify rounds read their rows ahead (docs/36 §8).
+pub var round_ahead: ?bool = null;
+
+/// Start reading a verify round's rows on p's read-ahead threads, before its first layer:
+/// tokens are laid out segment after segment, each a path from the round's start (ps).
+/// Without the switch or the threads, the PLE layer reads them as before. The rows past
+/// ple_ahead.max_rows are left to it too.
+pub fn prefetchRound(c: *const Config, p: *const Ple, ps: *const PleState, tokens: []const u32, segs: []const usize) void {
+    if (round_ahead == null) round_ahead = if (std.c.getenv("ZINC_PLE_ROUND_AHEAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (!round_ahead.?) return;
+    const a = p.ahead orelse return;
+    if (a.p != p or cacheOf(p) == null) return;
+    var rows: [@import("ple_ahead.zig").max_rows]u64 = undefined;
+    var n: usize = 0;
+    var t: usize = 0;
+    for (segs) |len| {
+        var h: [max_hist]u32 = undefined;
+        const hist = h[0..ps.hist.len];
+        @memcpy(hist, ps.hist);
+        for (tokens[t..][0..len]) |tok| {
+            var it = RowIds.init(c, p, hist, tok);
+            while (it.next()) |r| : (n += 1) {
+                if (n < rows.len) rows[n] = r;
+            }
+            push(hist, tok);
+        }
+        t += len;
+    }
+    a.postRows(rows[0..@min(n, rows.len)]);
+}
+
 pub const max_hist = 16;
 
 /// The history of tokens[t]: the tokens before it, most recent first, then `before`.
@@ -334,13 +369,16 @@ pub fn core(c: *const Config, p: *const Ple, ps: *PleState, streams: []f32, key:
 
     const K = p.kernel;
     const frames = ps.ring.len / H4;
+    // tap slots are the same for every channel: hoist them out of the channel loop
+    // (bit-exact: the same slot arithmetic, in the same order)
+    var slots: [max_taps]usize = undefined;
+    for (0..K - 1) |k| {
+        const age = (K - 1 - k) * p.dilation;
+        slots[k] = (ps.next + frames - age) % frames;
+    }
     for (0..H4) |ch| {
         var acc = p.conv[ch * K + K - 1] * scratch[ch];
-        for (0..K - 1) |k| {
-            const age = (K - 1 - k) * p.dilation;
-            const slot = (ps.next + frames - age) % frames;
-            acc += p.conv[ch * K + k] * ps.ring[slot * H4 + ch];
-        }
+        for (0..K - 1) |k| acc += p.conv[ch * K + k] * ps.ring[slots[k] * H4 + ch];
         streams[ch] += key[ch] + silu(acc);
     }
     @memcpy(ps.ring[ps.next * H4 ..][0..H4], scratch);

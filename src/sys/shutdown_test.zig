@@ -1,6 +1,6 @@
 //! Forked children take the signals, so the test runner never does.
 const std = @import("std");
-const c = std.c;
+const c = @import("pc.zig").c;
 const sd = @import("shutdown.zig");
 
 fn sleepMs(ms: u32) void {
@@ -37,10 +37,12 @@ fn quiet() void {
 }
 
 test "a signal wakes poll on the self-pipe; the second one forces exit 130" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     const pid = c.fork();
     if (pid == 0) {
         quiet();
         sd.watchdog_ms = 60_000;
+        sd.spawnWatchdog() catch c._exit(2);
         sd.install() catch c._exit(2);
         _ = c.kill(c.getpid(), .INT);
         var p = [_]c.pollfd{.{ .fd = sd.fd(), .events = c.POLL.IN, .revents = 0 }};
@@ -57,6 +59,7 @@ test "a signal wakes poll on the self-pipe; the second one forces exit 130" {
 }
 
 test "the watchdog forces the exit and removes the registered partial file" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -70,6 +73,7 @@ test "the watchdog forces the exit and removes the registered partial file" {
         quiet();
         sd.watchdog_ms = 200;
         sd.temp(path);
+        sd.spawnWatchdog() catch c._exit(2);
         sd.install() catch c._exit(2);
         _ = c.kill(c.getpid(), .INT);
         sleepMs(5000); // a stop that never comes
@@ -81,8 +85,10 @@ test "the watchdog forces the exit and removes the registered partial file" {
 }
 
 test "uninstall brings back the default action" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     const pid = c.fork();
     if (pid == 0) {
+        sd.spawnWatchdog() catch c._exit(2);
         sd.install() catch c._exit(2);
         sd.uninstall();
         _ = c.kill(c.getpid(), .TERM);
@@ -104,6 +110,7 @@ pub const Pty = struct {
     m: c.fd_t,
     s: c.fd_t,
     pub fn open() ?Pty {
+        if (@import("builtin").os.tag == .windows) return null; // no pty
         const m = posix_openpt(@bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
         if (m < 0) return null;
         if (grantpt(m) != 0 or unlockpt(m) != 0) return close1(m);
@@ -122,6 +129,7 @@ pub const Pty = struct {
 };
 
 test "restoreTerm puts back the settings from before raw mode" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pty
     const p = Pty.open() orelse return error.SkipZigTest;
     defer p.close();
     const before = try sd.tcget(p.s);

@@ -108,6 +108,39 @@ test "decode read-ahead fills the cache before the gather" {
     while (it.next()) |r| while (!p.cache.?.has(r)) std.Thread.yield() catch {};
 }
 
+test "round read-ahead: every node's rows on each branch's path, only when switched on" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const p = f.ple0();
+    const c = &f.model.cfg;
+    try ple.attachCache(testing.io, c, p, 1 << 20);
+    defer ple.release(p);
+    const was = ple.round_ahead;
+    defer ple.round_ahead = was;
+    var h: [2]u32 = .{ 3, 5 };
+    const s: ple.PleState = .{ .hist = &h, .ring = &.{} };
+    const toks = [_]u32{ 11, 12, 13, 21, 22 };
+    const segs = [_]usize{ 3, 2 }; // two paths from the round's start
+    ple.round_ahead = false;
+    ple.prefetchRound(c, p, &s, &toks, &segs);
+    try std.Io.sleep(testing.io, .fromMilliseconds(20), .awake);
+    var it0 = ple.RowIds.init(c, p, &h, 11);
+    while (it0.next()) |r| try testing.expect(!p.cache.?.has(r));
+    ple.round_ahead = true;
+    ple.prefetchRound(c, p, &s, &toks, &segs);
+    var o: usize = 0;
+    for (segs) |len| {
+        var ph = h;
+        for (toks[o..][0..len]) |t| {
+            var it = ple.RowIds.init(c, p, &ph, t);
+            while (it.next()) |r| while (!p.cache.?.has(r)) std.Thread.yield() catch {};
+            ple.push(&ph, t);
+        }
+        o += len;
+    }
+}
+
 test "an extract holds the checkpoint's rows bit for bit, or their codec encoding" {
     const gpa = testing.allocator;
     var f: Fixture = undefined;

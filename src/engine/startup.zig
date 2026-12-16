@@ -1,6 +1,7 @@
 //! Startup phases: ZINC_STARTUP_PROF=1 prints "startup: open 0.01s, model 0.20s, ...";
 //! long phases draw a progress line on stderr when it is a terminal.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 const max = 32;
 var names: [max][]const u8 = undefined;
@@ -36,7 +37,7 @@ pub fn mark(name: []const u8) void {
 }
 
 pub fn on() bool {
-    return std.c.getenv("ZINC_STARTUP_PROF") != null;
+    return libc.getenv("ZINC_STARTUP_PROF") != null;
 }
 
 /// "startup: a 0.10s, b 2.00s, total 2.10s" (ZINC_STARTUP_PROF=1 only).
@@ -65,7 +66,7 @@ pub const Progress = struct {
     start: u64 = 0,
 
     pub fn update(p: *Progress, done: u64) void {
-        if (std.c.isatty(2) != 1 or p.total == 0) return;
+        if (libc.isatty(2) != 1 or p.total == 0) return;
         const t = now();
         if (p.start == 0) p.start = t;
         const end = done >= p.total;
@@ -77,7 +78,7 @@ pub const Progress = struct {
             std.fmt.bufPrint(&buf, "\r\x1b[K", .{}) catch return
         else
             std.fmt.bufPrint(&buf, "\r{s} {d}% ({d:.1}/{d:.1} GiB)\x1b[K", .{ p.what, done * 100 / p.total, @as(f64, @floatFromInt(done)) / gib, @as(f64, @floatFromInt(p.total)) / gib }) catch return;
-        _ = std.c.write(2, line.ptr, line.len);
+        _ = libc.write(2, line.ptr, line.len);
     }
 };
 

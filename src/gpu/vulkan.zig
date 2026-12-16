@@ -8,6 +8,7 @@ const Event = hal.Event;
 const Module = hal.Module;
 const Func = hal.Func;
 const manifest = @import("vk/kernels.zig");
+const watch = @import("init_watch.zig");
 
 /// A kernel's SPIR-V, as the HAL reads it.
 const Entry = extern struct { name: [*:0]const u8, spv: [*]const u8, len: usize };
@@ -36,6 +37,18 @@ extern "c" fn zinc_vk_shutdown() void;
 extern "c" fn zinc_vk_dev_info(out: *hal.DevInfo) bool;
 extern "c" fn zinc_vk_mem_info(free: *u64, total: *u64) bool;
 extern "c" fn zinc_vk_describe(out: [*]u8, n: usize) void;
+
+/// zinc_vk_device_info's per-device facts (vulkan_hal.c VkDevInfo)
+pub const VkDevInfo = extern struct {
+    name: [128]u8,
+    vram_total: u64,
+    vram_free: u64,
+    cc_major: c_int,
+    cc_minor: c_int,
+    rank: c_int,
+    usable: bool,
+};
+extern "c" fn zinc_vk_device_info(ordinal: c_int, out: *VkDevInfo) bool;
 extern "c" fn zinc_vk_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn zinc_vk_buf_free(p: DevPtr) void;
 extern "c" fn zinc_vk_buf_upload(dst: DevPtr, src: *const anyopaque, n: usize, s: Stream) bool;
@@ -61,17 +74,40 @@ extern "c" fn zinc_vk_unload_module(m: Module) void;
 extern "c" fn zinc_vk_get_func(m: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_vk_param_sizes(f: Func, sizes: *[24]u8) c_int;
 extern "c" fn zinc_vk_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+extern "c" fn zinc_vk_graphs_available() bool;
+extern "c" fn zinc_vk_no_barrier(s: Stream) void;
+extern "c" fn zinc_vk_capture_begin(s: Stream) bool;
+extern "c" fn zinc_vk_capture_end(s: Stream, exec: *?*anyopaque) bool;
+extern "c" fn zinc_vk_graph_launch(exec: *anyopaque, s: Stream) bool;
+extern "c" fn zinc_vk_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn zinc_vk_pipe_creations() u32;
+extern "c" fn zinc_vk_isa_dumps() u32;
+extern "c" fn zinc_vk_prof_count() u32;
 
 pub const Backend = struct {
     pub fn init(ordinal: c_int) bool {
-        return zinc_vk_init(ordinal);
+        return watch.run(.vulkan, zinc_vk_init, .{ordinal});
     }
     pub fn deviceCount() c_int {
-        return zinc_vk_device_count();
+        return watch.run(.vulkan, zinc_vk_device_count, .{});
+    }
+    /// Facts for enumerated device `ordinal` (no logical device created).
+    pub fn deviceInfo(ordinal: c_int) ?VkDevInfo {
+        var d: VkDevInfo = undefined;
+        return if (zinc_vk_device_info(ordinal, &d)) d else null;
+    }
+    pub fn candidatesInto(buf: []hal.Cand) []hal.Cand {
+        var k: usize = 0;
+        for (buf, 0..) |*c, i| {
+            const d = deviceInfo(@intCast(i)) orelse continue;
+            c.* = .{ .ordinal = @intCast(i), .vram_total = d.vram_total, .vram_free = d.vram_free, .cc = d.cc_major * 10 + d.cc_minor, .usable = d.usable, .rank = d.rank };
+            @memcpy(&c.name, &d.name);
+            k += 1;
+        }
+        return buf[0..k];
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return zinc_vk_set_device(ordinal);
+        return watch.run(.vulkan, zinc_vk_set_device, .{ordinal});
     }
     pub fn shutdown() void {
         zinc_vk_shutdown();
@@ -91,18 +127,22 @@ pub const Backend = struct {
         return std.mem.sliceTo(buf, 0);
     }
     pub fn alloc(bytes: usize) DevPtr {
+        if (hal.ctxDead()) return 0;
         return zinc_vk_buf_alloc(bytes);
     }
     pub fn free(ptr: DevPtr) void {
         zinc_vk_buf_free(ptr);
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_vk_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_vk_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
     }
     pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_vk_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
@@ -112,9 +152,11 @@ pub const Backend = struct {
         zinc_vk_stream_destroy(s);
     }
     pub fn syncStream(s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuSyncFailed;
         if (!zinc_vk_stream_sync(s)) return error.GpuSyncFailed;
     }
     pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuSyncFailed;
         if (!zinc_vk_wait_flag(f, s)) return error.GpuSyncFailed;
     }
     pub fn createEvent() Event {
@@ -171,8 +213,35 @@ pub const Backend = struct {
     pub fn pipeCreations() u32 {
         return zinc_vk_pipe_creations();
     }
+    /// Test only: pipelines the ISA dump has written out so far (ZINC_VK_ISA).
+    pub fn isaDumps() u32 {
+        return zinc_vk_isa_dumps();
+    }
+    /// Test only: dispatches the timestamp profiler has recorded so far (ZINC_VK_PROF).
+    pub fn profCount() u32 {
+        return zinc_vk_prof_count();
+    }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         if (!zinc_vk_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) return error.GpuLaunchFailed;
+    }
+    pub fn graphsAvailable() bool {
+        return zinc_vk_graphs_available();
+    }
+    pub fn noBarrier(s: Stream) void {
+        zinc_vk_no_barrier(s);
+    }
+    pub fn captureBegin(s: Stream) bool {
+        return zinc_vk_capture_begin(s);
+    }
+    pub fn captureEnd(s: Stream) ?*anyopaque {
+        var exec: ?*anyopaque = null;
+        return if (zinc_vk_capture_end(s, &exec)) exec else null;
+    }
+    pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
+        return zinc_vk_graph_launch(exec, s);
+    }
+    pub fn graphDestroy(exec: ?*anyopaque) void {
+        zinc_vk_graph_destroy(exec);
     }
 };
 
@@ -253,6 +322,116 @@ test "Vulkan pipeline smem rounding: growing smem reuses pipelines" {
     const made = B.pipeCreations() - before;
     std.debug.print("vulkan pipeline creations for smem 4..1200: {d}\n", .{made});
     try std.testing.expect(made <= 10);
+}
+
+test "ZINC_VK_PROF records a dispatch and ZINC_VK_ISA dumps a pipeline" {
+    const B = Backend;
+    // The env must be set before the device is made (make_device reads ZINC_VK_ISA);
+    // the runner passes ZINC_VK_PROF/ZINC_VK_ISA through (build.zig), so run this test
+    // as: ZINC_VK_PROF=1 ZINC_VK_ISA=1 zig build test-gpu -Dtest-filter=...
+    const want_prof = blk: {
+        const v = std.c.getenv("ZINC_VK_PROF");
+        break :blk v != null and !std.mem.eql(u8, std.mem.span(v.?), "0");
+    };
+    const want_isa = blk: {
+        const v = std.c.getenv("ZINC_VK_ISA");
+        break :blk v != null and !std.mem.eql(u8, std.mem.span(v.?), "0");
+    };
+    if (std.c.getenv("ZINC_VK_PROF") == null and std.c.getenv("ZINC_VK_ISA") == null) return error.SkipZigTest;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
+    const m = try B.loadModule();
+    defer B.unloadModule(m);
+    const f = try B.getFunc(m, "mv_warp_f32");
+    var wbase: u32 = 0;
+    var xbase: u32 = 0;
+    var ybase: u32 = 0;
+    var rows: u32 = 0; // the kernel returns at once: no buffer is touched
+    var cols: u32 = 1;
+    var params = [_]?*anyopaque{ &wbase, &xbase, &ybase, &rows, &cols };
+    const s = B.createStream();
+    defer B.destroyStream(s);
+    const p0 = B.profCount();
+    const isa_before = B.isaDumps();
+    try B.launch(f, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, s, &params);
+    try B.syncStream(s);
+    if (want_prof) try std.testing.expect(B.profCount() > p0) else if (std.c.getenv("ZINC_VK_PROF") != null)
+        try std.testing.expectEqual(p0, B.profCount()); // =0 means off, not on
+    if (!want_isa and std.c.getenv("ZINC_VK_ISA") != null)
+        try std.testing.expectEqual(isa_before, B.isaDumps()); // =0 means off, not on
+    // ISA needs the driver extension: present, a dump line was written (not verified:
+    // whether this machine's driver offers it).
+    std.debug.print("vk isa dumps: {d} -> {d}\n", .{ isa_before, B.isaDumps() });
+}
+
+test "ZINC_VK_PROF=2 splits mm shapes by rows x cols, not cols x n" {
+    const B = Backend;
+    const v = std.c.getenv("ZINC_VK_PROF") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(v), "2")) return error.SkipZigTest;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
+    const m = try B.loadModule();
+    defer B.unloadModule(m);
+    const f = try B.getFunc(m, "mm_f32");
+    const R = 37;
+    const C = 64;
+    const N = 5;
+    const dw = try nz(B.alloc(R * C * 4));
+    defer B.free(dw);
+    const dx = try nz(B.alloc(N * C * 4));
+    defer B.free(dx);
+    const dy = try nz(B.alloc(N * R * 4));
+    defer B.free(dy);
+    var w: [R * C]f32 = undefined;
+    var x: [N * C]f32 = undefined;
+    for (&w, 0..) |*e, i| e.* = @floatFromInt(@as(i32, @intCast(i % 7)) - 3);
+    for (&x, 0..) |*e, i| e.* = @floatFromInt(i % 5);
+    const s = B.createStream();
+    defer B.destroyStream(s);
+    try B.upload(dw, std.mem.asBytes(&w), s);
+    try B.upload(dx, std.mem.asBytes(&x), s);
+    var pw = dw;
+    var px = dx;
+    var py = dy;
+    var rows: u32 = R;
+    var cols: u32 = C;
+    var nn: u32 = N;
+    var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
+    const p0 = B.profCount();
+    try B.launch(f, .{ (R + 31) / 32, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, s, &params);
+    try B.syncStream(s);
+    try std.testing.expect(B.profCount() > p0);
+    // at exit prof_print names this dispatch "mm_f32 37x64" (rows x cols);
+    // before the off[4]/off[5] fix it read cols x n: "mm_f32 64x5" (see test log).
+    var back: [N * R]f32 = undefined;
+    try B.download(std.mem.asBytes(&back), dy, null);
+    try B.syncStream(s);
+    std.debug.print("mm_f32 back[0..4]: {d} {d} {d} {d}\n", .{ back[0], back[1], back[2], back[3] });
+    var any: bool = false;
+    for (back) |b| any = any or b != 0;
+    try std.testing.expect(any);
+}
+
+test "Vulkan chained device copies on the DMA queue keep order" {
+    const B = Backend;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
+    if (std.c.getenv("ZINC_VK_NO_XFERQ") != null) return error.SkipZigTest;
+    const N = 64;
+    const a = try nz(B.alloc(N));
+    defer B.free(a);
+    const b = try nz(B.alloc(N));
+    defer B.free(b);
+    const c = try nz(B.alloc(N));
+    defer B.free(c);
+    const s = B.createStream();
+    defer B.destroyStream(s);
+    var want: [N]u8 = undefined;
+    for (&want, 0..) |*v, i| v.* = @intCast(i + 1);
+    try B.upload(a, &want, s);
+    try B.copy(b, a, N, s); // b = a (first transfer in burst)
+    try B.copy(c, b, N, s); // c = b: reads what the previous copy wrote, at a different address
+    try B.syncStream(s);
+    var got: [N]u8 = undefined;
+    try B.download(&got, c, s);
+    try std.testing.expectEqualSlices(u8, &want, &got);
 }
 
 fn nz(p: DevPtr) !DevPtr {

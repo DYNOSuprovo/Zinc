@@ -1,0 +1,10 @@
+{"id": "tk-m1", "kind": "math", "q": "A baker makes 7 trays of 12 rolls and sells 5 trays. How many rolls does he sell?", "a": "60"}
+{"id": "tk-m2", "kind": "math", "q": "In a garden there are 4 rows of 9 tulips and 3 rows of 6 daisies. How many flowers are there in total?", "a": "54"}
+{"id": "tk-m3", "kind": "math", "q": "Lena reads 15 pages a day. After 1 week she has read 2 books of 40 pages each plus some extra pages. How many extra pages has she read beyond the 2 books?", "a": "25"}
+{"id": "tk-m4", "kind": "math", "q": "A rope 48 metres long is cut into 6 equal pieces. One piece is cut again into 4 equal parts. How long is each part, in metres?", "a": "2"}
+{"id": "tk-c1", "kind": "code", "prompt": "def add_one(x):\n    \"\"\"Return x plus one.\"\"\"\n    pass\n", "entry": "add_one", "test": "def check(f):\n    assert f(0) == 1\n    assert f(-5) == -4\n    assert f(41) == 42\n", "solution": "def add_one(x):\n    \"\"\"Return x plus one.\"\"\"\n    return x + 1\n"}
+{"id": "tk-c2", "kind": "code", "prompt": "def first_word(s):\n    \"\"\"The first word of s, or '' if s is empty.\"\"\"\n    return ''\n", "entry": "first_word", "test": "def check(f):\n    assert f('hello world') == 'hello'\n    assert f('one') == 'one'\n    assert f('  spaced out') == 'spaced'\n    assert f('') == ''\n", "solution": "def first_word(s):\n    \"\"\"The first word of s, or '' if s is empty.\"\"\"\n    parts = s.split()\n    return parts[0] if parts else ''\n"}
+{"id": "tk-c3", "kind": "code", "prompt": "def total(xs):\n    \"\"\"Sum of the list.\"\"\"\n    return 0\n", "entry": "total", "test": "def check(f):\n    assert f([]) == 0\n    assert f([1, 2, 3]) == 6\n    assert f([-1, 1, 10]) == 10\n", "solution": "def total(xs):\n    \"\"\"Sum of the list.\"\"\"\n    return sum(xs)\n"}
+{"id": "tk-h1", "kind": "hop", "chars": 6000, "qid": "code0"}
+{"id": "tk-h2", "kind": "hop", "chars": 6000, "qid": "hop0"}
+{"id": "tk-h3", "kind": "hop", "chars": 6000, "qid": "code1"}

@@ -39,6 +39,7 @@ pub const Verify = struct {
     ch: prefill.Chunk = undefined, // host rows: x, experts, PLE, the CPU attention core
     hproj: []f32 = &.{}, // [cap][pw] the projections, for the CPU core
     owned: std.ArrayList(Ptr) = .empty,
+    pinned: [3]hal.HostRing = .{ .{}, .{}, .{} }, // ch.streams, ch.xs, ch.mb.logits: pinned (handoff when a slot is free)
     prof: round_dev.Prof = .{},
     rx: round_x.Scratch = undefined, // the routed experts' device rows
     p0: usize = 0,
@@ -88,18 +89,43 @@ pub const Verify = struct {
         v.proj = try v.alloc(d, cap * pw);
         v.hproj = try a.alloc(f32, cap * pw);
         v.ch = try prefill.Chunk.init(a, m, cap);
-        v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, c.moe_inter, cap);
+        // the buffers the round downloads into (streams, router x + logits) page-locked:
+        // a get then waits on a flag (or skips the pre-sync) instead of two stream syncs
+        // through pageable staging, every layer of every round. Values are the same bits.
+        const H4 = c.hidden_size * c.hc_count;
+        const pin = struct {
+            fn f(aa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
+                if (hal.Backend.allocHostRing(n * 4)) |r| {
+                    ring.* = r;
+                    const p: [*]f32 = @ptrCast(@alignCast(r.host_ptr.?));
+                    return p[0..n];
+                } else |_| return aa.alloc(f32, n); // the arena's, freed with it
+            }
+        }.f;
+        v.ch.streams = try pin(a, &v.pinned[0], cap * H4);
+        v.ch.xs = try pin(a, &v.pinned[1], cap * c.hidden_size);
+        v.ch.mb.logits = try pin(a, &v.pinned[2], cap * c.num_experts);
+        // xs and logits map (their gets fit handoff.max_n at any round size); streams
+        // stays unmapped: n*H4 passes max_n for n >= 2 at real widths, so a slot there
+        // would never engage, and slots are scarce (copy path still skips the pre-sync)
+        d.gpu.hand.map(v.pinned[1]);
+        d.gpu.hand.map(v.pinned[2]);
+        v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, cap);
         return v;
     }
 
     pub fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
         try v.owned.ensureUnusedCapacity(d.gpa, 1);
-        const p = try d.gpu.allocF32(n);
+        const p = try d.gpu.allocFor(.scratch, n);
         v.owned.appendAssumeCapacity(p);
         return p;
     }
 
     pub fn deinit(v: *Verify, d: *Dev) void {
+        for (&v.pinned) |*r| {
+            d.gpu.hand.unmap(r.*);
+            if (r.host_ptr != null) hal.Backend.freeHostRing(r);
+        }
         for (v.owned.items) |p| d.gpu.freeDev(p);
         v.owned.deinit(d.gpa);
         v.arena.deinit();
@@ -133,6 +159,8 @@ pub const Verify = struct {
     /// Before the round: the host's PLE state copied, the GDN state copied in VRAM unless
     /// the round runs without copies (tree: its word; the general kernel's scratch made).
     pub fn save(v: *Verify, d: *Dev, st: *const State, tree: ?u64) !void {
+        // a GPU PLE step may hold this state's rings in VRAM: the copies below read the host
+        try d.plePull(@constCast(st));
         v.p0 = st.pos;
         v.tree = tree;
         if (tree == null) try v.stateBufs(d, true) else if (v.scratch) try v.stateBufs(d, false);
@@ -198,6 +226,15 @@ pub const Verify = struct {
         try gdn_tree.run(d, c, li, v.n, v.tree.?, x.raw, x.z, x.a, x.b, o, qkv, x.s);
     }
 
+    fn gdnKeep(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
+        const x = v.gdn[li].?;
+        const nv = c.num_v_heads;
+        const vd = nv * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        const r = v.seg_off[si];
+        try d.gdnKeep(c, li, &ls.gdn.?, n, off(x.raw, r * cd), off(x.z, r * vd), off(x.a, r * nv), off(x.b, r * nv), off(o, r * vd), off(qkv, r * cd));
+    }
+
     fn gdnRows(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
         const x = v.gdn[li].?;
         const nv = c.num_v_heads;
@@ -218,11 +255,24 @@ fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
     var prof: round_dev.Prof = .{};
     if (d.vf) |v| if (v.cap < n) {
         prof = v.prof;
+        // log-only (no alloc-before-free): the new set is built whole, so its
+        // buffers' pointers are captured in graphs that alloc-before-free into
+        // a live set would break; a failed grow is dropped and retried next round.
+        d.vf = Verify.init(d, m, st, n) catch |e| {
+            hal.noteGrowFail("verify_dev.ensure", n * m.cfg.vocab_size * 4);
+            return e;
+        };
+        d.vf.?.prof = prof;
         v.deinit(d);
-        d.vf = null;
+        const nv2 = d.vf.?;
+        if (gdn_round.old() or nv2.scratch) try nv2.stateBufs(d, gdn_round.old());
+        return nv2;
     };
     if (d.vf == null) {
-        d.vf = try Verify.init(d, m, st, n);
+        d.vf = Verify.init(d, m, st, n) catch |e| {
+            hal.noteGrowFail("verify_dev.ensure", n * m.cfg.vocab_size * 4);
+            return e;
+        };
         d.vf.?.prof = prof;
     }
     const v = d.vf.?;
@@ -301,7 +351,7 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
                 try v.restartGdn(d, ls, li);
                 if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
             }
-            try v.gdnRows(d, c, ls, li, si, n, b.o, b.qkv);
+            try v.gdnKeep(d, c, ls, li, si, n, b.o, b.qkv);
         }
         if (at) |x| if (v.landed) {
             const as = &ls.attn.?;
@@ -330,6 +380,10 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
         a.pos = if (si + 1 == v.n_segs) P else v.p0;
     };
     st.pos = P;
-    if (!v.landed) if (d.ad) |a| try a.sync(st);
+    // a fully kept last segment already has the exact rows and open tail in the mirror;
+    // still run syncMeta so keys-only layers clamp kg when an earlier branch ran longer
+    if (!v.landed) if (d.ad) |a| {
+        if (si + 1 == v.n_segs and n == v.seg_len[si]) try a.syncMeta(st) else try a.sync(st);
+    };
     v.n = n;
 }

@@ -17,7 +17,7 @@ pub fn toFile(io: std.Io, src: px.Src, h: pf.Header, final: []const u8, rows: us
     defer f.close(io);
     o.from = @min(rows, px.resumeAt(f.handle, h));
     if (o.from == 0) {
-        if (linux.errno(linux.ftruncate(f.handle, 0)) != .SUCCESS) return error.WriteFailed;
+        if (@import("builtin").os.tag == .windows) f.setLength(io, 0) catch return error.WriteFailed else if (linux.errno(linux.ftruncate(f.handle, 0)) != .SUCCESS) return error.WriteFailed;
         _ = px.noCompress(f.handle);
     }
     try px.write(src, h, f.handle, rows, o);

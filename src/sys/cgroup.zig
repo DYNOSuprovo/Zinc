@@ -3,7 +3,7 @@
 //! desktop, where user.slice has none, a floor on a user scope stops nothing system-wide.
 //! Plain libc file calls: the warm thread and the governor use it without an Io.
 const std = @import("std");
-const c = std.c;
+const c = @import("pc.zig").c;
 const psi = @import("../gov/psi.zig");
 
 pub const Cg = struct {

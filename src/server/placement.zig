@@ -28,7 +28,7 @@ const Tensor = struct {
             },
             .rows = mat.rows,
             .cols = mat.cols,
-            .bytes = if (resident_q8 == true) mat.rows * engine.Gpu.q8RowBytes(mat.cols) else mat.data.len,
+            .bytes = if (resident_q8 == true) mat.rows * (if (gpu.?.residentQ4(mat)) @import("../engine/gpu.zig").q4gRowBytes(mat.cols, 64) else if (gpu.?.residentQ6(mat)) @import("../engine/gpu.zig").q6gRowBytes(mat.cols, 64) else engine.Gpu.q8RowBytes(mat.cols)) else mat.data.len,
             .placement = if (resident_q8 != null) .gpu_vram else .cpu,
         };
     }
@@ -83,17 +83,22 @@ pub fn format(alloc: std.mem.Allocator, model: *const engine.Model, gpu: ?*const
         const q_gate_up = if (bf16_experts) null else m.q_gate_up;
         const q_down = if (q_gate_up != null and !bf16_down) m.q_down else null;
         const routed: [3]Tensor = if (!bf16_experts and m.bp != null) blk: {
-            // The gate and up each own half of the bitplane tiles and scales.
+            // The gate and up each own half of the bitplane tiles and scales. (Per-expert
+            // files: expert 0's formats name the row; bytes average the layer's kinds.)
             var lay = layout;
             const gk = m.bp.?.gu[0].kind;
             const dk = m.bp.?.dn[0].kind;
             lay.plan.gu[li] = gk;
             lay.plan.dn[li] = dk;
-            const gu_bytes = lay.guPlanes(li) / 2 + lay.guScales();
+            var gu_sum: usize = 0;
+            var dn_sum: usize = 0;
+            for (m.bp.?.gu) |g| gu_sum += lay.guTiles() * (H / 128) * g.kind.tileBytes();
+            for (m.bp.?.dn) |d| dn_sum += lay.dnTiles() * (I / 128) * d.kind.tileBytes();
+            const gu_bytes = (gu_sum / @max(1, m.bp.?.gu.len)) / 2 + lay.guScales();
             break :blk .{
                 .{ .proj = "gate", .layout = @tagName(gk), .bits = gk.bits(), .rows = I, .cols = H, .bytes = gu_bytes },
                 .{ .proj = "up", .layout = @tagName(gk), .bits = gk.bits(), .rows = I, .cols = H, .bytes = gu_bytes },
-                .{ .proj = "down", .layout = @tagName(dk), .bits = dk.bits(), .rows = H, .cols = I, .bytes = lay.dnData(li) + 2 * lay.dnScales() },
+                .{ .proj = "down", .layout = @tagName(dk), .bits = dk.bits(), .rows = H, .cols = I, .bytes = (dn_sum / @max(1, m.bp.?.dn.len)) + 2 * lay.dnScales() },
             };
         } else .{
             if (q_gate_up) |q| .quantized("gate", q, I) else .dense("gate", m.gate_up.rowsView(0, I), null),
@@ -154,4 +159,21 @@ test "placement reports partial GPU offload and the active qmat down fallback" {
         try std.testing.expectEqualStrings("ternary", routed_projections[0].object.get("layout").?.string);
         try std.testing.expectEqualStrings(if (fallback) "bf16" else "ternary", routed_projections[2].object.get("layout").?.string);
     }
+}
+
+test "placement: a q4g resident tensor reports q4g bytes, not int8 rows" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var gpu: engine.Gpu = undefined;
+    gpu.regions = .empty;
+    defer gpu.regions.deinit(alloc);
+    const gate = model.layers[0].moe.sh_gate;
+    const gz = @import("../engine/gpu.zig");
+    try gpu.regions.append(alloc, .{ .host = @intFromPtr(gate.data.ptr), .len = gate.data.len, .dev = 1, .q8 = true, .q4 = true, .gl = 6, .host_row = gate.rowBytes(), .dev_row = gz.q4gRowBytes(gate.cols, 64) });
+    const t = Tensor.dense("gate", gate, &gpu);
+    try std.testing.expectEqual(@as(usize, gate.rows) * gz.q4gRowBytes(gate.cols, 64), t.bytes);
 }

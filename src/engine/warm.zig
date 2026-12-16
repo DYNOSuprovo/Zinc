@@ -3,6 +3,7 @@
 //! with mremap, so every address stays valid and readers see the same bytes throughout.
 //! Locked: the pages are faulted in under their lock. /health shows the progress.
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const linux = std.os.linux;
 
 /// charge: populate under a cgroup floor, making sure the pages count to our cgroup.
@@ -10,6 +11,9 @@ pub const Mode = enum { copy, populate, charge };
 pub const Phase = enum(u8) { idle, pending, experts, done };
 
 pub var phase: std.atomic.Value(Phase) = .init(.idle);
+/// The attached experts are fully resident (ram/locked/cgroup, set by cli/load from
+/// experts_mode; mapped stays false). The prefetcher's default gate reads it (prefetch.zig).
+pub var fully_resident: bool = false;
 pub var done_bytes: std.atomic.Value(u64) = .init(0);
 pub var total_bytes: u64 = 0;
 /// Called (on the warm thread) when it finishes: the memory governor's hook.
@@ -140,7 +144,7 @@ pub fn swapIn(bytes: []const u8) bool {
     const lo = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
     const hi = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
     if (hi <= lo) return true;
-    std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.SEQUENTIAL) catch {};
+    vmem.madvise(@ptrFromInt(lo), hi - lo, vmem.MADV.SEQUENTIAL) catch {};
     done_bytes.store(bytes.len - (hi - lo), .release); // the partial pages stay file-backed
     var s: Swap = .{ .cursor = .init(lo), .hi = hi };
     // several threads take chunks in turn: parallel faults keep the disk busy
@@ -174,13 +178,14 @@ const Swap = struct {
 };
 
 pub fn moveChunk(at: usize, n: usize) bool {
-    const raw = std.posix.mmap(null, n + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return false;
+    if (@import("builtin").os.tag != .linux) return false; // mremap is Linux-only; swapIn gates on it too
+    const raw = vmem.mmap(null, n + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return false;
     const r0 = @intFromPtr(raw.ptr);
     // the same offset within a 2 MB page as the destination
     var base = std.mem.alignForward(usize, r0, huge) + at % huge;
     if (base + n > r0 + raw.len) base -= huge;
     const tmp: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(base);
-    std.posix.madvise(tmp, n, std.posix.MADV.HUGEPAGE) catch {};
+    vmem.madvise(tmp, n, vmem.MADV.HUGEPAGE) catch {};
     const src: [*]const u8 = @ptrFromInt(at);
     @memcpy(tmp[0..n], src[0..n]);
     // drop the file's cached pages first (no 2x RAM); a read in between faults them back
@@ -191,7 +196,7 @@ pub fn moveChunk(at: usize, n: usize) bool {
     if (moved) {
         if (base > r0) _ = linux.munmap(@ptrFromInt(r0), base - r0);
         if (base + n < r0 + raw.len) _ = linux.munmap(@ptrFromInt(base + n), r0 + raw.len - base - n);
-    } else std.posix.munmap(raw);
+    } else vmem.munmap(raw);
     return moved;
 }
 

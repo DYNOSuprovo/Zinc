@@ -1,8 +1,12 @@
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const Gpu = @import("gpu.zig").Gpu;
+const ktune = @import("ktune.zig");
+const descr = @import("descr.zig");
+const spec = @import("mv_spec.zig");
 const gpu_zig = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
 const offload = @import("offload.zig");
@@ -14,6 +18,124 @@ const safetensors = @import("../pack/safetensors.zig");
 
 fn gpuOrSkip() !*Gpu {
     return Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+}
+
+/// Exact CPU oracle for the GPU int8 math (G5 C8): weights quantized as uploadQ8
+/// stores them (quantRowQ8, the row bytes the kernel reads), activations read back
+/// from the device's own xq/xs (quantX / quantRows), i32 dp4a sums per 64-group,
+/// then the kernel's f32 scale order. `got` must match to 4 ulp per group term.
+const Q8Oracle = struct {
+    const Res = struct { v: f32, mag: f32 };
+    /// Waste: the last group of a 64-wide cols=2048 row holds 64 codes; weights at
+    /// g*64+j and scales at cols+2g (f16). Returns weight bytes per row.
+    fn weightBytes(a: std.mem.Allocator, m: Mat) ![]u8 {
+        const rb = Gpu.q8RowBytes(m.cols);
+        const out = try a.alloc(u8, m.rows * rb);
+        @memset(out, 0);
+        const rowf = try a.alloc(f32, m.cols);
+        defer a.free(rowf);
+        for (0..m.rows) |r| {
+            m.row(r, rowf);
+            @import("gpu.zig").quantRowQ8(rowf, out[r * rb ..][0..rb]);
+        }
+        return out;
+    }
+    fn wScale(wrow: []const u8, cols: usize, g: usize) f32 {
+        return @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, wrow[cols + 2 * g ..][0..2], .little))));
+    }
+    /// One output: sum over groups of (wscale * xscale) * i32 sum, in f32 order.
+    /// Also the sum of |terms| (the magnitude the ulp tolerance scales with:
+    /// cancellation makes the result far smaller than its terms).
+    fn dot(wrow: []const u8, xq: []const i8, xs: []const f32, cols: usize) Res {
+        var acc: f32 = 0;
+        var mag: f32 = 0;
+        for (0..cols / 64) |g| {
+            var d: i32 = 0;
+            for (0..64) |i| d += @as(i32, @as(i8, @bitCast(wrow[g * 64 + i]))) * @as(i32, xq[g * 64 + i]);
+            // kernel order (mm_q8q8): (float)d * wscale * xscale, one rounding each
+            const term = (@as(f32, @floatFromInt(d)) * wScale(wrow, cols, g)) * xs[g];
+            acc += term;
+            mag += @abs(term);
+        }
+        return .{ .v = acc, .mag = mag };
+    }
+    /// rowPartQ8Q8 mirrored: lane l takes chunks j = l, l+T, ...; per chunk
+    /// (wscale * xscale) * (float)dp4a16, then the warp/block reduction trees.
+    fn dotChunks(wrow: []const u8, xq: []const i8, xs: []const f32, cols: usize, T: usize) Res {
+        const chunks = cols / 16;
+        var lane_acc: [256]f32 = @splat(0);
+        var mag: f32 = 0;
+        for (0..T) |l| {
+            var j = l;
+            while (j < chunks) : (j += T) {
+                var d: i32 = 0;
+                for (0..16) |k| d += @as(i32, @as(i8, @bitCast(wrow[j * 16 + k]))) * @as(i32, xq[j * 16 + k]);
+                const term = (wScale(wrow, cols, j / 4) * xs[j / 4]) * @as(f32, @floatFromInt(d));
+                lane_acc[l] += term;
+                mag += @abs(term);
+            }
+        }
+        const warpSum = struct {
+            fn f(v_in: [32]f32) f32 {
+                var v = v_in;
+                var o: usize = 16;
+                while (o > 0) : (o >>= 1) {
+                    var nv = v;
+                    for (0..32) |l| if (l + o < 32) {
+                        nv[l] = v[l] + v[l + o];
+                    };
+                    v = nv;
+                }
+                return v[0];
+            }
+        }.f;
+        if (T == 32) {
+            var v: [32]f32 = undefined;
+            @memcpy(&v, lane_acc[0..32]);
+            return .{ .v = warpSum(v), .mag = mag };
+        }
+        var part: [32]f32 = @splat(0);
+        for (0..T / 32) |w| {
+            var v: [32]f32 = undefined;
+            @memcpy(&v, lane_acc[w * 32 ..][0..32]);
+            part[w] = warpSum(v);
+        }
+        return .{ .v = warpSum(part), .mag = mag };
+    }
+    /// Float-activation twin (mmw/mmb_q8 epilogue): per 16-chunk wscale * sum(w_i8 * x).
+    fn dotF(wrow: []const u8, x: []const f32, cols: usize) Res {
+        var acc: f32 = 0;
+        var mag: f32 = 0;
+        for (0..cols / 16) |j| {
+            var part: f32 = 0;
+            for (0..16) |k| part += @as(f32, @floatFromInt(@as(i8, @bitCast(wrow[j * 16 + k])))) * x[j * 16 + k];
+            const term = wScale(wrow, cols, j / 4) * part;
+            acc += term;
+            mag += @abs(term);
+        }
+        return .{ .v = acc, .mag = mag };
+    }
+};
+
+fn ulpTol(mag: f32, groups: usize) f32 {
+    return 4.0 * @as(f32, @floatFromInt(groups)) * mag * 0x1p-23;
+}
+
+/// Bias check for the fused int8 copy (C8): at most 1% of values may differ,
+/// and the signed sum of differences must stay within max(2, n/200).
+fn expectQ8Bias(x: []const i8, y: []const i8) !void {
+    var diff: usize = 0;
+    var sum: i64 = 0;
+    for (x, y) |a, b| {
+        if (a != b) diff += 1;
+        sum += @as(i64, a) - @as(i64, b);
+    }
+    try testing.expect(diff * 100 <= x.len);
+    try testing.expect(@abs(sum) <= @max(@as(i64, 2), @as(i64, @intCast(x.len / 200))));
+}
+
+fn expectOracle(got: f32, oracle: f32, groups: usize, mag: f32) !void {
+    try testing.expectApproxEqAbs(oracle, got, ulpTol(mag, groups) + 0x1p-140);
 }
 
 test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernels" {
@@ -292,6 +414,147 @@ test "decode on the GPU-resident trunk matches the CPU step" {
     try testing.expect(!gpu.failed);
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "a start with little free VRAM: trunk stays on CPU, retry moves it, tokens identical" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const Session = @import("session.zig").Session;
+    const samplers = @import("../tok/sampler.zig");
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var cpu = try Session.init(gpa, &model, null);
+    defer cpu.deinit();
+    const want = try cpu.generate(gpa, &prompt, 16, null, .{});
+    defer gpa.free(want);
+    // no free VRAM at start: fake it (a constant fake never drops as the
+    // upload allocates, so any positive figure would still 'fit' tiny groups)
+    hal.fake_free = 0;
+    defer hal.fake_free = null;
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const s1 = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try offload.formatShortfall(&w, 0, s1);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "WARNING") != null);
+    try std.testing.expect(s1.skipped_bytes > 0);
+    try std.testing.expect(gpu.find(model.lm_head) == null);
+    // VRAM frees: the retry (as serve's governor tick does) moves the whole trunk
+    hal.fake_free = 1 << 34;
+    const pend = offload.Pending.of(s1, .{ .reserve = 0 });
+    try std.testing.expect(pend.fits(gpu.freeVram()));
+    const s2 = try offload.upload(gpu, &model, pend.opts);
+    try std.testing.expectEqual(@as(u64, 0), s2.skipped_bytes);
+    try std.testing.expect(model_zig.devstep.allResident(gpu, &model));
+    // greedy tokens with the trunk resident are identical
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    st.gpu = gpu;
+    var got: [16]u32 = undefined;
+    var tok = samplers.argmax((try model.prefill(&st, &prompt, true, null)).?);
+    got[0] = tok;
+    for (got[1..]) |*nx| {
+        tok = samplers.argmax((try model.step(&st, tok, true)).?);
+        nx.* = tok;
+    }
+    try testing.expectEqualSlices(u32, want, &got);
+}
+
+test "plain greedy decode: GPU argmax gives the full-logits chain's 32 tokens" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const s = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try testing.expectEqual(@as(u64, 0), s.skipped_bytes);
+    const sampler = @import("../tok/sampler.zig");
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    // Two chains: full rows down + host argmax, vs stepArgmax ids only (4 bytes down).
+    var want: [32]u32 = undefined;
+    var got: [32]u32 = undefined;
+    for ([_]bool{ false, true }) |argmax| {
+        const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+        defer dev.deinit();
+        var st = try model_zig.State.init(gpa, &model);
+        defer st.deinit();
+        st.gpu = gpu;
+        var tok = sampler.argmax((try model.prefill(&st, &prompt, true, null)).?);
+        try dev.push(&st);
+        st.dev = dev;
+        const out = if (argmax) &got else &want;
+        out[0] = tok;
+        for (out[1..]) |*nx| {
+            tok = if (argmax) (try model.stepArgmax(&st, tok)).? else sampler.argmax((try model.step(&st, tok, true)).?);
+            nx.* = tok;
+        }
+        st.dev = null;
+        dev.pull(&st) catch {};
+    }
+    try testing.expectEqualSlices(u32, &want, &got);
+
+    // The session's plain loop takes the same two paths (ZINC_HOST_ARGMAX=1: full rows).
+    const Session = @import("session.zig").Session;
+    const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    var runs: [2][]u32 = undefined;
+    const had_env = std.c.getenv("ZINC_HOST_ARGMAX") != null;
+    defer {
+        if (!had_env) _ = unsetenv("ZINC_HOST_ARGMAX");
+    }
+    for ([_]bool{ false, true }) |host| {
+        if (host) {
+            _ = setenv("ZINC_HOST_ARGMAX", "1", 1);
+        } else {
+            _ = unsetenv("ZINC_HOST_ARGMAX");
+        }
+        var sess = try Session.init(gpa, &model, null);
+        defer sess.deinit();
+        sess.st.gpu = gpu;
+        sess.st.dev = dev;
+        sess.st.trunk = dev;
+        runs[@intFromBool(host)] = try sess.generate(gpa, &prompt, 32, null, .{});
+    }
+    defer gpa.free(runs[0]);
+    defer gpa.free(runs[1]);
+    try testing.expect(runs[0].len >= 4);
+    try testing.expectEqualSlices(u32, runs[0], runs[1]);
+    try testing.expectEqualSlices(u32, want[0..runs[0].len], runs[0]);
+
+    // Fallback: the trunk vanishes after the first token (stepArgmax null):
+    // full rows from there, same tokens (no stale next_id).
+    _ = unsetenv("ZINC_HOST_ARGMAX");
+    {
+        const Drop = struct {
+            sess: *Session,
+            list: std.ArrayList(u32) = .empty,
+            fn on(c: *@This(), id: u32) anyerror!void {
+                try c.list.append(testing.allocator, id);
+                if (c.list.items.len == 1) c.sess.st.dev = null; // no trunk at the first step
+            }
+        };
+        var sess = try Session.init(gpa, &model, null);
+        defer sess.deinit();
+        sess.st.gpu = gpu;
+        sess.st.dev = dev;
+        sess.st.trunk = dev;
+        var drop: Drop = .{ .sess = &sess };
+        defer drop.list.deinit(gpa);
+        _ = try sess.generateStream(gpa, &prompt, 32, null, .{}, &drop, Drop.on);
+        try testing.expect(drop.list.items.len >= 4);
+        try testing.expectEqualSlices(u32, want[0..drop.list.items.len], drop.list.items);
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "prefill with the GDN recurrence on the GPU matches the CPU prefill" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
@@ -365,6 +628,19 @@ test "int8 weights times int8 activations (dp4a) stay within rounding of the CPU
         const got = try a.alloc(f32, rows);
         try gpu.get(got, dy);
         for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.03 * norm);
+        // exact oracle: the GPU's own activation codes, weights as uploadQ8 stores them
+        const sl = gpu.xslot(dx, cols).?;
+        const xqb = try a.alloc(f32, cols / 4);
+        try gpu.get(xqb, sl.xq);
+        const xq: []const i8 = @ptrCast(xqb);
+        const xs = try a.alloc(f32, cols / 64);
+        try gpu.get(xs, sl.xs);
+        const wb = try Q8Oracle.weightBytes(a, m);
+        const rb = Gpu.q8RowBytes(cols);
+        for (0..rows) |r| {
+            const o = Q8Oracle.dot(wb[r * rb ..][0..rb], xq, xs, cols);
+            try expectOracle(got[r], o.v, cols / 64, o.mag);
+        }
     }
     try testing.expect(!gpu.failed);
 }
@@ -512,7 +788,28 @@ const GdnIn = struct {
         var p_prep = [_]?*anyopaque{ &pq, &cdu, &kd, &pa, &pb, &pe, &pd, &scr, &rep, &nvu, &nn };
         var p_state = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &scr, &po, &rep, &nvu, &nn };
         var p_out = [_]?*anyopaque{ &pq, &cdu, &kd, &pz, &pw, &scr, &po, &rep, &nvu, &eps, &gsl, &nn };
-        const f = [_]hal.Func{ try gpu.func("k_gdn_head_n128"), try gpu.func("k_gdn_prep"), try gpu.func("k_gdn_state"), try gpu.func("k_gdn_out") };
+        const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        var st_120 = false;
+        const kc = if (use_tc) blk: {
+            if (hal.vulkan()) {
+                const p = gpu.func("k_gdn_prep_tc") catch break :blk null;
+                const st_f = gpu.func("k_gdn_state_tc") catch break :blk null;
+                const o_f = gpu.func("k_gdn_out_tc") catch break :blk null;
+                break :blk [3]hal.Func{ p, st_f, o_f };
+            }
+            const p = try gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
+            const st120 = try gpu.func120("k_gdn_state_tc120");
+            const st_f = st120 orelse (try gpu.func80("k_gdn_state_tc80") orelse break :blk null);
+            const o_f = try gpu.func80("k_gdn_out_tc80") orelse break :blk null;
+            st_120 = st120 != null;
+            break :blk [3]hal.Func{ p, st_f, o_f };
+        } else null;
+        const f = [_]hal.Func{
+            try gpu.func("k_gdn_head_n128"),
+            if (kc) |k| k[0] else try gpu.func("k_gdn_prep"),
+            if (kc) |k| k[1] else try gpu.func("k_gdn_state"),
+            if (kc) |k| k[2] else try gpu.func("k_gdn_out"),
+        };
         const nvg: u32 = @intCast(g.nv);
         const ncg: u32 = @intCast(nch);
         var t0: u64 = 0;
@@ -523,7 +820,7 @@ const GdnIn = struct {
             }
             if (chunked) {
                 try gpu.launch(f[1], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_prep);
-                try gpu.launch(f[2], .{ nvg, 4, 1 }, .{ 256, 1, 1 }, 0, &p_state);
+                try gpu.launch(f[2], .{ nvg, 4, 1 }, .{ 256, 1, 1 }, if (st_120) 41472 else 0, &p_state);
                 try gpu.launch(f[3], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_out);
             } else try gpu.launch(f[0], .{ nvg, 1, 1 }, .{ 128, 1, 1 }, 0, &p_seq);
         }
@@ -558,9 +855,244 @@ test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged len
         var es: f32 = 0;
         for (o[0], o[1]) |x, y| eo = @max(eo, @abs(x - y) / (1 + @abs(x)));
         for (s[0], s[1]) |x, y| es = @max(es, @abs(x - y) / (1 + @abs(x)));
-        if (std.c.getenv("ZINC_GDN_BENCH") != null) std.debug.print("GDN chunkwise {d} tokens, {d} heads, {s}: out {e:.2} state {e:.2}\n", .{ n, cs.nv, @tagName(cs.kind), eo, es });
+        if (libc.getenv("ZINC_GDN_BENCH") != null) std.debug.print("GDN chunkwise {d} tokens, {d} heads, {s}: out {e:.2} state {e:.2}\n", .{ n, cs.nv, @tagName(cs.kind), eo, es });
         for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
         for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+    }
+}
+
+test "gdnRun with ZINC_GDN_CONV2D on and off gives identical bits" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6e6);
+    const r = prng.random();
+    const devstep = model_zig.devstep;
+    const c = .{ .num_k_heads = 2, .k_head_dim = 128, .num_v_heads = 4, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const n = 200;
+    const vd = 4 * 128;
+    const cd = 2 * 2 * 128 + vd;
+    var bufs: [12]hal.DevPtr = @splat(0);
+    defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+    const host = [_][]f32{
+        try gdnFill(a, r, 4 * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1), try gdnFill(a, r, cd * 4, 0.5),
+        try gdnFill(a, r, 4, 0.5),              try gdnFill(a, r, 4, 0.5),    try gdnFill(a, r, 128, 1),
+        try gdnFill(a, r, n * cd, 1),           try gdnFill(a, r, n * vd, 1), try gdnFill(a, r, n * 4, 1),
+        try gdnFill(a, r, n * 4, 1),
+    };
+    for (host[3]) |*x| x.* = @abs(x.*);
+    for (host, 0..) |v, i| {
+        bufs[i] = try gpu.allocF32(v.len);
+        try gpu.put(bufs[i], v);
+    }
+    bufs[10] = try gpu.allocF32(n * vd);
+    bufs[11] = try gpu.allocF32(n * cd);
+    var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){.{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] }};
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.gdn = &gds;
+    d.gdn_on_dev = false;
+    d.kn = null;
+    d.k128 = null;
+    d.kc = null;
+    d.scr = 0;
+    d.scr_cap = 0;
+    d.gdn_regs = false;
+    defer if (d.scr != 0) gpu.freeDev(d.scr);
+    var o: [2][]f32 = undefined;
+    var s: [2][]f32 = undefined;
+    for (0..2) |w| {
+        d.gdn_conv2d_on = w == 1;
+        d.k_gdn_conv2d = null;
+        d.k_gdn_conv2d_off = false;
+        const gs = .{ .s = try a.dupe(f32, host[0]), .hist = try a.dupe(f32, host[1]) };
+        try d.gdnRun(c, 0, gs, n, bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11]);
+        o[w] = try a.alloc(f32, n * vd);
+        try gpu.get(o[w], bufs[10]);
+        s[w] = gs.s;
+    }
+    try testing.expectEqualSlices(u32, @ptrCast(o[0]), @ptrCast(o[1]));
+    try testing.expectEqualSlices(u32, @ptrCast(s[0]), @ptrCast(s[1]));
+    try testing.expect(!gpu.failed);
+}
+
+test "gdnRun default does not pick the TF32 tc80 kernels (PR75 afd1918d)" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (gpu.func80("k_gdn_prep_tc80") catch null == null) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6e8);
+    const r = prng.random();
+    const devstep = model_zig.devstep;
+    const c = .{ .num_k_heads = 2, .k_head_dim = 128, .num_v_heads = 4, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const n = 200;
+    const vd = 4 * 128;
+    const cd = 2 * 2 * 128 + vd;
+    var bufs: [12]hal.DevPtr = @splat(0);
+    defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+    const host = [_][]f32{
+        try gdnFill(a, r, 4 * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1), try gdnFill(a, r, cd * 4, 0.5),
+        try gdnFill(a, r, 4, 0.5),              try gdnFill(a, r, 4, 0.5),    try gdnFill(a, r, 128, 1),
+        try gdnFill(a, r, n * cd, 1),           try gdnFill(a, r, n * vd, 1), try gdnFill(a, r, n * 4, 1),
+        try gdnFill(a, r, n * 4, 1),
+    };
+    for (host, 0..) |v, i| {
+        bufs[i] = try gpu.allocF32(v.len);
+        try gpu.put(bufs[i], v);
+    }
+    bufs[10] = try gpu.allocF32(n * vd);
+    bufs[11] = try gpu.allocF32(n * cd);
+    var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){
+        .{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] },
+    };
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.gdn = &gds;
+    d.gdn_on_dev = false;
+    d.kn = null;
+    d.k128 = null;
+    d.kc = null;
+    d.scr = 0;
+    d.scr_cap = 0;
+    d.gdn_regs = false;
+    defer if (d.scr != 0) gpu.freeDev(d.scr);
+    defer devstep.gdn_seq = false;
+    devstep.gdn_seq = false;
+    const gs = .{ .s = try a.dupe(f32, host[0]), .hist = try a.dupe(f32, host[1]) };
+    try d.gdnRun(c, 0, gs, n, bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11]);
+    try testing.expect(d.kc != null);
+    const kc = d.kc.?;
+    const tc_prep = (try gpu.func80("k_gdn_prep_tc80")).?;
+    try testing.expect(kc[0] != tc_prep);
+}
+
+test "gdnRun default (no ZINC_GDN_TC) matches the sequential FP32 recurrence (PR75 afd1918d)" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6e7);
+    const r = prng.random();
+    const devstep = model_zig.devstep;
+    const c = .{ .num_k_heads = 2, .k_head_dim = 128, .num_v_heads = 4, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const n = 512;
+    const vd = 4 * 128;
+    const cd = 2 * 2 * 128 + vd;
+    var bufs: [12]hal.DevPtr = @splat(0);
+    defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+    const host = [_][]f32{
+        try gdnFill(a, r, 4 * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1), try gdnFill(a, r, cd * 4, 0.5),
+        try gdnFill(a, r, 4, 0.5),              try gdnFill(a, r, 4, 0.5),    try gdnFill(a, r, 128, 1),
+        try gdnFill(a, r, n * cd, 1),           try gdnFill(a, r, n * vd, 1), try gdnFill(a, r, n * 4, 1),
+        try gdnFill(a, r, n * 4, 1),
+    };
+    for (host[3]) |*x| x.* = @abs(x.*);
+    for (host, 0..) |v, i| {
+        bufs[i] = try gpu.allocF32(v.len);
+        try gpu.put(bufs[i], v);
+    }
+    bufs[10] = try gpu.allocF32(n * vd);
+    bufs[11] = try gpu.allocF32(n * cd);
+    var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){
+        .{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] },
+    };
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.gdn = &gds;
+    d.gdn_on_dev = false;
+    d.kn = null;
+    d.k128 = null;
+    d.kc = null;
+    d.scr = 0;
+    d.scr_cap = 0;
+    d.gdn_regs = false;
+    defer if (d.scr != 0) gpu.freeDev(d.scr);
+    defer devstep.gdn_seq = false;
+    var o: [2][]f32 = undefined;
+    var s: [2][]f32 = undefined;
+    for (0..2) |w| {
+        devstep.gdn_seq = w == 0;
+        const gs = .{ .s = try a.dupe(f32, host[0]), .hist = try a.dupe(f32, host[1]) };
+        try d.gdnRun(c, 0, gs, n, bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11]);
+        o[w] = try a.alloc(f32, n * vd);
+        try gpu.get(o[w], bufs[10]);
+        s[w] = gs.s;
+    }
+    try testing.expect(d.scr != 0);
+    for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+    for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+}
+
+test "k_df_attn over a 2049-key row matches the CPU attention" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hd = 32;
+    const nk = 2048;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    const qh = try gdnFill(a, r, hd, 1);
+    const kbh = try gdnFill(a, r, hd, 1);
+    const vbh = try gdnFill(a, r, hd, 1);
+    const krh = try gdnFill(a, r, nk * hd, 1);
+    const vrh = try gdnFill(a, r, nk * hd, 1);
+    var q = try gpu.allocF32(hd);
+    defer gpu.freeDev(q);
+    var kb = try gpu.allocF32(hd);
+    defer gpu.freeDev(kb);
+    var vb = try gpu.allocF32(hd);
+    defer gpu.freeDev(vb);
+    var kr = try gpu.allocF32(nk * hd);
+    defer gpu.freeDev(kr);
+    var vr = try gpu.allocF32(nk * hd);
+    defer gpu.freeDev(vr);
+    var out = try gpu.allocF32(hd);
+    defer gpu.freeDev(out);
+    try gpu.put(q, qh);
+    try gpu.put(kb, kbh);
+    try gpu.put(vb, vbh);
+    try gpu.put(kr, krh);
+    try gpu.put(vr, vrh);
+    var nh: u32 = 1;
+    var nkv: u32 = 1;
+    var hdu: u32 = @intCast(hd);
+    var pp: u32 = @intCast(nk);
+    var lo: u32 = 0;
+    var sl: u32 = @intCast(nk);
+    var w: u32 = 0;
+    var bb: u32 = 1;
+    var causal: u32 = 0;
+    var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var pa = [_]?*anyopaque{ &q, &kb, &vb, &kr, &vr, &out, &nh, &nkv, &hdu, &pp, &lo, &sl, &w, &bb, &causal, &scale };
+    try gpu.launch(try gpu.func("k_df_attn"), .{ 1, 1, 1 }, .{ 32, 1, 1 }, if (hal.vulkan()) 0 else @as(u32, @intCast((nk + 1) * 4)), &pa);
+    const got = try a.alloc(f32, hd);
+    try gpu.get(got, out);
+    // CPU oracle over nk context keys plus the one block key (causal=0): 2049 > the 1024 tile
+    var mx: f32 = -std.math.inf(f32);
+    var sc = try a.alloc(f32, nk + 1);
+    for (0..nk + 1) |j| {
+        const k = if (j < nk) krh[j * hd ..][0..hd] else kbh;
+        var sv: f32 = 0;
+        for (qh, k) |x, y| sv += x * y;
+        sc[j] = sv * scale;
+        mx = @max(mx, sc[j]);
+    }
+    var sum: f32 = 0;
+    for (sc) |*x| {
+        x.* = @exp(x.* - mx);
+        sum += x.*;
+    }
+    for (0..hd) |d| {
+        var acc: f32 = 0;
+        for (0..nk + 1) |j| acc += sc[j] * (if (j < nk) vrh[j * hd + d] else vbh[d]);
+        try testing.expectApproxEqAbs(acc / sum, got[d], 1e-4 * (1 + @abs(acc / sum)));
     }
 }
 
@@ -620,7 +1152,7 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
 }
 
 test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512, 2048 and 4096 tokens, 32 heads" {
-    if (std.c.getenv("ZINC_GDN_BENCH") == null) return error.SkipZigTest;
+    if (libc.getenv("ZINC_GDN_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -750,10 +1282,48 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
                 const dy = try gpu.allocF32(n * rows);
                 defer gpu.freeDev(dy);
                 try gpu.put(dx, x);
+                gpu.bq_of = @splat(0); // so the oracle below reads only a copy this launch made
                 try gpu.mmDev(m, n, dx, dy);
                 const got = try a.alloc(f32, n * rows);
                 try gpu.get(got, dy);
                 for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.03 * norm);
+                // exact oracle; small n goes through the skinny kernel (float
+                // activations: oracle from x itself), the GEMM quantizes x to bq/bs
+                const wb = try Q8Oracle.weightBytes(a, m);
+                const rb = Gpu.q8RowBytes(cols);
+                if (gpu.bq_of[0] == dx and gpu.bq_of[1] == cols and gpu.bq_of[2] == n and gpu.bq_of[3] == 0) {
+                    // the launch quantized x to bq/bs (skinny q8q8 or the GEMM)
+                    const xqb = try a.alloc(f32, n * cols / 4);
+                    try gpu.get(xqb, gpu.bq);
+                    const xq: []const i8 = @ptrCast(xqb);
+                    const xs = try a.alloc(f32, n * (cols / 64));
+                    try gpu.get(xs, gpu.bs);
+                    for (0..n) |t| for (0..rows) |r| {
+                        const wrow = wb[r * rb ..][0..rb];
+                        // skinny (n <= 16) splits each group into 16-chunks and
+                        // warp-trees them; the GEMM sums whole groups in order
+                        const o: Q8Oracle.Res = if (n <= 16) Q8Oracle.dotChunks(wrow, xq[t * cols ..][0..cols], xs[t * (cols / 64) ..][0 .. cols / 64], cols, if (rows >= 1024) 32 else 256) else Q8Oracle.dot(wrow, xq[t * cols ..][0..cols], xs[t * (cols / 64) ..][0 .. cols / 64], cols);
+                        try expectOracle(got[t * rows + r], o.v, cols / 64, o.mag);
+                    };
+                } else if (gpu.bq_of[0] == dx and gpu.bq_of[1] == cols and gpu.bq_of[2] == n and gpu.bq_of[3] == 1) {
+                    // F16 activations (bf16 tc path): codes are f16 pairs, scale per token
+                    const xhb = try a.alloc(f32, n * cols / 2);
+                    try gpu.get(xhb, gpu.bq);
+                    const xh: []const f16 = @ptrCast(xhb);
+                    // F16 activations: the same-chunk float dot over the f16 codes
+                    const xf = try a.alloc(f32, n * cols);
+                    for (xh, 0..) |h, i| xf[i] = @floatCast(h);
+                    for (0..n) |t| for (0..rows) |r| {
+                        const o = Q8Oracle.dotF(wb[r * rb ..][0..rb], xf[t * cols ..][0..cols], cols);
+                        try expectOracle(got[t * rows + r], o.v, cols / 64, o.mag);
+                    };
+                } else {
+                    // float activations (mmw/mmb_q8): per 16-chunk, wscale * sum(w_i8 * x)
+                    for (0..n) |t| for (0..rows) |r| {
+                        const o = Q8Oracle.dotF(wb[r * rb ..][0..rb], x[t * cols ..][0..cols], cols);
+                        try expectOracle(got[t * rows + r], o.v, cols / 64, o.mag);
+                    };
+                }
             }
         }
     }
@@ -952,6 +1522,23 @@ test "matrices uploaded as a group run as one and match the CPU; ungrouped ones 
         const got = try a.alloc(f32, total);
         try gpu.get(got, dy);
         for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.02 * norm);
+        // exact oracle on the GPU's own activation codes (xq/xs made by quantX)
+        const sl = gpu.xslot(dx, cols).?;
+        const xqb = try a.alloc(f32, cols / 4);
+        try gpu.get(xqb, sl.xq);
+        const xq: []const i8 = @ptrCast(xqb);
+        const xs = try a.alloc(f32, cols / 64);
+        try gpu.get(xs, sl.xs);
+        var at2: usize = 0;
+        for (ms) |m| {
+            const wb = try Q8Oracle.weightBytes(a, m);
+            const rb = Gpu.q8RowBytes(cols);
+            for (0..m.rows) |r| {
+                const o = Q8Oracle.dot(wb[r * rb ..][0..rb], xq, xs, cols);
+                try expectOracle(got[at2 + r], o.v, cols / 64, o.mag);
+            }
+            at2 += m.rows;
+        }
     }
     try testing.expect(!gpu.failed);
 }
@@ -1201,6 +1788,7 @@ test "decode GDN with conv, head and int8 copy in one launch matches the separat
     const q0: []const i8 = @ptrCast(out[0][3]);
     const q1: []const i8 = @ptrCast(out[1][3]);
     for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
+    try expectQ8Bias(q0, q1);
 }
 
 /// Just what Dev.addInto and normStreams need at the real model's shape (H 2048, 4 streams).
@@ -1267,11 +1855,65 @@ test "a streams update and the next norm in one launch match the separate launch
         const q0: []const i8 = @ptrCast(out[0][2]);
         const q1: []const i8 = @ptrCast(out[1][2]);
         for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
+        try expectQ8Bias(q0, q1);
     }
 }
 
+test "k_group_rms_q at group 2048 keeps the loop path's bits by default" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xadd6);
+    const H = 2048;
+    const xh = try a.alloc(f32, H);
+    const wh = try gdnFill(a, prng.random(), H, 1);
+    const xp = try gpu.allocF32(H);
+    defer gpu.freeDev(xp);
+    const wp = try gpu.allocF32(H);
+    defer gpu.freeDev(wp);
+    try gpu.put(wp, wh);
+    const outq = try gpu.allocF32(H);
+    defer gpu.freeDev(outq);
+    const outr = try gpu.allocF32(H);
+    defer gpu.freeDev(outr);
+    const sl = (try gpu.slotFor(outq, H)) orelse return error.SkipZigTest;
+    var eps: f32 = 1e-6;
+    var group: u32 = H;
+    var wmod: u32 = 1;
+    var ndiff: usize = 0;
+    for (0..64) |trial| {
+        _ = trial;
+        for (xh) |*v| v.* = prng.random().float(f32) * 2 - 1;
+        try gpu.put(xp, xh);
+        var px = xp;
+        var pw = wp;
+        var pq = outq;
+        var pxq = sl.xq;
+        var pxs = sl.xs;
+        var fast: u32 = 0;
+        var p1 = [_]?*anyopaque{ &px, &pw, &pq, &pxq, &pxs, &group, &eps, &wmod, &fast };
+        try gpu.launch(try gpu.func("k_group_rms_q"), .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+        var por = outr;
+        var p2 = [_]?*anyopaque{ &px, &pw, &por, &group, &eps, &wmod };
+        try gpu.launch(try gpu.func("k_group_rms"), .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
+        try gpu.segEnd();
+        const got = try a.alloc(f32, 2 * H);
+        defer a.free(got);
+        try gpu.get(got[0..H], outq);
+        try gpu.get(got[H..], outr);
+        for (got[0..H], got[H..]) |x, y| {
+            if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) ndiff += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ndiff);
+    try testing.expect(!gpu.failed);
+}
+
 test "ZINC_FUSE_BENCH=1: time the fused decode GDN and layer-boundary launches" {
-    if (std.c.getenv("ZINC_FUSE_BENCH") == null) return error.SkipZigTest;
+    if (libc.getenv("ZINC_FUSE_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     gpu.act8 = true;
@@ -1504,7 +2146,10 @@ test "GPU indexer scores and top groups are the CPU's, bit for bit, ties include
         .{ .ih = 4, .D = 128, .kb = 512, .ng = 513 },
         .{ .ih = 4, .D = 128, .kb = 512, .ng = 1531 },
         .{ .ih = 4, .D = 128, .kb = 512, .ng = 6000 },
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 16384 }, // two top-k levels from here
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 70001 }, // a ragged last block
         .{ .ih = 3, .D = 16, .kb = 2, .ng = 41 }, // the tiny model's shape
+        .{ .ih = 3, .D = 16, .kb = 2, .ng = 20000 },
     }) |cs| {
         const m: attn_dev.Dims = .{ .nh = 2, .nkv = 1, .hd = 32, .rot = 8, .ih = cs.ih, .D = cs.D, .gsz = 4, .kb = cs.kb, .eps = 1e-6 };
         const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
@@ -1680,7 +2325,7 @@ test "the GPU attention core at the real shapes: prep to the bit, output within 
         const n_vis = m.kb * m.gsz + n_tok - ts;
         const w = try ar.alloc(f32, m.nh * n_vis);
         const want = try ar.alloc(f32, qd);
-        attn.attend(attn.Paged(u16), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+        attn.attend(attn.Paged(u16, .bf16), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
         for (0..m.nh) |h| for (0..m.hd) |i| {
             want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
         };
@@ -1709,7 +2354,7 @@ test "the GPU attention core at the real shapes: prep to the bit, output within 
 }
 
 test "ZINC_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU and CPU" {
-    if (std.c.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
+    if (libc.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -1791,7 +2436,7 @@ test "ZINC_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU 
             for (0..20) |_| {
                 indexer.scoreGroups(pool, proj[2 * m.nh * m.hd + 2 * kvd ..][0 .. m.ih * m.D], .of(&gr, m.D), m.ih, m.D, scores);
                 math.selectTopK(scores, sel);
-                attn.attend(attn.Paged(u16), .of(&kr, &kr, m.nkv, m.hd), &c, pool, sel, n, n, proj[0 .. m.nh * m.hd], w, n_vis, &ao);
+                attn.attend(attn.Paged(u16, .bf16), .of(&kr, &kr, m.nkv, m.hd), &c, pool, sel, n, n, proj[0 .. m.nh * m.hd], w, n_vis, &ao);
             }
             c_ms = @min(c_ms, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / 20);
         }
@@ -1823,6 +2468,75 @@ test "a dropped matrix is forgotten: a new one at its address goes up afresh" {
 test "prefill routes on the GPU only up to 32 experts a token (ad_route's room)" {
     const pd = @import("prefill_dev.zig");
     try testing.expect(pd.gpuRoutes(32) and !pd.gpuRoutes(33));
+}
+
+test "k_route_rows: every row's table and weights are the bytes n k_route launches write" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.metal) return error.SkipZigTest; // k_route_rows has no Metal twin yet
+    const max_n = 8;
+    const E = 256;
+    const k = 8;
+    var prng = std.Random.DefaultPrng.init(0x51);
+    const r = prng.random();
+    const a = testing.allocator;
+    const l = try a.alloc(f32, max_n * E);
+    defer a.free(l);
+    for (l, 0..) |*v, i| v.* = switch (i / E) {
+        1 => 0.25, // a row of all-equal values
+        2 => @floatFromInt((i % E) % 7), // many exact ties
+        else => r.floatNorm(f32) * 2,
+    };
+    l[3 * E + 5] = l[3 * E + 11]; // an exact tie in a random row
+    const dl = try gpu.allocF32(max_n * E);
+    defer gpu.freeDev(dl);
+    try gpu.put(dl, l);
+    // one row's worth a launch into these, n rows at once into those
+    const tab1 = try gpu.allocF32(max_n * (1 + k));
+    defer gpu.freeDev(tab1);
+    const w1 = try gpu.allocF32(max_n * k);
+    defer gpu.freeDev(w1);
+    const tab2 = try gpu.allocF32(max_n * (1 + k));
+    defer gpu.freeDev(tab2);
+    const w2 = try gpu.allocF32(max_n * k);
+    defer gpu.freeDev(w2);
+    const got1 = try a.alloc(f32, max_n * (1 + k));
+    defer a.free(got1);
+    const got2 = try a.alloc(f32, max_n * (1 + k));
+    defer a.free(got2);
+    const gw1 = try a.alloc(f32, max_n * k);
+    defer a.free(gw1);
+    const gw2 = try a.alloc(f32, max_n * k);
+    defer a.free(gw2);
+    for ([_]bool{ true, false }) |norm| {
+        for (1..max_n + 1) |n| {
+            for (0..n) |row| { // the old path: n launches, each at its row's place
+                var pl = dl + row * E * 4;
+                var Eu: u32 = E;
+                var ku: u32 = k;
+                var nu: u32 = @intFromBool(norm);
+                var pt = tab1 + row * (1 + k) * 4;
+                var pw = w1 + row * k * 4;
+                var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &pt, &pw };
+                try gpu.launch(try gpu.func("k_route"), .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+            }
+            var pl = dl;
+            var Eu: u32 = E;
+            var ku: u32 = k;
+            var nu: u32 = @intFromBool(norm);
+            var pt = tab2;
+            var pw = w2;
+            var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &pt, &pw };
+            try gpu.launch(try gpu.func("k_route_rows"), .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+            try gpu.get(got1, tab1);
+            try gpu.get(got2, tab2);
+            try gpu.get(gw1, w1);
+            try gpu.get(gw2, w2);
+            try testing.expectEqualSlices(u32, @ptrCast(got1[0 .. n * (1 + k)]), @ptrCast(got2[0 .. n * (1 + k)]));
+            try testing.expectEqualSlices(u32, @ptrCast(gw1[0 .. n * k]), @ptrCast(gw2[0 .. n * k]));
+        }
+    }
+    try testing.expect(!gpu.failed);
 }
 
 test "k_route_n: moe.route's experts and weights for every token, bit for bit" {
@@ -1866,4 +2580,356 @@ test "k_route_n: moe.route's experts and weights for every token, bit for bit" {
         }
     }
     try testing.expect(!gpu.failed);
+}
+
+test "k_route_t: a round's rows routed into runOn's tables, moe.route's choice bit for bit" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan()) return error.SkipZigTest; // (CUDA only)
+    const moe = @import("moe.zig");
+    const n = 16;
+    const E = 256;
+    const k = 8;
+    const ts = 9; // [count | slots]: 1 + xcache.max_hits
+    var prng = std.Random.DefaultPrng.init(0x41);
+    const r = prng.random();
+    var l: [n * E]f32 = undefined;
+    for (&l, 0..) |*v, i| v.* = if (i % 97 == 3) 0.5 else r.floatNorm(f32) * 2;
+    var got: [n * ts + n * k]f32 = undefined;
+    const dl = try gpu.allocF32(n * E);
+    defer gpu.freeDev(dl);
+    const dt = try gpu.allocF32(got.len);
+    defer gpu.freeDev(dt);
+    try gpu.put(dl, &l);
+    for ([_]bool{ true, false }) |norm| {
+        var c: @import("config.zig").Config = undefined;
+        c.norm_topk_prob = norm;
+        var pl = dl;
+        var Eu: u32 = E;
+        var ku: u32 = k;
+        var nu: u32 = @intFromBool(norm);
+        var pt = dt;
+        var pw = dt + 4 * n * ts;
+        var tsu: u32 = ts;
+        var wsu: u32 = k;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &pt, &pw, &tsu, &wsu };
+        try gpu.launch(try gpu.func("k_route_t"), .{ n, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(&got, dt);
+        const tab: []const u32 = @ptrCast(got[0 .. n * ts]);
+        for (0..n) |t| {
+            var sel: [k]u32 = undefined;
+            var w: [k]f32 = undefined;
+            moe.route(&c, l[t * E ..][0..E], &sel, &w);
+            try testing.expectEqual(@as(u32, k), tab[t * ts]);
+            try testing.expectEqualSlices(u32, &sel, tab[t * ts + 1 ..][0..k]);
+            try testing.expectEqualSlices(f32, &w, got[n * ts + t * k ..][0..k]);
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "ktune: deinit after tuning with no cache file (cold HOME) is clean" {
+    // `zn tune` on a fresh machine: ktLoad finds no file, kt_arena stays
+    // uninitialised, and deinit must not tear it down (rc 134 in the field).
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    var home0: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    @memcpy(home0[0..home.len], home);
+    home0[home.len] = 0;
+    const prev = libc.getenv("HOME");
+    const prev_dup: ?[]u8 = if (prev) |p| blk: {
+        const src = std.mem.span(p);
+        const s = try testing.allocator.alloc(u8, src.len + 1);
+        @memcpy(s[0..src.len], src);
+        s[src.len] = 0;
+        break :blk s;
+    } else null;
+    defer if (prev_dup) |p| testing.allocator.free(p);
+    defer {
+        if (prev_dup) |p| _ = setenv("HOME", p.ptr[0 .. p.len - 1 :0], 1) else _ = unsetenv("HOME");
+    }
+    _ = setenv("HOME", home0[0..home.len :0], 1);
+    _ = unsetenv("ZINC_TUNE");
+    const gpu = try gpuOrSkip();
+    gpu.act8 = true;
+    const mem = @import("../mem/mem.zig");
+    const un0 = mem.vram.getPtrConst(.untagged).taken.load(.monotonic);
+    const sc0 = mem.vram.getPtrConst(.scratch).taken.load(.monotonic);
+    _ = try gpu.ktTuneAll(&descr.qwen4_35b_a3b);
+    try testing.expect(gpu.kt_file.entries.len > 0);
+    // the ledger: the trials' buffers are scratch, none untagged
+    try testing.expectEqual(un0, mem.vram.getPtrConst(.untagged).taken.load(.monotonic));
+    try testing.expect(mem.vram.getPtrConst(.scratch).taken.load(.monotonic) > sc0);
+    gpu.deinit(); // (the crash site: kt_arena was never initialised)
+}
+
+test "ktune: the tuner picks among real variants; picks match the reference bit for bit" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    defer gpu.dropSlots();
+    const picked = try gpu.ktTuneAll(&descr.qwen4_35b_a3b);
+    try testing.expect(gpu.kt_file.entries.len > 0); // it timed and recorded picks
+    _ = picked;
+    // every picked shape still computes bit for bit what the generic kernel gives
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x177);
+    const rnd = prng.random();
+    for (gpu.kt_file.entries) |e| {
+        if (!std.mem.eql(u8, e.kind, "mv")) continue;
+        const rows: usize = e.rows;
+        const cols: usize = e.cols;
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.1);
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.uploadQ8(m);
+        defer gpu.drop(m);
+        const xh = try a.alloc(f32, cols);
+        for (xh) |*v| v.* = rnd.floatNorm(f32);
+        const dx = try gpu.allocF32(cols);
+        defer gpu.freeDev(dx);
+        const dy = try gpu.allocF32(rows);
+        defer gpu.freeDev(dy);
+        try gpu.put(dx, xh);
+        try gpu.quantX(dx, cols);
+        const want = try a.alloc(f32, rows);
+        const got = try a.alloc(f32, rows);
+        gpu.spec.off = true;
+        try gpu.mvDev(m, dx, dy);
+        try gpu.get(want, dy);
+        gpu.spec.off = false;
+        gpu.spec.tuned.clearRetainingCapacity();
+        gpu.spec.max_rw = 4; // the cached pick must win over the heuristic cap
+        try gpu.mvDev(m, dx, dy);
+        try gpu.get(got, dy);
+        for (want, got) |w, g| try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "mvDev without an int8 slot under a tuned RW pick computes the generic result" {
+    // Regression (bench round/step rounds fault): mvHit's tuned-RW branch launched the
+    // 5-param mvs_q8q8 kernel with 4 float-x params when no xslot existed. Drop the
+    // slots and force a pick: must either take the generic path or a correct launch.
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    gpu.dropSlots();
+    gpu.ktEnable();
+    gpu.kt_done.clearRetainingCapacity();
+    // Seed the cache with an RW=2 pick for this shape (the tuner may or may not pick
+    // it live; the bug is in the branch that consumes it, not the tuner's taste).
+    const seeded = try testing.allocator.alloc(ktune.Entry, gpu.kt_file.entries.len + 1);
+    defer testing.allocator.free(seeded);
+    @memcpy(seeded[0 .. seeded.len - 1], gpu.kt_file.entries);
+    seeded[seeded.len - 1] = .{ .kind = "mv", .fmt = "q8q8", .rows = 12352, .cols = 2048, .choice = 2, .ns_per = 1 };
+    const keep_entries = gpu.kt_file.entries;
+    gpu.kt_file.entries = seeded;
+    defer gpu.kt_file.entries = keep_entries;
+    const rows: usize = 12352;
+    const cols: usize = 2048;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.1);
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ8(m);
+    defer gpu.drop(m);
+    const xh = try a.alloc(f32, cols);
+    for (xh) |*v| v.* = rnd.floatNorm(f32);
+    const dx = try gpu.allocF32(cols);
+    defer gpu.freeDev(dx);
+    const dy = try gpu.allocF32(rows);
+    defer gpu.freeDev(dy);
+    try gpu.put(dx, xh);
+    // reference: generic kernels (spec and tune off), no slot
+    gpu.spec.off = true;
+    gpu.kt_off = true;
+    gpu.dropSlots();
+    try gpu.mvDev(m, dx, dy);
+    const want = try a.alloc(f32, rows);
+    try gpu.get(want, dy);
+    // tuned pick live, still no slot. With no xslot, mvHit must take the generic
+    // float-x kernel; the tune cache above holds an RW=2 pick for this shape.
+    gpu.spec.off = false;
+    gpu.kt_off = false;
+    gpu.spec.max_rw = 4;
+    gpu.graphs_on = hal.Backend.graphsAvailable(); // as devstep runs: the mis-launch faults in a capture
+    defer gpu.segAbort();
+    defer gpu.graphs_on = false;
+    gpu.dropSlots();
+    gpu.dropSlots();
+    gpu.stepBegin();
+    try gpu.mvDev(m, dx, dy);
+    try gpu.segEnd();
+    try gpu.mvDev(m, dx, dy); // a second segment, replayed: the recorded launch runs again
+    try gpu.segEnd();
+    const got = try a.alloc(f32, rows);
+    try gpu.get(got, dy);
+    for (want, got) |w, g| try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    try testing.expect(!gpu.failed);
+}
+
+test "hal.DevInfo peak bandwidth is memory clock x bus width, double data rate" {
+    // 3070 Ti: 9501 MHz effective x 256 bit = 608 GB/s (GDDR6 is double data rate:
+    // the reported clock is the effective rate, so peak = clock_khz * bus_bits / 8e6).
+    var info: hal.DevInfo = std.mem.zeroes(hal.DevInfo);
+    info.mem_clock_khz = 9_501_000;
+    info.mem_bus_bits = 256;
+    try testing.expectEqual(@as(f64, 608.064), info.peakGbs().?);
+    info.mem_clock_khz = 0;
+    try testing.expect(info.peakGbs() == null);
+    info.mem_clock_khz = 9_501_000;
+    info.mem_bus_bits = 0;
+    try testing.expect(info.peakGbs() == null);
+}
+
+test "autotune inside an open graph segment does not sync the capturing stream" {
+    // A first-use shape's tune syncs the stream; inside a capture that invalidates it
+    // (900/901) and the whole step fails. Tuning must defer: no sync, no pick.
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    gpu.ktEnable();
+    gpu.kt_done.clearRetainingCapacity();
+    if (!hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x177);
+    const rnd = prng.random();
+    // a shape with no cached pick on this machine (any cached pick returns early)
+    const rows: usize = 4096;
+    const cols: usize = 2048;
+    const keep_entries = gpu.kt_file.entries;
+    gpu.kt_file.entries = &.{};
+    defer gpu.kt_file.entries = keep_entries;
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.1);
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ8(m);
+    defer gpu.drop(m);
+    const hit = gpu_zig.Gpu.Hit{ .dev = gpu.find(m).?, .q8 = true, .gl = 6 };
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    defer gpu.segAbort();
+    gpu.stepBegin();
+    const k = try gpu.func("k_add");
+    const y = try gpu.allocF32(4);
+    defer gpu.freeDev(y);
+    var py = y;
+    var px = y;
+    var n: u32 = 4;
+    var params = [_]?*anyopaque{ &py, &px, &n };
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try testing.expectEqual(@as(@TypeOf(gpu.mode), .capturing), gpu.mode);
+    // inside the capture: the pick must come back empty without touching the stream
+    try testing.expect(gpu.ktMvPick(hit, .bf16, rows, cols, y) == null);
+    try testing.expectEqual(@as(@TypeOf(gpu.mode), .capturing), gpu.mode);
+    try gpu.segEnd();
+    try testing.expect(!gpu.failed);
+}
+
+test "Vulkan graph replay after its buffer is freed does not run" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!hal.vulkan() or !hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    const k = try gpu.func("k_add");
+    const x = try gpu.allocF32(4);
+    defer gpu.freeDev(x);
+    try gpu.put(x, &.{ 1, 2, 3, 4 });
+    const y = try gpu.allocF32(4);
+    var py = y;
+    var px = x;
+    var n: u32 = 4;
+    var params = [_]?*anyopaque{ &py, &px, &n };
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd(); // segment 0 captured: y += x
+    var got: [4]f32 = undefined;
+    try gpu.get(&got, y);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &got);
+    // A buffer free drops every recorded graph (its address may be recycled), so
+    // the next step re-records instead of replaying. Never relaunch with a freed
+    // pointer: even the fresh capture would fault the device (observed: the
+    // wait after it timed out x3 and the device was lost for the next test).
+    const z = try gpu.allocF32(4);
+    gpu.freeDev(z); // unrelated free: still drops the graph that baked y's address
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd();
+    try std.testing.expect(gpu.replays == 0);
+    try gpu.get(&got, y);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got); // re-recorded, ran on y
+    gpu.freeDev(y); // the segment referencing a freed buffer is gone, not replayable
+    try std.testing.expect(gpu.segs.items.len == 0);
+}
+
+test "a refused scratch grow is logged once and keeps the old scratch working" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    // one resident matrix; matvecs drive reserve() through runMany
+    const rows: usize = 64;
+    const cols: usize = 64;
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.upload(m);
+    defer gpu.drop(m);
+    const x = try a.alloc(f32, cols);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    const want = try a.alloc(f32, rows);
+    const got = try a.alloc(f32, rows);
+    mat.matvec(m, x, want);
+    try testing.expect(gpu.matvec(m, x, got));
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+    try testing.expect(gpu.cap > 0);
+    // Refuse the next grow: a bigger x (cols 128) needs reserve beyond cap. The
+    // old cap-sized scratch must survive (alloc-before-free) and the failure be
+    // logged once per site; the CPU path then still serves via matvecs=false.
+    const m2raw = try a.alloc(u16, rows * 128);
+    for (m2raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m2: Mat = .{ .enc = .bf16, .rows = rows, .cols = 128, .data = std.mem.sliceAsBytes(m2raw) };
+    try gpu.upload(m2);
+    defer gpu.drop(m2);
+    const x2 = try a.alloc(f32, 128);
+    for (x2) |*v| v.* = rnd.floatNorm(f32);
+    const got2 = try a.alloc(f32, rows);
+    const before = hal.growFails("gpu.reserve").n;
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 256; // refuse the 512-byte grow (the old 256-byte scratch fits)
+    const ok = gpu.matvec(m2, x2, got2);
+    hal.refuse_above = saved;
+    try testing.expect(!ok); // fell back for this matrix
+    try testing.expect(hal.growFails("gpu.reserve").n > before); // logged
+    try testing.expectEqual(@as(usize, 128), hal.growFails("gpu.reserve").last_bytes / 4);
+    // old scratch intact: a refused grow kept dx/dy/cap (alloc-before-free);
+    // the host path serves this call (matmats latched failed on the OOM, by
+    // design: one GPU failure ends GPU use for the process).
+    try testing.expect(gpu.dx != 0 and gpu.dy != 0 and gpu.cap >= 64);
+    @memset(got, 0);
+    mat.matvec(m, x, got);
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
 }

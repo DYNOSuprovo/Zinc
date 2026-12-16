@@ -1,6 +1,15 @@
 const std = @import("std");
 const config = @import("config.zig");
 const ExitCode = config.ExitCode;
+const ram_budget = @import("engine/ram_budget.zig");
+const placement = @import("engine/placement.zig");
+
+/// Smallest RAM the engine can run with (`--ram` below this is refused in load.zig);
+/// derived from the budget, ~3.3 GiB on the real model. Below the recommendation
+/// (20 GiB free) zn still runs -- with --lite / a smaller --ram budget.
+pub fn minRamBytes() u64 {
+    return ram_budget.minimum(placement.qwen4, .{});
+}
 
 pub const Tier = enum {
     l0_1m,
@@ -8,7 +17,7 @@ pub const Tier = enum {
     l0_512k,
     l1_512k,
     l2_512k,
-    l3_refuse,
+    l3_lite,
 
     pub fn label(self: Tier) []const u8 {
         return switch (self) {
@@ -17,7 +26,7 @@ pub const Tier = enum {
             .l0_512k => "L0-512K (512K ctx, 4-bit KV)",
             .l1_512k => "L1 (512K ctx, 4-bit KV, no engram cache)",
             .l2_512k => "L2 (512K ctx, 4-bit KV, 12.5 GiB pack)",
-            .l3_refuse => "none (L3)",
+            .l3_lite => "L3 (--lite: 256K ctx, 4-bit KV, 8 GiB pack)",
         };
     }
 };
@@ -40,7 +49,7 @@ pub fn probeTotalRamGib(io: std.Io) f64 {
 }
 
 pub const Sizing = struct {
-    tier: Tier = .l3_refuse,
+    tier: Tier = .l3_lite,
     ctx_tokens: u32 = 0,
     pack_bytes: u64 = 0,
     kv_bits: u8 = 4,
@@ -52,7 +61,7 @@ pub const Sizing = struct {
     threads: u8 = 8,
 };
 
-const CudaProbe = extern struct {
+pub const CudaProbe = extern struct {
     gpu_available: bool,
     gpu_name: [128]u8,
     cc_major: c_int,
@@ -63,9 +72,19 @@ const CudaProbe = extern struct {
     vram_used_bytes: u64,
     pcie_h2d_gbs: f64,
     vram_d2d_gbs: f64,
+    dev_count: c_int = 0,
+    devs: [16]Dev = @splat(.{}),
+
+    pub const Dev = extern struct {
+        name: [128]u8 = @splat(0),
+        cc_major: c_int = 0,
+        cc_minor: c_int = 0,
+        vram_total_bytes: u64 = 0,
+        vram_free_bytes: u64 = 0,
+    };
 };
 
-const CpuFlags = extern struct {
+pub const CpuFlags = extern struct {
     has_avx512f: bool,
     has_avx512bw: bool,
     has_avx512vnni: bool,
@@ -120,8 +139,7 @@ pub const Result = struct {
     hugepages: HugepageProbe = std.mem.zeroes(HugepageProbe),
 
     sizing: Sizing = .{},
-    refuse_ram: bool = false,
-    refuse_swap: bool = false,
+    refuse_ram: bool = false, // below the engine minimum only; swap use merely warns
 
     pub fn cpuModel(self: *const Result) []const u8 {
         return if (self.cpu_model_len == 0) "unknown" else self.cpu_model_buf[0..self.cpu_model_len];
@@ -257,11 +275,15 @@ fn sizeMachine(pf: *Result) void {
         s.ctx_tokens = 524_288;
         s.pack_bytes = @intFromFloat(12.5 * GiB);
         s.ctx_bytes = @intFromFloat(2.90 * GiB);
+    } else if (avail >= gib(minRamBytes())) {
+        // --lite-sized: ram_budget.lite (8 GiB) pack, half L2's context/KV. Not L2's figures.
+        s.tier = .l3_lite;
+        s.ctx_tokens = 262_144;
+        s.pack_bytes = ram_budget.lite;
+        s.ctx_bytes = @intFromFloat(1.45 * GiB);
     } else {
         pf.refuse_ram = true;
     }
-
-    if (pf.swap_used > 256 * 1024 * 1024) pf.refuse_swap = true;
 
     const resident: u64 = @intFromFloat(3.58 * GiB);
     const cap: u64 = @intFromFloat(2.20 * GiB);
@@ -276,11 +298,28 @@ fn sizeMachine(pf: *Result) void {
     pf.sizing = s;
 }
 
-/// CPU, memory and GPU facts without benchmarks or renicing (zn doctor).
+/// CPU, memory and GPU facts without benchmarks or renicing.
 pub fn probeBasic(io: std.Io, pf: *Result) void {
+    probeHost(io, pf);
+    probeCuda(&pf.cuda, false);
+}
+
+/// CPU and memory only (zn doctor asks the GPU in a child: doctor_gpu.zig).
+pub fn probeHost(io: std.Io, pf: *Result) void {
     probeCpu(io, pf);
     probeMemory(io, pf);
-    zinc_probe_cuda(&pf.cuda, false);
+}
+
+/// hw_probe.c's CUDA probe (a new context), with the stuck-driver line (gpu/init_watch.zig).
+pub fn probeCuda(out: *CudaProbe, bench: bool) void {
+    @import("gpu/init_watch.zig").run(.cuda, zinc_probe_cuda, .{ out, bench });
+}
+
+/// The CUDA driver version code (cuDriverGetVersion, e.g. 12080), or 0 when no driver answered.
+pub fn driverVersionMaybe() u32 {
+    var p = std.mem.zeroes(CudaProbe);
+    probeCuda(&p, false);
+    return @intCast(@max(0, p.driver_version));
 }
 
 pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
@@ -291,14 +330,14 @@ pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
     probeCpu(io, &pf);
     probeMemory(io, &pf);
     zinc_probe_hugepages(&pf.hugepages);
-    zinc_probe_cuda(&pf.cuda, bench);
+    probeCuda(&pf.cuda, bench);
     zinc_probe_storage(&pf.storage, bench);
     sizeMachine(&pf);
     if (bench) zinc_bench_ddr(pf.sizing.threads, &pf.phys_ids, &pf.ddr_triad_gbs, &pf.ddr_read_gbs);
 
     if (json) try printJson(w, &pf) else try printHuman(w, &pf);
     try w.flush();
-    return if (pf.refuse_ram or pf.refuse_swap) .refused_resource else .ok;
+    return if (pf.refuse_ram) .refused_resource else .ok;
 }
 
 fn printJson(w: *std.Io.Writer, pf: *const Result) !void {
@@ -322,7 +361,7 @@ fn printJson(w: *std.Io.Writer, pf: *const Result) !void {
         pf.hugepages.madv_collapse_ok,
         pf.sizing.tier.label(),
         pf.sizing.ctx_tokens,
-        pf.refuse_ram or pf.refuse_swap,
+        pf.refuse_ram,
     });
 }
 
@@ -342,15 +381,15 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
     });
     try w.print("RAM          {d:.2} GiB total, {d:.2} used, {d:.2} avail   {s}\n", .{
         gib(pf.ram_total), gib(pf.ram_used), gib(pf.ram_avail),
-        if (pf.refuse_ram) "✗" else "✓",
+        if (pf.refuse_ram) "✗" else if (gib(pf.ram_avail) < 20) "!" else "✓",
     });
     if (pf.has_zram) {
         try w.print("SWAP         {d:.2} GiB zram used ({d:.2} GiB RAM backing {d:.2} GiB)   {s}\n", .{
             gib(pf.swap_used), gib(pf.zram_mem), gib(pf.zram_orig),
-            if (pf.refuse_swap) "✗" else "✓",
+            if (pf.swap_used > 256 * 1024 * 1024) "!" else "✓",
         });
     } else {
-        try w.print("SWAP         {d:.2} / {d:.2} GiB   {s}\n", .{ gib(pf.swap_used), gib(pf.swap_total), if (pf.refuse_swap) "✗" else "✓" });
+        try w.print("SWAP         {d:.2} / {d:.2} GiB   {s}\n", .{ gib(pf.swap_used), gib(pf.swap_total), if (pf.swap_used > 256 * 1024 * 1024) "!" else "✓" });
     }
     if (pf.cuda.gpu_available) {
         try w.print("GPU          {s} (sm_{d}{d}) — {d:.2} / {d:.2} GiB VRAM free\n", .{
@@ -374,9 +413,8 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
     });
 
     try w.print("tier: {s}\n", .{pf.sizing.tier.label()});
-    if (pf.refuse_ram or pf.refuse_swap) {
-        try w.print("zn: refused — need >=20 GiB free RAM (28 for 1M, 24 for 512K) and <=256 MiB swap.\n", .{});
-        try w.print("     reclaim: close heavy apps, then `sudo swapoff /dev/zram0 && sudo swapon /dev/zram0`\n", .{});
+    if (pf.refuse_ram) {
+        try w.print("zn: refused — {d:.1} GiB available is less than the {d:.1} GiB the engine needs to run at all. Preflight sizes on available RAM, not total RAM (doctor checks total). Add RAM; --lite / a smaller --ram budget cannot go below that minimum.\n", .{ gib(pf.ram_avail), gib(minRamBytes()) });
     } else {
         try w.print("  ctx={d} ({d}-bit KV, {d:.2} GiB)  pack={d:.2} GiB  engram={d:.2} GiB  vram_cache={d:.2} GiB ({d} slots/layer)\n", .{
             pf.sizing.ctx_tokens,
@@ -387,5 +425,36 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
             gib(pf.sizing.expert_cache),
             pf.sizing.slots_per_layer,
         });
+        if (pf.sizing.tier == .l3_lite) try w.print("  below the recommendation ({d:.1} GiB available < 20 GiB available; 28 for 1M, 24 for 512K): runs; use --lite / a smaller --ram budget for best results\n", .{gib(pf.ram_avail)});
+        if (pf.swap_used > 256 * 1024 * 1024) try w.print("  swap in use: model pages may be swapped out; close apps, then `sudo swapoff /dev/zram0 && sudo swapon /dev/zram0`\n", .{});
     }
+}
+
+test "preflight sizing: l3_lite is smaller than l2 and keyed on available RAM" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    // > minimum (~3.3 GiB) but < 20 GiB available: must get the lite figures, not L2's.
+    var pf: Result = .{ .ram_avail = 8 * GiB, .ram_total = 32 * GiB, .physical_cores = 8 };
+    sizeMachine(&pf);
+    try t.expect(!pf.refuse_ram);
+    try t.expectEqual(Tier.l3_lite, pf.sizing.tier);
+    try t.expectEqual(@as(u32, 262_144), pf.sizing.ctx_tokens);
+    try t.expectEqual(ram_budget.lite, pf.sizing.pack_bytes);
+    try t.expect(pf.sizing.pack_bytes < @as(u64, 12 * GiB));
+    try t.expect(pf.sizing.ctx_bytes < @as(u64, 2 * GiB));
+    try t.expectEqualStrings("L3 (--lite: 256K ctx, 4-bit KV, 8 GiB pack)", pf.sizing.tier.label());
+    // Same total RAM, but below the engine minimum available: refused (avail, not total).
+    var poor: Result = .{ .ram_avail = 1 * GiB, .ram_total = 32 * GiB, .physical_cores = 8 };
+    sizeMachine(&poor);
+    try t.expect(poor.refuse_ram);
+    // Human wording names available RAM and distinguishes it from doctor's total.
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try printHuman(&w, &pf);
+    try t.expect(std.mem.indexOf(u8, buf[0..w.end], "8.0 GiB available < 20 GiB available") != null);
+    var buf2: [8192]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&buf2);
+    try printHuman(&w2, &poor);
+    try t.expect(std.mem.indexOf(u8, buf2[0..w2.end], "available is less than") != null);
+    try t.expect(std.mem.indexOf(u8, buf2[0..w2.end], "not total RAM (doctor checks total)") != null);
 }

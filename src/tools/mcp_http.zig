@@ -1,6 +1,7 @@
 //! MCP Streamable HTTP transport: POST JSON-RPC, reply as JSON or SSE, Mcp-Session-Id.
 //! Timeouts: a watchdog thread shuts the socket down (std.Io sockets have no read timeout).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const rpc = @import("mcp_rpc.zig");
 
 const Http = @This();
@@ -20,7 +21,7 @@ pub fn init(a: std.mem.Allocator, io: std.Io, url: []const u8, headers: []const 
 }
 
 const Dog = struct {
-    fd: std.c.fd_t,
+    fd: libc.fd_t,
     deadline: i64,
     io: std.Io,
     done: std.atomic.Value(bool) = .init(false),
@@ -30,11 +31,11 @@ const Dog = struct {
         while (!d.done.load(.acquire)) {
             if (rpc.now(d.io) >= d.deadline) {
                 d.fired.store(true, .release);
-                _ = std.c.shutdown(d.fd, 2);
+                _ = libc.shutdown(d.fd, 2);
                 return;
             }
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
+            var ts: libc.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
         }
     }
 };
@@ -95,7 +96,7 @@ fn post(h: *Http, method: std.http.Method, msg: []const u8, want: ?u64, deadline
         .extra_headers = hdrs.items,
     });
     defer req.deinit();
-    var dog: Dog = .{ .fd = req.connection.?.stream_reader.stream.socket.handle, .deadline = deadline, .io = h.io };
+    var dog: Dog = .{ .fd = @import("../sys/pc.zig").fdOf(req.connection.?.stream_reader.stream.socket.handle), .deadline = deadline, .io = h.io };
     const th = try std.Thread.spawn(.{}, Dog.run, .{&dog});
     defer {
         dog.done.store(true, .release);

@@ -13,11 +13,37 @@ const Format = qmat.Format;
 
 /// H = X^T X (lower triangle) for X [n x d]; xt gets X^T [d x n].
 pub fn gram(x: []const f32, n: usize, d: usize, xt: []f32, h: []f32) void {
+    @memset(h[0 .. d * d], 0);
+    gramAdd(x, n, d, xt, h, 1);
+}
+
+/// h += alpha * X^T X (lower triangle) for X [n x d]; xt gets X^T [d x n]. Flushing in
+/// 256-row pieces accumulates in gemm's k-blocks, so chunked sums are bit-identical to
+/// one gram over all rows.
+pub fn gramAdd(x: []const f32, n: usize, d: usize, xt: []f32, h: []f32, alpha: f32) void {
     for (0..n) |t| for (0..d) |i| {
         xt[i * n + t] = x[t * d + i];
     };
-    @memset(h[0 .. d * d], 0);
-    if (n > 0) la.gemmLower(d, n, 1, xt.ptr, n, x.ptr, d, h.ptr, d);
+    if (n > 0) la.gemmLower(d, n, alpha, xt.ptr, n, x.ptr, d, h.ptr, d);
+}
+
+/// outErr from H = X^T X (lower) instead of X: [||W X^T||^2, ||E X^T||^2] as traces,
+/// within ulps of outErr. hsym is d*d scratch.
+pub fn outErrH(rows: usize, d: usize, w: []const f32, e: []const f32, h: []const f32, hsym: []f32, buf: []f32) [2]f64 {
+    @memcpy(hsym[0 .. d * d], h[0 .. d * d]);
+    la.symmetrize(hsym[0 .. d * d], d);
+    var res: [2]f64 = .{ 0, 0 };
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += 64) {
+        const m = @min(64, rows - r0);
+        for ([_][]const f32{ w, e }, 0..) |src, k| {
+            const y = buf[0 .. m * d];
+            @memset(y, 0);
+            la.gemm(m, d, d, 1, src.ptr + r0 * d, d, hsym.ptr, d, y.ptr, d);
+            for (0..m * d) |i| res[k] += @as(f64, y[i]) * @as(f64, src[r0 * d + i]);
+        }
+    }
+    return res;
 }
 
 /// Turn H (lower triangle; consumed) into C (strict upper) and vjj2 = V_jj^2, after adding

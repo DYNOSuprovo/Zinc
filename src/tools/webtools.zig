@@ -12,6 +12,8 @@ const rank = @import("rank.zig");
 const reader = @import("reader.zig");
 const passages = @import("passages.zig");
 const dates = @import("dates.zig");
+const favicons = @import("favicons.zig");
+const prefetch = @import("prefetch.zig").Prefetch;
 const Obj = std.json.ObjectMap;
 
 /// Page text a fetch sends, in bytes (~1.5K tokens); a section is split past section_max.
@@ -24,7 +26,7 @@ pub const search_schema =
 ;
 pub const fetch_description = "Read a web page or PDF. Returns its title, site and date and the parts most relevant to query (default: your last search) in about 1.5K tokens, then the other sections by number: call again with section=N to read one. Open articles, papers and docs, not listing or search pages. Cite it as [n] right after what it supports.";
 pub const fetch_schema =
-    \\{"type":"object","properties":{"url":{"type":"string"},"query":{"type":"string","description":"what you want from the page"},"section":{"type":"integer","minimum":1}},"required":["url"]}
+    \\{"type":"object","properties":{"url":{"type":"string"},"query":{"type":"string","description":"what you want from the page"},"section":{"type":"integer","minimum":1},"description":{"type":"string","description":"what this call does, 3-8 words, past tense"}},"required":["url"]}
 ;
 
 fn need(args: Obj, key: []const u8) ![]const u8 {
@@ -55,7 +57,9 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
         return .{ .text = out.items, .summary = "Same search again" };
     };
     const query = if (c.domains) |d| try d.query(a, asked) else asked;
-    var found = try chain.search(a, io, c.env.search, c.env.web, query, recency);
+    // a speculative search fired while thinking (prefetch.zig): use it on a close
+    // match, discard it otherwise — no second request for the same query.
+    var found = if (c.prefetch) |p| try p.take(a, io, query, 5000, if (c.domains) |d| d.* else .{}) orelse try chain.search(a, io, c.env.search, c.env.web, query, recency) else try chain.search(a, io, c.env.search, c.env.web, query, recency);
     if (auto and found.status == 200 and found.hits.len == 0) { // nothing that new: any date
         recency = null;
         found = try chain.search(a, io, c.env.search, c.env.web, query, null);
@@ -81,6 +85,8 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     const src = try a.alloc(tool.Source, r.hits.len);
     for (r.hits, src) |h, *s| {
         s.* = try t.add(a, .{ .title = h.title, .url = h.url, .date = h.date });
+        // a search hit that was never fetched: an icon only if its domain is already cached
+        if (c.env.favicons) |fc| s.icon = fc.cachedUrl(a, s.domain, favicons.nowSeconds());
         try out.print(a, "\n[{d}] {s}\n{s} \u{b7} {s}", .{ s.n, h.title, s.url, s.domain });
         if (h.date.len > 0) try out.print(a, " \u{b7} {s}", .{h.date});
         const snip = try reader.collapse(a, h.snippet);
@@ -137,22 +143,55 @@ fn cutAt(s: []const u8, max: usize) usize {
     return n;
 }
 
+fn hostOf(url: []const u8) []const u8 {
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    return after[0 .. std.mem.indexOfAny(u8, after, "/:?#") orelse after.len];
+}
+
+/// A mirror path for a slow host, else null: arXiv's export host serves the same /abs/ path.
+fn mirrorOf(a: std.mem.Allocator, url: []const u8) ?[]const u8 {
+    const h = hostOf(url);
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    const rest = after[h.len..];
+    if (std.ascii.eqlIgnoreCase(h, "arxiv.org")) return std.fmt.allocPrint(a, "https://export.arxiv.org{s}", .{rest}) catch null;
+    if (std.ascii.eqlIgnoreCase(h, "export.arxiv.org")) return std.fmt.allocPrint(a, "https://arxiv.org{s}", .{rest}) catch null;
+    return null;
+}
+
 pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Result {
     const a = c.arena;
     const io = c.env.io orelse return error.NoNetwork;
     const url = try need(args, "url");
     const refused: tool.Result = .{ .ok = false, .text = "error: url_not_allowed (outside the allowed domains)", .summary = "url_not_allowed" };
     if (c.domains) |d| if (!d.allows(url, true)) return refused;
-    const page = try web.get(a, io, url, c.env.web);
+    // Instant feedback, then a short first-byte wait with one mirror retry: a dead host
+    // costs ~6 s, not 15, and a mirror (arXiv's export host) often answers at once.
+    // Harness only (c.progress set): /v1 fetches are untouched.
+    const say = struct {
+        fn f(cc: *tool.Ctx, aa: std.mem.Allocator, comptime fmt: []const u8, aa2: anytype) void {
+            if (cc.progress) |pf| if (cc.progress_ctx) |pc| pf(pc, std.fmt.allocPrint(aa, fmt, aa2) catch return);
+        }
+    }.f;
+    say(c, a, "fetching {s}…", .{hostOf(url)});
+    var fo = c.env.web;
+    if (c.progress != null) fo.first_byte_ms = 6000;
+    const page = web.get(a, io, url, fo) catch |e| blk: {
+        if (c.progress == null or (e != error.FirstByteTimeout and e != error.Timeout)) return e;
+        const mirror = mirrorOf(a, url) orelse return e;
+        say(c, a, "{s} slow; trying {s}…", .{ hostOf(url), hostOf(mirror) });
+        break :blk try web.get(a, io, mirror, fo);
+    };
     if (c.domains) |d| if (!d.allows(page.url, true)) return refused; // redirected out
     if (page.status >= 400) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "HTTP {d} for {s}", .{ page.status, url }), .summary = try std.fmt.allocPrint(a, "HTTP {d}", .{page.status}) };
     const ct = page.content_type;
     var title: []const u8 = "";
     var date: []const u8 = "";
+    var html: ?[]const u8 = null; // kept for the page's icon (favicons.zig)
     var listing = rank.junk(page.url, "");
     const blocks = if (std.mem.indexOf(u8, ct, "pdf") != null or std.mem.startsWith(u8, page.body, "%PDF"))
         try reader.fromText(a, try pdf.text(a, page.body))
     else if (std.mem.indexOf(u8, ct, "html") != null or std.mem.indexOf(u8, ct, "xml") != null) blk: {
+        html = page.body;
         const p = try reader.read(a, page.body);
         title = p.title;
         date = p.date;
@@ -162,8 +201,14 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
         try reader.fromText(a, try extract.utf8(a, page.body))
     else
         return .{ .ok = false, .text = try std.fmt.allocPrint(a, "unsupported content type {s}", .{ct}), .summary = "Unsupported type" };
+    // the page's site icon, from the HTML already in hand (silent on any failure)
+    var icon: ?[]const u8 = null;
+    if (html) |h| if (c.env.favicons) |fc| {
+        icon = favicons.fetchAndCache(fc, a, io, page.url, h, c.env.web, c.domains);
+    };
     const t = c.table();
-    const src = try t.add(a, .{ .title = if (title.len > 0) title else url, .url = url, .date = date });
+    var src = try t.add(a, .{ .title = if (title.len > 0) title else url, .url = url, .date = date, .icon = icon });
+    if (src.icon == null) src.icon = icon;
     const focus = if (tool.str(args, "query")) |x| std.mem.trim(u8, x, " ") else if (c.turn) |turn| turn.lastQuery() else "";
     const from: ?usize = if (tool.int(args, "section")) |s| @intCast(@max(s, 1)) else null;
     const secs = try passages.sections(a, blocks, section_max);

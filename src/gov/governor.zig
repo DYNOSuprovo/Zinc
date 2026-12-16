@@ -3,6 +3,7 @@
 //! ladder. It changes memory only between requests: it holds the gate that serve's
 //! requests take (Slots.hook), and never blocks on it.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const ladder = @import("ladder.zig");
 const sample = @import("sample.zig");
 const prio = @import("prio.zig");
@@ -33,17 +34,26 @@ pub const Options = struct {
     floor_cg: ?@import("../sys/cgroup.zig").Cg = null,
     floor: u64 = 0,
     vram_free: ?*const fn () ?u64 = null,
-    vram_keep: u64 = 1 << 30, // placement.headroom + a margin
+    vram_keep: u64 = 512 << 20, // free below this is critical; the cache shrinks below it in one poll
     root: []const u8 = "", // fake /proc (tests)
     psi_trigger: bool = true,
     period_ms: u32 = 2000,
     /// Adaptive VRAM (engine/xadapt.zig), polled every vram_ms between the RAM ticks.
     vram_adapt: ?VramHook = null,
+    /// Trunk upload left on the CPU at start: retried on the VRAM tick, gate held.
+    trunk_retry: ?*const fn () bool = null,
     vram_ms: u32 = 250,
     /// Releases memory after idle_release_ms with no request, and on pause (idle.zig).
     idle: ?*Idle = null,
     idle_release_ms: u64 = 15 * 60_000,
+    /// How long `pause` waits for running requests to end before reporting busy
+    /// (100 s: under the CLI's 120 s socket timeout, so the user hears busy, not a timeout).
+    pause_deadline_ms: u64 = 100_000,
 };
+
+/// `pause`: paused; busy (a request still ran at the deadline, nothing released);
+/// failed (no idle unit here, or the experts are still being copied into RAM).
+pub const PauseResult = enum { paused, busy, failed };
 const Idle = @import("idle.zig").Idle;
 
 /// decide: read free VRAM, set a budget; apply: work toward it while no request runs
@@ -64,6 +74,8 @@ const Snap = struct {
 };
 
 pub const Governor = struct {
+    /// The shrink watermark (gov/vram.zig Config.headroom): vram_keep's default.
+    pub const headroom_bytes: u64 = 512 << 20;
     io: std.Io,
     o: Options,
     cfg: ladder.Config = .{},
@@ -71,7 +83,7 @@ pub const Governor = struct {
     rungs: [4]Rung = undefined,
     reader: sample.Reader,
     prev: ?sample.Reading = null,
-    psi_fd: ?std.posix.fd_t = null,
+    psi_fd: ?libc.fd_t = null,
     xl: ?XLock = null,
     gate: std.atomic.Value(u32) = .init(0), // requests in flight, or gov_held: the governor
     level: std.atomic.Value(u8) = .init(0),
@@ -106,7 +118,7 @@ pub const Governor = struct {
             g.cfg.green = @import("../engine/ram_budget.zig").ladder_target;
         }
         if (o.experts) |e| g.xl = .{ .bytes = e, .cg = o.floor_cg, .floor = o.floor };
-        if (std.c.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
+        if (libc.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
             g.cfg.idle_unlock_ms = m * 60_000;
         } else |_| {};
         g.idle_since.store(nowMs(), .monotonic);
@@ -121,13 +133,14 @@ pub const Governor = struct {
     /// Stop the thread and wait for it (a stop wakes its sleep).
     pub fn halt(g: *Governor) void {
         g.stop.store(true, .release);
+        _ = shutdown.wake(); // the poll in wait() must not sleep out its period
         if (g.thread) |t| t.join();
         g.thread = null;
     }
 
     pub fn deinit(g: *Governor) void {
         g.halt();
-        if (g.psi_fd) |fd| _ = std.c.close(fd);
+        if (g.psi_fd) |fd| _ = libc.close(fd);
         if (g.xl) |*x| x.deinit();
     }
 
@@ -168,13 +181,18 @@ pub const Governor = struct {
         if (g.xl) |*x| _ = x.relock(g.level.load(.monotonic) == @backingInt(Level.ok));
     }
 
-    /// Free RAM and VRAM now (`zn pause`): waits for running requests to finish.
-    pub fn pause(g: *Governor) bool {
-        const i = g.o.idle orelse return false;
-        while (!g.tryGate()) std.Io.sleep(g.io, .fromMilliseconds(5), .awake) catch {};
+    /// Free RAM and VRAM now (`zn pause`): wait up to `deadline_ms` for running
+    /// requests, retrying the gate every 5 ms; then `busy` without pausing.
+    pub fn pause(g: *Governor, deadline_ms: u64) PauseResult {
+        const i = g.o.idle orelse return .failed;
+        const t0 = nowMs();
+        while (!g.tryGate()) {
+            if (nowMs() -| t0 >= deadline_ms) return .busy;
+            std.Io.sleep(g.io, .fromMilliseconds(5), .awake) catch {};
+        }
         defer g.gate.store(0, .release);
         i.release(.paused);
-        return i.state.load(.acquire) == .paused;
+        return if (i.state.load(.acquire) == .paused) .paused else .failed;
     }
 
     /// Undo pause or idle (`zn resume`); a request does it too.
@@ -203,6 +221,7 @@ pub const Governor = struct {
             const fired = g.wait();
             if (g.stop.load(.acquire) or shutdown.requested()) break;
             const now = nowMs();
+            if (g.o.trunk_retry) |r| _ = g.trunkTick(r);
             if (g.o.vram_adapt) |h| g.vramTick(h, now);
             if (!fired and now -| last < g.o.period_ms) continue;
             last = now;
@@ -218,16 +237,34 @@ pub const Governor = struct {
         _ = h.apply(h.ctx);
     }
 
+    /// The trunk retry: only with the gate held (no request running); a request
+    /// blocks on the gate rather than stepping onto matrices mid-upload.
+    pub fn trunkTick(g: *Governor, r: *const fn () bool) bool {
+        if (!g.tryGate()) return false;
+        defer g.gate.store(0, .release);
+        return r();
+    }
+
     /// Sleep a period, or less if the PSI trigger fires; whether it fired.
     fn wait(g: *Governor) bool {
-        // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe
-        var pfd = [_]std.posix.pollfd{
-            .{ .fd = g.psi_fd orelse -1, .events = std.posix.POLL.PRI, .revents = 0 },
-            .{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 },
+        if (@import("builtin").os.tag == .windows) return @import("../sys/win_mem.zig").waitLow(if (g.o.vram_adapt != null or g.o.trunk_retry != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms);
+        // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe. Slice the
+        // sleep (20 ms) so halt()/stop is seen promptly even before install() wrote
+        // the pipe... (the pipe byte also wakes us, but only if fd() >= 0).
+        var pfd = [_]libc.pollfd{
+            .{ .fd = g.psi_fd orelse -1, .events = libc.POLL.PRI, .revents = 0 },
+            .{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 },
         };
-        const ms = if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
-        const n = std.posix.poll(&pfd, @intCast(ms)) catch 0;
-        return n > 0 and pfd[0].revents & std.posix.POLL.PRI != 0;
+        const ms = if (g.o.vram_adapt != null or g.o.trunk_retry != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
+        var left: i32 = @intCast(ms);
+        while (left > 0) {
+            const slice = @min(left, 20);
+            const n = libc.poll(&pfd, 2, slice);
+            if (n > 0) return pfd[0].revents & libc.POLL.PRI != 0;
+            if (g.stop.load(.acquire) or shutdown.requested()) return false;
+            left -= slice;
+        }
+        return false;
     }
 
     /// One poll: read, classify, act. `now` in ms.
@@ -288,9 +325,16 @@ pub const Governor = struct {
         }
     }
 
-    /// Free VRAM's level against `vram_keep`.
+    /// Free VRAM's level against `vram_keep` (here the 512 MiB headroom): below it the
+    /// cache is already shrinking, so critical is transient, not permanent at the level.
     fn vramLevel(g: *const Governor, free: u64) Level {
         return if (free < g.o.vram_keep) .critical else if (free < 2 * g.o.vram_keep) .tight else .ok;
+    }
+
+    /// The level string for /health at a given free figure (0 keep: always ok).
+    pub fn vramLevelAt(keep: u64, free: u64) Level {
+        if (keep == 0) return .ok;
+        return if (free < keep) .critical else if (free < 2 * keep) .tight else .ok;
     }
 
     /// The state as a JSON object, for /health and the stats endpoint.
@@ -317,24 +361,35 @@ pub const Governor = struct {
 };
 
 /// A PSI trigger: 500 ms stalled in a 2 s window (a 1 s window needs privilege). Null if refused.
-fn armTrigger() ?std.posix.fd_t {
-    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }); // CLOEXEC: not into tool sandboxes
+fn armTrigger() ?libc.fd_t {
+    if (@import("builtin").os.tag == .windows) return null; // wait() uses a memory resource notification
+    const fd = libc.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }); // CLOEXEC: not into tool sandboxes
     if (fd < 0) return null;
     const t = "some 500000 2000000";
-    if (std.c.write(fd, t, t.len + 1) < 0) {
-        _ = std.c.close(fd);
+    if (libc.write(fd, t, t.len + 1) < 0) {
+        _ = libc.close(fd);
         return null;
     }
     return fd;
 }
 
 pub fn nowMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
 test {
     _ = @import("governor_test.zig");
     _ = @import("vram.zig");
+}
+
+test "vram_level is not permanently critical at the 512 MiB headroom" {
+    const MiB: u64 = 1 << 20;
+    try std.testing.expectEqual(Level.critical, Governor.vramLevelAt(Governor.headroom_bytes, 300 * MiB));
+    try std.testing.expectEqual(Level.tight, Governor.vramLevelAt(Governor.headroom_bytes, 512 * MiB));
+    try std.testing.expectEqual(Level.tight, Governor.vramLevelAt(Governor.headroom_bytes, 700 * MiB));
+    try std.testing.expectEqual(Level.ok, Governor.vramLevelAt(Governor.headroom_bytes, 1024 * MiB));
+    try std.testing.expectEqual(Level.ok, Governor.vramLevelAt(Governor.headroom_bytes, 2048 * MiB));
+    try std.testing.expectEqual(Level.ok, Governor.vramLevelAt(0, 0));
 }

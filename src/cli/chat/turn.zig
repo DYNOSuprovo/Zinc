@@ -13,6 +13,7 @@ const text = @import("text.zig");
 const shutdown = @import("../../sys/shutdown.zig");
 const think_level = @import("../../tok/think_level.zig");
 const think_budget = @import("../../engine/think_budget.zig");
+const repeat_guard = @import("../../tok/repeat_guard.zig");
 
 /// Where the reply goes as it arrives.
 pub const Sink = struct {
@@ -26,6 +27,14 @@ pub const Sink = struct {
     answer_now: ?*const fn (*anyopaque) bool = null,
     /// prompt tokens read so far, of the total
     progress: ?*const fn (*anyopaque, usize, usize) void = null,
+    /// a tool call started (remote `tool_start`): display shows it in the live line.
+    tool_start: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    /// a finished remote tool call (`tool_end`): display prints the one-line summary
+    /// and keeps the full text for Ctrl+O. A local reply has no tools to run, so its
+    /// <tool_call> text goes through `text` only (never here, never ok/0ms).
+    tool: ?*const fn (*anyopaque, []const u8, []const u8, []const u8, bool, i64) anyerror!void = null,
+    /// a remote call needs approval: the answer (allow/deny/always) is POSTed back.
+    approve: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror![]const u8 = null,
 };
 
 pub const Stats = struct {
@@ -37,6 +46,8 @@ pub const Stats = struct {
     context: usize = 0,
     limit: usize = 0,
     interrupted: bool = false,
+    /// the server's tool loop stopped: its next step did not fit the context
+    context_full: bool = false,
     truncated: bool = false,
     ttft_ns: u64 = 0, // request in to first token (0: unknown)
     drafted: u64 = 0, // MTP / lookup drafts proposed and accepted this reply
@@ -149,7 +160,10 @@ pub const Engine = struct {
         const images = try e.expandImages(arena, &ids, p.images);
         const last = convo.last();
         const cap = if (p.effort == .off) null else think_level.budget(convo.think, if (last) |m| m.content else "");
-        return e.run(arena, ids, images, cap, p.effort != .off, sink);
+        // Per-turn params in a local copy: mode defaults fill only fields never given
+        // (given bits set by /temp etc.), so client values survive and never leak.
+        const params = sampler.effectiveOver(e.params, sampler.modelDefaults(p.effort != .off, false));
+        return e.run(arena, ids, images, cap, p.effort != .off, sink, params);
     }
 
     /// Carry on with the last reply from where it was cut (its tokens are in the state).
@@ -159,7 +173,7 @@ pub const Engine = struct {
         defer arena_state.deinit();
         const ids = try arena_state.allocator().dupe(u32, e.last_ids.items);
         const imgs = try arena_state.allocator().dupe(Image, e.last_images);
-        return e.run(arena_state.allocator(), ids, imgs, contCap(e.last_thinking, e.last_cap, e.last_thought), e.last_thinking, sink);
+        return e.run(arena_state.allocator(), ids, imgs, contCap(e.last_thinking, e.last_cap, e.last_thought), e.last_thinking, sink, sampler.effectiveOver(e.params, sampler.modelDefaults(e.last_thinking, false)));
     }
 
     /// A reply cut while still thinking goes on with what is left of its thinking cap (a
@@ -177,7 +191,7 @@ pub const Engine = struct {
         return @min(left, 131072);
     }
 
-    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink) !Reply {
+    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink, params: sampler.SampleParams) !Reply {
         const s = e.session;
         if (ids.len >= s.max_context) return error.ContextTooLong;
         try e.rewind(ids);
@@ -212,7 +226,11 @@ pub const Engine = struct {
         g.total = ids.len;
         s.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
         defer s.st.chunk_hook = null;
-        const n = s.generateStream(arena, ids, max, im_end, e.params, &g, Gen.onToken) catch |err|
+        // harness turn (zn chat): the repeat guard may end a looping reply
+        s.guard_repeat = true;
+        s.guard_skip = repeat_guard.toolSpan(e.tok); // a tool call's body is never cut
+        defer s.guard_repeat = false;
+        const n = s.generateStream(arena, ids, max, im_end, params, &g, Gen.onToken) catch |err|
             if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill
         try g.dec.flush(&g, Gen.onEvent);
         e.takeMark();
@@ -240,18 +258,32 @@ pub const Engine = struct {
         };
         g.out.shrinkRetainingCapacity(text.completePrefix(g.out.items).len);
         g.think.shrinkRetainingCapacity(text.completePrefix(g.think.items).len);
+        if (s.looping) try g.out.appendSlice(e.gpa, repeat_guard.loop_note);
         return .{ .text = try g.out.toOwnedSlice(e.gpa), .reasoning = try g.think.toOwnedSlice(e.gpa), .stats = e.last };
     }
 
     /// A cut reply's prompt and tokens, for `cont` (empty `ids`: nothing to continue).
-    fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
+    /// `images` may alias `last_images` (a generation step passes its own): copy first.
+    pub fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
+        var saved: []Image = &.{};
+        if (images.len > 0) saved = e.gpa.dupe(Image, images) catch &.{};
         e.last_ids.clearRetainingCapacity();
         e.gpa.free(e.last_images);
         e.last_images = &.{};
-        if (ids.len == 0) return;
-        e.last_ids.appendSlice(e.gpa, ids) catch return;
-        e.last_ids.appendSlice(e.gpa, out) catch return e.last_ids.clearRetainingCapacity();
-        e.last_images = e.gpa.dupe(Image, images) catch &.{};
+        if (ids.len == 0) {
+            e.gpa.free(saved);
+            return;
+        }
+        e.last_ids.appendSlice(e.gpa, ids) catch {
+            e.gpa.free(saved);
+            return;
+        };
+        e.last_ids.appendSlice(e.gpa, out) catch {
+            e.last_ids.clearRetainingCapacity();
+            e.gpa.free(saved);
+            return;
+        };
+        e.last_images = saved;
         e.last_thinking = thinking;
     }
 
@@ -292,7 +324,7 @@ pub const Engine = struct {
             try g.ids.append(g.e.gpa, id);
             if (g.e.tok.special_to_id.get("</think>") == id) g.thinking = false;
             g.buf.clearRetainingCapacity();
-            try g.e.tok.appendDecodedToken(g.e.gpa, &g.buf, id);
+            try g.e.tok.appendDecodedTokenMarked(g.e.gpa, &g.buf, id);
             try g.dec.feed(g.buf.items, g, onEvent);
         }
 
@@ -302,7 +334,11 @@ pub const Engine = struct {
                     try g.think.appendSlice(g.e.gpa, ev.data);
                     try g.sink.thinking(g.sink.ctx, ev.data);
                 },
-                .text, .tool_call => {
+                .tool_call => { // local chat runs no tools: text as written, no ok/0ms line
+                    try g.out.appendSlice(g.e.gpa, ev.data);
+                    try g.sink.text(g.sink.ctx, ev.data);
+                },
+                .text => {
                     try g.out.appendSlice(g.e.gpa, ev.data);
                     try g.sink.text(g.sink.ctx, ev.data);
                 },
@@ -312,7 +348,7 @@ pub const Engine = struct {
     };
 
     /// Each <|image_pad|> becomes the image's patch grid; images encode once per conversation.
-    fn expandImages(e: *Engine, arena: std.mem.Allocator, ids: *[]u32, b64s: []const []const u8) ![]Image {
+    pub fn expandImages(e: *Engine, arena: std.mem.Allocator, ids: *[]u32, b64s: []const []const u8) ![]Image {
         if (b64s.len == 0) return &.{};
         const v = e.vision orelse return error.NoVision;
         const pad = e.tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
@@ -350,7 +386,7 @@ pub const Engine = struct {
 
     /// Unless the session's state already leads into `ids`, put back the longest saved
     /// state that does; the session then prefills only the rest.
-    fn rewind(e: *Engine, ids: []const u32) !void {
+    pub fn rewind(e: *Engine, ids: []const u32) !void {
         const s = e.session;
         if (extends(s.history.items, ids)) return;
         var best: ?*Mark = null;
@@ -366,7 +402,7 @@ pub const Engine = struct {
     }
 
     /// Keep the session's end-of-prompt snapshot as a mark (the session makes a new one).
-    fn takeMark(e: *Engine) void {
+    pub fn takeMark(e: *Engine) void {
         const s = e.session;
         if (e.keep == 0) return;
         const sn = s.snap orelse return;
@@ -390,3 +426,15 @@ pub const Engine = struct {
         e.marks.append(e.gpa, m) catch m.deinit(e.gpa);
     }
 };
+
+test "per-turn params: /presence kept, mode defaults do not overwrite or leak" {
+    const e: sampler.SampleParams = .{ .presence_penalty = 0.25, .given = sampler.SampleParams.given_presence };
+    const off = sampler.effectiveOver(e, sampler.modelDefaults(false, false));
+    try std.testing.expectEqual(@as(f32, 0.25), off.presence_penalty);
+    try std.testing.expectEqual(@as(f32, 0.7), off.temperature);
+    try std.testing.expectEqual(@as(f32, 0.25), e.presence_penalty);
+    try std.testing.expectEqual(@as(f32, 0), e.temperature);
+    const on = sampler.effectiveOver(e, sampler.modelDefaults(true, false));
+    try std.testing.expectEqual(@as(f32, 1.0), on.temperature);
+    try std.testing.expectEqual(@as(f32, 0.25), on.presence_penalty);
+}

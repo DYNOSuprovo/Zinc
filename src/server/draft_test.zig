@@ -41,8 +41,10 @@ fn sendTurn(f: *Fixture, cfg: http.ServerConfig, id: []const u8, content: []cons
 const Rig = struct {
     sl: Slots,
     sched: *Scheduler,
+    saved: struct { avail: @TypeOf(engine.kv_room.avail), margin: u64, after: usize },
 
     fn init(r: *Rig, f: *Fixture, slots: usize) !void {
+        r.saved = .{ .avail = engine.kv_room.avail, .margin = engine.kv_room.margin, .after = engine.kv_room.nvfp4_after };
         engine.kv_room.avail = plentyRam; // the 4G scope's cap would refuse drafts
         engine.kv_room.margin = 0;
         engine.kv_room.nvfp4_after = std.math.maxInt(usize); // never switch in tests
@@ -54,6 +56,9 @@ const Rig = struct {
     fn deinit(r: *Rig) void {
         r.sched.destroy();
         r.sl.deinit();
+        engine.kv_room.avail = r.saved.avail;
+        engine.kv_room.margin = r.saved.margin;
+        engine.kv_room.nvfp4_after = r.saved.after;
     }
     fn cfg(r: *Rig, f: *Fixture) http.ServerConfig {
         var c = f.cfg;
