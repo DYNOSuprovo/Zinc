@@ -1354,7 +1354,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var kd: u32 = @intCast(key_dim);
             var Ku: u32 = K;
             var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cnt, &ae, &dt, &nwp, &oo, &xq0, &xs0, &cdu, &kd, &Ku, &rep, &eps, &gsl, &qs };
-            try gpu.launch(f1, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &params);
+            try gpu.launch(f1, .{ @intCast(nv), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
             try gpu.get(roll_s[t * state_len ..][0..state_len], ds);
             try gpu.get(roll_h[t * hist_len ..][0..hist_len], dh);
         }
@@ -1452,7 +1452,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
                 var kd: u32 = @intCast(key_dim);
                 var Ku: u32 = K;
                 var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cnt, &ae, &dt, &nwp, &oo, &xq0, &xs0, &cdu, &kd, &Ku, &rep, &eps, &gsl, &qs };
-                try gpu.launch(f1, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &params);
+                try gpu.launch(f1, .{ @intCast(nv), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
             }
         }
         try gpu.get(dummy[0..1], do_);
