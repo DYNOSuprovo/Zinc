@@ -182,11 +182,12 @@ pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
         const p = &fds[i];
         var rev = q.revents;
         // WSAPoll says POLLHUP on the peer's FIN, half-close included; POSIX keeps that a
-        // readable EOF (read returns 0) and HUP for a dead connection, so do the same.
-        // Convert only when POLLIN was asked, so a HUP-only watch still sees the HUP.
-        if (rev & POLL.HUP != 0 and rev & POLL.ERR == 0 and p.events & POLL.IN != 0) {
+        // readable EOF (read returns 0) and HUP for a dead connection, so do the same: a
+        // client that half-closes after its request is not one that left. A cleared HUP
+        // leaves an entry not ready unless POLLIN was asked for.
+        if ((rev & POLL.HUP) != 0 and (rev & POLL.ERR) == 0) {
             rev &= ~@as(i16, POLL.HUP);
-            rev |= POLL.IN;
+            if ((p.events & POLL.IN) != 0) rev |= POLL.IN;
         }
         p.revents = rev;
         if (rev != 0) ready += 1;
