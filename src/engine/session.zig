@@ -76,6 +76,8 @@ pub const Session = struct {
     /// The KV codec a new conversation starts in (kv_room may switch one to NVFP4).
     kv_base: @import("state.zig").KvCodec = .bf16,
     tokens_generated: u64 = 0,
+    /// Optional external cancellation flag (server request cancel-by-id).
+    cancel: ?*const std.atomic.Value(bool) = null,
     /// The last reply stopped because it reached max_tokens (or the context), not on its own.
     truncated: bool = false,
     /// Optional verifier. Tracing and calibration use ordinary decoding. With a device step
@@ -694,6 +696,7 @@ pub const Session = struct {
             s: *Session,
             inner: @TypeOf(ctx),
             fn on(w: *@This(), id: u32) anyerror!void {
+                if (w.s.cancel) |c| if (c.load(.acquire)) return error.RequestCancelled;
                 if (w.s.limit.over()) return error.StopSequence; // a clean end, marked below
                 try on_token(w.inner, id);
                 w.s.limit.token();

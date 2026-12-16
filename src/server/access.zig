@@ -36,6 +36,24 @@ pub fn ofFd(fd: libc.fd_t) Peer {
     return if (p == .tailscale) viaTailscale(p, localIsTailscale(fd)) else p;
 }
 
+/// Canonical 16-byte peer address of a connected socket (IPv4-mapped for AF_INET, zeroed for AF_UNIX/error).
+pub fn addrOfFd(fd: libc.fd_t) [16]u8 {
+    var out: [16]u8 = @splat(0);
+    var ss: libc.sockaddr.storage = undefined;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.storage);
+    if (libc.getpeername(fd, @ptrCast(&ss), &len) != 0) return out;
+    const fam = @as(*const libc.sockaddr, @ptrCast(&ss)).family;
+    if (fam == libc.AF.INET) {
+        const a: [4]u8 = @bitCast(@as(*const libc.sockaddr.in, @ptrCast(&ss)).addr);
+        out[10] = 0xff;
+        out[11] = 0xff;
+        @memcpy(out[12..16], &a);
+    } else if (fam == libc.AF.INET6) {
+        out = @as(*const libc.sockaddr.in6, @ptrCast(&ss)).addr;
+    }
+    return out;
+}
+
 /// A 100.64/10 source is a Tailscale peer only when it reached this machine's Tailscale
 /// address: the range is also carrier-grade NAT and some cloud networks.
 pub fn viaTailscale(p: Peer, local_ts: bool) Peer {
@@ -76,6 +94,24 @@ pub const Caller = struct { peer: Peer = .other, keyed: bool = false };
 
 pub fn caller(key: ?[]const u8, peer: Peer, req: []const u8) Caller {
     return .{ .peer = effective(peer, req), .keyed = if (key) |k| hasKey(k, req) else false };
+}
+
+/// Per-peer ownership key for request-id cancellation so one peer can never cancel or
+/// squat another peer's in-flight request. Loopback addresses normalize to one local owner.
+pub const Owner = struct {
+    peer: Peer = .loopback,
+    addr: [16]u8 = @splat(0),
+    keyed: bool = false,
+
+    pub fn eql(a: Owner, b: Owner) bool {
+        return a.peer == b.peer and a.keyed == b.keyed and std.mem.eql(u8, &a.addr, &b.addr);
+    }
+};
+
+pub fn owner(key: ?[]const u8, peer_in: Peer, addr_in: [16]u8, req: []const u8) Owner {
+    const c = caller(key, peer_in, req);
+    if (c.peer == .loopback) return .{ .peer = .loopback, .addr = @splat(0), .keyed = false };
+    return .{ .peer = c.peer, .addr = addr_in, .keyed = c.keyed };
 }
 
 /// A Tailscale peer without the key chats only: Zinc's own tools (`"zinc_tools": true`,
@@ -124,6 +160,14 @@ pub fn tailnetFree(req: []const u8) bool {
     const get = std.mem.eql(u8, r.method, "GET");
     if (std.mem.eql(u8, r.method, "POST")) {
         for ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/v1/responses" }) |p| if (std.mem.eql(u8, r.path, p)) return true;
+        // keyless Tailscale peers may cancel their own in-flight chat requests;
+        // request_cancel enforces per-peer Owner scoping so other peers' ids 404
+        const cancel_pre = "/v1/requests/";
+        const cancel_suf = "/cancel";
+        if (std.mem.startsWith(u8, r.path, cancel_pre) and std.mem.endsWith(u8, r.path, cancel_suf) and r.path.len > cancel_pre.len + cancel_suf.len) {
+            const id = r.path[cancel_pre.len .. r.path.len - cancel_suf.len];
+            if (std.mem.indexOfScalar(u8, id, '/') == null) return true;
+        }
         return false;
     }
     // /props: the web UI needs it to chat (owner 12-11: a tailnet browser chats without the key too)

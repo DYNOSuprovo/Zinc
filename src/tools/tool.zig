@@ -44,6 +44,9 @@ pub const Env = struct {
     max_result: usize = 32 * 1024,
     /// Site icons cached from fetched pages (docs/29); null: sources get no icon.
     favicons: ?*@import("favicons.zig").Cache = null,
+    /// Optional CPU embedding encoder for hybrid RAG inside search_files.
+    embed_lazy: ?*@import("../embed/embed.zig").Lazy = null,
+    embed_model: ?*const @import("../embed/embed.zig").Model = null,
 };
 
 pub const Ctx = struct {

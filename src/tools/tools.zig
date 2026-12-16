@@ -14,6 +14,7 @@ pub const guard = @import("guard.zig");
 pub const builtins = @import("builtins.zig");
 pub const ddg = @import("ddg.zig");
 pub const bm25 = @import("bm25.zig");
+pub const rag = @import("rag.zig");
 pub const domains = @import("domains.zig");
 pub const cites = @import("cites.zig");
 pub const reader = @import("reader.zig");

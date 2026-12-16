@@ -347,3 +347,28 @@ test "web_search reaches DuckDuckGo (ZINC_NET_TEST=1)" {
     const p = try call(&reg, &env, arena.allocator(), "fetch_url", "{\"url\":\"https://ziglang.org/\"}");
     try testing.expect(p.ok and std.mem.indexOf(u8, p.text, "Zig") != null);
 }
+
+test "search_files indexes unpacked zip attachments with file:line citations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+
+    const rag = @import("rag.zig");
+    const zip_bytes = try rag.buildTestZip(a, &.{
+        .{ .name = "docs/spec.md", .body = "overview\nspeculative verification uses tree attention\nconclusion\n" },
+        .{ .name = "docs/notes.txt", .body = "unrelated notes\n" },
+    });
+    const arc = try store.save(a, "bundle.zip", zip_bytes);
+    _ = try store.attachBlock(a, null, "b1", arc.id);
+
+    const r = try call(&reg, &env, a, "search_files", "{\"query\":\"tree attention\"}");
+    try testing.expect(std.mem.indexOf(u8, r.text, "[bundle/docs/spec.md:1-3]") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "speculative verification uses tree attention") != null);
+}

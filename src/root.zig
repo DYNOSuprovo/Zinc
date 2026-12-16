@@ -40,6 +40,7 @@ pub const int8kv = @import("kv/int8kv.zig");
 pub const kv_spill = @import("kv/spill.zig");
 pub const sys_dio = @import("sys/dio.zig");
 pub const engine = @import("engine/model.zig");
+pub const embed = @import("embed/embed.zig");
 pub const bpe = @import("tok/bpe.zig");
 pub const chat = @import("tok/chat.zig");
 pub const chat_resp = @import("tok/chat_resp.zig");

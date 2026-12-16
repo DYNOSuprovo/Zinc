@@ -48,6 +48,12 @@ pub fn configSecs(io: std.Io, a: std.mem.Allocator, home: []const u8, key: []con
     return if (v == .integer) std.math.cast(u64, v.integer) else null;
 }
 
+/// A non-empty string config.json gives `key` (null: none).
+pub fn configStr(io: std.Io, a: std.mem.Allocator, home: []const u8, key: []const u8) ?[]const u8 {
+    const data = std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) }) catch return null;
+    return jsonStr(a, readFile(io, a, data, "config.json"), key);
+}
+
 fn readFile(io: std.Io, a: std.mem.Allocator, dir: []const u8, name: []const u8) []const u8 {
     const p = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }) catch return "";
     return std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 16)) catch "";

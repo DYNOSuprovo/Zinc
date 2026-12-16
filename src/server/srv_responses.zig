@@ -43,7 +43,7 @@ pub const Out = struct {
         if (o.headers) return;
         o.headers = true;
         if (!o.stream) return;
-        try http.writeAll(o.fd, http.sse_headers);
+        try http.writeSseHeaders(o.fd);
         try o.em.begin();
     }
 
