@@ -2,6 +2,7 @@
 //! checked with mincore: a PLE table far larger than RAM must not push a mapped experts
 //! file out of the page cache.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const ple = @import("ple.zig");
 const Mat = @import("mat.zig").Mat;
@@ -43,9 +44,9 @@ fn attempt() !bool {
     const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/t.bin", .{tmp.sub_path}, 0);
     defer a.free(path);
     // start cold, read at random (as the table is): one small page cache folio a row
-    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
-    defer _ = std.c.close(fd);
-    _ = std.c.fsync(fd); // clean pages, as a model file's (not sync(): every disk on a busy box)
+    const fd = libc.open(path, .{ .ACCMODE = .RDONLY });
+    defer _ = libc.close(fd);
+    _ = libc.fsync(fd); // clean pages, as a model file's (not sync(): every disk on a busy box)
     _ = posix_fadvise(fd, 0, 0, 4);
     var ck = Checkpoint.init(a);
     defer ck.deinit();

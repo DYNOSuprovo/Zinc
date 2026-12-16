@@ -12,6 +12,8 @@ pub const Thresholds = struct {
     code_mean_kl: Limit = .{ .target = 0.030, .fail = 0.040 },
     top1: Limit = .{ .target = 0.935, .fail = 0.920 }, // higher is better
     top5: Limit = .{ .target = 0.996, .fail = 0.993 }, // reference top token in our top 5
+    /// A reference whose own perplexity on its text exceeds this is stale or wrong.
+    max_ref_ppl: f64 = 100,
     /// Sets the refs dir must hold; a missing one fails the gate.
     sets: []const []const u8 = &.{ "prose", "code", "tools", "math" },
 };
@@ -54,6 +56,9 @@ pub const Set = struct {
     s: kld.Summary,
     checks: []Check,
     verdict: Verdict,
+    buckets: [kld.buckets.len]kld.Summary = @splat(.{}),
+    bucket_checks: [kld.buckets.len][]Check = @splat(&.{}),
+    ref_ppl: f64 = 0,
 };
 
 pub const Report = struct {
@@ -71,6 +76,10 @@ fn worst(checks: []const Check) Verdict {
 
 /// The checks for one set (or the pooled overall, as a general set).
 pub fn checkSet(arena: std.mem.Allocator, name: []const u8, path: []const u8, kind: Kind, s: kld.Summary, th: *const Thresholds) !Set {
+    return checkSetFull(arena, name, path, kind, s, &.{}, 0, th);
+}
+
+pub fn checkSetFull(arena: std.mem.Allocator, name: []const u8, path: []const u8, kind: Kind, s: kld.Summary, bk: []const kld.Summary, ref_ppl: f64, th: *const Thresholds) !Set {
     const cs = try arena.alloc(Check, 5);
     cs[0] = if (kind == .code) judge("code_mean_kl", s.kl_mean, th.code_mean_kl, false) else judge("mean_kl", s.kl_mean, th.mean_kl, false);
     cs[1] = judge("p99_kl", s.kl_p99, th.p99_kl, false);
@@ -78,7 +87,17 @@ pub fn checkSet(arena: std.mem.Allocator, name: []const u8, path: []const u8, ki
     cs[3] = judge("top5", s.top5, th.top5, true);
     // any NaN or infinite logit fails: KL cannot see it
     cs[4] = judge("nonfinite_positions", @floatFromInt(s.nonfinite), .{ .target = 0, .fail = 0 }, false);
-    return .{ .name = name, .path = path, .kind = kind, .s = s, .checks = cs, .verdict = worst(cs) };
+    var set: Set = .{ .name = name, .path = path, .kind = kind, .s = s, .checks = cs, .verdict = worst(cs), .ref_ppl = ref_ppl };
+    for (bk, 0..) |b, bi| {
+        set.buckets[bi] = b;
+        if (b.positions == 0) continue;
+        const bc = try arena.alloc(Check, 2);
+        bc[0] = if (kind == .code) judge("code_mean_kl", b.kl_mean, th.code_mean_kl, false) else judge("mean_kl", b.kl_mean, th.mean_kl, false);
+        bc[1] = judge("p99_kl", b.kl_p99, th.p99_kl, false);
+        set.bucket_checks[bi] = bc;
+        set.verdict = @fromBackingInt(@intCast(@max(@backingInt(set.verdict), @backingInt(worst(bc)))));
+    }
+    return set;
 }
 
 /// Judge every set and the pool of all of them. `results` is consumed (sorted in place).
@@ -89,7 +108,7 @@ pub fn build(arena: std.mem.Allocator, gpa: std.mem.Allocator, names: []const []
     var v: Verdict = .pass;
     for (results, names, paths, sets) |*r, n, p, *s| {
         try all.merge(gpa, r);
-        s.* = try checkSet(arena, n, p, kindOf(n), r.summary(), th);
+        s.* = try checkSetFull(arena, n, p, kindOf(n), r.summary(), &r.bucketSummaries(), r.refPpl(), th);
         v = @fromBackingInt(@intCast(@max(@backingInt(v), @backingInt(s.verdict))));
     }
     var missing: std.ArrayList([]const u8) = .empty;
@@ -98,7 +117,7 @@ pub fn build(arena: std.mem.Allocator, gpa: std.mem.Allocator, names: []const []
             if (std.mem.eql(u8, n, want)) break;
         } else try missing.append(arena, want);
     }
-    const overall = try checkSet(arena, "overall", "", .general, all.summary(), th);
+    const overall = try checkSetFull(arena, "overall", "", .general, all.summary(), &all.bucketSummaries(), 0, th);
     v = @fromBackingInt(@intCast(@max(@backingInt(v), @backingInt(overall.verdict))));
     if (missing.items.len > 0 or results.len == 0) v = .fail;
     return .{ .sets = sets, .overall = overall, .missing = missing.items, .verdict = v };

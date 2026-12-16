@@ -1,12 +1,12 @@
 //! `zn serve` (the tiny model in a forked child), batched and ZINC_SERIAL=1: a second
 //! conversation with the same system prompt restores it from the shared prefix cache.
 const std = @import("std");
-const c = std.c;
+const c = @import("../sys/pc.zig").c;
 const st = @import("serve_stop_test.zig");
 const testdata = @import("../engine/testdata.zig");
 const waitExit = @import("../sys/shutdown_test.zig").waitExit;
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+const setenv = @import("../sys/pc.zig").setenv;
 
 /// The tiny checkpoint; letters are one token each, <|im_start|> is 301.
 fn modelDir(io: std.Io, dir: std.Io.Dir, gpa: std.mem.Allocator) !void {
@@ -56,6 +56,7 @@ fn chat(a: std.mem.Allocator, user: []const u8) ![]u8 {
 }
 
 test "serve: a second conversation restores the shared system prompt (batched and serial)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for ([_]bool{ false, true }) |serial| {

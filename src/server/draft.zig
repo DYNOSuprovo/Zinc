@@ -5,6 +5,7 @@
 //! request, a newer draft or a leaving client ends it. Nothing is ever refused with an
 //! error: a draft that does not fit answers {"status":"skipped","reason":...}.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const cs = @import("conv_store.zig");
 const ct = @import("conv_turn.zig");
@@ -66,6 +67,15 @@ fn cancel(id: []const u8) void {
     if (find(id)) |e| if (e.t) |t| t.cancel.store(true, .release);
 }
 
+/// A draft of `id` is queued or running (its entry holds a ticket): compaction must
+/// give way — a swap under its tokens strands its cache entry (compact_run.draftRace).
+pub fn running(id: []const u8) bool {
+    lock();
+    defer unlock();
+    const e = find(id) orelse return false;
+    return e.t != null;
+}
+
 /// The time a first message of `id` should carry: its draft's (null: none, or too old).
 pub fn takeStart(id: []const u8, now: i64) ?i64 {
     lock();
@@ -77,7 +87,7 @@ pub fn takeStart(id: []const u8, now: i64) ?i64 {
     return if (e.start_ms != 0 and now - e.stamp <= start_ttl_ms) e.start_ms else null;
 }
 
-fn reply(fd: std.c.fd_t, status: []const u8, comptime fmt: []const u8, args: anytype) void {
+fn reply(fd: libc.fd_t, status: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const body = std.fmt.bufPrint(&buf, fmt, args) catch return;
     var head: [256]u8 = undefined;
@@ -86,7 +96,7 @@ fn reply(fd: std.c.fd_t, status: []const u8, comptime fmt: []const u8, args: any
     http.writeAll(fd, body) catch {};
 }
 
-fn skipped(fd: std.c.fd_t, why: []const u8) void {
+fn skipped(fd: libc.fd_t, why: []const u8) void {
     reply(fd, "200 OK", "{{\"status\":\"skipped\",\"reason\":\"{s}\"}}", .{why});
 }
 
@@ -123,11 +133,11 @@ pub fn cutAtWhitespace(text: []const u8) ?[]const u8 {
     return if (i == 0) null else text[0..i];
 }
 
-pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, id: []const u8) void {
+pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: libc.fd_t, id: []const u8) void {
     serveOr(gpa, cfg, req, fd, id) catch |e| skipped(fd, @errorName(e));
 }
 
-fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, id: []const u8) !void {
+fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: libc.fd_t, id: []const u8) !void {
     const sched = cfg.scheduler orelse return skipped(fd, "serial");
     const store = cfg.conv_store orelse return skipped(fd, "no conversation store");
     const tok = cfg.tokenizer orelse return skipped(fd, "no tokenizer");

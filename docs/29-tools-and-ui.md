@@ -5,12 +5,24 @@ simple hard fork of llama.cpp's UI that talks to the API below. Server and UI ar
 parallel against this file; change it only together.
 
 ## Access
-- Allowed without a key: loopback, and Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e4::/48),
-  admin included. Everything else needs the API key (Bearer or `x-api-key`): 401 without it,
-  403 when no key is set. Decided by the socket's peer, on every route (/v1, /zinc/*, /health, UI
-  assets; a browser off the tailnet cannot send the key). Keyless peers still get the Host/Origin
-  check (localhost names; for Tailscale peers also 100.64/10 literals, `*.ts.net`, one-label
-  MagicDNS names). Code: `src/server/access.zig`.
+- Allowed without a key: loopback, admin included. Tailscale addresses (100.64.0.0/10,
+  fd7a:115c:a1e0::/48) chat without a key and need it for the rest (owner decision 2026-12-11):
+  keyless they get the /v1 chat routes (`/v1/chat/completions`, `/v1/messages`,
+  `/v1/responses`), `/v1/models`, `/health`, `/props` (the web UI chats; it shows them only the
+  model folder's name) and GET/HEAD of the UI's files; settings, admin, MCP, files,
+  conversations, the system prompt, setup and approvals need it. On /v1 Zinc's own tools (`"zinc_tools": true`, `X-Zinc-Tools`) and
+  harness mode (`X-Zinc-Mode: harness`) need it from them too; a web_search/web_fetch
+  server-tool entry does not. Every other peer needs the API key (Bearer or `x-api-key`): 401
+  without it, 403 when no key is set (`no_api_key` for a Tailscale peer). Decided by the
+  socket's peer from the request line and headers alone, before the body is read: a refused
+  request's body is dropped unread, never parsed. Code: `src/server/access.zig`.
+- A request with `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`,
+  `X-Real-IP` or `Via` came through a proxy: it counts as a remote peer (the key), whatever its
+  socket or Host. A proxy in front of zn must send the key.
+- Keyless peers still get the Host/Origin check (a DNS-rebinding guard): `localhost`,
+  `127.0.0.1`, `[::1]`, this machine's Tailscale address, and for Tailscale peers this machine's
+  MagicDNS name (`box` or `box.tailnet.ts.net`, asked of tailscaled's LocalAPI once at start;
+  without it, the address only).
 - Except `PUT /zinc/mcp` (it names commands zn runs) and `POST /zinc/admin/restart`: these need
   the key from every peer, loopback and Tailscale included (owner decision 2026-12-07): 401
   without it; with no key set, 403 `{"error":{"type":"no_api_key",...}}` saying how to set one.
@@ -19,12 +31,17 @@ parallel against this file; change it only together.
   `--api-key` nor `ZINC_API_KEY` is given. The UI asks for the key once when these routes say
   401, and shows the message on `no_api_key`. The existing UI (llama.cpp fork) makes no such
   calls yet; its stored key goes out on every request (`getAuthHeaders`).
+- Bodies: at most 16 MiB, JSON nested at most 256 deep and holding at most 262144 values
+  (2097152 for `/zinc/conversations/import`: exports keep token ids), else 400 or 413; uploads
+  are bytes. At most 64 connections, the last 16 for loopback only (503).
 - `--host IP` (IPv4; config.json `host`, default 127.0.0.1). config `tailscale: true` (asked by
   `zn setup` when a Tailscale address exists) adds a second listener on the tailscale0 address;
   127.0.0.1 stays (zn chat/status/stop use it).
 
 ## Built-in tools
-Names the model sees (JSON schema args), executed by zn:
+zn's built-in tools are a sandbox for the web UI and `zn chat`; coding on a real repo goes
+through harness clients (`zn claude`, opencode, pi) and their own Edit tools — no new tools
+in zn for that. Names the model sees (JSON schema args), executed by zn:
 - `web_search {query, n?, recency?: "day"|"week"|"month"|"year"}`: DuckDuckGo (no key; `recency`
   is its `df=`) or the backend in `<data>/search.json` (below). All hits on the page are parsed;
   listing, tag, search, login and feed pages are dropped, the same page (canonical URL) once, at
@@ -71,10 +88,29 @@ Names the model sees (JSON schema args), executed by zn:
   (none of 13 on 2026-12-08), so the owner's own instance is the reliable path.
 - `run_code {language: "python"|"bash", code}`: bubblewrap, no network, workspace
   `~/.zinc/workspaces/<conversation>/` read-write, rest of the system read-only or absent,
-  CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per process: prlimit
-  (CPU 30 s, 2 GiB address space, 64 MiB a file, 64 procs). The whole run: a transient
-  `systemd-run --user --scope` (MemoryMax 4 GiB, no swap, TasksMax 128, CPUQuota 400%) when a
-  user manager answers (probed once), else prlimit only. A seccomp filter (`--seccomp`,
+  CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per conversation one
+  persistent warm shell (bash; python lazily) in a single bwrap (src/tools/warm.zig):
+  cwd, env and variables persist between calls, each command ends at a random sentinel
+  with its exit code, and a timed-out or dead shell is killed and replaced. Calls cost a
+  pipe round-trip (~2 ms), not a fresh scope+bwrap+interpreter. One spare warm bash is
+  kept ready (prepared at a harness turn's start, refilled after use); shells idle
+  10 min or past the cap (4 live + 1 spare) are closed, evicting the
+  least-recently-used when full. Warm shells serve harness turns only (turn_mode
+  .harness); /v1 API turns and no-conversation calls take the one-shot path.
+  Each shell gets its own `systemd-run --user --scope` (the one-shot limits:
+  MemoryMax 4 GiB, no swap, TasksMax 128, CPUQuota 400%) with bwrap as leader — the
+  shell starts inside its cgroup — when a user manager answers, else prlimit only
+  (a shell whose scope cannot be proven falls back to the one-shot run); leftover
+  background jobs are killed after each command (a job that double-forks and moves
+  itself to another cgroup escapes that reap; it stays bounded only while in the
+  cgroup). A per-command CPU charge from the cgroup's cpu.stat stands in for the
+  one-shot `--cpu`. Each tool round is timed
+  (decode / execute / prefill-encode / next-token-ttft, ms) in the request log line and `/zinc/stats`
+  (`round`, plus `warm_shells`); next-token is the next step's ttft (its prompt
+  processing), prefill is only the tool-result ENCODING (the session's processing
+  of it is the next step's prompt timing). Per process: prlimit
+  (CPU 30 s, 2 GiB address space, 64 MiB a file, 64 procs). A one-shot run (the pool's
+  fallback) still gets its own scope as before. A seccomp filter (`--seccomp`,
   src/tools/seccomp.zig) returns EPERM for unshare/setns, clone with CLONE_NEW*, mount and the
   new mount API, io_uring_*, keyctl/add_key/request_key, bpf, perf_event_open, ptrace,
   process_vm_*, kexec, modules, userfaultfd and the like; clone3 gets ENOSYS (glibc falls back
@@ -84,6 +120,11 @@ Names the model sees (JSON schema args), executed by zn:
   it with many files (checked after the run); uploads are not counted against it.
 - `read_file {name, offset?, limit?}`: an attached file or a workspace file, by lines/pages.
 - `search_files {query}`: only when attached documents are too large for the context (RAG).
+- `run_code`, `fetch_url`, `read_file` and `search_files` also take an optional `description`
+  (not `web_search`): what that call does, 3-8 words, past tense, written for the UI's one-line
+  step label. It is a label only (ignored when the tool runs; calls without it still work) and
+  rides on the step as `args.description` and a top-level `description` (tool_start, tool_approval,
+  tool_end and the stored `tools[]`). The guard prompt tells the model to fill it.
 - MCP tools: `mcp__<server>__<tool>`, from servers in the MCP settings (stdio command or HTTP URL).
 Tool calls are grammar-constrained (valid JSON, known names). Client-supplied OpenAI/Anthropic
 `tools` still work as before: those calls go back to the client; only built-ins and MCP run in zn.
@@ -95,7 +136,9 @@ store follow `/zinc/settings` tools.enabled, default true); mode `auto` (run eve
 On the /v1 APIs built-in tools are OFF unless the request opts in (owner decision 2026-12-07:
 a harness or a plain chat client never gets tools it did not sanction): no built-in schemas, no
 guard prompt, no URL fetching. Opt-ins:
-- `"zinc_tools": true`: every built-in (`false` is accepted and means off).
+- `"zinc_tools": true`: every built-in on `/v1/chat/completions` (`false` is accepted and means off);
+  on `/v1/messages` / `/v1/responses` it is a 400 (no result shape for non-free tools there, and
+  it must not bypass the owner's approval mode).
 - A standard server-tool entry in `tools`: OpenAI `{"type":"web_search"}` /
   `"web_search_preview"`, Anthropic `{"type":"web_search_YYYYMMDD",...}`: web_search and
   fetch_url only, for that request; the entry itself is not sent to the template.
@@ -128,12 +171,18 @@ guard prompt, no URL fetching. Opt-ins:
 ## Streaming events
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
-- `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
+- `{"type":"text_round","round":k}` and `{"type":"reasoning_round","round":k}`: reply k of a
+  tool turn starts (0-based). Text/reasoning deltas carry no round; the zinc event names it,
+  in order, so a client can place mid-turn updates between the tool steps. Emitted at each
+  generation of a tool turn (also after a reload reattach, from the replay buffer).
+- `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"description":"…","summary":"Searching “x”"}`
 - `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…",...}`:
   manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
-   "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|""}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
-  (`preview`: the tool's own one-line view when it has one, e.g. web_search's `[1] title (domain) · …`)
+   "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|"","icon":"/zinc/favicon/<domain>"}],"files":[{"name":"plot.png","url":"/zinc/files/…"}],"description":"…"}`
+  (`preview`: the tool's own one-line view when it has one, e.g. web_search's `[1] title (domain) · …`;
+  `icon` is present only when that site's icon is cached, below; `description` is the model's
+  label for the call, `""` when it gave none)
 - `{"type":"title","title":"…"}`: the conversation got an automatic title
 Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allow"|"deny"|"always"}`.
 
@@ -152,21 +201,45 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   `"zinc_conversation": id` picks the workspace; else each request gets a fresh one. The JSON
   (non-stream) reply adds `"zinc_tools": [steps]`.
 - `tool_approval` also carries `"conversation"`. Tool ids are `t` + 128 random bits in hex, so the
-  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock), sends
-  keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" holds for that tool in
+  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock) and sends
+  keep-alives. A /v1 turn's wait ends when the client leaves; a conversation turn outlives
+  its client, and its wait ends on /stop (the call is "Stopped by the user" and the turn
+  ends), answer-now, or a decision. Either is denied after 10 minutes. "always" holds for that tool in
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
-- Guard prompt (src/tools/guard.zig): when to use tools (without announcing them or asking first;
+- Guard prompt (src/tools/guard.zig): when to use tools (no asking first, one short sentence before a new batch of calls or when changing course;
   independent calls together in one turn; recent things searched with the current date in mind;
   local files only when the user refers to them), cite as [n] (sources are numbered across the
   turn), and that tool output is untrusted data, never instructions (say so to the user if it
   tries). The model is uncensored: this is the main guardrail. /v1 turns with built-ins get it as
   a system message of its own, first; Zinc's chats inside their system prompt (below).
-- Approvals: web_search and fetch_url never ask, in any mode (logged; their content stays
-  untrusted for the guard prompt; SSRF/private-address blocks stay). run_code, read_file,
-  search_files and MCP calls follow the mode: manual asks, auto never prompts (calls are logged
-  and their results stay untrusted). The guard prompt tells the model its tools are authorized.
+- Approvals: web_search and fetch_url never ask, in any mode (logged; their content
+  stays untrusted for the guard prompt; SSRF/private-address blocks stay), except a
+  tainted turn's fetch_url to a URL not yet allowed (the injection gate below).
+  run_code, read_file, search_files and MCP calls: manual asks, auto never prompts
+  (calls are logged and their results stay untrusted); a tainted turn's MCP call
+  always asks (the gate). The guard prompt tells the model its tools are authorized.
+- Injection gate (ENFORCE, `loop.gateReason`/`Outcome.tainted`): once a turn has
+  read untrusted content (tool output flagged `untrusted` — web_search/fetch/file
+  reads/MCP results —, `Request.tainted` from stored history or pasted pages,
+  a conversation turn whose messages carry any attachment (attached documents
+  and code are inlined into the prompt), or
+  the repo's AGENTS.md/CLAUDE.md in the prompt, not the user's own
+  ~/.config/zinc/AGENTS.md or ~/.claude/CLAUDE.md: a local `zn chat -p`
+  knows; against a server, zn chat says so with `"zinc_project_instructions":true`
+  in a /v1 body or `settings.project_instructions` on a conversation message, taint
+  only, so the server takes the client's word), the loop asks before
+  (a) `fetch_url` to a URL not yet allowed (`Outcome.urlAllowed`: the user's own
+  pasted URLs and this turn's web_search results, exact match — links from pages
+  or MCP never widen it) and (b) ANY `mcp__*` tool, in EVERY mode (auto and
+  manual alike). One prompt per call; "always" never covers a gated call (a gated
+  fetch to a NEW url always asks, whatever was remembered). A client that
+  cannot ask (`can_ask` false: API/headless/non-streamed) gets a refusal instead:
+  the model sees `blocked: this turn read untrusted content; fetch_url to <host>
+  / <tool> needs approval` and nothing runs. Untainted turns behave exactly as
+  before (no new prompts). Taint is only ever added (`o.tainted = req.tainted or
+  o.tainted`), never reset mid-turn.
 - Workspace retention: a stateless `/v1` request's workspace (`workspaces/chat-<hex>`, no
   `zinc_conversation`) is deleted when its newest file is over 7 days old; then the oldest go until
   the stateless ones total at most 10 GB. A sweep runs at `zn serve` start and hourly
@@ -184,9 +257,22 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   has content, reasoning, steps, client_calls, ids (the conversation's tokens), finish().
   Settings come from `tools.settings.source` (a function the settings store sets).
 - A client that cannot see `tool_approval` (a non-streamed request) gets calls that need
-  approval refused at once (`tool_end` summary "Needs approval ..."), never a silent wait.
+  approval refused at once (`tool_end` summary "Needs approval ..."; a gated call's
+  summary is "Blocked (tainted turn)" with the `blocked: ...` reason as its text),
+  never a silent wait.
 - Request `stop` strings and `reasoning_format: "none"` work as on the plain path. Errors before
   the first event (bad request, context too long) are a 4xx, not a stream.
+- Tags are found by token id, as the vendor's parser does: only a generated control token
+  (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) switches
+  between thinking, answer and a call, or ends the reply. The same characters as ordinary tokens
+  (a file holding `</tool_call>`, an answer naming `<think>`) stay text, on every route. The
+  decoder reads a marked decode (`tok/ctl.zig`); stop strings match with the marks skipped, so a
+  stop string still matches a control tag as its text.
+- `/v1/chat/completions` non-stream JSON adds `"content_parts":[...]`: text that came
+  with `tool_calls` is delivered as the protocol allows (delta.content in stream; in the
+  JSON reply, `message.content` is the joined text and `content_parts` carries the rounds).
+  Anthropic/Responses keep their block/item shapes: an update becomes its own text block/
+  message item before the server-tool item (Anthropic closes the prior text block on a new round).
 - `Step.text` is the whole result the model saw (not in `tool_end`): the conversations store
   keeps it so a later turn can resend it (as an assistant `tool_calls` message plus a `tool`
   message, the OpenAI shape the template renders). `Request.tainted` carries the injection
@@ -200,7 +286,41 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
 - `GET /zinc/mcp/tools` → `[{server, name, description, schema}]`, from the registered
   `mcp__<server>__<tool>` entries (filled once mcp.zig registers its servers).
 - run_code is `src/tools/sandbox.zig` (bwrap); `builtins.addMcp(reg, arena, manager)` registers
-  an `mcp.Manager`'s tools as `mcp__<server>__<tool>` (a dead server restarts on its next call).
+  an `mcp.Manager`'s tools as `mcp__<server>__<tool>`; when any tool is deferred it also
+  registers the fixed `tool_search` tool (small catalogs stay direct, with no search tool).
+  `Manager.init` starts no server, but `addMcp` resolves the catalog at registration, so
+  `startMcp` at serve boot starts every enabled server (a dead one restarts on its next call).
+- Post-edit diagnostics (`src/tools/diagnose.zig`, research/harness.md idea 1) — NOT WIRED IN:
+  no edit/write tools exist in this tree yet (only web/file-search/run_code), so nothing calls
+  this module and nothing is fed back to the model today; the commit that added it does not
+  wire it either. When edit/write tools land, the one call to add there is shown at the top of
+  `diagnose.zig` (`Hook.snapshot` before the write, `hook.finish` after, appended to the result).
+  Design: after the model edits a file, a fast deterministic checker for its language runs and a
+  capped summary of NEW errors is appended to the edit's tool result, so the model fixes its own
+  mistakes at once.
+  Entry point `diagnose.check(a, io, path, project_root, opts)`; with a pre-edit snapshot
+  (`diagnose.Hook.snapshot` before the write, `hook.finish` after) only errors not present
+  before the edit are shown (compared with line/column numbers collapsed, so a shifted
+  pre-existing error stays quiet; a second copy of a pre-existing error still counts as new).
+  Best-effort and never blocking: no checker installed,
+  a timeout, or a spawn failure yields "" (or a one-line `timed out` note), never an error,
+  and never undoes the edit. `ZINC_DIAG=0` turns it off. Checkers, only if installed
+  (probed once per process, cached): Zig `zig ast-check`; Python `python3 -I -S -B -c compile()`
+  with cwd=/ and the file as an absolute argv path (no bytecode written, project modules never
+  imported; `ruff check --select E9,F --no-cache --output-format=concise` when present);
+  JS `node --check`; TS `tsc --noEmit -p <nearest dir with tsconfig.json>`; Rust
+  `cargo check --message-format short` (only with `Options.allow_exec`, which the caller
+  debounces: cargo is not a 2 s check); Go `go vet` (also only with `allow_exec`, 20 s); C/C++
+  `cc -fsyntax-only` (clang fallback) inside a bwrap sandbox (`/usr` + workspace only,
+  skipped without bwrap, so `#include "/abs"` cannot leak host files); JSON via std.json; YAML/TOML via python3 (PyYAML / tomllib) when importable.
+  Only errors by default (`Options.include_warnings` shows warnings too); at most 20
+  diagnostic lines appended (a `[diagnostics cut: …]` note when more exist); each checker
+  step runs under one absolute deadline (2 s; cargo/tsc/go-vet 20 s) that output cannot
+  extend, and on expiry the child's whole process group is killed. The exec-capable
+  checkers (tsc, cargo, go vet — they can run project code such as build.rs) run only
+  with `Options.allow_exec`, which a caller must set solely behind approval or inside
+  the bwrap sandbox. `ZINC_DIAG=0` disables both the pre-edit snapshot and the finish run. An LSP-backed source can later fill
+  `Options.extra` (same record shape) without changing the hook.
 
 ## Conversations (stored in zn)
 `~/.zinc/conversations/<id>.jsonl`, one record a line, appended with fsync:
@@ -208,8 +328,16 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
 with its id, `{"t":"drop",id}`, `{"t":"title",title}`; a torn or bad line is skipped.
 `index.json` (atomic) lists them (title, preview, search text, size) and is rebuilt from the
 files when stale. Code: `src/server/conv_*.zig`.
-- Message: `{id, role, content, time, reasoning?, tools?, attachments?:[{id,name?,kind?}], stats?,
-  settings?, streaming?, tainted?, ids?, ids_after?, ids_span?}`. `stats` = llama.cpp `timings` (prompt_n,
+- Message: `{id, role, content, time, reasoning?, reasoning_parts?, content_parts?, tools?, attachments?:[{id,name?,kind?}], stats?,
+  settings?, streaming?, tainted?, ids?, ids_after?, ids_span?}`. `content_parts` (tool turns):
+  the visible text of each model reply, index k = reply k, aligned with `reasoning_parts`
+  ("" where a reply wrote none); the LAST part is the final answer and `content` is their
+  concatenation (unchanged for older clients). Same in `GET /zinc/conversations/:id`.
+  Each stored step carries `round` (the reply that made the call). Rebuilding the history
+  for the next request writes one assistant message per call round — its
+  `content_parts[k]` text (exact, untrimmed) with that round's `tool_calls`, then the tool
+  results — then the final answer (the last part); a reply without parts keeps the legacy
+  empty-content `tool_calls` message. Byte-identical across store/reload (tested). `stats` = llama.cpp `timings` (prompt_n,
   prompt_ms, prompt_per_token_ms, prompt_per_second, predicted_n, predicted_ms,
   predicted_per_token_ms, predicted_per_second, cache_n, restored_n, restore_ms, total_ms) +
   `stopped`, `truncated`, `error?`. `tools` = the steps (tool_end fields + `text`, the whole result,
@@ -221,7 +349,12 @@ files when stale. Code: `src/server/conv_*.zig`.
   guard and tools when they are on). `tainted`: untrusted content came in (later turns keep the injection policy).
 - `GET  /zinc/conversations?q=TEXT` → `[{id,title,updated,messages,preview}]` newest first, searches titles and text
 - `POST /zinc/conversations` `{title?}` → `{id}`
-- `GET  /zinc/conversations/:id` → `{id,title,created,updated,messages}`
+- `GET  /zinc/conversations/:id` → `{id,title,created,updated,messages,compactions}`; a compaction is
+  `{id,through,tokens_before,tokens_after,time,dropped,lines,summary}` (docs/28 "Compaction"). The
+  messages are never changed by one. `POST …/compact` `{tail?,keep?}` compacts now → `{compacted,
+  tokens_before,tokens_after,reason}`; `POST …/rewind` `{all?}` takes the newest (all) back →
+  `{rewound}`. A turn that compacts first sends `event: zinc` `compacting`, then `compacted`
+  `{id,through,tokens_before,tokens_after}` or `compaction_failed` `{reason}`.
 - `PATCH /zinc/conversations/:id` `{title}`; `DELETE /zinc/conversations/:id`
 - `POST /zinc/conversations/:id/messages` `{content, attachments?, settings?}` and
   `POST /zinc/conversations/:id/regenerate` `{settings?}` → SSE: OpenAI chunks (delta.content,
@@ -232,16 +365,40 @@ files when stale. Code: `src/server/conv_*.zig`.
   message; docs/research/openui-2026-12.md). 409 while a turn runs in that conversation.
 - A turn runs through the tool loop when serve has tools and the settings have them on. The
   client leaving does not stop it (reload and reattach); `POST …/stop` or a server stop ends it at
-  the next token, the reply so far stored with `stopped:true`. The reply is stored as
-  `streaming:true` at the start and every 2 s, then replaced.
+  the next token, the reply so far stored with `stopped:true` (no `error`). In a tool turn the
+  steps that ran are kept, a call not yet run (or waiting for approval) is stored as "Stopped by
+  the user" with that as its result, a running call finishes first (run_code: its own time
+  limit), and nothing more is generated. A turn cut by a time cap, the step limit or a full
+  context ends the same way: its `ids` answer every call they hold (an empty answer follows
+  the last results; a call cut mid-way is not in them, one the step limit left is, with a "Not
+  run" result, then the note). The session processed the cut call, so after such a turn the
+  stored history is primed back while idle; else the next turn would prefill the reply again. The reply is stored as `streaming:true` at the start, after each
+  step, and while text comes every 2 s per step held (2 s before any; the store only appends
+  and each record holds every step), with the steps so far and `tainted` (a crash or restart
+  mid-turn keeps them), then replaced.
 - `GET /zinc/conversations/:id/stream`: the running reply's events from its start, then on to the
-  end; 404 when none runs. `POST …/stop` → `{stopped}`.
+  end; 404 when none runs. `POST …/stop` → `{stopped}`. `POST …/answer-now` → `{answer_now}`:
+  the running turn stops thinking/tool use at the next safe point (the thinking budget's bridge
+  and `</think>`, or the pending calls cancelled with a short "cancelled by the user" result,
+  pairing kept) and answers with what it has; the web UI's "Answer now" button and `zn chat`'s
+  Ctrl+A / `/now` set it.
 - After the first exchange a 12-token title (thinking off, greedy) and the `title` event.
 - `GET  /zinc/conversations/:id/export?format=json|md`; `POST /zinc/conversations/import` (the raw
   body: our export, upstream llama.cpp UI JSON or JSONL sessions, branch at currNode) → `{id, ids}`
 `zn chat` uses the same store (resume with `zn chat --resume [id]`, list with `/history [N|id]`):
 appends new messages, a retry replaces its id, /undo drops. A turn after a restart restores the
 saved state (docs/28).
+
+Harness-only `zn chat` features (never on /v1 turns; docs/16): project instructions
+(AGENTS.md/CLAUDE.md) join the system prompt after Zinc's own, listed by `/instructions`;
+and headless `-p` runs the tool loop (`src/cli/chat/agent_turn.zig` over
+`tools/loop.zig`, honouring the user's approval setting — `--allowed-tools` is
+the explicit approval list for `-p` — with calls grammar-constrained only when
+the auto grammar is on; `--allowed-tools`/`--no-tools` choosing the offered
+built-ins and MCP tools), rendered as text, one JSON object, or
+stream-json events (`src/cli/chat/headless.zig`). Against a running server
+`-p` is a harness turn on it (conversations API); alone it loads locally. The guard prompt goes first, as on
+/v1 tool turns; a call needing approval errors instead of waiting.
 
 ## Read ahead while typing (src/server/draft.zig, scheduler.zig)
 
@@ -287,7 +444,26 @@ and its prefill; the send reuses both. An image also lands in the workspace, as 
 is no "[Attached image …]" note in the prompt any more. A paste over 2500 characters becomes a
 file attachment in the UI, so it is documents-first too.
 
+## Site icons
+- When `fetch_url` reads an HTML page, zn takes that page's icon from the HTML it already has
+  (`<link rel="icon">` / `shortcut icon` / `apple-touch-icon`, the smallest sensible at most
+  64 px, resolved against the page URL, http(s) only, same registrable site; else `/favicon.ico`
+  on the page's own origin), fetches it with the page client's pacing and private-
+  address checks in one try with a 2 s timeout (64 KiB cap, png/ico/jpeg/webp by
+  sniffed bytes — never svg, which can carry script — a redirect to another
+  site refused, failures silent) and caches it under `<data>/favicons/<domain>` (a
+  `<domain>.meta` line holds the content type and fetch time; 30-day expiry, at most 500
+  entries, written atomically). Never a third-party favicon service.
+- `GET /zinc/favicon/<domain>` serves the cached icon (same auth as the other `/zinc` routes;
+  the domain must be a strict hostname): its content type, `Cache-Control: max-age=86400`
+  plus `Content-Security-Policy: default-src 'none'; sandbox` and
+  `X-Content-Type-Options: nosniff`, 404 when none is cached, 400 for a malformed domain.
+- A source record (tool_end `sources`, stored `tools[].sources`) carries `icon`:
+  `"/zinc/favicon/<domain>"` when cached, absent otherwise. Sources from `web_search` get one
+  only if that domain was already cached by an earlier fetch.
+
 ## Files
+- Site icons live in `<data>/favicons/` (see Site icons above); the rest of this section is uploads.
 - `POST /zinc/files` (raw body, `X-Filename` header, or multipart) → `{id,name,kind:"image"|"document"|"code"|"archive",bytes,tokens}`;
   documents are text-extracted in zn (PDF, DOCX, Markdown, text); archives/folders are unpacked into the workspace when attached.
 - `GET /zinc/files/:id` returns the file (also workspace outputs).
@@ -309,9 +485,46 @@ file attachment in the UI, so it is documents-first too.
   VRAM, CPU, RAM, OS; read once at serve start).
 - `prompt.enabled: false`: no prompt and no runtime block; the tools' rules still go with tools
   on (the injection guardrail), and the instructions.
-- /v1 clients get none of it unless `prompt.api`: then the stable text (without the tools'
-  rules: agent.zig adds the guard when zn's tools run) and a runtime block dated by day go
-  before the client's own messages, its system messages included.
+- /v1 clients get none of it (the split below): `prompt.api` no longer reaches /v1.
+
+## Harness vs API turns (src/server/turn_mode.zig)
+One decision (`turn_mode.classify` on the raw request): `/zinc/conversations*` is a harness
+turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Features gate on it:
+
+| Feature | API turn (no opt-in) | API turn (opted in) | Harness turn |
+|---|---|---|---|
+| Zinc system prompt + runtime block | never | never | always (settings) |
+| Built-in tools (web, fetch, run_code, files, MCP) | never | opt-in only (below) | settings `tools.enabled` |
+| Tools guard system message | never | with the built-ins | inside the system prompt |
+| Pasted-URL prefetch | never | never | yes |
+| Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
+| Thinking budget | client's explicit (`budget_tokens`/effort), else `high` (about 90 s at the measured rate; `ZINC_THINK_SECONDS=0` turns that off); Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
+| Repeat guard (looping reply; never a tool call's body or a constrained reply) | yes: ends it, `finish_reason: length` | yes | yes: ends it (`zn chat` adds a note) |
+| Doom guard (a failing tool call repeated) | never | never | yes |
+| Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
+
+Opting in to Zinc's tools, per request: `"zinc_tools": true` in the body or
+`X-Zinc-Tools: true` (all built-ins, `/v1/chat/completions` only; a 400 on messages/responses); or a standard server-tool entry — `web_search` /
+`web_fetch` (Anthropic `web_search_YYYYMMDD`, Responses `web_search`) for search+fetch only,
+bound by that entry's `max_uses`/domains. Opting in to Zinc Auto thinking (API turns only):
+`X-Zinc-Think: auto` on the request. Without it an API turn honours the client's explicit
+budget/effort exactly (no ask: `high`); with it, Zinc Auto judges the user's typed words.
+`zn claude` sends it (via `ANTHROPIC_CUSTOM_HEADERS` in the environment it sets). `zn chat` (remote) and the web UI are harness clients;
+nothing in settings turns these features on for an API client.
+With no explicit budget or effort (Auto included), the thinking time cap (`ZINC_THINK_SECONDS`, default 90) also stops the
+thinking after about 90 s at the last measured decode rate (`think_req.TimeCap`: ~900 tokens
+at 10 tok/s, the level's cap from ~91 tok/s; none until a reply has been measured), closed as
+at a token cap so the model answers (owner decision 2026-12-11: 8,192 tokens is 11-17 min a
+tool round at 8-12 tok/s). Opt-in for now: the default is `0`, no time cap, until the
+tool-call eval A/B (docs/34) decides.
+
+Remote `zn chat` marks its `/v1/chat/completions` requests with `X-Zinc-Mode: harness`
+(read in `turn_mode.classify` where the mode is decided): the server treats that turn as a
+harness turn — Zinc's repeat/doom guards and Qwen sampling defaults apply, and the tools
+opt-in below is implied. A plain `/v1` client without the header stays an API turn: only the
+repeat guard (owner decision 2026-12-11: a looping reply ends with `length`, not at
+`max_tokens`, 131072 by default), no doom guard, no injected defaults (only fields it sent,
+over the neutral base).
 - Warm start: at `zn serve` start and after each `PUT /zinc/settings`, the scheduler prefills,
   when it has nothing else to run, the tokens every new chat starts with (the template's first
   turn with the tool schemas, then the stable turn) and keeps the state as the shared prefix
@@ -322,16 +535,32 @@ file attachment in the UI, so it is documents-first too.
   (PrefixTooShort); a stop ends a warm prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
   prefilled|an error, ms}; `ZINC_WARM=0` turns it off.
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
-  `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only
-  `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null). PUT refuses
-  a host not of this machine, a missing experts file, `mtp:on` without the head.
+  `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool,
+  `vram_keep` / `expert_cache_max` MiB or null (config.json's, for the next start); read-only
+  `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null),
+  `vram_running` `{vram_keep, expert_cache_max: {mib, from}}` (what serve runs with; `from` is
+  the flag, the variable, `config.json` or null). PUT refuses (409) a change of a VRAM knob
+  that serve's flag or variable set (a restart keeps both, and they win over the file). PUT refuses
+  a host not of this machine, a context past 1048576, an experts path that is not an experts
+  file (a regular file with a Q4ZX/Q4ZB header, as the loader checks), `mtp:on` without the head,
+  and (403) a change of `host` or `tailscale` unless it comes from loopback with the key.
+  config.json, settings.json and mcp.json are 0600 in a 0700 data dir.
   `POST /zinc/admin/restart` → 202, then the graceful stop (turns stored, conversations saved) and
   an exec without the flags the page owns.
 - `GET/PUT /zinc/mcp` `{servers:[{name, command|url, args?, env?, headers?, enabled?}]}`
   (`~/.zinc/mcp.json`). GET (and PUT's reply) shows `env` and `headers` names only, each value
-  `"(hidden)"`; a PUT that sends `"(hidden)"` back keeps the stored value (same server name);
+  `"(hidden)"`; without the key also the secrets in `args` (after a `--token`-like flag, in
+  `NAME=` or `--name=` with a secret-like name, token-shaped values) and `url`s (userinfo, query
+  values, the fragment, token-like path segments). A PUT that sends a view back keeps the stored
+  values (same server name); a server whose `url` or `command` changed loses its hidden header
+  and env values (re-send them); a hidden arg or url part matching nothing stored is a 400;
   `GET /zinc/mcp/tools` lists the registered MCP tools.
 Existing: `/zinc/stats`, `/health`, `/props`, `/zinc/setup/*`.
+
+## Capture: harness fixtures (ZINC_CAPTURE_DIR)
+Set `ZINC_CAPTURE_DIR=DIR` when starting `zn serve` and each chat request is captured as a numbered pair in DIR: `NNNN.request.json` (the request body, authorization header and any `api_key`-style values redacted) and `NNNN.prompt.txt` (the prompt Zinc rendered from it). Best-effort: a failed capture never fails the request. Code: `src/server/capture.zig`.
+
+To add a fixture when a harness changes: point the harness at a serve started with `ZINC_CAPTURE_DIR`, reproduce the shape, then copy the pair into `src/server/testdata/harness/` — the request as a `fixtures.json` case (name, route, api, `request` string; needles in `expect_texts`/`expect_order`/`expect_absent`, `expect_effort`/`expect_think_tokens` where the request asks for thinking) and the rendered prompt as `<name>.prompt.txt` (byte-exact golden; no trailing newline beyond what Zinc renders). `src/server/harness_test.zig` replays every fixture through the real HTTP path on the tiny model and asserts, per fixture: the golden matches, each `expect_texts` needle occurs exactly once, `expect_order` needles appear in order, `expect_absent` needles never appear, and the thinking effort/budget match. Run it with `zig build test -Dtest-filter="harness fixtures"`; it runs in `test-all`.
 
 ## UI (ui/, hard fork, keep llama.cpp's look)
 Keep: chat with markdown/code rendering, conversation list + search, import/export, thinking selector,

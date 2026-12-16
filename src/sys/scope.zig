@@ -4,6 +4,7 @@
 //! ZINC_NO_SCOPE=1 turns it off; ZINC_SCOPE_FORCE=1 re-runs even where the floor would not
 //! hold (to check the re-run).
 const std = @import("std");
+const libc = @import("pc.zig").c;
 const cgroup = @import("cgroup.zig");
 const resid = @import("resid.zig");
 
@@ -31,7 +32,7 @@ pub fn argv(a: std.mem.Allocator, floor: u64, exe: []const u8, args: []const []c
 
 /// Our executable's path (not "/proc/self/exe": in systemd-run that is systemd-run).
 pub fn exePath(buf: []u8) ?[]const u8 {
-    const n = std.c.readlink("/proc/self/exe", buf.ptr, buf.len);
+    const n = libc.readlink("/proc/self/exe", buf.ptr, buf.len);
     if (n <= 0 or n >= buf.len) return null;
     const p = buf[0..@intCast(n)];
     return if (std.mem.endsWith(u8, p, " (deleted)")) null else p;
@@ -46,8 +47,8 @@ pub fn maybe(io: std.Io, a: std.mem.Allocator, env: *std.process.Environ.Map, ar
     if (f.lock) return;
     const g = cgroup.Cg.self("") orelse return;
     resid.here(&g, &f);
-    f.scope_floor = resid.scopeFloor(&g, std.c.getuid());
-    if (std.c.getenv("ZINC_SCOPE_FORCE") != null) f.scope_floor = std.math.maxInt(u64);
+    f.scope_floor = resid.scopeFloor(&g, libc.getuid());
+    if (libc.getenv("ZINC_SCOPE_FORCE") != null) f.scope_floor = std.math.maxInt(u64);
     f.scope_ok = f.scope_floor >= need and probe(io, a, need);
     if (resid.route(f) != .rescope) return;
     var eb: [std.fs.max_path_bytes]u8 = undefined;
@@ -67,7 +68,7 @@ fn probe(io: std.Io, a: std.mem.Allocator, floor: u64) bool {
 }
 
 fn libcEnv(k: [*:0]const u8) ?[*:0]const u8 {
-    return std.c.getenv(k);
+    return libc.getenv(k);
 }
 
 fn noEnv(_: [*:0]const u8) ?[*:0]const u8 {

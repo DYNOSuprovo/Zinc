@@ -22,6 +22,11 @@ pub const Budget = struct {
     thought: usize = 0,
     cut: bool = false,
     answered: usize = 0,
+    /// "Answer now" (server flag, CLI key): at the next token the bridge goes in as at
+    /// the cap. Null: never.
+    answer_now: ?*const std.atomic.Value(bool) = null,
+    /// the flag ended this thinking
+    asked: bool = false,
 };
 
 /// A budget of `limit` thinking and `answer` answer tokens; null if the tokenizer has no
@@ -59,11 +64,22 @@ pub fn run(
         why: enum { none, think, answer, client } = .none,
         ids: std.ArrayList(u32) = .empty,
         alloc: std.mem.Allocator,
+        s: *Session,
+        max: usize,
+        sized: bool = false,
 
         fn on(w: *@This(), id: u32) anyerror!void {
+            if (!w.sized) { // admitted: the reply's real cap is known now (Session.granted)
+                w.sized = true;
+                w.limit = thinkLimit(w.b, w.s.replyCap(w.max));
+            }
             if (w.think) {
                 if (id == w.b.end) {
                     w.think = false;
+                } else if (w.b.answer_now != null and w.b.answer_now.?.load(.acquire)) {
+                    w.b.asked = true;
+                    w.why = .think; // as at the cap: bridge and </think> follow
+                    return error.StopSequence;
                 } else if (w.b.thought >= w.limit) {
                     w.why = .think;
                     return error.StopSequence;
@@ -95,14 +111,15 @@ pub fn run(
     };
     b.thought = 0;
     b.cut = false;
+    b.asked = false;
     b.answered = 0;
-    var w: W = .{ .b = b, .ctx = ctx, .alloc = alloc, .limit = thinkLimit(b, max_tokens) };
+    var w: W = .{ .b = b, .ctx = ctx, .alloc = alloc, .limit = thinkLimit(b, max_tokens), .s = s, .max = max_tokens };
     defer w.ids.deinit(alloc);
     const images = s.images;
     _ = try s.streamPlain(alloc, prompt, max_tokens, stop_id, params, &w, W.on);
     if (w.why == .answer) s.truncated = true;
-    if (w.why != .think) return w.ids.items.len;
-    const room = @min(max_tokens, s.max_context -| prompt.len);
+    if (w.why != .think or s.limit.cut != null) return w.ids.items.len; // a time cap: no answer leg
+    const room = @min(s.replyCap(max_tokens), s.max_context -| prompt.len);
     if (w.ids.items.len + b.bridge.len + 2 >= room) { // no room for an answer: a cut reply
         s.truncated = true;
         return w.ids.items.len;
@@ -126,7 +143,7 @@ pub fn run(
     for (b.bridge) |id| (try inject(s, &w, &next, alloc, id)) orelse return w.ids.items.len;
     (try inject(s, &w, &next, alloc, b.end)) orelse return w.ids.items.len;
     w.think = false;
-    const left = max_tokens -| w.ids.items.len;
+    const left = s.replyCap(max_tokens) -| w.ids.items.len;
     if (left == 0 or next.items.len + 1 >= s.max_context) {
         s.truncated = true;
         return w.ids.items.len;

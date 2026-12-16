@@ -1,6 +1,7 @@
 //! `zn eval`: task-level quality (coding, tool calls, long-context recall, math) through
 //! a running `zn serve`'s OpenAI API, or one it starts (--local). See src/eval.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const config = @import("../config.zig");
 const env = @import("perf_env.zig");
@@ -14,14 +15,16 @@ const fetch = @import("../eval/fetch.zig");
 
 const usage =
     \\usage: zn eval [--quick | --full] [--long] [--port 8080] [--key KEY]
-    \\         [--local MODEL_DIR [--serve "ARGS"]] [--only coding,tools,recall,math]
-    \\         [--coding N] [--tools N] [--math N] [--recall 8192,32768] [--math-tokens N]
+    \\         [--local MODEL_DIR [--serve "ARGS"]] [--only coding,tasks,tools,recall,math]
+    \\         [--coding N] [--tasks N] [--tools N] [--math N] [--recall 8192,32768] [--math-tokens N]
+    \\         [--compaction N]   (N scripted sessions: is the conversation summary good? docs/28)
     \\         [--no-think] [--temp T] [--seed N] [--data DIR] [--history FILE] [--json FILE]
     \\         [--compare] [--no-save] [--dry]
     \\       zn eval fetch [--data DIR]   download the benchmark datasets (evals/manifest.json)
     \\       zn eval check [--data DIR]   score reference answers through the scorers (no model)
     \\       zn eval --suite quick|full|dry ...   the public benchmarks (`zn eval --suite x`: help)
-    \\  Greedy, scored: coding (Python in bwrap, hidden tests), tool calls (stubbed tools),
+    \\  Greedy, scored: coding (Python in bwrap, hidden tests), tasks (the small curated set:
+    \\  math, code-with-a-test, multi-hop retrieval), tool calls (stubbed tools),
     \\  recall (generated haystacks), math (thinking on, exact answers). --quick: a subset
     \\  (~5-10 min on the real model); default full; --long adds a 128K haystack.
     \\  --local starts `zn serve --model DIR ARGS` on a free port and stops it after
@@ -36,7 +39,7 @@ const usage =
 const Mode = enum { quick, full, long, dry };
 
 /// Bump when a prompt or scorer changes: runs before and after do not compare.
-const scorer_version = 1;
+const scorer_version = 2;
 
 const Opts = struct {
     mode: Mode = .full,
@@ -69,7 +72,7 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
         .quick => .{ .coding = 16, .tools = 10, .math = 12, .recall = &.{8192}, .singles = 8, .hops = 4, .math_tokens = 4096 },
         .full => .{},
         .long => .{ .recall = &.{ 8192, 32768, 131072 } },
-        .dry => .{ .coding = 3, .tools = 3, .math = 3, .recall = &.{1024}, .singles = 2, .hops = 1, .code_tokens = 48, .tool_tokens = 24, .math_tokens = 48 },
+        .dry => .{ .coding = 3, .tasks = 3, .tools = 3, .math = 3, .recall = &.{1024}, .singles = 2, .hops = 1, .code_tokens = 48, .tool_tokens = 24, .math_tokens = 48 },
     };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -86,7 +89,7 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
                 o.run.recall = sizes(a, v) orelse return null;
             } else if (n == std.math.maxInt(usize)) {
                 return null;
-            } else if (std.mem.eql(u8, x, "--port")) o.port = std.math.cast(u16, n) orelse return null else if (std.mem.eql(u8, x, "--seed")) o.seed = n else if (std.mem.eql(u8, x, "--coding")) o.run.coding = n else if (std.mem.eql(u8, x, "--tools")) o.run.tools = n else if (std.mem.eql(u8, x, "--math")) o.run.math = n else if (std.mem.eql(u8, x, "--math-tokens")) o.run.math_tokens = n else return null;
+            } else if (std.mem.eql(u8, x, "--port")) o.port = std.math.cast(u16, n) orelse return null else if (std.mem.eql(u8, x, "--seed")) o.seed = n else if (std.mem.eql(u8, x, "--coding")) o.run.coding = n else if (std.mem.eql(u8, x, "--tasks")) o.run.tasks = n else if (std.mem.eql(u8, x, "--tools")) o.run.tools = n else if (std.mem.eql(u8, x, "--math")) o.run.math = n else if (std.mem.eql(u8, x, "--compaction")) o.run.compaction = n else if (std.mem.eql(u8, x, "--math-tokens")) o.run.math_tokens = n else return null;
         }
     }
     return o;
@@ -99,12 +102,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (args.len > 0 and std.mem.eql(u8, args[0], "fetch")) return fetchCmd(io, a, args[1..], out);
     if (args.len > 0 and std.mem.eql(u8, args[0], "check")) return @import("eval_check.zig").run(io, a, args[1..], out);
     for (args) |x| if (std.mem.eql(u8, x, "--suite")) return @import("eval_bench.zig").run(io, a, args, out);
-    const o = parse(a, args) orelse {
-        try out.writeAll(usage);
-        try out.flush();
-        return 1;
-    };
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const o = parse(a, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "eval", args, usage, &.{ "--quick", "--full", "--long", "--dry", "--compare", "--no-save", "--no-think", "--temp", "--key", "--local", "--serve", "--data", "--history", "--json", "--only", "--recall", "--port", "--seed", "--coding", "--tools", "--math", "--compaction", "--math-tokens", "--suite", "--model" });
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ dir, if (o.mode == .dry) "dry" else "history" });
     var ro = o.run;
@@ -153,7 +152,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     r.secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
     r.data = try std.fmt.allocPrint(a, "{x:0>16}", .{data.hash.final()});
-    r.config = try std.fmt.allocPrint(a, "v{d} c{d} t{d} m{d}/{d} think{d} r{any} q{d}+{d} temp{d} seed{d} only[{s}]", .{ scorer_version, ro.coding, ro.tools, ro.math, ro.math_tokens, @intFromBool(ro.think_math), ro.recall, ro.singles, ro.hops, o.temp, o.seed, ro.only });
+    r.config = try std.fmt.allocPrint(a, "v{d} c{d} t{d} k{d} m{d}/{d} think{d} r{any} q{d}+{d} temp{d} seed{d} only[{s}]", .{ scorer_version, ro.coding, ro.tools, ro.tasks, ro.math, ro.math_tokens, @intFromBool(ro.think_math), ro.recall, ro.singles, ro.hops, o.temp, o.seed, ro.only });
     r.trace = try std.fmt.allocPrint(a, "{s}/trace/{d}-{s}.jsonl", .{ dir, r.time, r.suite });
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(r.trace).?);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.trace, .data = x.trace.items });
@@ -162,6 +161,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     for (r.cats) |k| {
         if (k.errors > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {d} items failed to run", .{ k.name, k.errors }));
         if (std.mem.eql(u8, k.name, "coding") and k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "coding: {s}", .{k.skipped}));
+        if (std.mem.eql(u8, k.name, "tasks") and k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "tasks: {s}", .{k.skipped}));
     }
     r.invalid = why.items;
     r.valid = why.items.len == 0;
@@ -179,7 +179,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 pub fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     return std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
 }
 
@@ -250,8 +250,10 @@ pub const Local = struct {
         defer log.close(io);
         try out.print("zn eval: starting zn serve on port {d} (log {s}/serve.log)\n", .{ port, dir });
         try out.flush();
-        var cenv = try @import("../sys/child.zig").environ(a); // it dies with us, even on a SIGKILL
-        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &cenv, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
+        // Windows: pc.c.environ is empty there, so no environ_map (the child
+        // inherits ours); ZINC_PARENT_PID is unused (dieWithParent is Linux).
+        var cenv: ?std.process.Environ.Map = if (builtin.os.tag == .windows) null else try @import("../sys/child.zig").environ(a); // it dies with us, even on a SIGKILL
+        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = if (cenv) |*e| e else null, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
         // the real model takes minutes to load
         var i: usize = 0;
         while (running.probe(a, port) == null) : (i += 1) {
@@ -259,7 +261,7 @@ pub const Local = struct {
                 s.stop(io);
                 return error.ServerDidNotStart;
             }
-            if (!running.alive(s.child.id.?)) {
+            if (!running.alive(@import("../sys/win_proc.zig").pidOf(s.child.id.?))) {
                 _ = s.child.wait(io) catch {};
                 try tail(io, a, dir, out);
                 return error.ServerExited;
@@ -270,18 +272,18 @@ pub const Local = struct {
     }
 
     pub fn stop(s: *Local, io: std.Io) void {
-        _ = std.c.kill(s.child.id.?, .TERM);
+        _ = libc.kill(s.child.id.?, .TERM);
         _ = s.child.wait(io) catch {};
     }
 };
 
 fn freePort() !u16 {
-    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    defer _ = std.c.close(fd);
-    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
-    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-    _ = std.c.getsockname(fd, @ptrCast(&addr), &len);
+    const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(fd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (libc.bind(fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return error.BindFailed;
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(fd, @ptrCast(&addr), &len);
     return std.mem.bigToNative(u16, addr.port);
 }
 
@@ -299,4 +301,13 @@ test "eval: options" {
     try std.testing.expect(parse(a, &.{ "--port", "x" }) == null);
     try std.testing.expect(parse(a, &.{"--bogus"}) == null);
     try std.testing.expectEqual(@as(f32, 0.6), parse(a, &.{ "--temp", "0.6" }).?.temp);
+}
+
+test "eval: an unknown flag names the flag, shows usage, exits nonzero" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn eval: unknown flag '--bogus'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn eval ") != null);
 }

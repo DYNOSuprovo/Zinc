@@ -38,12 +38,13 @@ pub const bank = 200;
 const max_graph_rows = 16;
 
 pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, streams: ?[]f32) !void {
+    if (items.len > bd_zig.max_streams) return error.TooManyStreams;
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
     try b.quiesce();
     var n: usize = 0;
-    var slots: [64]*Slot = undefined;
+    var slots: [bd_zig.max_streams]*Slot = undefined;
     for (items, 0..) |it, i| {
         for (it.tokens) |t| if (t >= c.vocab_size) return error.TokenOutOfRange;
         const s = b.find(it.st) orelse return error.NotAttached;
@@ -57,6 +58,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     }
     const ss = slots[0..items.len];
     try b.ensure(m, n);
+    if (d.xc) |x| try x.reserveRows(n);
     if (d.dfr) |f| try f.beginRows(d, m, items[0].st, n);
     errdefer if (d.dfr) |f| f.abort();
     // the mirrors before any launch (building syncs); a stream with drafts takes its
@@ -67,9 +69,13 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         if (!a.stale and a.pos != it.st.pos) try a.sync(it.st);
         if (a.readyFor(it.st, s.len) and (s.len == 1 or a.full())) s.ga = a;
     }
+    // ZINC_KV_VRAM_ONLY: never the CPU core (decode.onDevice drops such streams first)
+    for (ss) |s| try @import("attn_dev.zig").require(s.ga, devstep.gpu_attn);
     errdefer for (ss) |s| if (s.ga) |a| {
         a.stale = true;
     };
+    // a GPU PLE step may hold a stream's rings in VRAM: save/plePart below read the host
+    for (items) |it| try d.plePull(it.st);
     for (items, ss) |it, s| if (s.len > 1) try save(b, m, it.st, s);
     for (ss) |s| {
         if (s.ga == null) b.cpu_rows += s.len else b.mirror_rows += s.len;
@@ -101,17 +107,23 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     try gpu.put(bf.streams, ch.streams[0 .. n * H4]);
     for (items, ss) |it, s| if (s.ga) |a| try a.beginRound(it.st, &.{s.len});
     const all: Part = .{ .items = items, .ss = ss, .r0 = 0, .n = n };
+    var pending: ?prefill_dev.PendingInj = null;
     if (pp) |h| try batch_pp.layers(b, m, .{
         .{ .items = items[0..h], .ss = ss[0..h], .r0 = 0, .n = ss[h].o },
         .{ .items = items[h..], .ss = ss[h..], .r0 = ss[h].o, .n = n - ss[h].o },
     }, swap, saved) else for (m.layers, 0..) |*layer, li| {
-        try trunk(b, m, all, li, swap, saved);
-        if (devstep.serial_shared) try shared(d, bf, c, &layer.moe, n);
+        try trunk(b, m, all, li, swap, saved, pending);
+        pending = null;
+        if (devstep.serial_shared) try shared(d, bf, c, &layer.moe, n, true);
         try experts(b, m, all, li, null);
-        if (d.dfr) |f| try defer_rows.land(f, d, li, layer.moe.bp, ch.xs[0 .. n * H], bf.inj, n);
-        try finish(b, m, all, li);
+        if (d.dfr) |f| {
+            try defer_rows.land(f, d, li, layer.moe.bp, ch.xs[0 .. n * H], bf.inj, n);
+            try finish(b, m, all, li);
+        } else {
+            pending = .{ .y = bf.y, .shy = bf.shy, .scale = bf.scale };
+        }
     }
-    try prefill_dev.pre(d, bf, c, &m.mixer, d.mixer_norm, n, false);
+    try prefill_dev.preAdd(d, bf, c, &m.mixer, d.mixer_norm, n, false, pending);
     if (d.qd) |q| try q.apply(gpu, bf.x, n);
     try gpu.mmDev(m.lm_head, n, bf.x, b.logits);
     for (ss) |s| if (s.ga) |a| try a.sendRound(s.len);
@@ -149,7 +161,7 @@ pub fn view(bf: *const prefill_dev.Bufs, c: anytype, r0: usize) prefill_dev.Bufs
 
 /// Part p's layer li up to its router logits: hyper-connections, the mixer (GDN on each
 /// stream's VRAM state, attention on its mirror or the CPU core), the router.
-pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev, saved: []const ?GdnDev) !void {
+pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev, saved: []const ?GdnDev, pending_in: ?prefill_dev.PendingInj) !void {
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
@@ -164,8 +176,15 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
     const pw = bd_zig.projWidth(c);
-    if (layer.ple) |*pl| try plePart(b, c, p, pl, li); // (a wait: no overlap in this layer)
-    try prefill_dev.pre(d, &v, c, &layer.attn_hc, d.attn_norm[li], n, true);
+    var pending = pending_in;
+    if (layer.ple) |*pl| {
+        if (pending) |pj| {
+            try prefill_dev.finishPending(d, &v, c, n, pj);
+            pending = null;
+        }
+        try plePart(b, c, p, pl, li); // (a wait: no overlap in this layer)
+    }
+    try prefill_dev.preAdd(d, &v, c, &layer.attn_hc, d.attn_norm[li], n, true, pending);
     switch (layer.kind) {
         .linear_attention => {
             const g = &layer.gdn.?;
@@ -202,7 +221,7 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
                 if (s.ga != null and s.ga.?.has(li)) {
                     if (s.len > 1 and s.ga.?.rowsBatched()) {
                         try s.ga.?.layerRows(li, s.len, b.proj + s.o * pw * 4, bf.o + s.o * q_dim * 4);
-                    } else for (0..s.len) |j| try s.ga.?.layerAt(li, j, b.proj + (s.o + j) * pw * 4, bf.o + (s.o + j) * q_dim * 4);
+                    } else try s.ga.?.layerRange(li, 0, s.len, b.proj + s.o * pw * 4, bf.o + s.o * q_dim * 4);
                 } else cpu = true;
             }
             if (cpu) {
@@ -226,8 +245,7 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
             try gpu.mmDev(a.o, n, off(bf.o, p.r0 * q_dim), v.y);
         },
     }
-    try prefill_dev.inject(d, &v, c, n);
-    try prefill_dev.pre(d, &v, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+    try prefill_dev.preAdd(d, &v, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = v.y });
     try gpu.mmDev(layer.moe.router, n, v.x, v.logits);
 }
 
@@ -236,15 +254,8 @@ pub fn finish(b: *BatchDev, m: *const Model, p: Part, li: usize) !void {
     const c = &m.cfg;
     const d = b.d;
     var v = view(&d.pf, c, p.r0);
-    var y = v.y;
-    var shy = v.shy;
-    var sc = v.scale;
-    var Hu: u32 = @intCast(c.hidden_size);
-    var nn: u32 = @intCast(p.n);
-    var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-    try d.gpu.launch(d.k.add_sig, grid(c.hidden_size * p.n), .{ 256, 1, 1 }, 0, &pa);
     if (d.dfr) |f| try defer_rows.inject(f, d, c, li, v.streams, p.n);
-    try prefill_dev.inject(d, &v, c, p.n);
+    try prefill_dev.finishPending(d, &v, c, p.n, .{ .y = v.y, .shy = v.shy, .scale = v.scale });
 }
 
 /// What part p's experts at layer li need on the host: nothing (resident, routed on the
@@ -348,8 +359,45 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     var xs = ch.xs[p.r0 * H ..][0 .. n * H];
     const ys = ch.ys[p.r0 * H ..][0 .. n * H];
     if (l.groute) { // nothing comes back
-        if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n);
-        for (0..n) |r| {
+        // batched rows: the shared expert beside the routed experts' launches (overlap,
+        // when the multi-row call below will run); otherwise up front, as before
+        var sd: ?xcache.Side = null;
+        var ss: SharedSide(@TypeOf(c), @TypeOf(mo)) = .{ .d = d, .bf = &bf, .c = c, .mo = mo, .n = n, .scale = true };
+        const lap = host == null and !devstep.serial_shared and xcache.rowsBatched() and n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null) and k <= xcache.max_hits;
+        if (lap) {
+            if (b.rx == null and gpu.mode == .direct) _ = b.scratch(H) catch {};
+        }
+        const will_batch = lap and b.rx != null and n <= b.rx.?.b_cap;
+        if (host == null and !devstep.serial_shared and !will_batch) try shared(d, &bf, c, mo, n, true);
+        if (xcache.rowsBatched()) {
+            try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            var batched = false;
+            if (n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null)) {
+                if (b.rx == null and gpu.mode == .direct) _ = b.scratch(H) catch {};
+                if (b.rx) |*rx| if (n <= rx.b_cap) {
+                    const gu_seed: ?u32 = if (mo.bp.?.rot) |rt| rt.gu_seed else null;
+                    const dn_seed: ?u32 = if (mo.bp.?.rot) |rt| rt.dn_seed else null;
+                    try xc.?.quantRows(bf.x, rx.xq, rx.xs, n, gu_seed);
+                    if (will_batch) {
+                        sd = .{ .ctx = &ss, .f = SharedSide(@TypeOf(c), @TypeOf(mo)).step, .n = 3 };
+                        xcache.side = &sd.?;
+                    }
+                    xc.?.runRoutedRowsBatch(li, n, k, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, rx.yk, bf.y, dn_seed) catch |e| {
+                        xcache.side = null; // never leave the side armed past this call
+                        return e;
+                    };
+                    batched = true;
+                    if (sd) |*s| {
+                        xcache.side = null;
+                        try s.finish();
+                    }
+                };
+            }
+            if (!batched) for (0..n) |r| {
+                const q = try rowX(b, xc.?, mo, H, p.r0 + r);
+                try xc.?.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+            };
+        } else for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, p.r0 + r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
             try xc.?.runRouted(li, q[0], q[1], off(bf.y, r * H));
@@ -362,7 +410,7 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     } else {
         try gpu.get(mb.logits[0 .. n * E], bf.logits); // the wait, then x (idle stream)
         if (!res) try hal.Backend.download(std.mem.sliceAsBytes(xs), bf.x, gpu.stream);
-        try sharedBeside(d, &bf, c, mo, n);
+        try sharedBeside(d, &bf, c, mo, n, true);
     }
     if (res) {
         moe.routeBatch(c, li, &mb, n);
@@ -393,29 +441,67 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.b, r.x, r.mo, r.H, r.r0 + i);
         }
+        pub fn xIn(r: @This()) Ptr {
+            return off(r.b.d.pf.x, r.r0 * r.H);
+        }
     };
-    _ = try round_x.mixed(d, xc.?, try b.scratch(H), c, st0, mo, li, &mb, n, xs, false, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0 }, bf.y);
+    _ = try round_x.mixed(d, xc.?, try b.scratch(H), c, st0, mo, li, &mb, n, xs, false, true, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0 }, bf.y);
 }
 
-/// The gated shared expert's parts for n rows (add_sig adds them).
-pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize) !void {
+/// The gated shared expert's parts for n rows (add_sig adds them); scale: its gate's input
+/// too (not when it ran with the router, as they went up together).
+pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool) !void {
+    for (0..3) |i| try sharedStep(d, bf, c, mo, n, scale, i);
+}
+
+/// shared in three steps: 0 gate | up (| scale), 1 silu (and down's int8 x), 2 down.
+pub fn sharedStep(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool, i: usize) !void {
     const gpu = d.gpu;
-    try gpu.mmDev(mo.sh_gate, n, bf.x, bf.sg);
-    try gpu.mmDev(mo.sh_up, n, bf.x, bf.su);
-    try gpu.mmDev(mo.sh_scale, n, bf.x, bf.scale);
+    if (i == 0) {
+        if (scale) {
+            try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up, mo.sh_scale }, n, bf.x, &.{ bf.sg, bf.su, bf.scale });
+        } else try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up }, n, bf.x, &.{ bf.sg, bf.su });
+        return;
+    }
+    if (i == 2) return gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
     var sg = bf.sg;
     var su = bf.su;
     var S: u32 = @intCast(c.shared_inter * n);
-    var ps = [_]?*anyopaque{ &sg, &su, &S };
-    try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
-    try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
+    if (try gpu.rowsQ(bf.sg, c.shared_inter, n)) |q| { // (and down's int8 x)
+        var xq = q.xq;
+        var xs = q.xs;
+        var ps = [_]?*anyopaque{ &sg, &su, &xq, &xs, &S };
+        try gpu.launch(d.k.silu_q, .{ (S / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &ps);
+    } else {
+        var ps = [_]?*anyopaque{ &sg, &su, &S };
+        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
+    }
+}
+
+/// The shared expert as an xcache.Side beside the multi-row routed experts: step 0
+/// (gate | up) beside its first launch, silu beside the second, down beside the third
+/// (they read only bf.x and their own buffers).
+pub fn SharedSide(comptime C: type, comptime Mo: type) type {
+    return struct {
+        d: *Dev,
+        bf: *const prefill_dev.Bufs,
+        c: C,
+        mo: Mo,
+        n: usize,
+        scale: bool,
+        const Self = @This();
+        pub fn step(ctx: *anyopaque, i: usize) anyerror!void {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            try sharedStep(s.d, s.bf, s.c, s.mo, s.n, s.scale, i);
+        }
+    };
 }
 
 /// Once the CPU has the router logits and x: the shared expert sent now, so it runs
 /// while the CPU runs the routed experts, as in Dev.step (ZINC_SERIAL_SHARED: before).
-pub fn sharedBeside(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize) !void {
+pub fn sharedBeside(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool) !void {
     if (devstep.serial_shared) return;
-    try shared(d, bf, c, mo, n);
+    try shared(d, bf, c, mo, n, scale);
     try d.gpu.segEnd();
 }
 

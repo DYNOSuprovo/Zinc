@@ -24,6 +24,13 @@ pub const Info = struct {
     mtp: bool = false,
 };
 
+/// What the project instructions loaded (instructions.zig): one line per file when
+/// /instructions lists them; empty when none was found.
+pub const InstructionsInfo = struct {
+    labels: []@import("instructions.zig").Loaded = &.{},
+    text: []const u8 = "",
+};
+
 /// Where replies come from: this process's engine or a running server.
 pub const Backend = union(enum) {
     local: *turn.Engine,
@@ -42,6 +49,12 @@ pub const Backend = union(enum) {
     fn vision(b: Backend) bool {
         return switch (b) {
             inline else => |e| e.hasVision(),
+        };
+    }
+    fn fit(b: Backend) ?usize {
+        return switch (b) {
+            .local => |e| e.session.last_fit,
+            .remote => null, // the server's message already carries its count
         };
     }
     fn last(b: Backend) turn.Stats {
@@ -66,6 +79,12 @@ pub const Chat = struct {
     convo: Convo,
     disp: Display,
     info: Info = .{},
+    /// The project instructions loaded at session start (instructions.zig); their text
+    /// sits in the system prompt after Zinc's own, and /instructions lists the files.
+    instructions: InstructionsInfo = .{},
+    /// The user-set part of the system prompt (--system / /system); the instructions
+    /// are appended to it by setSystemText, so /clear keeps both without doubling.
+    system_user: []const u8 = "",
     image: ?struct { b64: []u8, mime: []const u8 } = null,
     /// notes, errors and the status line (stderr for one-shot replies)
     log: *std.Io.Writer,
@@ -85,13 +104,29 @@ pub const Chat = struct {
     cut: bool = false,
     /// engine diagnostics from stderr (diag.zig), shown above the prompt; off until started
     diag: diag.Capture = .{},
+    /// headless -p: the Headless collector textSink records refused steps into (null off -p)
+    headless_refused: ?*@import("headless.zig").Headless = null,
+
+    /// The system prompt as sent: the user's part, then the project instructions.
+    pub fn setSystemText(c: *Chat, user: []const u8) !void {
+        const duped = try c.gpa.dupe(u8, user);
+        c.gpa.free(c.system_user);
+        c.system_user = duped;
+        const u = std.mem.trim(u8, c.system_user, " \t\r\n");
+        const p = std.mem.trim(u8, c.instructions.text, " \t\r\n");
+        const joined = if (u.len == 0) p else if (p.len == 0) u else try std.mem.concat(c.gpa, u8, &.{ u, "\n\n", p });
+        defer if (joined.ptr != u.ptr and joined.ptr != p.ptr) c.gpa.free(joined);
+        try c.convo.setSystem(joined);
+    }
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
-        return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
+        return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color, .gpa = gpa }, .log = out, .log_color = color };
     }
 
     pub fn deinit(c: *Chat) void {
+        c.gpa.free(c.system_user);
         if (c.image) |img| c.gpa.free(img.b64);
+        c.disp.deinit();
         c.convo.deinit();
         c.newConversation();
     }
@@ -111,6 +146,11 @@ pub const Chat = struct {
 
     fn save(c: *Chat) !void {
         saved.persist(c) catch |e| try c.fail("not saved: {s}", .{@errorName(e)});
+    }
+
+    /// Persist the conversation as it stands (headless runs use this after the reply).
+    pub fn persist(c: *Chat) !void {
+        try c.save();
     }
 
     pub fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
@@ -169,17 +209,25 @@ pub const Chat = struct {
     }
 
     fn reply(c: *Chat, more: bool) !void {
+        if (c.eng == .remote) c.eng.remote.resumed_conv_id = c.conv_id;
         c.cut = false;
+        // seed the status-line context meter from the last reply's usage
+        c.disp.seedMeters(c.eng.last().context, c.eng.limit());
         c.disp.begin();
         var r = (if (more) c.eng.local.cont(c.disp.sink()) else c.eng.reply(&c.convo, c.disp.sink())) catch |e| {
             c.disp.end() catch {};
             switch (e) {
-                error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.limit()}),
+                error.ContextTooLong => try c.fail("this conversation is longer than the context ({d} tokens): /undo or /clear, or restart with {s}", .{ c.eng.limit(), if (@import("../../server/friendly_err.zig").ctx_from_ram) "more RAM (--ram N; the context is what the RAM budget holds)" else "a larger --ctx" }),
                 error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
-                error.ContextTooLargeForMemory => try c.fail("context too large for available memory; /undo, /clear or free RAM", .{}),
+                error.ContextTooLargeForMemory => {
+                    var buf: [512]u8 = undefined;
+                    try c.fail("{s}", .{@import("../../server/friendly_err.zig").kvRefusedText(c.eng.fit(), .harness, &buf)});
+                },
+                error.OutOfMemory => try c.fail("not enough memory: free some RAM (close other apps), or try `zn chat --lite`; `zn doctor` shows what this machine can hold", .{}),
                 error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
-                error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
                 else => try c.fail("{s}", .{@errorName(e)}),
+                error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
+                error.Interrupted => try c.note("interrupted; type a new message to continue", .{}),
             }
             return error.ReplyFailed;
         };
@@ -238,7 +286,7 @@ pub const Chat = struct {
                 if (s.len == 0) {
                     try c.note("system: {s}", .{if (c.convo.system.len > 0) c.convo.system else "(none)"});
                 } else {
-                    try c.convo.setSystem(if (std.mem.eql(u8, s, "-")) "" else s);
+                    try c.setSystemText(if (std.mem.eql(u8, s, "-")) "" else s);
                     if (!c.quiet) try c.note("system prompt {s}", .{if (c.convo.system.len > 0) "set" else "dropped"});
                 }
             },
@@ -259,9 +307,31 @@ pub const Chat = struct {
                 const r = if (c.eng == .remote) c.send("go on from exactly where you stopped") else c.reply(true);
                 r catch |err| if (err != error.ReplyFailed) return err;
             },
-            .temp => |v| k.params.temperature = v,
-            .top_p => |v| k.params.top_p = v,
-            .top_k => |v| k.params.top_k = v,
+            .now => try c.fail("nothing is running (during a reply: Ctrl+A, or type /now and Enter)", .{}),
+            .temp => |v| {
+                k.params.temperature = v;
+                k.params.given |= sampler.SampleParams.given_temperature;
+            },
+            .top_p => |v| {
+                k.params.top_p = v;
+                k.params.given |= sampler.SampleParams.given_top_p;
+            },
+            .top_k => |v| {
+                k.params.top_k = v;
+                k.params.given |= sampler.SampleParams.given_top_k;
+            },
+            .presence => |v| {
+                k.params.presence_penalty = v;
+                k.params.given |= sampler.SampleParams.given_presence;
+            },
+            .frequency => |v| {
+                k.params.frequency_penalty = v;
+                k.params.given |= sampler.SampleParams.given_frequency;
+            },
+            .repetition => |v| {
+                k.params.repetition_penalty = v;
+                k.params.given |= sampler.SampleParams.given_repetition;
+            },
             .seed => |v| {
                 k.seed.* = v;
                 if (v == null and c.eng == .local) {
@@ -321,8 +391,13 @@ pub const Chat = struct {
             },
             .model => try c.model(),
             .history => |arg| try saved.history(c, arg),
+            .instructions => {
+                try c.note("project instructions ({d} file(s)):", .{c.instructions.labels.len});
+                for (c.instructions.labels) |l| try c.note("  {s}  ({d} bytes{s})", .{ l.path, l.bytes, if (l.truncated) ", cut at the cap" else "" });
+                if (c.instructions.labels.len == 0) try c.note("  (none found: AGENTS.md or CLAUDE.md from the git root to the cwd, plus ~/.config/zinc/AGENTS.md and ~/.claude/CLAUDE.md)", .{});
+            },
         }
-        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or (cmd == .max and cmd.max != null) or (cmd == .think and cmd.think != null);
+        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .presence or cmd == .frequency or cmd == .repetition or cmd == .seed or (cmd == .max and cmd.max != null) or (cmd == .think and cmd.think != null);
         if (setting and !c.quiet)
             try c.note("ok", .{});
         return true;
@@ -357,8 +432,8 @@ pub const Chat = struct {
         var mb: [24]u8 = undefined;
         var tb: [24]u8 = undefined;
         const max = if (k.max.* == 0) "auto" else std.fmt.bufPrint(&mb, "{d}", .{k.max.*}) catch "?";
-        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, seed {s}, max {s}, thinking {s}", .{
-            p.temperature, p.top_p, p.top_k, seed, max, think_level.name(&tb, c.convo.think),
+        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, presence {d:.2}, frequency {d:.2}, repetition {d:.2}, seed {s}, max {s}, thinking {s}", .{
+            p.temperature, p.top_p, p.top_k, p.presence_penalty, p.frequency_penalty, p.repetition_penalty, seed, max, think_level.name(&tb, c.convo.think),
         });
     }
 

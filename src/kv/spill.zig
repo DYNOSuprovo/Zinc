@@ -4,6 +4,7 @@
 //! vs 68 us on one thread). Only when RAM runs short: the caller (a governor rung) picks
 //! how many. Pages are opaque bytes here; kv/pages.zig's tables are not wired to it yet.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const dio = @import("../sys/dio.zig");
 
 pub const Spill = struct {
@@ -21,7 +22,7 @@ pub const Spill = struct {
     /// `page_bytes`.
     pub fn create(gpa: std.mem.Allocator, dir: []const u8, page_bytes: usize) !*Spill {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-kv-spill-{d}", .{ dir, std.c.getpid() }, 0);
+        const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-kv-spill-{d}", .{ dir, libc.getpid() }, 0);
         var fd: c_int = -1;
         var direct = true;
         if (@import("builtin").os.tag == .linux) fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true, .CLOEXEC = true }, @as(c_uint, 0o600));
@@ -120,6 +121,7 @@ pub fn coldest(gpa: std.mem.Allocator, last: []const u64, now: u64, keep: u64, n
 }
 
 test "spilled pages read back bit for bit, in parallel; slots reused; coldest first" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: spill uses POSIX file calls
     const t = std.testing;
     const gpa = t.allocator;
     const s = Spill.create(gpa, ".zig-cache", 9000) catch return error.SkipZigTest;

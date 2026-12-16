@@ -2,6 +2,7 @@
 //! 4-bit, 128 tokens), one expert per pool thread as in `zn quant --gptq`.
 //! ZINC_REFINE=N adds N passes of rounding refinement, ZINC_SCALE_TUNE=1 the scale tune.
 const std = @import("std");
+const libc = @import("sys/pc.zig").c;
 const gl = @import("engine/gptq_layer.zig");
 const Pool = @import("engine/pool.zig").Pool;
 const Format = @import("engine/qmat.zig").Format;
@@ -53,8 +54,8 @@ pub fn main(init: std.process.Init) !void {
     const act = try gpa.alloc(f32, n * I);
     for (act) |*v| v.* = rnd.floatNorm(f32);
     const avg = [2][]f32{ try gl.avgRows(gpa, pool, x, H), try gl.avgRows(gpa, pool, act, I) };
-    const refine: u8 = if (std.c.getenv("ZINC_REFINE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0 else 0;
-    const stune = std.c.getenv("ZINC_SCALE_TUNE") != null;
+    const refine: u8 = if (libc.getenv("ZINC_REFINE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0 else 0;
+    const stune = libc.getenv("ZINC_SCALE_TUNE") != null;
     var job: Job = .{ .gpa = gpa, .w = w, .x = x, .act = act, .avg = .{ avg[0], avg[1] }, .refine = refine, .stune = stune };
     const experts = 4 * threads;
     const t0 = std.Io.Timestamp.now(io, .awake);

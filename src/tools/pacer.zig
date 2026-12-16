@@ -2,6 +2,7 @@
 //! host are at least its gap apart (calls running at once queue for their turn), and a host
 //! that refused rests, 30 s doubling to 10 min, while the chain asks the next engine.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Pacer = struct {
     mu: std.Io.Mutex = .init,
@@ -32,24 +33,42 @@ pub const Pacer = struct {
         return best;
     }
 
+    /// Reserve `key`'s slot without asking: true (and the slot booked) when the host could
+    /// be asked now or soon (resting, or the turn beyond max_wait_ms: false, nothing booked).
+    /// The caller sleeps elsewhere, so other engines can run meanwhile (chain.zig races them).
+    pub fn reserve(p: *Pacer, io: std.Io, key: []const u8, gap_ms: u64) bool {
+        return p.slot(io, key, gap_ms) != null;
+    }
+
+    /// Free a reservation (the loser of a race): the gap's slot is handed back when it is
+    /// still the host's next one, so asking promptly after costs no wait.
+    pub fn release(p: *Pacer, io: std.Io, key: []const u8, slot_ms: i64, gap_ms: u64) void {
+        p.mu.lockUncancelable(io);
+        defer p.mu.unlock(io);
+        // find without creating: the booked slot, if the host is known
+        const k = key[0..@min(key.len, 96)];
+        for (p.hosts[0..p.n]) |*h| if (std.mem.eql(u8, h.key[0..h.len], k)) {
+            if (h.next_ms == slot_ms + @as(i64, @intCast(gap_ms))) h.next_ms = slot_ms;
+        };
+    }
+
+    pub fn slot(p: *Pacer, io: std.Io, key: []const u8, gap_ms: u64) ?i64 {
+        p.mu.lockUncancelable(io);
+        defer p.mu.unlock(io);
+        const t = nowMs();
+        const h = p.find(key);
+        if (t < h.rest_until) return null;
+        const s = @max(t, h.next_ms);
+        if (s - t > p.max_wait_ms) return null;
+        h.next_ms = s + @as(i64, @intCast(gap_ms));
+        return s;
+    }
+
     /// Wait for `key`'s turn (at least `gap_ms` after the last); false: it is resting, or its
     /// turn is too far off. Then ask.
     pub fn turn(p: *Pacer, io: std.Io, key: []const u8, gap_ms: u64) bool {
-        p.mu.lockUncancelable(io);
-        const t = nowMs();
-        const h = p.find(key);
-        if (t < h.rest_until) {
-            p.mu.unlock(io);
-            return false;
-        }
-        const slot = @max(t, h.next_ms);
-        if (slot - t > p.max_wait_ms) {
-            p.mu.unlock(io);
-            return false;
-        }
-        h.next_ms = slot + @as(i64, @intCast(gap_ms));
-        p.mu.unlock(io);
-        if (slot > t) std.Io.sleep(io, .fromMilliseconds(slot - t), .awake) catch {};
+        const s = p.slot(io, key, gap_ms) orelse return false;
+        if (s > nowMs()) std.Io.sleep(io, .fromMilliseconds(@intCast(s - nowMs())), .awake) catch {};
         return true;
     }
 
@@ -75,8 +94,8 @@ pub const Pacer = struct {
 pub var global: Pacer = .{};
 
 fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 
@@ -94,6 +113,12 @@ test "a host's requests are a gap apart; a refusal rests it, longer each time" {
     p.answered(io, "b");
     try std.testing.expectEqual(@as(i64, 80), p.refused(io, "b"));
     var q: Pacer = .{ .max_wait_ms = 20 };
+    const slot_a = p.slot(io, "a", 60).?;
+    p.release(io, "a", slot_a, 60);
+    // release handed the slot back: an ask at once is not pushed a full gap out
+    // (slot_a was booked at >= now + gap, so the next ask lands within the gap of it)
+    const again = p.slot(io, "a", 60).?;
+    try std.testing.expect(again < slot_a + 60);
     try std.testing.expect(q.turn(io, "c", 1000));
     try std.testing.expect(!q.turn(io, "c", 1000)); // too far off
 }

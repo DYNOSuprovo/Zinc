@@ -18,11 +18,13 @@ pub const Kind = enum(u8) {
     q8 = 8,
     /// 3-bit trellis (docs/30 "tcqs7"): BP3-sized tiles where each 8x8 step's 24 bytes are a
     /// tail-biting bit stream; weight (r, j) of a step is cb[bits 3(8r + j) - 5 .. +7 mod 192],
-    /// w = s cb (the file's 128-entry codebook, Header.tcq_cb). Not in `all`: alloc and xerr
-    /// do not pick it; a plan names it.
+    /// w = s cb (the file's 128-entry codebook, Header.tcq_cb). Not in `all` (uniform grids):
+    /// in `measured`, which xerr measures and alloc may pick.
     tcq3 = 0x83,
 
     pub const all = [_]Kind{ .bp2, .bp3, .q4, .q8 };
+    /// Every format xerr prices held-out error for, tcq3 last.
+    pub const measured = all ++ [_]Kind{.tcq3};
 
     pub fn bits(k: Kind) u8 {
         return if (k == .tcq3) 3 else @backingInt(k);

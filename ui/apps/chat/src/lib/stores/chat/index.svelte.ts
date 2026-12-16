@@ -13,6 +13,7 @@ import { ReadAhead } from '#lib/components/app/zinc/read-ahead/read-ahead.ts';
 type Delta = { choices?: { delta?: { content?: string; reasoning_content?: string } }[]; timings?: ChatMessageTimings; error?: { message?: string } };
 type ZincEvent =
 	| ({ type: 'tool_start' | 'tool_approval' | 'tool_end' } & ToolStep)
+	| { type: 'tool_progress'; summary: string }
 	| { type: 'title'; title: string }
 	| { type: 'start' }
 	| { type: 'stored'; id?: string; stats?: ChatMessageTimings };
@@ -84,7 +85,7 @@ class ChatStore {
 		const c = settingsStore.config;
 		// the tools' mode is in zn's settings already; a turn takes on/off and the sampling basics
 		const sampling = Object.fromEntries(
-			['temperature', 'top_p', 'top_k', 'max_tokens'].flatMap((k) => (String(c[k] ?? '').trim() !== '' && Number.isFinite(Number(c[k])) ? [[k, Number(c[k])]] : []))
+			['temperature', 'top_p', 'top_k', 'max_tokens', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'].flatMap((k) => (String(c[k] ?? '').trim() !== '' && Number.isFinite(Number(c[k])) ? [[k, Number(c[k])]] : []))
 		);
 		// ZInC: rich answers only when on, so a turn without them is sent as before
 		return { thinking: c.zincThinking ?? 'auto', tools: c.zincTools !== false, ...sampling, ...(c.zincRich === true ? { rich: true } : {}) };
@@ -142,6 +143,13 @@ class ChatStore {
 	}
 	stopGenerationForChat(id: string): void {
 		if (id === this.loadingConv) this.stopGeneration();
+	}
+
+	/** "Answer now": the reply keeps streaming; zn ends the thinking/tools and answers with what it has */
+	answerNow(): void {
+		const id = this.loadingConv;
+		if (id && conversationsStore.mode === 'full')
+			void call(`/zinc/conversations/${encodeURIComponent(id)}/answer-now`, { method: 'POST' }).catch(() => {});
 	}
 
 	/** manual mode: Allow / Deny / Always for a waiting tool call */
@@ -244,6 +252,12 @@ class ChatStore {
 			return;
 		}
 		if (ev.type === 'start' || !String(ev.type).startsWith('tool_')) return; // start and newer kinds
+		if (ev.type === 'tool_progress') {
+			// live "fetching example.com…": update the latest running step, don't add one
+			const running = [...(m.tools ?? [])].reverse().find((t) => t.waiting !== true && !t.ok && !t.preview);
+			if (running) running.summary = ev.summary;
+			return;
+		}
 		const { type, ...fields } = ev;
 		const tools = (m.tools ??= []);
 		let step = tools.find((t) => t.id === fields.id);

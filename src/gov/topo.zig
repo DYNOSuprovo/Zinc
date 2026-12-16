@@ -3,6 +3,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const win = builtin.os.tag == .windows;
+const wt = @import("../sys/win_topo.zig");
 
 pub const max_cpus = 256;
 pub const Mask = std.bit_set.StaticBitSet(max_cpus);
@@ -24,6 +26,7 @@ pub fn parseList(text: []const u8) ?Mask {
 /// Each physical core's siblings that this process may run on (taskset, cpuset), in order of
 /// their first CPU; at most `out.len`.
 pub fn cores(io: std.Io, out: []Mask) usize {
+    if (win) return wt.sets(Mask, 0, out);
     const Sys = struct {
         io: std.Io,
         fn of(s: @This(), c: usize) ?Mask {
@@ -67,12 +70,32 @@ fn allowed() Mask {
 
 /// Pin the calling thread to `m`; false if refused.
 pub fn pin(m: Mask) bool {
+    if (win) return wt.pin(m);
     if (builtin.os.tag != .linux) return false;
     var set = std.mem.zeroes(linux.cpu_set_t);
     var it = m.iterator(.{});
     while (it.next()) |c| set[c / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(c % @bitSizeOf(usize));
     linux.sched_setaffinity(0, &set) catch return false;
     return true;
+}
+
+/// The CPUs sharing each L3 cache (a CCD on Zen); at most `out.len`.
+pub fn l3(io: std.Io, out: []Mask) usize {
+    if (win) return wt.sets(Mask, 2, out);
+    var n: usize = 0;
+    var seen = Mask.empty;
+    const cpus = std.Thread.getCpuCount() catch return 0;
+    for (0..@min(cpus, max_cpus)) |c| {
+        if (seen.isSet(c) or n == out.len) continue;
+        var pbuf: [96]u8 = undefined;
+        const path = std.fmt.bufPrint(&pbuf, "/sys/devices/system/cpu/cpu{d}/cache/index3/shared_cpu_list", .{c}) catch continue;
+        var buf: [128]u8 = undefined;
+        const m = parseList(std.Io.Dir.cwd().readFile(io, path, &buf) catch continue) orelse continue;
+        seen.setUnion(m);
+        out[n] = m;
+        n += 1;
+    }
+    return n;
 }
 
 pub fn first(m: Mask) Mask {
@@ -92,6 +115,8 @@ test "sibling lists from fixture files" {
     try t.expect(parseList("x") == null);
     try t.expectEqual(@as(usize, 1), first(a).count());
     var cs: [max_cpus]Mask = undefined;
+    const groups = l3(t.io, &cs);
+    for (cs[0..groups]) |m| try t.expect(m.count() > 0);
     const n = cores(t.io, &cs);
     if (n == 0) return; // no sysfs here
     var all = Mask.empty;

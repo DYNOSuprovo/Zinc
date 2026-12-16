@@ -3,6 +3,7 @@
 //! keyrings, bpf, perf, ptrace, kexec, modules), ENOSYS for clone3 (glibc falls back to
 //! clone, whose flags we can check). Native arch only; other ABIs (x32, i386) are refused.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const builtin = @import("builtin");
 const SYS = std.os.linux.SYS;
 
@@ -118,10 +119,10 @@ pub fn memfd(a: std.mem.Allocator) !i32 {
     const rc = linux.memfd_create("zinc-seccomp", linux.MFD.CLOEXEC);
     if (linux.errno(rc) != .SUCCESS) return error.MemfdFailed;
     const fd: i32 = @intCast(rc);
-    errdefer _ = std.c.close(fd);
+    errdefer _ = libc.close(fd);
     const bytes = std.mem.sliceAsBytes(prog);
-    if (std.c.write(fd, bytes.ptr, bytes.len) != bytes.len) return error.MemfdFailed;
-    if (std.c.lseek(fd, 0, std.c.SEEK.SET) != 0) return error.MemfdFailed;
+    if (libc.write(fd, bytes.ptr, bytes.len) != bytes.len) return error.MemfdFailed;
+    if (libc.lseek(fd, 0, libc.SEEK.SET) != 0) return error.MemfdFailed;
     return fd;
 }
 

@@ -3,6 +3,7 @@
 //! on the CPU. Held while speculation drafts, given
 //! back after a window of rounds with only Depth's probes (Hold).
 const std = @import("std");
+const sampler = @import("../tok/sampler.zig");
 const bpx = @import("bpx.zig");
 const xl = @import("xlayout.zig");
 const xcache = @import("xcache.zig");
@@ -51,6 +52,14 @@ pub fn build(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Moe, c: *const Conf
     return bytes;
 }
 
+/// The plan reserved the head's experts a resident layer (placement.mtp_x), unless
+/// ZINC_MTP_XHOST keeps them on the CPU. No plan (a bench, a test) counts as planned:
+/// Hold alone then decides, as before. Callers gate on this before creating a Hold.
+pub fn planned() bool {
+    if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
+    return if (placement.current) |p| p.vram == null or p.mtp_x else true;
+}
+
 /// VRAM of the head's experts as one resident layer.
 pub fn gpuBytes(c: *const Config) u64 {
     return xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
@@ -64,13 +73,14 @@ pub fn take(gpa: std.mem.Allocator, d: *Dev, bp: bpx.Layer, c: *const Config) !v
     o.res_layers = 1;
     const x = (try xcache.XCache.init(gpa, d.gpu, 1, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, o)) orelse return error.Unsupported;
     errdefer x.deinit();
-    try x.makeResident(0, bp);
+    try x.makeResident(0, bp, .mtp); // the plan's mtp row has them (placement.mtp_bytes)
     d.xc = x;
 }
 
 /// Back to the CPU's rows (between steps).
 pub fn give(d: *Dev) void {
     const x = d.xc orelse return;
+    d.ahead.detach(); // the prefetcher stops reading this cache's slot_of before it is freed
     d.xc = null;
     x.deinit();
 }
@@ -127,10 +137,14 @@ pub const Hold = struct {
     }
 };
 
-/// Free VRAM covers `need` beside what the rest of zn has asked to keep; else ask the
-/// governor for it (placement.mtp_want: the expert cache shrinks) and wait.
+/// Free VRAM covers `need` (and a head still to upload) past the margin zn keeps: with
+/// serve's expert cache, the controller's keep, the cache giving back now the rest when it
+/// holds that much (xadapt.mtpGrant); else the operator's keep or half placement's headroom.
+/// Short: placement.mtp_want keeps the cache from growing into it, and the head waits.
 pub fn room(gpu: *Gpu, need: u64) bool {
-    const ok = gpu.freeVram() >= need + placement.headroom / 2 + placement.mtp_pending;
+    const want = need + placement.mtp_pending;
+    const xadapt = @import("xadapt.zig");
+    const ok = if (xadapt.active != null) xadapt.mtpGrant(want) else gpu.freeVram() >= want + (placement.keepSet() orelse placement.headroom / 2);
     placement.mtp_want.store(if (ok) 0 else need, .monotonic);
     return ok;
 }
@@ -213,9 +227,12 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     try h.bitplaneExperts(null);
     h.useGpu(gpu);
     if (h.dev == null) return error.SkipZigTest;
-    try std.testing.expect(!h.expertsHeld()); // taken once rounds draft (Hold)
-    h.takeExperts();
-    try std.testing.expect(h.expertsHeld());
+    // no plan here counts as planned (mtp_x.planned): taken at load, not by Hold
+    try std.testing.expect(h.x_planned and h.expertsHeld());
+    // the ledger has the head's resident experts as mtp (the plan's row), not as experts
+    const tag = @import("../gpu/hal.zig").ledger.of(h.dev.?.xc.?.res[0]).?;
+    try std.testing.expectEqual(@import("../mem/mem.zig").Vram.mtp, tag.acct);
+    try std.testing.expectEqual(gpuBytes(&cfg), tag.bytes);
     const t: u32 = 7;
     const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));
     try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts
@@ -229,6 +246,7 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     h.decoder.layers[0].moe.bp = h.bp; // the same rows on the CPU
     const off = try h.draftLogits(hid, t, 0);
     try std.testing.expect(h.state.step_prof.moe > 0); // the CPU's rows ran
+    try std.testing.expectEqual(sampler.argmax(on), sampler.argmax(off)); // greedy drafts identical
     err = 0;
     mag = 0;
     for (on, off) |x, y| {
@@ -237,4 +255,128 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     }
     std.debug.print("head experts in VRAM vs the CPU's rows: relative L1 {e:.2}\n", .{err / mag});
     try std.testing.expect(err < 0.02 * mag);
+    // planned but given back: the line says so, and roundDone retakes (never hands back)
+    var buf2: [160]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&buf2);
+    try h.where(&w2);
+    try std.testing.expect(std.mem.endsWith(u8, w2.buffered(), "routed experts on the host (no room yet)\n"));
+    h.roundDone(false);
+    try std.testing.expect(h.expertsHeld());
+    h.roundDone(true);
+    try std.testing.expect(h.expertsHeld() and h.x_planned);
+}
+
+test "unplanned plan (no room) and ZINC_MTP_XHOST=1: no Hold, experts never held" {
+    const engine = @import("model.zig");
+    const gpa = std.testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
+    const tc = parsed.value.object.getPtr("text_config").?;
+    inline for (.{ .{ "hidden_size", 128 }, .{ "moe_intermediate_size", 128 }, .{ "num_experts", 16 } }) |kv| try tc.object.put(a, kv[0], .{ .integer = kv[1] });
+    const cfg = try engine.Config.parse(a, try std.json.Stringify.valueAlloc(a, parsed.value, .{}));
+    var base: engine.Model = undefined;
+    base.cfg = cfg;
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try @import("mtp.zig").tinyMtpFile(a, cfg));
+    // (a,b) act like the GPU test above: shared lm/embed rows sized for the head
+    const lm = try a.alloc(u16, cfg.vocab_size * cfg.hidden_size);
+    @memset(lm, 0);
+    const m: @import("mat.zig").Mat = .{ .enc = .bf16, .rows = cfg.vocab_size, .cols = cfg.hidden_size, .data = std.mem.sliceAsBytes(lm) };
+    base.embed = m;
+    base.lm_head = m;
+    try gpu.uploadQ8(m);
+    // both scenarios in one head factory, freed each time
+    const Head = struct {
+        fn make(g: std.mem.Allocator, ar: std.mem.Allocator, b: *engine.Model, c: *engine.Checkpoint, gp: *Gpu) !engine.Mtp {
+            _ = ar;
+            var h = try engine.Mtp.init(g, b, c);
+            try h.bitplaneExperts(null);
+            h.useGpu(gp);
+            if (h.dev == null) return error.SkipZigTest;
+            return h;
+        }
+        fn free(h: *engine.Mtp) void {
+            h.giveExperts();
+            h.deinit();
+        }
+    };
+    const saved = placement.current;
+    defer placement.current = saved;
+    {
+        // no-room plan: vram set, mtp_x false -> planned() false
+        placement.current = .{ .vram = 1 << 30, .mtp_bytes = 1, .mtp_x = false };
+        const want0 = placement.mtp_want.load(.monotonic);
+        var h = try Head.make(gpa, a, &base, &ck, gpu);
+        defer Head.free(&h);
+        try std.testing.expect(!engine.Mtp.xPlanned() and !h.x_planned and h.hold == null and !h.expertsHeld());
+        for (0..300) |_| h.roundDone(true); // >128 drafted rounds: still nothing
+        try std.testing.expect(!h.expertsHeld() and placement.mtp_want.load(.monotonic) == want0);
+    }
+    {
+        // ZINC_MTP_XHOST=1: env vetoes planned() even with no plan at all
+        const c_env = struct {
+            extern "c" fn setenv(n: [*:0]const u8, v: [*:0]const u8, o: c_int) c_int;
+            extern "c" fn unsetenv(n: [*:0]const u8) c_int;
+        };
+        _ = c_env.setenv("ZINC_MTP_XHOST", "1", 1);
+        defer _ = c_env.unsetenv("ZINC_MTP_XHOST");
+        placement.current = null;
+        const want0 = placement.mtp_want.load(.monotonic);
+        var h = try Head.make(gpa, a, &base, &ck, gpu);
+        defer Head.free(&h);
+        try std.testing.expect(!engine.Mtp.xPlanned() and !h.x_planned and h.hold == null and !h.expertsHeld());
+        for (0..300) |_| h.roundDone(true);
+        try std.testing.expect(!h.expertsHeld() and placement.mtp_want.load(.monotonic) == want0);
+    }
+}
+
+test "on the GPU: head experts that fail to load after their room was given are not tried again each round" {
+    const engine = @import("model.zig");
+    const hal = @import("../gpu/hal.zig");
+    const gpa = std.testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
+    const tc = parsed.value.object.getPtr("text_config").?;
+    inline for (.{ .{ "hidden_size", 128 }, .{ "moe_intermediate_size", 128 }, .{ "num_experts", 16 } }) |kv| try tc.object.put(a, kv[0], .{ .integer = kv[1] });
+    const cfg = try engine.Config.parse(a, try std.json.Stringify.valueAlloc(a, parsed.value, .{}));
+    var base: engine.Model = undefined;
+    base.cfg = cfg;
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try @import("mtp.zig").tinyMtpFile(a, cfg));
+    const lm = try a.alloc(u16, cfg.vocab_size * cfg.hidden_size);
+    @memset(lm, 0);
+    const m: @import("mat.zig").Mat = .{ .enc = .bf16, .rows = cfg.vocab_size, .cols = cfg.hidden_size, .data = std.mem.sliceAsBytes(lm) };
+    base.embed = m;
+    base.lm_head = m;
+    try gpu.uploadQ8(m);
+    const saved = placement.current;
+    defer placement.current = saved;
+    placement.current = null; // no plan: planned, roundDone (re)takes
+    var h = try engine.Mtp.init(gpa, &base, &ck);
+    defer h.deinit();
+    try h.bitplaneExperts(null);
+    h.useGpu(gpu);
+    if (h.dev == null) return error.SkipZigTest;
+    defer h.giveExperts();
+    h.giveExperts();
+    // the room is there (no adapter: free VRAM), the layer's allocation is refused
+    const need = gpuBytes(&cfg);
+    hal.refuse_above = need - 1;
+    defer hal.refuse_above = null;
+    h.roundDone(true);
+    try std.testing.expect(!h.expertsHeld());
+    const ops = hal.ledger.ops.load(.monotonic);
+    for (0..5) |_| h.roundDone(true);
+    try std.testing.expect(!h.expertsHeld());
+    try std.testing.expectEqual(ops, hal.ledger.ops.load(.monotonic)); // no VRAM touched again
 }

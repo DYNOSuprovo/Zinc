@@ -3,6 +3,7 @@
 //! under it is plain string (or raw tool) text in a state that accepts all such text.
 const std = @import("std");
 const bpe = @import("bpe.zig");
+const ctl = @import("ctl.zig");
 const grammar = @import("grammar.zig");
 const Grammar = @import("grammar_schema.zig").Grammar;
 
@@ -43,10 +44,14 @@ pub const Vocab = struct {
             offs[i] = @intCast(buf.items.len);
             if (i >= n) continue;
             const id: u32 = @intCast(i);
+            // a call tag's control token carries ctl.mark (grammar_schema.fixed has it too)
+            if (tok.isCtl(id)) try buf.appendSlice(gpa, ctl.mark);
             try tok.appendDecodedToken(gpa, &buf, id);
             const raw = tok.tokenBytes(id);
             if (buf.items.len == offs[i]) continue;
             if (tok.special_to_id.contains(raw) and !isTextSpecial(raw)) continue;
+            // a raw 0xFF byte no grammar text accepts could only start a forged mark
+            if (!tok.isCtl(id) and std.mem.indexOfScalar(u8, buf.items[offs[i]..], 0xff) != null) continue;
             try ids.append(gpa, id);
         }
         offs[rows] = @intCast(buf.items.len);
@@ -184,11 +189,48 @@ pub const Vocab = struct {
             } else v.walk(g, c, &t, out);
         }
     }
+
+    /// The only token the grammar allows next, if there is exactly one (else null).
+    /// Forcing a token the model did not choose is only semantics-preserving then:
+    /// a merely byte-forced prefix ("=") would split the token the model wants
+    /// ("=Bash") and distort every choice after it.
+    pub fn single(v: *const Vocab, g: *const Grammar, s: *const grammar.State) ?u32 {
+        var out: Single = .{};
+        v.walk1(g, 0, s, &out);
+        return if (out.n == 1) out.id else null;
+    }
+
+    fn walk1(v: *const Vocab, g: *const Grammar, node: u32, s: *const grammar.State, out: *Single) void {
+        if (out.n > 1) return;
+        var t: grammar.State = undefined;
+        var c = node + 1;
+        while (c < v.skip[node]) : (c = v.skip[c]) {
+            s.copy(&t);
+            if (!grammar.step(g, &t, v.byte[c])) continue;
+            for (v.order[v.lo[c]..v.own[c]]) |id| {
+                out.n += 1;
+                out.id = id;
+                if (out.n > 1) return;
+            }
+            if (v.own[c] == v.hi[c]) continue;
+            const f = v.flags[c];
+            if ((f & f_str != 0 and grammar.inPlainString(g, &t, v.tail[c])) or (f & f_raw != 0 and grammar.inPlainRaw(&t))) {
+                for (v.order[v.own[c]..v.hi[c]]) |id| {
+                    out.n += 1;
+                    out.id = id;
+                    if (out.n > 1) return;
+                }
+            } else v.walk1(g, c, &t, out);
+            if (out.n > 1) return;
+        }
+    }
 };
 
 fn setAll(out: []u64, ids: []const u32) void {
     for (ids) |id| out[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
 }
+
+const Single = struct { n: u32 = 0, id: u32 = 0 };
 
 fn isTextSpecial(raw: []const u8) bool {
     for (text_specials) |t| if (std.mem.eql(u8, t, raw)) return true;

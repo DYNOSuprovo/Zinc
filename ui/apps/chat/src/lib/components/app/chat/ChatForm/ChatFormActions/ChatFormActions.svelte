@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
-	import { Square } from '@lucide/svelte';
+	import { Square, Zap } from '@lucide/svelte';
 	import {
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
@@ -25,6 +25,7 @@
 		onFileUpload?: () => void;
 		onFolderUpload?: () => void;
 		onFilesSelect?: (files: File[]) => void;
+		onAnswerNow?: () => void;
 		onStop?: () => void;
 	}
 
@@ -37,11 +38,24 @@
 		onFilesSelect,
 		onFileUpload,
 		onFolderUpload,
+		onAnswerNow,
 		onStop,
 		showAddButton = true
 	}: Props = $props();
 
 	let showStop = $derived(isLoading && !canSend);
+	// Zinc: "Answer now" only while the model thinks or a tool runs: the last message is
+	// still streaming and has no answer text yet (thinking), or a tool step is open/waiting
+	let showAnswerNow = $derived.by(() => {
+		if (!showStop) return false;
+		const last = conversationsStore.activeMessages.at(-1);
+		if (!last) return false;
+		if (last.tools?.length) {
+			const open = last.tools.some((t) => t.waiting || !('summary' in t && t.summary));
+			if (open || !last.content) return true;
+		}
+		return !!last.reasoningContent && !last.content;
+	});
 
 	setChatFormActionsContext({
 		get disabled() {
@@ -93,6 +107,17 @@
 	</div>
 
 	{#if showStop}
+		{#if showAnswerNow}
+			<Button
+				class="group h-8 rounded-full px-3 py-0 max-md:h-9! text-xs font-medium hover:bg-accent!"
+				onclick={onAnswerNow}
+				type="button"
+				variant="secondary"
+			>
+				<Zap class="size-icon-sm fill-current" />
+				<span>Answer now</span>
+			</Button>
+		{/if}
 		<Button
 			class="group size-8 rounded-full p-0 max-md:size-9 hover:bg-destructive/10!"
 			onclick={onStop}

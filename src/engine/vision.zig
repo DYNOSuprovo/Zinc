@@ -25,7 +25,10 @@ pub const VConfig = struct {
 
     /// From config.json's vision_config (null when the model has none).
     pub fn parse(root: std.json.Value) ?VConfig {
-        const v = (root.object.get("vision_config") orelse return null).object;
+        if (root != .object) return null;
+        const vc = root.object.get("vision_config") orelse return null;
+        if (vc != .object) return null;
+        const v = vc.object;
         var c: VConfig = .{};
         // a negative or huge number is an unusable config, not a cast to wrap
         var bad = false;
@@ -421,6 +424,12 @@ fn parseVConfigText(json_bytes: []const u8) !?VConfig {
 
 test "vision config: a negative integer is rejected, not cast to usize" {
     try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":{\"depth\":-1}}"));
+}
+
+test "vision config: a non-object vision_config is rejected, not unwrapped" {
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":null}"));
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":42}"));
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":[1,2]}"));
 }
 
 test "vision config: spatial_merge_size 0 is rejected" {

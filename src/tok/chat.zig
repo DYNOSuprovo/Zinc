@@ -66,6 +66,21 @@ const Builder = struct {
     }
 };
 
+/// Anthropic-defined server tools the client executes: their `type` names the
+/// built-in input schema when the entry carries none (never `"parameters": {}`).
+fn builtinSchema(t: std.json.ObjectMap) ?[]const u8 {
+    const ty = t.get("type") orelse return null;
+    if (ty != .string) return null;
+    const s = ty.string;
+    if (std.mem.startsWith(u8, s, "memory_"))
+        return "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"enum\": [\"view\", \"create\", \"str_replace\", \"insert\", \"delete\"]}, \"path\": {\"type\": \"string\"}, \"file_text\": {\"type\": \"string\"}, \"old_str\": {\"type\": \"string\"}, \"new_str\": {\"type\": \"string\"}, \"insert_line\": {\"type\": \"integer\"}, \"view_range\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"command\", \"path\"]}";
+    if (std.mem.startsWith(u8, s, "bash_"))
+        return "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}, \"run_in_background\": {\"type\": \"boolean\"}, \"dangerouslyDisableSandbox\": {\"type\": \"boolean\"}}, \"required\": [\"command\"]}";
+    if (std.mem.startsWith(u8, s, "text_editor_"))
+        return "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"enum\": [\"view\", \"create\", \"str_replace\", \"insert\", \"undo_edit\"]}, \"path\": {\"type\": \"string\"}, \"file_text\": {\"type\": \"string\"}, \"old_str\": {\"type\": \"string\"}, \"new_str\": {\"type\": \"string\"}, \"insert_line\": {\"type\": \"integer\"}, \"view_range\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}}, \"required\": [\"command\", \"path\"]}";
+    return null;
+}
+
 fn toolJson(a: std.mem.Allocator, api: Api, tool: Value) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (tool != .object) return error.InvalidRequest;
@@ -77,7 +92,7 @@ fn toolJson(a: std.mem.Allocator, api: Api, tool: Value) ![]const u8 {
         try out.appendSlice(a, ", \"description\": ");
         try pyjson.dumps(a, &out, t.get("description") orelse Value{ .string = "" });
         try out.appendSlice(a, ", \"parameters\": ");
-        if (t.get("input_schema")) |s| try pyjson.dumps(a, &out, s) else try out.appendSlice(a, "{}");
+        if (t.get("input_schema")) |s| try pyjson.dumps(a, &out, s) else if (builtinSchema(t)) |s| try out.appendSlice(a, s) else try out.appendSlice(a, "{}");
         try out.appendSlice(a, "}}");
     } else if (t.get("function")) |f| {
         const is_function = if (t.get("type")) |ty| ty == .string and std.mem.eql(u8, ty.string, "function") else false;
@@ -110,24 +125,11 @@ fn toolsBlock(b: *Builder, api: Api, tools: []const Value) !void {
 fn assistant(b: *Builder, m: Msg) !void {
     try b.sp("<|im_start|>assistant\n");
     try b.sp("<think>");
-    var reasoning = m.reasoning;
-    reasoning.text = std.mem.trim(u8, reasoning.text, ws);
-    try b.part(reasoning);
+    // what was generated, verbatim: the next round's prompt must extend this one byte for
+    // byte, or the model sees a (truncated) stranger's reply and starts over
+    try b.part(m.reasoning);
     try b.sp("</think>");
-
-    // strip only the outer whitespace of the reply, across however many parts it spans
-    const parts = try b.a.dupe(msgs_zig.Part, m.parts);
-    for (parts) |*p| {
-        p.text = std.mem.trimStart(u8, p.text, ws);
-        if (p.text.len > 0) break;
-    }
-    var i = parts.len;
-    while (i > 0) {
-        i -= 1;
-        parts[i].text = std.mem.trimEnd(u8, parts[i].text, ws);
-        if (parts[i].text.len > 0) break;
-    }
-    for (parts) |p| try b.part(p);
+    for (m.parts) |p| try b.part(p);
 
     for (m.calls) |c| {
         var body: std.ArrayList(u8) = .empty;
@@ -424,12 +426,12 @@ test "thinking controls accept null, duplicate settings and native efforts" {
     defer arena.deinit();
     const a = arena.allocator();
     const cases = [_]struct { api: Api, body: []const u8, effort: Effort }{
-        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null}", .effort = .high },
-        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null}}", .effort = .low },
-        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .effort = .xhigh },
-        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"}}", .effort = .off },
-        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"}}", .effort = .xhigh },
-        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .effort = .low },
+        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .high },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .low },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .xhigh },
+        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .off },
+        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .xhigh },
+        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"},\"input\":\"hi\"}", .effort = .low },
     };
     for (cases) |case| {
         const prompt = try encode(a, case.api, case.body, .{});
@@ -452,7 +454,7 @@ test "preserve_thinking drops reasoning before the last user and keeps structure
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
             "<|im_start|>assistant\n<think></think>First<|im_end|>\n" ++
             "<|im_start|>user\nContinue<|im_end|>\n" ++
-            "<|im_start|>assistant\n<think>new plan {\"type\": \"detail\", \"value\": 3}</think>Last<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think> new plan {\"type\": \"detail\", \"value\": 3}</think>Last<|im_end|>\n" ++
             "<|im_start|>assistant\n<think></think>",
         try prompt.text(a),
     );
@@ -471,6 +473,157 @@ test "Claude Code's billing-header system block is dropped" {
     try std.testing.expect(std.mem.indexOf(u8, text, "<|im_start|>system\nBe brief.<|im_end|>") != null);
 }
 
+test "every text part of a message reaches the prompt, in order, exactly as sent (all three APIs)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The pi failure: an OpenAI tool result in two text parts. Parts concatenate with no
+    // invented separator; a part that needs a newline carries it (here part 0 does).
+    var p = try encode(a, .openai, try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"ls\"}},{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{}}\"}}}}]}},{{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{{\"type\":\"text\",\"text\":{f}}},{{\"type\":\"text\",\"text\":{f}}}]}}]}}", .{ std.json.fmt("Script completed\nWall time 0.2 seconds\nOutput:\n", .{}), std.json.fmt("<console_output>\ntotal 40\n", .{}) }), .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<|im_start|>tool\nScript completed\nWall time 0.2 seconds\nOutput:\n<console_output>\ntotal 40\n\n<|im_end|>") != null);
+    // plain-string parts, and Responses-style types on the OpenAI wire, do the same
+    p = try encode(a, .openai, "{\"messages\":[{\"role\":\"tool\",\"content\":[\"head-\",{\"type\":\"output_text\",\"text\":\"tail\"}]}]}", .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<|im_start|>tool\nhead-tail\n<|im_end|>") != null);
+    // Anthropic: a tool_result whose content is [text, text] (Claude Code's shape)
+    p = try encode(a, .anthropic, try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"bash\",\"input\":{{}}}}]}},{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{{\"type\":\"text\",\"text\":{f}}},{{\"type\":\"text\",\"text\":\"second\"}}]}}]}}]}}", .{std.json.fmt("first \n", .{})}), .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<|im_start|>tool\nfirst \nsecond\n<|im_end|>") != null);
+    // Responses: input_text/output_text parts of a message and a function_call_output array
+    p = try encode(a, .responses,
+        \\{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"wo"},{"type":"input_text","text":"rd"}]},{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":"out-"},{"type":"output_text","text":"put"}]}]}
+    , .{});
+    const rt = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, rt, "<|im_start|>user\nword<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rt, "<|im_start|>tool\nout-put\n<|im_end|>") != null);
+    // assistant text + tool_use history renders byte-identically (golden case already pins
+    // one; here the text itself is in two parts)
+    p = try encode(a, .anthropic,
+        \\{"messages":[{"role":"assistant","content":[{"type":"text","text":"Read"},{"type":"text","text":"ing."},{"type":"tool_use","id":"t","name":"read","input":{"path":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"body"}]}]}
+    , .{});
+    try std.testing.expect(std.mem.indexOf(u8, try p.text(a), "<think></think>Reading.<tool_call>") != null);
+}
+
+test "no text part is ever dropped: fuzz-style sweep over part counts and shapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rnd = std.Random.Xoshiro256.init(0x1234_5678_9abc_def0);
+    for (0..300) |_| {
+        const nparts = 1 + @as(usize, @intCast(rnd.random().int(u8) % 5));
+        var parts_json: std.ArrayList(u8) = .empty;
+        var want: std.ArrayList(u8) = .empty;
+        for (0..nparts) |i| {
+            const frag = try std.fmt.allocPrint(a, "<p{d}:{d}>", .{ i, rnd.random().int(u8) });
+            try parts_json.print(a, "{s}{{\"type\":\"text\",\"text\":{f}}}", .{ if (i > 0) "," else "", std.json.fmt(frag, .{}) });
+            try want.appendSlice(a, frag);
+        }
+        const body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"tool\",\"content\":[{s}]}}]}}", .{parts_json.items});
+        const p = try encode(a, .openai, body, .{});
+        const t = try p.text(a);
+        try std.testing.expect(std.mem.indexOf(u8, t, want.items) != null);
+    }
+}
+
 test {
     _ = @import("chat_resume_test.zig");
+}
+
+test "schema-less Anthropic server tools get their built-in schema, never empty parameters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try encode(a, .anthropic, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\"},{\"type\":\"bash_20250124\",\"name\":\"bash\"},{\"type\":\"text_editor_20250728\",\"name\":\"str_replace_editor\"}]}", .{});
+    const t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"parameters\": {}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"name\": \"memory\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"required\": [\"command\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"command\": {\"type\": \"string\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\"view_range\"") != null);
+    // a client-supplied schema still wins over the built-in
+    const q = try encode(a, .anthropic, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}]}", .{});
+    const tq = try q.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, tq, "\"x\": {\"type\": \"string\"}") != null);
+}
+
+test "Anthropic document blocks encode: text shown, PDF placeholder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "{\"messages\":[" ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"title\":\"Notes\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"hello document\"}}]}," ++
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}]}," ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0xLjQ=\"}}]}]}]}";
+    const p = try encode(a, .anthropic, body, .{});
+    const t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "Notes\nhello document") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "[document not shown: application/pdf]") != null);
+    // content source recurses; base64 text/* decodes as text
+    const body2 = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"inner text\"}]}}," ++
+        "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"aGVsbG8=\"}}]}]}";
+    const p2 = try encode(a, .anthropic, body2, .{});
+    const t2 = try p2.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "inner text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "hello") != null);
+}
+
+test "multi-round Anthropic tool history renders exactly what was generated, each round" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // prompt-1 + generated-1 + <|im_end|> must be a byte prefix of prompt-2, and so on
+    const tools = "\"tools\":[{\"name\":\"read_file\",\"description\":\"Read\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}],";
+    const gen1 = "\n  auditing the repo\n";
+    const preamble = "Got it - full audit of mFetchy-Core. Let me first get oriented.\n";
+    const call1 = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call>";
+    const head = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}," ++ tools ++ "\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"audit this repo\"}";
+    const p1 = try encode(a, .anthropic, head ++ "]}", .{});
+    const t1 = try p1.text(a);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t1, preamble));
+    const res1 = "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"file body\"}";
+    const blk1 = "{\"type\":\"thinking\",\"thinking\":\"\\n  auditing the repo\\n\"}";
+    const txt1 = "{\"type\":\"text\",\"text\":\"Got it - full audit of mFetchy-Core. Let me first get oriented.\\n\"}";
+    const use1 = "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":{\"path\":\"src/main.zig\"}}";
+    const round1 = "{\"role\":\"assistant\",\"content\":[" ++ blk1 ++ "," ++ txt1 ++ "," ++ use1 ++ "]}";
+    const user1 = "{\"role\":\"user\",\"content\":[" ++ res1 ++ "]}";
+    const p2 = try encode(a, .anthropic, head ++ "," ++ round1 ++ "," ++ user1 ++ "]}", .{});
+    const t2 = try p2.text(a);
+    const want1 = try std.fmt.allocPrint(a, "{s}{s}</think>{s}{s}<|im_end|>\n<|im_start|>tool\nfile body\n<|im_end|>\n<|im_start|>assistant\n<think>", .{ t1, gen1, preamble, call1 });
+    try std.testing.expectEqualStrings(want1, t2);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t2, preamble));
+    const preamble2 = "Got it - continuing the audit.\n";
+    const blk2 = "{\"type\":\"thinking\",\"thinking\":\"still auditing\\n\"}";
+    const txt2 = "{\"type\":\"text\",\"text\":\"Got it - continuing the audit.\\n\"}";
+    const use2 = "{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"read_file\",\"input\":{\"path\":\"src/lib.zig\"}}";
+    const round2 = "{\"role\":\"assistant\",\"content\":[" ++ blk2 ++ "," ++ txt2 ++ "," ++ use2 ++ "]}";
+    const res2 = "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"more body\"}";
+    const user2 = "{\"role\":\"user\",\"content\":[" ++ res2 ++ "]}";
+    const p3 = try encode(a, .anthropic, head ++ "," ++ round1 ++ "," ++ user1 ++ "," ++ round2 ++ "," ++ user2 ++ "]}", .{});
+    const t3 = try p3.text(a);
+    try std.testing.expect(std.mem.startsWith(u8, t3, t2[0 .. t2.len - "<think>".len]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble2));
+}
+
+test "Anthropic tool_result is_error renders with the error marker, absent and false unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"bash\",\"input\":{}}]},{\"role\":\"user\",\"content\":[";
+    const tail = "]}]}";
+    var p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":\"boom\"}" ++ tail, .{});
+    var t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nerror: boom\n<|im_end|>") != null);
+    // content as parts: the marker precedes the first part, with no separator added
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nerror: boom\n<|im_end|>") != null);
+    // is_error absent or false: byte-identical to today, so caches keep matching
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"boom\"}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nboom\n<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "error: boom") == null);
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":false,\"content\":\"boom\"}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nboom\n<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "error: boom") == null);
 }

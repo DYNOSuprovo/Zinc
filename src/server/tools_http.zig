@@ -30,6 +30,7 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     const get = std.mem.startsWith(u8, line, "GET ");
     const target = std.mem.sliceTo(std.mem.sliceTo(line[@min(line.len, @as(usize, if (post) 5 else 4))..], ' '), '?');
     if (get and std.mem.eql(u8, target, "/zinc/mcp/tools")) return try mcpTools(alloc, cfg);
+    if (get and std.mem.startsWith(u8, target, "/zinc/favicon/")) return try favicon(alloc, cfg, target["/zinc/favicon/".len..]);
     if (!std.mem.startsWith(u8, target, "/zinc/files") and !std.mem.eql(u8, target, "/zinc/tools/approve")) return null;
     const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
     const head = req[0..sep];
@@ -52,8 +53,10 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
         return try reply(alloc, "200 OK", "application/json", try std.json.Stringify.valueAlloc(a, info, .{}));
     }
     if (!get) return null;
+    // GET /zinc/files downloads are streamed by http.zig's serveFileDownload (B7);
+    // reaching here (no socket / no io) keeps the buffered reply as a fallback.
     const rest = target["/zinc/files".len..];
-    if (std.mem.startsWith(u8, rest, "/w/")) { // a workspace output: /zinc/files/w/<conversation>/<path>
+    if (std.mem.startsWith(u8, rest, "/w/")) {
         const p = rest[3..];
         const slash = std.mem.indexOfScalar(u8, p, '/') orelse return try err(alloc, "404 Not Found", "not found");
         const data = store.readWorkspace(a, p[0..slash], try percentDecode(a, p[slash + 1 ..]), 1 << 30) catch return try err(alloc, "404 Not Found", "not found");
@@ -64,6 +67,33 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     const info = store.info(a, id) catch return try err(alloc, "404 Not Found", "not found");
     const data = store.read(a, id) catch return try err(alloc, "404 Not Found", "not found");
     return try reply(alloc, "200 OK", mime(info.name), data);
+}
+
+/// GET /zinc/favicon/<domain>: the cached site icon (docs/29), else 404; a malformed
+/// domain is 400. Same auth as the other /zinc routes (http.zig's verdict).
+fn favicon(alloc: std.mem.Allocator, cfg: http.ServerConfig, raw: []const u8) !http.Response {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const domain = (tools.favicons.normalizeDomain(a, raw) catch return try err(alloc, "500 Internal Server Error", "oops")) orelse return try err(alloc, "400 Bad Request", "bad domain");
+    var local: tools.favicons.Cache = undefined;
+    var cache: *const tools.favicons.Cache = undefined;
+    var have = false;
+    if (cfg.tools) |rt| if (rt.env.favicons) |fc| {
+        cache = fc;
+        have = true;
+    };
+    if (!have) {
+        const io = cfg.io orelse return try err(alloc, "503 Service Unavailable", "no icon cache");
+        const home = cfg.home orelse return try err(alloc, "503 Service Unavailable", "no icon cache");
+        const dir = try std.fmt.allocPrint(a, "{s}/{s}/favicons", .{ home, @import("../config.zig").dataDirName(io, home) });
+        local = .{ .dir = dir, .io = io };
+        cache = &local;
+    }
+    const entry = cache.get(a, domain, tools.favicons.nowSeconds()) orelse return try err(alloc, "404 Not Found", "no icon for that domain");
+    // cached entries are sniff-checked on read (svg is never served); the CSP +
+    // nosniff keep even a bad cached type from executing same-origin, top-level or not
+    return .{ .status = "200 OK", .content_type = entry.content_type, .body = try alloc.dupe(u8, entry.body), .extra = "Cache-Control: max-age=86400\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\n" };
 }
 
 /// [{server, name, description, schema}] of the MCP tools registered (mcp__<server>__<name>).
@@ -116,8 +146,12 @@ fn multipart(ct: []const u8, body: []const u8) ?Part {
     return null;
 }
 
-fn percentDecode(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+pub fn percentDecode(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     return std.Uri.percentDecodeInPlace(try a.dupe(u8, s));
+}
+
+pub fn mimeType(name: []const u8) []const u8 {
+    return mime(name);
 }
 
 fn mime(name: []const u8) []const u8 {
@@ -161,4 +195,43 @@ test "multipart: the file part" {
     // the next delimiter right after the part's headers: empty, not a reversed slice
     const e = multipart("multipart/form-data; boundary=XY", "--XY\r\nContent-Disposition: form-data; filename=\"e\"\r\n\r\n--XY--").?;
     try std.testing.expectEqualStrings("", e.data);
+}
+
+test "GET /zinc/favicon/<domain>: 200 with type and cache header, 404, bad domain 400" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var cache: tools.favicons.Cache = .{ .dir = try std.fmt.allocPrint(a, "{s}/favicons", .{root}), .io = t.io };
+    const png = "\x89PNG\r\n\x1a\nbody";
+    try t.expect(cache.put(a, "example.com", "image/png", png, tools.favicons.nowSeconds()));
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = a }, .env = .{ .io = t.io, .favicons = &cache } };
+    const cfg: http.ServerConfig = .{ .io = t.io, .tools = &rt };
+    const ok = (try route(t.allocator, cfg, "GET /zinc/favicon/example.com HTTP/1.1\r\n\r\n")).?;
+    defer t.allocator.free(ok.body);
+    try t.expectEqualStrings("200 OK", ok.status);
+    try t.expectEqualStrings("image/png", ok.content_type);
+    try t.expectEqualStrings("Cache-Control: max-age=86400\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\n", ok.extra);
+    try t.expectEqualStrings(png, ok.body);
+    const missing = (try route(t.allocator, cfg, "GET /zinc/favicon/absent.org HTTP/1.1\r\n\r\n")).?;
+    defer t.allocator.free(missing.body);
+    try t.expectEqualStrings("404 Not Found", missing.status);
+    for ([_][]const u8{ "../secret", "a/b", "-bad.com", "a..com" }) |bad| {
+        const uri = try std.fmt.allocPrint(a, "GET /zinc/favicon/{s} HTTP/1.1\r\n\r\n", .{bad});
+        const r = (try route(t.allocator, cfg, uri)).?;
+        defer t.allocator.free(r.body);
+        try t.expectEqualStrings("400 Bad Request", r.status);
+    }
+    // a cached svg (an older build left it) is not served at all
+    try std.Io.Dir.cwd().createDirPath(t.io, cache.dir);
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/evil.com", .{cache.dir}), .data = "<svg onload=\"alert(1)\">" });
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/evil.com.meta", .{cache.dir}), .data = "image/svg+xml 1\n" });
+    const svg = (try route(t.allocator, cfg, "GET /zinc/favicon/evil.com HTTP/1.1\r\n\r\n")).?;
+    defer t.allocator.free(svg.body);
+    try t.expectEqualStrings("404 Not Found", svg.status);
+    try t.expectEqualStrings("application/json", svg.content_type);
 }

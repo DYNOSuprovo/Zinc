@@ -5,6 +5,7 @@
 //! differ from the CPU's in the last bits, so gen, kld and the benches start cold and their
 //! numbers do not depend on the last session. ZINC_XCACHE_SEED=0: off; =1: on everywhere.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const XCache = @import("xcache.zig").XCache;
 const bpx = @import("bpx.zig");
@@ -20,7 +21,7 @@ fn path(buf: []u8) ?[]const u8 {
         if (v[0] == '0') return null;
     } else if (variant == null) return null;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const home = std.mem.span(libc.getenv("HOME") orelse return null);
     return std.fmt.bufPrint(buf, "{s}/{s}/cache/xfreq-{x}.bin", .{ home, @import("../config.zig").dataDirName(io, home), variant orelse 0 }) catch null;
 }
 
@@ -40,7 +41,10 @@ pub fn encode(gpa: std.mem.Allocator, x: *const XCache) ![]u8 {
     @memcpy(b[0..4], magic);
     std.mem.writeInt(u16, b[4..6], @intCast(x.layers), .little);
     std.mem.writeInt(u16, b[6..8], @intCast(x.experts), .little);
-    for (0..n) |i| std.mem.writeInt(u32, b[8 + 4 * i ..][0..4], @bitCast(x.s.score(i)), .little);
+    for (0..n) |i| {
+        const v = x.s.score(i);
+        std.mem.writeInt(u32, b[8 + 4 * i ..][0..4], @bitCast(if (std.math.isFinite(v)) v else 0), .little); // a NaN count must not outlive the session
+    }
     return b;
 }
 
@@ -49,6 +53,10 @@ pub fn decode(b: []const u8, x: *const XCache, out: []f32) bool {
     const n = x.layers * x.experts;
     if (b.len != 8 + 4 * n or !std.mem.eql(u8, b[0..4], magic)) return false;
     if (std.mem.readInt(u16, b[4..6], .little) != x.layers or std.mem.readInt(u16, b[6..8], .little) != x.experts) return false;
+    for (0..n) |i| { // every value sane first: a bad file writes none of them
+        const v: f32 = @bitCast(std.mem.readInt(u32, b[8 + 4 * i ..][0..4], .little));
+        if (!std.math.isFinite(v) or v < 0) return false;
+    }
     for (out[0..n], 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, b[8 + 4 * i ..][0..4], .little));
     return true;
 }
@@ -64,7 +72,8 @@ pub fn save(x: *const XCache) void {
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = b }) catch {};
 }
 
-/// At start, before any step: counts from the file, each layer's slots filled with its top.
+/// At start, before any step: counts from the file, each layer's slots filled with its top,
+/// and the RAM tier's scores from the rest (memory audit 12-11: it started empty).
 pub fn load(x: *XCache, layers: []const ?bpx.Layer) void {
     model_cache = x;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -75,6 +84,17 @@ pub fn load(x: *XCache, layers: []const ?bpx.Layer) void {
     if (!decode(b, x, x.s.cnt)) return;
     @memset(x.s.at, x.s.token);
     seed(x, layers) catch {};
+    const t = @import("xtier.zig").current orelse return;
+    const prior = x.gpa.alloc(f32, x.layers * x.experts) catch return;
+    defer x.gpa.free(prior);
+    tierSeed(x, prior);
+    t.seed(prior);
+}
+
+/// The saved counts of the experts the CPU will run: 0 for a seeded slot or a resident
+/// layer (the tier would only hold a second copy of what VRAM serves).
+fn tierSeed(x: *const XCache, out: []f32) void {
+    for (out, 0..) |*v, i| v.* = if (x.resident(i / x.experts) or x.s.slot_of[i] >= 0) 0 else x.s.cnt[i];
 }
 
 fn seed(x: *XCache, layers: []const ?bpx.Layer) !void {
@@ -120,6 +140,49 @@ test "counts round-trip; another shape is refused" {
     try t.expect(decode(b, &x, &got) and got[6] == 3 and got[0] == 0);
     x.experts = 8;
     try t.expect(!decode(b, &x, &got));
+}
+
+test "decode refuses a NaN, an inf and a -1, leaving out untouched; encode of a NaN writes 0" {
+    const t = std.testing;
+    var x: XCache = undefined;
+    x.layers = 2;
+    x.experts = 4;
+    x.s = try @import("xslots.zig").Slots.init(t.allocator, 4, &.{ 1, 1 }, .{ .half = 1e9 });
+    defer x.s.deinit(t.allocator);
+    x.s.beginToken();
+    for (0..3) |_| _ = x.s.lookup(1, 2);
+    const b = try encode(t.allocator, &x);
+    defer t.allocator.free(b);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -1 }) |bad| {
+        const bb = try t.allocator.dupe(u8, b);
+        defer t.allocator.free(bb);
+        std.mem.writeInt(u32, bb[8 + 4 * 6 ..][0..4], @bitCast(bad), .little);
+        var got: [8]f32 = @splat(7);
+        try t.expect(!decode(bb, &x, &got));
+        try t.expectEqualSlices(f32, &.{ 7, 7, 7, 7, 7, 7, 7, 7 }, &got);
+    }
+    x.s.cnt[6] = std.math.nan(f32);
+    x.s.at[6] = x.s.token;
+    const nb = try encode(t.allocator, &x);
+    defer t.allocator.free(nb);
+    var got: [8]f32 = undefined;
+    try t.expect(decode(nb, &x, &got) and got[6] == 0);
+}
+
+test "the tier is seeded with what VRAM does not hold" {
+    const t = std.testing;
+    var x: XCache = undefined;
+    x.layers = 2;
+    x.experts = 4;
+    x.s = try @import("xslots.zig").Slots.init(t.allocator, 4, &.{ 1, 1 }, .{ .half = 1e9 });
+    defer x.s.deinit(t.allocator);
+    var res = [_]hal.DevPtr{ 1, 0 }; // layer 0 resident
+    x.res = &res;
+    for (x.s.cnt, 0..) |*c, i| c.* = @floatFromInt(i + 1);
+    x.s.slot_of[5] = 0; // layer 1, expert 1 has a slot
+    var got: [8]f32 = undefined;
+    tierSeed(&x, &got);
+    try t.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 5, 0, 7, 8 }, &got);
 }
 
 test "only the model's cache saves (an MTP head's would overwrite its counts)" {

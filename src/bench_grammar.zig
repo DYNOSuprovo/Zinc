@@ -2,6 +2,7 @@
 //! tokenizer, then a tool call's tokens/s on the tiny model with forced runs batched and
 //! stepped. Args: [tokenizer.json] (default ~/.q4z/models/tokenizer.json).
 const std = @import("std");
+const libc = @import("zinc").libc;
 const zinc = @import("zinc");
 const bpe = zinc.bpe;
 const grammar = zinc.grammar;
@@ -29,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var args = init.minimal.args.iterate();
     _ = args.next();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
     const path = args.next() orelse try std.fmt.allocPrint(a, "{s}/.q4z/models/tokenizer.json", .{home});
     const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20));
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(a, json);
@@ -95,8 +96,8 @@ fn realShare(gpa: std.mem.Allocator, io: std.Io, v: *const Vocab, tok: *const bp
     const im_end = tok.special_to_id.get("<|im_end|>").?;
     var c = try gc.Constraint.init(gpa, v, tok, g, .tools_required, false, .{ im_end, im_end });
     defer c.deinit();
-    const text = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/engine/session.zig\n</parameter>\n" ++
-        "<parameter=offset>\n120\n</parameter>\n<parameter=limit>\n80\n</parameter>\n</function>\n</tool_call>";
+    const text = zinc.tok_ctl.marked("<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/engine/session.zig\n</parameter>\n" ++
+        "<parameter=offset>\n120\n</parameter>\n<parameter=limit>\n80\n</parameter>\n</function>\n</tool_call>");
     var at: usize = 0;
     var total: usize = 0;
     const row = try gpa.alloc(f32, rows);
@@ -111,7 +112,10 @@ fn realShare(gpa: std.mem.Allocator, io: std.Io, v: *const Vocab, tok: *const bp
             _ = c.apply(row, null);
             mask_ns += now(io) - t0;
             masked += 1;
-            const ids = try tok.encode(gpa, text[at..]);
+            // the text's own next token: its tags are control tokens (encode honours them)
+            const plain = try std.mem.replaceOwned(u8, gpa, text[at..], zinc.tok_ctl.mark, "");
+            defer gpa.free(plain);
+            const ids = try tok.encode(gpa, plain);
             defer gpa.free(ids);
             break :blk ids[0];
         };

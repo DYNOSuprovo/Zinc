@@ -24,6 +24,7 @@
 	{#each steps as t (t.id)}
 		{@const done = t.ok !== undefined}
 		<CollapsibleContentBlock
+			gentle
 			icon={t.waiting ? ShieldQuestion : !done ? LoaderCircle : t.ok ? Check : X}
 			iconClass="size-icon-sm {!done && !t.waiting ? 'animate-spin' : ''} {done && !t.ok ? 'text-destructive' : ''}"
 			onToggle={() => (open[t.id] = !open[t.id])}

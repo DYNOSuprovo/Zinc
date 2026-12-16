@@ -33,6 +33,11 @@
 		}));
 	});
 
+	// Ids present when this list was created (the keyed block recreates it per
+	// conversation): history, which stays still. Only later arrivals fade in.
+	// svelte-ignore state_referenced_locally
+	const settledIds = new Set(messages.map((m) => m.id));
+
 	$effect(() => {
 		onMessagesReady?.(displayMessages.length);
 	});
@@ -47,6 +52,7 @@
 				{chatActions}
 				class="mx-auto mt-8 w-full max-w-3xl"
 				eager={index >= displayMessages.length - LANDING_EAGER_ROWS}
+				fadeIn={!settledIds.has(message.id)}
 				{isLastAssistantMessage}
 				{isLastUserMessage}
 				{message}

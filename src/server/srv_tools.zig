@@ -155,4 +155,8 @@ test "server-tool entries: kinds, limits, domains, refusals" {
     try std.testing.expectEqualStrings("b.com", r.fetch.domains.blocked[0]);
     try std.testing.expect((try P.of(a, .responses, "{\"tools\":[{\"type\":\"file_search\"}]}")).refused);
     try std.testing.expect(!(try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"bash_20250124\",\"name\":\"bash\"}]}")).any());
+    // memory_20250818 is a client-executed Anthropic tool, not ours: never refused,
+    // never dropped (chat.zig supplies its built-in schema when none is sent)
+    const mo = try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\"}]}");
+    try std.testing.expect(!mo.any() and !mo.refused);
 }

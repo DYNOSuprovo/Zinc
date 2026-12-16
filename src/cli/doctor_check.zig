@@ -155,8 +155,40 @@ pub fn checkExperts(head: []const u8, size: u64, l: bpx.Layout) Experts {
         return if (std.mem.eql(u32, &got, &dims)) .qmat else .wrong_shape;
     }
     if (!std.mem.eql(u8, head[0..4], "Q4ZB")) return .not_experts;
-    if (v != 1) return .newer;
+    if (v < 1 or v > 4) return .newer;
     if (!std.mem.eql(u32, &got, &dims)) return .wrong_shape;
+    if (v == 4) {
+        // per-expert: size needs the kind table; head may hold only the header
+        // (setup_steps reads 64 B), so fall back to the padded-table floor there.
+        const plan = blk: {
+            if (head.len < @sizeOf(bpx.Header) + l.layers * l.experts * 2) break :blk null;
+            const h = std.mem.bytesToValue(bpx.Header, head[0..@sizeOf(bpx.Header)]);
+            var ll = l;
+            ll.plan = bpx.Header.planFromTable(&h, std.heap.page_allocator, head[@sizeOf(bpx.Header)..][0 .. l.layers * l.experts * 2], l.layers, l.experts) orelse break :blk null;
+            defer std.heap.page_allocator.free(ll.plan.gu_e);
+            defer std.heap.page_allocator.free(ll.plan.dn_e);
+            break :blk ll.fileBytes();
+        };
+        if (plan) |want| {
+            if (size != want) return .truncated;
+            return .{ .bitplane = .{ .rotated = head.len >= 36 and std.mem.readInt(u32, head[32..36], .little) != 0 } };
+        }
+        if (size < @sizeOf(bpx.Header) + l.layers * l.experts * 2) return .truncated;
+        return .{ .bitplane = .{ .rotated = head.len >= 36 and std.mem.readInt(u32, head[32..36], .little) != 0 } };
+    }
+    // v2/v3: exact size of the plan the header names (item 8), not the default
+    // bp3/q4 layout's size: a smaller valid file is the 8 GB case.
+    {
+        const h = std.mem.bytesToValue(bpx.Header, head[0..@min(head.len, @sizeOf(bpx.Header))]);
+        if (head.len >= @sizeOf(bpx.Header)) {
+            var ll = l;
+            if (h.plan()) |pl| {
+                ll.plan = pl;
+                if (size != ll.fileBytes()) return .truncated;
+                return .{ .bitplane = .{ .rotated = head.len >= 36 and std.mem.readInt(u32, head[32..36], .little) != 0 } };
+            }
+        }
+    }
     if (size < l.fileBytes()) return .truncated;
     return .{ .bitplane = .{ .rotated = head.len >= 36 and std.mem.readInt(u32, head[32..36], .little) != 0 } };
 }
@@ -215,8 +247,33 @@ test "experts header verdicts" {
     var other = l;
     other.layers = 3;
     try std.testing.expectEqual(Experts.wrong_shape, checkExperts(std.mem.asBytes(&h), l.fileBytes(), other));
-    h.version = 2;
+    h.version = 5;
     try std.testing.expectEqual(Experts.newer, checkExperts(std.mem.asBytes(&h), l.fileBytes(), l));
     try std.testing.expectEqual(Experts.not_experts, checkExperts("hello world, this is not it", 100, l));
     try std.testing.expectEqual(Level.block, (Experts{ .truncated = {} }).level());
+    // item 8: a v2 file smaller than the default bp3/q4 layout checks ok at its
+    // own plan's size, and truncated at one byte less than that.
+    var small = l;
+    small.plan.gu[0] = .bp2;
+    small.plan.dn[0] = .bp3;
+    small.plan.gu[1] = .bp2;
+    small.plan.dn[1] = .bp3;
+    const hs = bpx.Header.make(1, small, null);
+    try std.testing.expectEqual(Experts{ .bitplane = .{ .rotated = false } }, checkExperts(std.mem.asBytes(&hs), small.fileBytes(), l));
+    try std.testing.expectEqual(Experts.truncated, checkExperts(std.mem.asBytes(&hs), small.fileBytes() - 1, l));
+    try std.testing.expectEqual(Experts.truncated, checkExperts(std.mem.asBytes(&hs), small.fileBytes() + 1, l));
+    // v4 exact when the kind table is in head; padded table is 4096
+    var pe = l;
+    const gu_e = [_]bpx.Kind{ .bp3, .bp2, .bp3, .bp2, .bp3, .bp2, .bp3, .bp2 };
+    const dn_e = [_]bpx.Kind{ .q4, .bp3, .q4, .bp3, .q4, .bp3, .q4, .bp3 };
+    pe.plan.gu_e = &gu_e;
+    pe.plan.dn_e = &dn_e;
+    try std.testing.expectEqual(@as(usize, 4096), pe.kindTableBytes());
+    const hp = bpx.Header.make(1, pe, null);
+    try std.testing.expectEqual(@as(u32, 4), hp.version);
+    var buf: [8192]u8 = @splat(0);
+    @memcpy(buf[0..@sizeOf(bpx.Header)], std.mem.asBytes(&hp));
+    bpx.Header.writeKindTable(pe, buf[@sizeOf(bpx.Header)..][0..16]);
+    try std.testing.expectEqual(Experts{ .bitplane = .{ .rotated = false } }, checkExperts(buf[0..5000], pe.fileBytes(), l));
+    try std.testing.expectEqual(Experts.truncated, checkExperts(buf[0..5000], pe.fileBytes() - 1, l));
 }

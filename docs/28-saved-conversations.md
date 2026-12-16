@@ -125,3 +125,46 @@ any prefix; read-ahead while typing uses it through `Session.share` too.
 - **Stats.** `/health` `prefix_cache`: entries, bytes, budget, hits, puts, evictions,
   spilled, misses, and `reuse` by source (`slot`, `shared`, `disk`) with hits and tokens.
   The request log line ends with `from slot|shared|disk` when a prefix was reused.
+
+## Compaction (Zinc's own conversations)
+
+A stored conversation (web UI, `/zinc/conversations`) that reaches the trigger is compacted instead
+of refused. API clients that send their own history are not touched (that is later work, on request
+only). Code: `src/server/compact*.zig`; the design is in the main session's notes.
+
+- **Trigger.** `--compact-at N` tokens (default 131072, provisional until the needle sweep gives a
+  measured knee; `/health` says `provisional`; 0 turns it off), never past 80% of the context
+  (`--ctx`). `/health` `context`: `limit`, `compact_at`, `compactions`, `failed`, `blocked`,
+  `tokens_saved`; `/v1/models` has `context_length`.
+- **The log is never rewritten.** A compaction is one record (`{"t":"compact",rec}`) in the
+  conversation's `.jsonl`: the id of the last message it covers, the summary text, token counts.
+  The model sees `[start][summary as a user message][messages after the covered one]`; a rewind is
+  a `{"t":"uncompact"}` record, and the next prompt is the earlier one token for token.
+- **Start identical.** The system prompt, tools and the opening of the first turn render the same
+  before and after (checked with the real prompts; a compaction that changes them is not applied),
+  so the prefix cache keeps hitting there. The summary text has no times or counters: the same span
+  gives the same bytes.
+- **Cut.** Only before a user message, so an assistant message and its tool calls and results never
+  part; the newest two turns (`keep`) and about 20K tokens (`tail`) stay word for word. The
+  rendered messages are checked for call/result pairing before a compaction is stored.
+- **Summary.** Written by the same model in idle time: the conversation up to the cut as the
+  prompt (so the cache hits) plus an instruction, decoded under a JSON schema (four arrays of short
+  lines: goal, progress, decisions, next). Code writes the rest: every user request (verbatim, old
+  ones cut), the file ledger (read/changed per file, stale flags, from the stored tool steps), the
+  todo list (a `plan`/`TodoWrite`-style call), the open errors. Headings are fixed by code.
+- **Checks.** Each model-written line is dropped when a path, a backticked name or a number of 3
+  digits or more in it is not in the covered text. More than half dropped: written again once,
+  then not applied. The result must be smaller and under 70% of the trigger. A failed compaction
+  leaves the conversation as it is (it continues if it fits, else it is refused as before) and is
+  not tried again until the prompt grows 10%.
+- **When.** At 60% of the trigger, after a reply and once the client has its reply (the stream
+  is ended with a FIN, the model lock is still held), the summary is written ahead; it gives way
+  as soon as a request waits (`http.model_waiters`). At the trigger the swap happens at a turn
+  boundary, and the prefix cache is warmed with the new prompt before the next message. A message
+  that finds the prompt over the trigger compacts first (events `compacting`, `compacted`).
+- **Not built.** Shrinking old tool outputs: `compact.shrinkOutputs` is the hook, off and a no-op.
+  `zn chat` keeps its own history over `/v1` and is not compacted. A single long turn (one user
+  message, then a long tool loop) is not compacted mid-turn; tool-loop compaction is later work.
+- **Eval.** `zn eval --compaction N`: N scripted coding sessions with planted facts, compacted and
+  probed with the summary and tail (B) and with the whole history (A); files by code, facts by
+  substring. Code: `src/eval/compaction.zig`; in-process on the tiny model in `compact_eval_test.zig`.
