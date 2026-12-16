@@ -210,6 +210,8 @@ pub const Backend = struct {
         return false;
     }
     pub fn graphDestroy(_: ?*anyopaque) void {}
+    pub fn noBarrier(_: Stream) void {}
+    pub fn onGraphInvalidate(_: *const fn () void) void {}
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         if (!zinc_mtl_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) return error.GpuLaunchFailed;
     }

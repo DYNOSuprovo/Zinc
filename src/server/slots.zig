@@ -189,7 +189,14 @@ pub const Slots = struct {
                 if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
                 if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
             );
-            if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
+            if (n == 0 and !spec) { // no exact extension: the slot sharing the longest common
+                // prefix (a rewritten early turn) still wins over a free one, so the
+                // periodic prefix cache can restore that shared part instead of
+                // re-prefilling it; drafts keep their home-slot rule below
+                const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
+                if (l > 0 and imagesMatch(x, images, l, spans) and (x.snap == null or imagesMatch(x, images, l, snap_spans)))
+                    n = l;
+            } else if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
                 const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
                 if (l > 0) n = l;
             }
@@ -200,7 +207,24 @@ pub const Slots = struct {
             if (lru == null or self.stats[i].used < self.stats[lru.?].used) lru = i;
         }
         if (spec and best == null and free == null) return error.NoRoom; // no one's slot to take
-        const i = best orelse free orelse lru orelse return error.AllBusy;
+        // a diverged prompt's LCP pick only stands as best when this request would
+        // otherwise evict: with a free slot to take, the free slot wins and the
+        // shared part comes from the prefix cache either way
+        const lcp_only = !spec and best != null and best_len < prompt.len and
+            !extendsExact(self.sessions[best.?].?.history.items, prompt) and
+            !extendsExact(self.sessions[best.?].?.snap_tokens.items, prompt);
+        // Under a tight budget the LCP slot must not stand either: enforce() would
+        // evict a second (LRU) conversation to make this one's room, so the LRU
+        // victim is taken instead, exactly as before this pick existed.
+        const per0 = if (lcp_only) perConversation(self.model, 1) - perConversation(self.model, 0) else 0;
+        const snap0 = if (lcp_only) (if (self.sessions[best.?]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 0) else 0;
+        const tight = lcp_only and free == null and self.usedBytes() +| (prompt.len - best_len) * per0 +| snap0 > self.budget;
+        const i = if (lcp_only and free != null)
+            free.?
+        else if (tight and lru != null)
+            lru.?
+        else
+            best orelse free orelse lru orelse return error.AllBusy;
         if (spec) { // room for the prefill without evicting anyone, in budget and in RAM
             const per = perConversation(self.model, 1) - perConversation(self.model, 0);
             const snap = if (self.sessions[i]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 2 * recurrentBytes(self.model);
@@ -453,6 +477,11 @@ fn imagesMatch(s: *const Session, images: []const Image, upto: usize, spans: usi
 }
 
 /// prefix.len if it starts prompt (an exact retry included), else 0.
+/// Whether saved `prefix` is a prefix of `prompt` (an exact extension or retry).
+fn extendsExact(prefix: []const u32, prompt: []const u32) bool {
+    return prefix.len > 0 and prefix.len <= prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
+}
+
 fn prefixLen(prefix: []const u32, prompt: []const u32) usize {
     if (prefix.len == 0 or prefix.len > prompt.len) return 0;
     return if (std.mem.eql(u32, prefix, prompt[0..prefix.len])) prefix.len else 0;

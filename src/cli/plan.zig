@@ -74,6 +74,7 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
         const lk = std.c.getenv("ZINC_LONG_KEYS");
         attn_dev.long_on = lk != null and !std.mem.eql(u8, std.mem.span(lk.?), "0");
         attn_dev.long_keys = @intCast(placement.keysGrant(sizesOf(model, placement.experts_file), p.ctx));
+        if (@import("../gpu/hal.zig").vulkan()) attn_dev.idx_fp8 = true;
         @import("../engine/pf_attn.zig").PfAttn.gather_vram = if (p.gather_bytes > 0) p.gather_bytes else null;
     }
     try placement.format(p, out);
@@ -282,12 +283,13 @@ test "startup with no GPU sets no mirror globals" {
     defer model.deinit();
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    const before = .{ attn_dev.max_cap, attn_dev.plan_grant, attn_dev.long_keys, attn_dev.long_on };
+    const before = .{ attn_dev.max_cap, attn_dev.plan_grant, attn_dev.long_keys, attn_dev.long_on, attn_dev.idx_fp8 };
     defer {
         attn_dev.max_cap = before[0];
         attn_dev.plan_grant = before[1];
         attn_dev.long_keys = before[2];
         attn_dev.long_on = before[3];
+        attn_dev.idx_fp8 = before[4];
     }
     const before_g = @import("../engine/pf_attn.zig").PfAttn.gather_vram;
     defer @import("../engine/pf_attn.zig").PfAttn.gather_vram = before_g;

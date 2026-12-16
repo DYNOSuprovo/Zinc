@@ -539,3 +539,49 @@ test "qprep: q's norm and rope on the GPU equal attn.prep's to the bit, gates co
     };
     try testing.expect(!gpu.failed);
 }
+
+test "kvFetchHost: a failed row put leaves AttnState unchanged (no partial commit, PR75 02eeed17)" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const hal = @import("../gpu/hal.zig");
+    var c: Config = undefined;
+    c.num_heads = 4;
+    c.num_kv_heads = 1;
+    c.head_dim = 64;
+    c.idx_heads = 2;
+    c.idx_group = 4;
+    c.idx_budget = 64;
+    c.idx_head_dim = 32;
+    c.rotary_dim = 32;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{.indexed_attention};
+    var tail: [32]f32 = undefined;
+    var as = attn.AttnState.init(&c, &tail);
+    defer as.deinit(gpa);
+    // 255 rows: the fetch's first rows fill page 0, later rows must allocate page 1
+    for (0..255) |t| {
+        _ = try as.k.put(gpa, t);
+        _ = try as.v.put(gpa, t);
+    }
+    const x = (try PfAttn.init(gpa, gpu, &c, 1024, 16)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    const norm: [64]f32 = @splat(1);
+    const dk = try gpu.allocF32(16 * 64);
+    defer gpu.freeDev(dk);
+    const dv = try gpu.allocF32(16 * 64);
+    defer gpu.freeDev(dv);
+    var zeros: [16 * 64]f32 = @splat(0);
+    try gpu.put(dk, &zeros);
+    try gpu.put(dv, &zeros);
+    const tab16: [16 * 32]f32 = @splat(0);
+    try x.setTab(&tab16, 16);
+    _ = try x.kvPrep(0, &as, 255, 6, dk, dv, &norm);
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    const r = x.kvFetchHost(0, &as, failing.allocator(), 255, 6);
+    try testing.expectError(error.OutOfMemory, r);
+    try testing.expectEqual(@as(usize, 255), as.k.len);
+    try testing.expectEqual(@as(usize, 255), as.v.len);
+    try testing.expect(x.kv_stage != 0);
+    _ = hal.Backend.syncStream(gpu.stream) catch {};
+}

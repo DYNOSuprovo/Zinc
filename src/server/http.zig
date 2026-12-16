@@ -1045,6 +1045,14 @@ fn paramError(root: ?std.json.ObjectMap) ?anyerror {
             return error.InvalidSampling;
         };
     }
+    // the rest of the sampling fields are silently ignored when mistyped, then
+    // served with defaults: reject instead (a client that meant to set them
+    // would never know its value was dropped)
+    for ([_][]const u8{ "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty" }) |k| {
+        if (obj.get(k)) |v| if (v != .null and v != .integer and v != .float) return error.InvalidSampling;
+    }
+    if (obj.get("top_k")) |v| if (v != .null and !(v == .integer and v.integer >= 0)) return error.InvalidSampling;
+    if (obj.get("seed")) |v| if (v != .null and v != .integer) return error.InvalidSampling;
     return null;
 }
 
@@ -1270,7 +1278,11 @@ fn wantsProgress(root: ?std.json.ObjectMap) bool {
 pub const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
-pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+/// Tokenize `body` up to `max_ids` prompt tokens; past that, error.ContextTooLong
+/// (the loopback callers that only count ids then over-count by at most one
+/// segment — bounded work, which is the point: a 2 MiB tool result must not
+/// tokenize whole). maxInt: no cap.
+pub fn promptIdsCapped(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options, max_ids: usize) !Prompt {
     engine.ttft.begin();
     const t0 = engine.ttft.now();
     defer engine.ttft.add(.tokenize, t0);
@@ -1294,7 +1306,29 @@ pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.
     }
     const rendered = try prompt.text(alloc);
     errdefer alloc.free(rendered);
-    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images, .rendered = rendered };
+    // Tokenize segment by segment, stopping the moment the prompt passes the
+    // cap: a multi-MB tool result must cost ~cap tokens of work, not its whole
+    // length (serve-fuzz: a 2 MiB result once asked for 80 MiB at once).
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(alloc);
+    for (prompt.segments) |seg| {
+        if (seg.special) {
+            const part = try tok.encode(alloc, seg.text);
+            defer alloc.free(part);
+            if (ids.items.len + part.len > max_ids) return error.ContextTooLong;
+            try ids.appendSlice(alloc, part);
+        } else {
+            const part = try tok.encodeOrdinaryFrom(alloc, seg.text, ids.items.len, max_ids);
+            defer alloc.free(part.ids);
+            if (part.over) return error.ContextTooLong;
+            try ids.appendSlice(alloc, part.ids);
+        }
+    }
+    return .{ .ids = try ids.toOwnedSlice(alloc), .thinking = prompt.effort != .off, .images = images, .rendered = rendered };
+}
+
+pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+    return promptIdsCapped(alloc, tok, api, body, opts, std.math.maxInt(usize));
 }
 
 /// Whether an EOF from this thread's client means it left (connection() sets it once the
@@ -1640,6 +1674,7 @@ const ChatFailure = struct {
                 break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
             },
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
+            error.ContextTooLargeForVram, error.AttentionNotInVram => initRt(api, "400 Bad Request", @import("friendly_err.zig").vramRefusedText(err, mode), &refusal_body_buf),
             error.ContextTooLargeForMemory => blk: {
                 // static buffers: ChatFailure.body and its message outlive this frame;
                 // `fit` is this request's own (Session.last_fit), never a global another
@@ -1705,6 +1740,7 @@ pub fn reportChatFailureMode(fd: libc.fd_t, api: chat.Api, err: anyerror, stream
 }
 
 test "a failed Responses stream: response.error is {code, message}" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[1]);
@@ -1721,6 +1757,7 @@ test "a failed Responses stream: response.error is {code, message}" {
 }
 
 test "a request that waited past the bound for memory: 503, 529 to Anthropic, Retry-After" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     for ([_]chat.Api{ .openai, .anthropic }) |api| {
         var fds: [2]std.c.fd_t = undefined;
         try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
@@ -1925,7 +1962,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         var cached: ChatTimings.Cached = .{};
         var thinking = false;
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
+            var prompt = try promptIdsCapped(alloc, tok, api, req_body, cfg.chat, @max(contextSize(cfg), 1));
             defer prompt.deinit(alloc);
             if (cfg.capture_dir) |cd| if (cfg.io) |cio| blk2: {
                 var ca = std.heap.ArenaAllocator.init(alloc);
@@ -3061,7 +3098,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         const req_root = objectOf(doc);
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
-        var prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
+        var prompt = promptIdsCapped(alloc, tok, api.?, req_body, cfg.chat, @max(contextSize(cfg), 1)) catch |err| {
             reportChatFailure(fd, api.?, err, false, null);
             return;
         };
@@ -3673,6 +3710,8 @@ test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
 }
 
 test "a request that drips in past the read deadline gets 408" {
+    // Windows: the pair is loopback TCP; closing with the unread drip resets it and the 408 is lost
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const Drip = struct {
         fn run(fd: libc.fd_t) void {
             const t0 = nowMs();
@@ -3769,6 +3808,8 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "shutting down") != null);
     }
     // a queued client that hangs up is dropped without waiting out the timeout
+    // (Windows: the pair is loopback TCP, where a close is a FIN like a half-close: no hangup)
+    if (@import("builtin").os.tag == .windows) return;
     var fds: [2]libc.fd_t = undefined;
     try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     try writeAll(fds[1], "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body);
@@ -3878,6 +3919,8 @@ test "a client that leaves mid-stream ends generation and frees the model" {
             // a small send buffer: the reply cannot run ahead of the peer
             var small: c_int = 1;
             _ = libc.setsockopt(fds[0], libc.SOL.SOCKET, libc.SO.SNDBUF, &small, @sizeOf(c_int));
+            // Windows: the pair is loopback TCP, whose autotuned receive window holds the whole reply
+            if (@import("builtin").os.tag == .windows) _ = libc.setsockopt(fds[1], libc.SOL.SOCKET, libc.SO.RCVBUF, &small, @sizeOf(c_int));
             try writeAll(fds[1], req);
             _ = libc.shutdown(fds[1], libc.SHUT.WR);
             const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], limit });
@@ -4419,7 +4462,10 @@ test "live streams stop on peer close and the fixture session can generate again
         peer.join();
 
         try std.testing.expect(saw_content);
-        try std.testing.expectError(error.SocketWriteFailed, result);
+        if (@import("builtin").os.tag == .windows) {
+            // loopback TCP: the close resets the pair, and the poll may see that before a write fails
+            if (result) |_| return error.TestUnexpectedResult else |e| try std.testing.expect(e == error.SocketWriteFailed or e == error.ClientDisconnected);
+        } else try std.testing.expectError(error.SocketWriteFailed, result);
         try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
         try std.testing.expectEqual(0, session.history.items.len);
         try std.testing.expectEqual(0, session.reused_tokens);

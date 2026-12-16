@@ -43,12 +43,14 @@ pub var tc80_calls: usize = 0;
 pub var bf80_calls: usize = 0; // bf16 weights on the tensor cores (mm_bf16_tc80)
 /// ZINC_BF16_TC=0: bf16 GEMMs on mm_bf16 (F32 activations, CUDA cores), not the tensor cores.
 pub var bf_tc_off = false;
-/// ZINC_MM_Q4TC=0: disable direct q4g x q8 TC GEMM (A/B).
-var q4tc_off = false;
+/// Direct q4g x q8 SM80 TC GEMM: opt-in ZINC_MM_Q4TC=1 (default off: the unpack+TC GEMM
+/// path stays the default so default numerics are unchanged). ZINC_MM_Q4TC=0 also disables.
+var q4tc_off = true;
 /// ZINC_MM_Q6TC=0: disable direct q6g x q8 TC GEMM (A/B).
-var q6tc_off = false;
-/// ZINC_HC_PF=0: disable fused prefill hyper-up mix TC kernel (A/B).
-var hcpf_off = false;
+pub var q6tc_off = false;
+/// Fused prefill hyper-up mix TC kernel: opt-in ZINC_HC_PF=1 (default off, same reason:
+/// its reduction order differs from mmDev+k_mix_qn, so default prefill logits stay put).
+var hcpf_off = true;
 /// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
 /// batched ones (A/B).
 pub const skinny_max = 16;
@@ -142,6 +144,7 @@ pub const Gpu = struct {
     // CUDA graphs for the device step: each run of launches between copies is a segment,
     // recorded once and replayed with one call while its launches stay the same.
     graphs_on: bool = false,
+    next_no_barrier: bool = false,
     seg: usize = 0,
     segs: std.ArrayList(Seg) = .empty,
     mode: enum { direct, capturing, buffering } = .direct,
@@ -152,6 +155,9 @@ pub const Gpu = struct {
     rerecords: u64 = 0,
     k_gemm: ?hal.Func = null, // mm_q8q8
     k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
+    k_gemm_tc64: ?hal.Func = null, // mm_q8q8_tc64 (Vulkan 64x64 small-row tile)
+    k_q4_tc: ?[2]hal.Func = null, // Vulkan direct q4 coop: mm_q4q8_tc, mm_q4q8_tc64
+    k_q6_tc: ?[2]hal.Func = null, // Vulkan direct q6 coop: mm_q6q8_tc, mm_q6q8_tc64
     coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
     k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80/tc120, mm_q8q8_tc80s/tc120s
     k_gemm80_smem: [2]u32 = .{ 0, 0 },
@@ -192,7 +198,10 @@ pub const Gpu = struct {
     siluq_q4_off: bool = false,
     siluq_q6_off: bool = false,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
-    k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
+    k8_r2: ?[2]hal.Func = null, // Vulkan 2-row twins: mv_warp_q8q8_r2, mv_block_q8q8_r2
+    k_q4_mv: ?[2]hal.Func = null, // Vulkan 2-row q4 decode: mv_warp_q4q8_r2, mv_block_q4q8_r2
+    k_q6_mv: ?[2]hal.Func = null, // Vulkan 2-row q6 decode: mv_warp_q6q8_r2, mv_block_q6q8_r2
+    k_skinny: [7][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
     cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
     waiting: bool = false, // segEnd called by get (profiles tell such segments apart)
@@ -213,6 +222,7 @@ pub const Gpu = struct {
     k_q6_80_off: bool = false,
     k_hcpf: ?hal.Func = null, // mm_hc_up_mix_tc80 (fused prefill hyper-up+mix)
     k_hcpf_off: bool = false,
+    dropping_graphs: bool = false, // re-entry guard for dropGraphs (a free inside it)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -239,6 +249,7 @@ pub const Gpu = struct {
         vals: [max_params]u64 = @splat(0),
         stream: hal.Stream = null, // the launch's stream, or the side a fork/join opens
         slot: u2 = 0, // fork: the side; join: the mask of sides
+        no_barrier: bool = false,
     };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
@@ -253,9 +264,9 @@ pub const Gpu = struct {
         }
         tc_off = libc.getenv("ZINC_NO_TC") != null;
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-        q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
         q6tc_off = if (libc.getenv("ZINC_MM_Q6TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-        hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
         if (!B.init(ordinal)) {
             if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else if (ordinal == hal.auto_ordinal) diag.set("no capable GPU (need compute 6.1+; see zn doctor)", .{}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
             return error.NoGpu;
@@ -299,6 +310,13 @@ pub const Gpu = struct {
         self.spec.max_rw = if (libc.getenv("ZINC_MVS_RW")) |v| std.fmt.parseInt(u16, std.mem.span(v), 10) catch 2 else 2;
         self.ktInit();
         self.loadTune();
+        if (hal.vulkan()) {
+            if (!graph_hook_done) {
+                graph_hook_done = true;
+                hal.Backend.onGraphInvalidate(&dropLiveGraphs);
+            }
+            liveAdd(self);
+        }
         return self;
     }
 
@@ -310,6 +328,13 @@ pub const Gpu = struct {
         const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return null;
         const io = std.Io.Threaded.global_single_threaded.io();
         return std.Io.Dir.cwd().readFileAllocOptions(io, p, gpa, .limited(64 << 20), .of(u8), 0) catch null;
+    }
+
+    /// An override module is usable only if it has the kernels init look up first
+    /// (a stale matvec.ptx loads fine but lacks them: probe, else init dies later).
+    fn modUsable(m: hal.Module, names: []const [*:0]const u8) bool {
+        for (names) |n| _ = B.getFunc(m, n) catch return false;
+        return true;
     }
 
     /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
@@ -327,11 +352,20 @@ pub const Gpu = struct {
         if (!force and cc >= 75) {
             if (readPtxOverride(gpa, "matvec.ptx")) |ov| {
                 if (B.loadPtx(ov)) |m| {
-                    src.* = ov;
-                    owned.* = true;
-                    mma_ok.* = true;
-                    return m;
-                } else |_| gpa.free(ov);
+                    if (modUsable(m, &.{
+                        "mv_warp_bf16", "mv_warp_f16",  "mv_warp_f32", "mv_block_bf16", "mv_block_f16", "mv_block_f32",
+                        "mm_bf16",      "mm_f16",       "mm_f32",      "mv_warp_q8",    "mv_block_q8",  "mm_q8",
+                        "mv_warp_q8g",  "mv_block_q8g", "mm_q8g",
+                    })) {
+                        src.* = ov;
+                        owned.* = true;
+                        mma_ok.* = true;
+                        return m;
+                    }
+                    B.unloadModule(m);
+                    std.debug.print("zn: ZINC_PTX_DIR matvec.ptx lacks the core kernels; using the builtin ones\n", .{});
+                } else |_| {}
+                gpa.free(ov);
             }
             if (B.loadPtx(ptx)) |m| {
                 mma_ok.* = true;
@@ -341,10 +375,19 @@ pub const Gpu = struct {
         }
         if (readPtxOverride(gpa, "matvec_sm61.ptx")) |ov| {
             if (B.loadPtx(ov)) |m| {
-                src.* = ov;
-                owned.* = true;
-                return m;
-            } else |_| gpa.free(ov);
+                if (modUsable(m, &.{
+                    "mv_warp_bf16", "mv_warp_f16",  "mv_warp_f32", "mv_block_bf16", "mv_block_f16", "mv_block_f32",
+                    "mm_bf16",      "mm_f16",       "mm_f32",      "mv_warp_q8",    "mv_block_q8",  "mm_q8",
+                    "mv_warp_q8g",  "mv_block_q8g", "mm_q8g",
+                })) {
+                    src.* = ov;
+                    owned.* = true;
+                    return m;
+                }
+                B.unloadModule(m);
+                std.debug.print("zn: ZINC_PTX_DIR matvec_sm61.ptx lacks the core kernels; using the builtin ones\n", .{});
+            } else |_| {}
+            gpa.free(ov);
         }
         src.* = ptx61;
         return B.loadPtx(ptx61) catch null;
@@ -359,10 +402,15 @@ pub const Gpu = struct {
         if (libc.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
         if (readPtxOverride(self.gpa, "matvec_sm80.ptx")) |ov| {
             if (B.loadPtx(ov)) |m| {
-                self.src80 = ov;
-                self.src80_owned = true;
-                return m;
-            } else |_| self.gpa.free(ov);
+                if (modUsable(m, &.{ "mm_bf16_tc80", "mm_q8q8_tc80", "k_f16_rows" })) {
+                    self.src80 = ov;
+                    self.src80_owned = true;
+                    return m;
+                }
+                B.unloadModule(m);
+                std.debug.print("zn: ZINC_PTX_DIR matvec_sm80.ptx lacks the core kernels; using the builtin ones\n", .{});
+            } else |_| {}
+            self.gpa.free(ov);
         }
         return B.loadPtx(ptx80) catch null;
     }
@@ -899,6 +947,7 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(self: *Gpu) void {
+        if (hal.vulkan()) liveRemove(self); // (frees below must not re-enter dropping this Gpu)
         self.ktSave();
         if (self.kt_loaded) {
             if (self.kt_file.entries.len > 0) self.gpa.free(self.kt_file.entries);
@@ -1134,8 +1183,8 @@ pub const Gpu = struct {
         const on = std.c.getenv("ZINC_TRUNK_Q6") orelse return false;
         if (!std.mem.eql(u8, std.mem.span(on), "1")) return false;
         const why: ?[]const u8 = blk: {
-            if (hal.vulkan() or hal.metal or hal.hip) break :blk "only the CUDA backend has q6 kernels";
-            if (envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
+            if (hal.metal or hal.hip) break :blk "only the CUDA and Vulkan backends have q6 kernels";
+            if (!hal.vulkan() and envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
             if (envIs("ZINC_GPU_ACT8", "0")) break :blk "it needs int8 activations (ZINC_GPU_ACT8=0)";
             if (std.c.getenv("ZINC_NO_DEVSTEP") != null) break :blk "it needs the device step (ZINC_NO_DEVSTEP)";
             break :blk null;
@@ -1183,8 +1232,8 @@ pub const Gpu = struct {
         const on = std.c.getenv("ZINC_TRUNK_Q4") orelse return false;
         if (!std.mem.eql(u8, std.mem.span(on), "1")) return false;
         const why: ?[]const u8 = blk: {
-            if (hal.vulkan() or hal.metal or hal.hip) break :blk "only the CUDA backend has q4 kernels";
-            if (envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
+            if (hal.metal or hal.hip) break :blk "only the CUDA and Vulkan backends have q4 kernels";
+            if (!hal.vulkan() and envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
             if (envIs("ZINC_GPU_ACT8", "0")) break :blk "it needs int8 activations (ZINC_GPU_ACT8=0)";
             if (std.c.getenv("ZINC_NO_DEVSTEP") != null) break :blk "it needs the device step (ZINC_NO_DEVSTEP)";
             break :blk null;
@@ -1472,8 +1521,57 @@ pub const Gpu = struct {
         return d;
     }
 
-    pub fn freeDev(_: *Gpu, d: hal.DevPtr) void {
+    pub fn freeDev(self: *Gpu, d: hal.DevPtr) void {
+        self.dropGraphs();
         B.free(d);
+    }
+
+    /// Forget every recorded graph: a buffer free may recycle its address for a different
+    /// allocation, and a replay would write the old buffer's address. Next step re-records.
+    /// Vulkan only: CUDA graphs are addressed by kernels, not baked buffer addresses alone,
+    /// and main's CUDA path must not change.
+    pub fn dropGraphs(self: *Gpu) void {
+        if (!hal.vulkan() or self.dropping_graphs) return;
+        self.dropping_graphs = true;
+        defer self.dropping_graphs = false;
+        self.segAbort();
+        for (self.segs.items) |sg| B.graphDestroy(sg.exec);
+        self.segs.clearRetainingCapacity();
+    }
+
+    // Every live Vulkan Gpu (fixed table, mutex-guarded): a free on any thread drops
+    // every graph that baked the freed address. Registered at the end of a successful
+    // init, so a failed init leaves no dangling entry (and needs none: it has no graphs).
+    var graph_hook_done = false;
+    var live_mu: std.atomic.Mutex = .unlocked;
+    var live_items: [8]?*Gpu = @splat(null);
+    fn liveLock() void {
+        while (!live_mu.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn liveAdd(g: *Gpu) void {
+        liveLock();
+        defer live_mu.unlock();
+        for (&live_items) |*it| if (it.* == null) {
+            it.* = g;
+            return;
+        };
+    }
+    fn liveRemove(g: *Gpu) void {
+        liveLock();
+        defer live_mu.unlock();
+        for (&live_items) |*it| if (it.* == g) {
+            it.* = null;
+            return;
+        };
+    }
+    fn dropLiveGraphs() void {
+        var snapshot: [8]?*Gpu = undefined;
+        {
+            liveLock();
+            defer live_mu.unlock();
+            snapshot = live_items;
+        }
+        for (&snapshot) |*it| if (it.*) |g| g.dropGraphs();
     }
 
     /// Host -> VRAM, ordered on the stream.
@@ -1506,15 +1604,22 @@ pub const Gpu = struct {
     /// forget buffered launches.
     pub fn segAbort(self: *Gpu) void {
         self.join() catch {};
+        self.next_no_barrier = false;
         if (self.mode == .capturing) B.graphDestroy(B.captureEnd(self.stream));
         self.mode = .direct;
         self.seg_direct = false;
         self.pend.clearRetainingCapacity();
     }
 
+    /// Skip the Vulkan compute barrier before the next independent launch (also inside graphs).
+    pub fn noBarrier(self: *Gpu) void {
+        if (hal.vulkan() and !prof.on) self.next_no_barrier = true;
+    }
+
     /// End the current segment: launch its graph (recorded now, or replayed if its launches
     /// match), or issue the buffered launches if they changed.
     pub fn segEnd(self: *Gpu) !void {
+        self.next_no_barrier = false;
         prof.primed = false;
         if (self.mode == .direct) {
             self.seg_direct = false;
@@ -1555,6 +1660,7 @@ pub const Gpu = struct {
                         .launch => {
                             var ptrs: [max_params]?*anyopaque = undefined;
                             for (0..pl.n) |i| ptrs[i] = &pl.vals[i];
+                            if (pl.no_barrier) B.noBarrier(pl.stream);
                             try B.launch(pl.f, pl.grid, pl.block, pl.smem, pl.stream, ptrs[0..pl.n]);
                         },
                         .fork => {
@@ -1611,6 +1717,8 @@ pub const Gpu = struct {
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
+        const nb = self.next_no_barrier;
+        self.next_no_barrier = false;
         self.launches += 1;
         if (prof.on) {
             if (!prof.primed) try self.spin();
@@ -1618,7 +1726,10 @@ pub const Gpu = struct {
             defer prof.after(r, self.cur);
             return B.launch(f, grid, block, smem, self.cur, params);
         }
-        if (!self.graphs_on) return B.launch(f, grid, block, smem, self.cur, params);
+        if (!self.graphs_on) {
+            if (nb) B.noBarrier(self.cur);
+            return B.launch(f, grid, block, smem, self.cur, params);
+        }
         const ps = self.params.get(f) orelse return error.PtxParams;
         errdefer self.segAbort(); // a failed launch ends the capture or the buffered run
         if (self.mode == .direct) { // first launch of a segment
@@ -1629,18 +1740,25 @@ pub const Gpu = struct {
                 self.mode = .buffering;
             } else if (B.captureBegin(self.stream)) {
                 self.mode = .capturing;
-            } else return B.launch(f, grid, block, smem, self.cur, params);
+            } else {
+                if (nb) B.noBarrier(self.cur);
+                return B.launch(f, grid, block, smem, self.cur, params);
+            }
         }
-        // signature: kernel, shape and every parameter in full
+        // signature: kernel, shape, overlap flag and every parameter in full
         var h = std.hash.Wyhash.init(self.sig);
         h.update(std.mem.asBytes(&f));
         h.update(std.mem.sliceAsBytes(&grid));
         h.update(std.mem.sliceAsBytes(&block));
         h.update(std.mem.asBytes(&smem));
-        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined, .stream = self.cur };
+        h.update(&.{@intFromBool(nb)});
+        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined, .stream = self.cur, .no_barrier = nb };
         record(&pl, &h, ps, params);
         self.sig = h.final();
-        if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.cur, params);
+        if (self.mode == .capturing) {
+            if (nb) B.noBarrier(self.cur);
+            return B.launch(f, grid, block, smem, self.cur, params);
+        }
         try self.pend.append(self.gpa, pl);
     }
 
@@ -1895,6 +2013,29 @@ pub const Gpu = struct {
                 return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_q6_80_smem[idx], &pg);
             }
         }
+        // Vulkan direct q4g/q6g x q8 cooperative-matrix GEMM: unpacks in fetch(), skips unpack scratch
+        if (hal.vulkan() and self.coop and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and ((w.q4 and !q4tc_off) or (w.q6 and !q6tc_off))) {
+            const fns = if (w.q4) blk: {
+                if (self.k_q4_tc == null) self.k_q4_tc = .{ try self.func("mm_q4q8_tc"), try self.func("mm_q4q8_tc64") };
+                break :blk self.k_q4_tc.?;
+            } else blk: {
+                if (self.k_q6_tc == null) self.k_q6_tc = .{ try self.func("mm_q6q8_tc"), try self.func("mm_q6q8_tc64") };
+                break :blk self.k_q6_tc.?;
+            };
+            const keep = self.takeKeep(x, cols_n, n);
+            try self.quantRows(x, cols_n, n, keep);
+            var pw = w.dev;
+            var pq = self.bq;
+            var ps = self.bs;
+            var py = y;
+            var rows: u32 = @intCast(rows_n);
+            var cols: u32 = @intCast(cols_n);
+            var nn: u32 = @intCast(n);
+            var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            const g128 = (rows + 63) / 64 * ((nn + 127) / 128);
+            if (g128 < 64) return self.launch(fns[1], .{ (rows + 63) / 64 * ((nn + 63) / 64), 1, 1 }, .{ 128, 1, 1 }, 0, &pg);
+            return self.launch(fns[0], .{ g128, 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+        }
         const rbp = if (w.q4) q4gRowBytes(cols_n, 64) else q6gRowBytes(cols_n, 64);
         const rb8 = @import("mat.zig").q8RowBytes(cols_n);
         var chunk = rows_n;
@@ -2011,6 +2152,14 @@ pub const Gpu = struct {
                     return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_gemm80_smem[idx], &pg);
                 }
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
+                if (hal.vulkan()) {
+                    const g128 = (rows + 63) / 64 * ((nn + 127) / 128);
+                    if (g128 < 64) {
+                        if (self.k_gemm_tc64 == null) self.k_gemm_tc64 = self.func("mm_q8q8_tc64") catch null;
+                        if (self.k_gemm_tc64) |k64| return self.launch(k64, .{ (rows + 63) / 64 * ((nn + 63) / 64), 1, 1 }, .{ 128, 1, 1 }, 0, &pg);
+                    }
+                    return self.launch(self.k_gemm_tc.?, .{ g128, 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                }
                 return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
             }
             if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
@@ -2111,8 +2260,16 @@ pub const Gpu = struct {
         const key = @max(rows_n, w.group_rows); // the step's shape
         const warp = key >= warp_rows_min;
         const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
-        if (w.q6 or w.q4) { // mms_q6q8/q4q8 at the T mms_q8q8 would take
+        if (w.q6 or w.q4) { // mms_q6q8/q4q8 at the T mms_q8q8 would take (Vulkan: mmw/mmb_q6q8/q4q8)
             if (!self.act8 or cols_n % 64 != 0) return error.Q6NeedsAct8;
+            if (hal.vulkan()) {
+                try self.quantRows(x, cols_n, n, keep);
+                var pq = self.bq;
+                var ps = self.bs;
+                if (prof.on) prof.shape(rows_n, cols_n);
+                var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+                return self.launch(try self.skinnyFunc(if (w.q4) .q4q8 else .q6q8, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
+            }
             const fmt: spec.Fmt = if (w.q4) .q4q8 else .q6q8;
             const k = (try self.specMulti(fmt, key, cols_n)) orelse return error.Q6NoKernel;
             try self.quantRows(x, cols_n, n, keep);
@@ -2142,7 +2299,7 @@ pub const Gpu = struct {
         return self.launch(try self.skinnyFunc(g, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
     }
 
-    const SkinnyFmt = enum { bf16, f16, f32, q8, q8q8 };
+    const SkinnyFmt = enum { bf16, f16, f32, q8, q8q8, q4q8, q6q8 };
 
     /// mmw_<fmt> (a warp a row) or mmb_<fmt> (a block a row), looked up once.
     fn skinnyFunc(self: *Gpu, f: SkinnyFmt, warp: bool) !hal.Func {
@@ -2235,6 +2392,12 @@ pub const Gpu = struct {
                 }
             }
         }
+        if (hal.vulkan()) {
+            if (self.k8_r2 == null) self.k8_r2 = .{ try self.func("mv_warp_q8q8_r2"), try self.func("mv_block_q8q8_r2") };
+            if (rows_n >= warp_rows_min) return self.launch(self.k8_r2.?[0], .{ (rows + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+            if (rows_n >= 128) return self.launch(self.k8_r2.?[1], .{ (rows + 1) / 2, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+            return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        }
         if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
@@ -2272,13 +2435,15 @@ pub const Gpu = struct {
     /// down projection's floats, out: the mixed input with its int8 slot), bit for bit what
     /// they give apart. False: this shape or backend has no such kernel; run them apart.
     pub fn hcUpMix(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
-        if (hal.metal or hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
+        if (hal.metal or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
         const w = self.findHit(up) orelse return false;
         if (!w.q8 or w.q4 or w.fact or w.gl != 6) return false;
         const H = up.rows / 4;
-        const fmt: spec.Fmt = if (w.q6) .q6q8 else .q8q8;
-        const pk = (try self.specFor(fmt, up.rows, 256)) orelse return false;
-        if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
+        if (!hal.vulkan()) {
+            const fmt: spec.Fmt = if (w.q6) .q6q8 else .q8q8;
+            const pk = (try self.specFor(fmt, up.rows, 256)) orelse return false;
+            if (pk.t != 16) return false; // (its sums are T = 16's, bit-identical across RW)
+        }
         const sl = (try self.slotFor(out, H)) orelse return false;
         const ng = H / 64;
         const kf_pair: struct { hal.Func, u32, u32 } = if (w.q6) blk: {
@@ -2385,12 +2550,14 @@ pub const Gpu = struct {
     /// y = down (silu(g) * u): k_silu_mul_q and the down matvec (512 columns, T = 32) in one
     /// launch, bit for bit. False: no such kernel here; run them apart.
     pub fn mvSiluDown(self: *Gpu, down: Mat, g: hal.DevPtr, u: hal.DevPtr, y: hal.DevPtr) !bool {
-        if (hal.metal or hal.vulkan() or self.siluq_off or !self.act8 or down.cols != 512) return false;
+        if (hal.metal or self.siluq_off or !self.act8 or down.cols != 512) return false;
         const w = self.findHit(down) orelse return false;
         if (!w.q8 or w.fact or w.gl != 6) return false;
-        const fmt: spec.Fmt = if (w.q4) .q4q8 else if (w.q6) .q6q8 else .q8q8;
-        const pk = (try self.specFor(fmt, down.rows, 512)) orelse return false;
-        if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
+        if (!hal.vulkan()) {
+            const fmt: spec.Fmt = if (w.q4) .q4q8 else if (w.q6) .q6q8 else .q8q8;
+            const pk = (try self.specFor(fmt, down.rows, 512)) orelse return false;
+            if (pk.t != 32) return false; // (its sums are T = 32's, bit-identical across RW)
+        }
         const kf = if (w.q4) blk: {
             if (self.siluq_q4_off) return false;
             if (self.siluq_q4 == null) self.siluq_q4 = self.func("k_mv_silu_q4_512_r2") catch {
@@ -2426,6 +2593,32 @@ pub const Gpu = struct {
     /// y = a q6 or q4 weight x, one row of x: mvs_q6q8/q4q8 on the int8 copy of x.
     fn mvPacked(self: *Gpu, w: Hit, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (!self.act8 or cols_n % 64 != 0) return error.Q6NeedsAct8;
+        if (hal.vulkan()) {
+            var pq: hal.DevPtr = undefined;
+            var ps: hal.DevPtr = undefined;
+            if (self.xslot(x, cols_n)) |sl| {
+                pq = sl.xq;
+                ps = sl.xs;
+            } else {
+                try self.quantRows(x, cols_n, 1, false);
+                pq = self.bq;
+                ps = self.bs;
+            }
+            var pw = w.dev;
+            var py = y;
+            var rows: u32 = @intCast(rows_n);
+            var cols: u32 = @intCast(cols_n);
+            var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
+            const fns = if (w.q4) blk: {
+                if (self.k_q4_mv == null) self.k_q4_mv = .{ try self.func("mv_warp_q4q8_r2"), try self.func("mv_block_q4q8_r2") };
+                break :blk self.k_q4_mv.?;
+            } else blk: {
+                if (self.k_q6_mv == null) self.k_q6_mv = .{ try self.func("mv_warp_q6q8_r2"), try self.func("mv_block_q6q8_r2") };
+                break :blk self.k_q6_mv.?;
+            };
+            if (rows_n >= warp_rows_min) return self.launch(fns[0], .{ (rows + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+            return self.launch(fns[1], .{ (rows + 1) / 2, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        }
         const fmt: spec.Fmt = if (w.q4) .q4q8 else .q6q8;
         const k = (try self.specFor(fmt, rows_n, cols_n)) orelse return error.Q6NoKernel;
         var pq: hal.DevPtr = undefined;
@@ -2911,11 +3104,27 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
     for (V.table) |e| {
         const name = std.mem.span(e.name);
         if (std.mem.endsWith(u8, name, ".dot")) continue;
-        const want = ptxParams(ptx, name) orelse (if (std.mem.endsWith(u8, name, "_tc")) ptxParams(ptx, name[0 .. name.len - 3]) else null) orelse return error.NoPtxTwin;
+        const twin_name: []const u8 = if (std.mem.eql(u8, name, "mv_warp_q4q8_r2") or std.mem.eql(u8, name, "mv_warp_q6q8_r2"))
+            "mv_warp_q8q8"
+        else if (std.mem.eql(u8, name, "mv_block_q4q8_r2") or std.mem.eql(u8, name, "mv_block_q6q8_r2"))
+            "mv_block_q8q8"
+        else if (std.mem.eql(u8, name, "mmw_q4q8") or std.mem.eql(u8, name, "mmw_q6q8"))
+            "mmw_q8q8"
+        else if (std.mem.eql(u8, name, "mmb_q4q8") or std.mem.eql(u8, name, "mmb_q6q8"))
+            "mmb_q8q8"
+        else if (std.mem.eql(u8, name, "mm_q4q8_tc") or std.mem.eql(u8, name, "mm_q4q8_tc64") or std.mem.eql(u8, name, "mm_q6q8_tc") or std.mem.eql(u8, name, "mm_q6q8_tc64"))
+            "mm_q8q8"
+        else
+            name;
+        const want = ptxParams(ptx, twin_name) orelse ptxParams(ptx80, twin_name) orelse
+            (if (std.mem.endsWith(u8, twin_name, "_tc")) ptxParams(ptx, twin_name[0 .. twin_name.len - 3]) else null) orelse
+            (if (std.mem.endsWith(u8, twin_name, "_tc64")) ptxParams(ptx, twin_name[0 .. twin_name.len - 5]) else null) orelse
+            (if (std.mem.endsWith(u8, twin_name, "_r2")) ptxParams(ptx, twin_name[0 .. twin_name.len - 3]) else null) orelse
+            return error.NoPtxTwin;
         var sz: [24]u8 = undefined;
         const f = V.Backend.getFunc(m, e.name) catch |err| {
             // (cooperative-matrix kernels load only where the device has them)
-            if (std.mem.endsWith(u8, name, "_tc") and !V.Backend.info().?.has_fp16_mma) continue;
+            if (std.mem.indexOf(u8, name, "_tc") != null and !V.Backend.info().?.has_fp16_mma) continue;
             return err;
         };
         const n = V.Backend.paramSizes(f, &sz).?;
@@ -2931,7 +3140,7 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
     // the fused mv_spec kernels and k_route_t (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_hc_up_mix4_q6", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_q6_unpack", "k_q4_unpack", "k_route_ref", "k_rows_scatter", "k_route_t", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend8_gqa", "k_attn_attend8_gqa_n" };
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_xloop_", "k_hc_up_mix", "k_hc_up_mix_ref", "k_mv_silu_q8_512", "k_mv_silu_q4_512", "k_mv_silu_q6_512", "k_route_ref", "k_route_t", "k_attn_topl", "k_attn_topf", "k_attn_score2", "k_tl_gu", "k_i8_rows", "k_attn_attend8", "k_attn_attend8_gqa", "k_attn_attend8_gqa_n" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {
@@ -2967,6 +3176,39 @@ test "every local header included by matvec.cu under ZINC_HIP is in hip_headers"
     };
     try Sources.checkText(hip_src);
     for (hip_headers) |h| try Sources.checkText(std.mem.span(h.text));
+}
+
+test "PTX override without the core kernels falls back to the builtin PTX" {
+    // A stale ZINC_PTX_DIR/matvec.ptx loads fine as a module but lacks kernels Gpu.init
+    // needs; it must be rejected (probe) instead of failing init with PtxFuncNotFound.
+    if (hal.metal or hal.vulkan() or hal.hip) return error.SkipZigTest;
+    if (!B.init(0)) return error.SkipZigTest;
+    defer B.shutdown();
+    const d = B.info() orelse return error.SkipZigTest;
+    if (d.cc_major * 10 + d.cc_minor < 75) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bogus: [:0]const u8 = ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry vec_add_f32(.param .u64 p) { ret; }\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "matvec.ptx", .data = bogus });
+    var dirbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dirpath = try std.fmt.bufPrint(&dirbuf, "{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const envx = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var dirz: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    @memcpy(dirz[0..dirpath.len], dirpath);
+    dirz[dirpath.len] = 0;
+    _ = envx.setenv("ZINC_PTX_DIR", &dirz, 1);
+    defer _ = envx.unsetenv("ZINC_PTX_DIR");
+    var src: [:0]const u8 = ptx;
+    var owned = false;
+    var mma_ok = false;
+    const m = Gpu.loadMod(std.testing.allocator, &src, &owned, &mma_ok) orelse return error.SkipZigTest;
+    defer B.unloadModule(m);
+    try std.testing.expect(!owned); // bogus override rejected: builtin PTX in use
+    try std.testing.expectEqual(@as([:0]const u8, ptx).ptr, src.ptr);
+    if (owned) std.testing.allocator.free(src);
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {

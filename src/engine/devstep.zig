@@ -22,6 +22,7 @@ const bpx = @import("bpx.zig");
 const Defer = @import("defer.zig").Defer;
 const xroute = @import("xroute.zig");
 const tlsplit = @import("tlsplit.zig");
+const qch = @import("qch.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -34,6 +35,9 @@ pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// ZINC_RMS2048=1: the group-2048 fast paths in k_group_rms_q/k_add_rms_q/k_inject_rms_q
+/// (different reduction order than the loop; off by default so default numerics stay put).
+pub var rms2048 = false;
 /// Resident layers route on the CPU (ZINC_CPU_ROUTE=1; tests set it).
 pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
@@ -55,44 +59,45 @@ pub const GdnDev = struct { s: Ptr, hist: Ptr, conv: Ptr, a_exp: Ptr, dt_bias: P
 pub const PleDev = struct { emb: Ptr, kv: Ptr, key1p: Ptr, query1p: Ptr, conv1p: Ptr, convw: Ptr, scratch: Ptr, ring: Ptr, frames: usize };
 
 pub const Dev = struct {
-    gpa: std.mem.Allocator,
-    gpu: *Gpu,
-    // per token
-    streams: Ptr,
-    xl: Ptr, // [H + E]: x, then router logits (downloaded together)
-    y: Ptr,
-    normed: Ptr,
-    rank: Ptr,
-    gate: Ptr,
+    gpa: std.mem.Allocator = undefined,
+    gpu: *Gpu = undefined,
+    // per token (0 until init allocates them; every field has a default, so a
+    // default-built Dev is zero, never garbage: see the Dev defaults test)
+    streams: Ptr = 0,
+    xl: Ptr = 0, // [H + E]: x, then router logits (downloaded together)
+    y: Ptr = 0,
+    normed: Ptr = 0,
+    rank: Ptr = 0,
+    gate: Ptr = 0,
     fuse_hc: bool = true, // k_hc_up_mix in pre (off while taps read d.gate)
-    inj: Ptr,
-    raw: Ptr,
-    qkv: Ptr,
-    z: Ptr,
-    ga: Ptr,
-    gb: Ptr,
-    o: Ptr,
-    sg: Ptr,
-    su: Ptr,
-    scale: Ptr,
-    shy: Ptr,
-    logits: Ptr,
-    proj: Ptr, // attention: [2 q_dim | kv | kv | idx], downloaded together
-    aout: Ptr, // attention core output, uploaded for the o projection
+    inj: Ptr = 0,
+    raw: Ptr = 0,
+    qkv: Ptr = 0,
+    z: Ptr = 0,
+    ga: Ptr = 0,
+    gb: Ptr = 0,
+    o: Ptr = 0,
+    sg: Ptr = 0,
+    su: Ptr = 0,
+    scale: Ptr = 0,
+    shy: Ptr = 0,
+    logits: Ptr = 0,
+    proj: Ptr = 0, // attention: [2 q_dim | kv | kv | idx], downloaded together
+    aout: Ptr = 0, // attention core output, uploaded for the o projection
     // weights that are vectors, uploaded once
-    attn_norm: []Ptr, // per layer, attn_hc then mlp_hc norm1p
-    mlp_norm: []Ptr,
-    mixer_norm: Ptr,
-    gdn: []?GdnDev,
-    host_xl: []f32,
-    host_y: []f32,
-    host_ple: []f32, // per layer, the PLE gather's output: page-locked, put by kernel in the
+    attn_norm: []Ptr = &.{}, // per layer, attn_hc then mlp_hc norm1p
+    mlp_norm: []Ptr = &.{},
+    mixer_norm: Ptr = 0,
+    gdn: []?GdnDev = &.{},
+    host_xl: []f32 = &.{},
+    host_y: []f32 = &.{},
+    host_ple: []f32 = &.{}, // per layer, the PLE gather's output: page-locked, put by kernel in the
     // segment (a layer's own slice: nothing the stream still reads is written again)
     pinned: [3]hal.HostRing = .{ .{}, .{}, .{} }, // page-locked memory behind host_xl, host_y, host_ple
     resident_buf: []bool = &.{}, // ZINC_ROUTE_BIAS: one layer's resident set for the CPU route
     bias_swaps: u64 = 0, // its CPU-route swaps (the GPU route's are the XRoute's)
-    k: Kernels,
-    cnt: Ptr, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
+    k: Kernels = undefined,
+    cnt: Ptr = 0, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -203,79 +208,10 @@ pub const Dev = struct {
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         if (gpu.find(model.lm_head) == null) return error.NotResident;
         const d = try gpa.create(Dev);
-        d.* = undefined;
+        d.* = .{}; // every field's default: nothing holds garbage from here on
         d.gpa = gpa;
         d.gpu = gpu;
-        d.owned = .empty;
-        d.cap = 0; // (d.* = undefined above drops the field defaults)
-        d.qd = null;
-        for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
-        d.pf = .{};
-        d.xc = null;
-        d.ahead = .{};
-        d.xpf = null;
-        d.xpf_off = false;
-        d.pfa = null;
-        d.pfs = null;
-        d.gdn_on_dev = false;
-        d.kn = null;
-        d.k128 = null;
-        d.kc = null;
-        d.kc_st_120 = false;
-        d.kt = null;
-        d.gdn_regs = false;
-        d.scr = 0;
-        d.scr_cap = 0;
-        d.ad = null;
-        d.ad_failed = false;
-        d.ad_cap = null;
-        d.ad_no_keys = false;
-        d.want_streams = false;
-        d.chain_hid = false;
-        d.hid_norm = 0;
-        d.k_rms_w = null;
-        d.logits_dst = 0;
-        d.bank = 0;
-        d.vf = null;
-        d.dfr = null;
-        d.greedy_rounds = false;
-        d.k_argmax = null;
-        d.greedy_step = false;
-        d.step_id = 0;
-        d.am_part = 0;
-        d.am_ids = 0;
-        d.k_mix_qn = null;
-        d.tls = null; // deinit reads it; d.* = undefined above drops the default
-        d.k_inj_rms_q = null;
-        d.k_moe_inj_n = null;
-        d.xr = null;
-        d.xr_off = false;
-        d.ple_state = null;
-        d.ple_steps = 0;
-        d.k_ple = null;
-        d.k_ple_p = null;
-        d.k_ple_pf = null;
-        d.k_gdn_conv2d = null;
-        d.k_inj_rms_q4 = null;
-        d.k_inj_rms_q4_120 = null;
-        d.k_embed_pf = null;
-        d.k_ple_pf_off = false;
-        d.k_gdn_conv2d_off = false;
-        d.k_inj_rms_q4_off = false;
-        d.k_inj_rms_q4_120_off = false;
-        d.k_embed_pf_off = false;
         d.gdn_conv2d_on = if (libc.getenv("ZINC_GDN_CONV2D")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        d.ple_off = false;
-        // everything deinit reads, empty until made (deinit also destroys d)
-        d.attn_norm = &.{};
-        d.mlp_norm = &.{};
-        d.gdn = &.{};
-        d.pledev = &.{};
-        d.host_xl = &.{};
-        d.host_y = &.{};
-        d.host_ple = &.{};
-        d.resident_buf = &.{};
-        d.pinned = .{ .{}, .{}, .{} };
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
@@ -351,6 +287,9 @@ pub const Dev = struct {
         if (libc.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
+        // ZINC_KV_VRAM_ONLY=1: refuse or stop instead of the CPU attention core
+        if (!@import("builtin").is_test) attn_dev.vramOnlyFromEnv();
+        if (attn_dev.vram_only and !gpu_attn) std.debug.print("zn: ZINC_KV_VRAM_ONLY is set but ZINC_GPU_ATTN=0 keeps attention on the CPU: every request will be refused\n", .{});
         // the PLE core on the GPU (ZINC_PLE_GPU=1)
         if (libc.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
         gpu.graphs_on = hal.Backend.graphsAvailable() and libc.getenv("ZINC_NO_GRAPHS") == null;
@@ -359,6 +298,10 @@ pub const Dev = struct {
         no_fuse = libc.getenv("ZINC_NO_FUSE") != null;
         // the MoE block's independent chains on side streams (CUDA's streams and graphs)
         gpu.fork_on = libc.getenv("ZINC_MLP_FORK") != null and !hal.metal and !hal.vulkan() and !hal.hip;
+        rms2048 = blk: {
+            const v = libc.getenv("ZINC_RMS2048") orelse break :blk false;
+            break :blk !std.mem.eql(u8, std.mem.span(v), "0");
+        };
         // its shape-specialized kernels; a q6 trunk keeps the descriptor gpu_opt.setup picked
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
@@ -387,7 +330,7 @@ pub const Dev = struct {
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
-        if (!hal.metal and !hal.vulkan() and c.hidden_size >= 64) try gpu.ensureHcumCnt(c.hidden_size / 64);
+        if (!hal.metal and c.hidden_size >= 64) try gpu.ensureHcumCnt(c.hidden_size / 64);
         if (model.qch) |*q| {
             const qd = try gpa.create(@import("qch_dev.zig").Dev);
             errdefer gpa.destroy(qd);
@@ -843,8 +786,16 @@ pub const Dev = struct {
             const nch: u32 = @intCast((n + 63) / 64);
             try d.gdnScratch(nv, n);
             if (d.kc == null) {
-                const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| v[0] != '0' else true;
+                // TF32 (3-MMA, not bit-exact) is opt-in: the default stays the FP32 chunkwise kernels (PR75 review: lossy defaults need a KL check)
+                const use_tc = !@import("gpu.zig").tc_off and if (libc.getenv("ZINC_GDN_TC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
                 const tc = if (use_tc) blk: {
+                    if (hal.vulkan()) {
+                        const p = d.gpu.func("k_gdn_prep_tc") catch break :blk null;
+                        const st_f = d.gpu.func("k_gdn_state_tc") catch break :blk null;
+                        const o_f = d.gpu.func("k_gdn_out_tc") catch break :blk null;
+                        d.kc_st_120 = false;
+                        break :blk [3]hal.Func{ p, st_f, o_f };
+                    }
                     const p = try d.gpu.func80("k_gdn_prep_tc80") orelse break :blk null;
                     const st120 = try d.gpu.func120("k_gdn_state_tc120");
                     const st_f = st120 orelse (try d.gpu.func80("k_gdn_state_tc80") orelse break :blk null);
@@ -873,13 +824,14 @@ pub const Dev = struct {
     }
 
     /// State-only GDN commit over n kept tokens (verify_dev.keep): skips q/o/z/normw/o_all
-    /// and both k_l2norm_n launches when dk == 128 and dv <= 128, matching gdnRun's state to the bit.
+    /// when dk == 128 and dv <= 128, matching gdnRun's state to the bit. The k norm runs
+    /// as gdnRun's launch, not k_gdn_keep_n128's inline copy (rounds differently on sm_61).
     pub fn gdnKeep(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr, qkv: Ptr) !void {
         const nk = c.num_k_heads;
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
         const dv = c.v_head_dim;
-        if (hal.metal or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
+        if (hal.metal or hal.vulkan() or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
         const key_dim = nk * dk;
         const cd = 2 * key_dim + nv * dv;
         const gd = d.gdn[li].?;
@@ -894,6 +846,13 @@ pub const Dev = struct {
         var nn: u32 = @intCast(n);
         var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
         try d.gpu.launch(d.kn.?[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        // k_l2norm_n on k alone, as gdnRun (k_gdn_keep_n128 reads the normalized k)
+        var dku: u32 = @intCast(dk);
+        var one: f32 = 1.0;
+        var nku: u32 = @intCast(nk);
+        var kp = off(qkv, key_dim);
+        var pkq = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ 128, 1, 1 }, 0, &pkq);
         var s = gd.s;
         var kd: u32 = @intCast(key_dim);
         var aa = ap;
@@ -994,7 +953,8 @@ pub const Dev = struct {
         if (if (H % 64 == 0) try d.gpu.slotFor(d.normed, H * hc) else null) |sl| {
             var xq = sl.xq;
             var xs = sl.xs;
-            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
+            var fast: u32 = @intFromBool(rms2048);
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod, &fast };
             try d.gpu.launch(d.k.rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
         } else {
             var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
@@ -1020,7 +980,8 @@ pub const Dev = struct {
             var xq = sl.xq;
             var xs = sl.xs;
             var eps: f32 = c.rms_norm_eps;
-            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+            var fast: u32 = @intFromBool(rms2048);
+            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
             try d.gpu.launch(d.k.add_rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
             return true;
         };
@@ -1067,11 +1028,20 @@ pub const Dev = struct {
         try d.gpu.launch(try d.gpu.func("k_fetch"), grid(n), .{ 256, 1, 1 }, 0, &p);
     }
 
-    /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
-    pub fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
+    /// First half of the shared expert (reads d.xl -> writes d.sg, d.su, optional d.scale).
+    pub fn sharedIn(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
         const gpu = d.gpu;
         try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
-        if (!scale_done) try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        if (!scale_done) {
+            gpu.noBarrier();
+            try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        }
+        _ = c;
+    }
+
+    /// Second half of the shared expert (reads d.sg/d.su -> writes d.shy).
+    pub fn sharedOut(d: *Dev, c: anytype, m: anytype) !void {
+        const gpu = d.gpu;
         if (!no_fuse and c.shared_inter == 512 and try gpu.mvSiluDown(m.sh_down, d.sg, d.su, d.shy)) return;
         var sg = d.sg;
         var su = d.su;
@@ -1086,6 +1056,12 @@ pub const Dev = struct {
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
         }
         try gpu.mvDev(m.sh_down, d.sg, d.shy);
+    }
+
+    /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
+    pub fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
+        try d.sharedIn(c, m, scale_done);
+        try d.sharedOut(c, m);
     }
 
     fn gdnLayer(d: *Dev, c: anytype, g: anytype, gd: GdnDev) !void {
@@ -1247,6 +1223,7 @@ pub const Dev = struct {
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         const pos = st.pos;
         const ga = if (gpu_attn) d.attnFor(model, st, 1) else null;
+        try attn_dev.require(ga, gpu_attn); // ZINC_KV_VRAM_ONLY: never the CPU core
         errdefer if (ga) |a| {
             a.stale = true;
         };
@@ -1338,9 +1315,12 @@ pub const Dev = struct {
                 if (res) try gpu.getWithPinned(d.host_xl[H..][0..E], off(d.xl, H), pinned_xl) else try gpu.getWithPinned(d.host_xl[0 .. H + E], d.xl, pinned_xl);
             }
             st.step_prof.wait += Gpu.now() - tw;
-            // Submit the shared work before CPU routing or expert work. Keep it in the
-            // current graph segment when routing and experts both stay on the GPU.
-            if (!serial_shared and !forking) {
+            // Submit the shared work before CPU routing or expert work. On GPU-routed resident
+            // layers overlap independent Wave 1 launches [route | shared gate/up | expert rot]
+            // and Wave 2 [shared down | routed gate/up] without inter-launch Vulkan barriers.
+            // Keep it in the current graph segment when routing and experts both stay on the GPU.
+            const vk_overlap = hal.vulkan() and groute and !serial_shared;
+            if (!serial_shared and !forking and !vk_overlap) {
                 try d.shared(c, m, scale_done);
                 if (!groute) try gpu.segEnd();
             }
@@ -1368,21 +1348,32 @@ pub const Dev = struct {
             if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, st.moe_sel[0..nsel]);
             if (res) {
                 const xc = d.xc.?;
-                var rin: [2]Ptr = undefined;
-                const forked = forking and try forkMoe(d, c, m, xc, scale_done, &rin);
-                if (!forked) {
-                    if (forking) { // no side stream or event: back to the serial order
-                        gpu.fork_on = false;
-                        try xc.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob);
-                        try d.shared(c, m, scale_done);
-                    }
-                    rin = try expertIn(xc, m, d.xl);
+                if (vk_overlap) {
+                    gpu.noBarrier();
+                    try d.sharedIn(c, m, scale_done);
+                    gpu.noBarrier();
+                    const rin = try expertIn(xc, m, d.xl);
+                    try d.sharedOut(c, m);
                     xc.setLayer(m.bp.?);
-                }
-                if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
-                    var es: [xcache.max_hits]u32 = undefined;
-                    for (sel, 0..) |e, i| es[i] = @intCast(e);
-                    try xc.runLayer(li, es[0..nsel], wts, rin[0], rin[1], d.y);
+                    gpu.noBarrier();
+                    try xc.runRouted(li, rin[0], rin[1], d.y);
+                } else {
+                    var rin: [2]Ptr = undefined;
+                    const forked = forking and try forkMoe(d, c, m, xc, scale_done, &rin);
+                    if (!forked) {
+                        if (forking) { // no side stream or event: back to the serial order
+                            gpu.fork_on = false;
+                            try xc.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob);
+                            try d.shared(c, m, scale_done);
+                        }
+                        rin = try expertIn(xc, m, d.xl);
+                        xc.setLayer(m.bp.?);
+                    }
+                    if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
+                        var es: [xcache.max_hits]u32 = undefined;
+                        for (sel, 0..) |e, i| es[i] = @intCast(e);
+                        try xc.runLayer(li, es[0..nsel], wts, rin[0], rin[1], d.y);
+                    }
                 }
                 // defers nothing itself, but the last layer's deferred sum lands here
                 if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], &.{}, &.{});
@@ -1459,7 +1450,7 @@ pub const Dev = struct {
             try d.fill(st);
             return null;
         }
-        if (d.qd) |q| try q.apply(gpu, d.xl, 1);
+        if (d.qd) |q| if (qch.enabled()) try q.apply(gpu, d.xl, 1);
         const lrow = if (d.logits_dst != 0) d.logits_dst else d.logits;
         d.logits_dst = 0;
         try gpu.mvDev(model.lm_head, d.xl, lrow);
@@ -1627,6 +1618,46 @@ pub fn allResident(gpu: *const Gpu, model: *const Model) bool {
         if (l.gdn) |g| if (gpu.find(g.qkv) == null or gpu.find(g.out) == null) return false;
     }
     return true;
+}
+
+test "Dev defaults: undefined fields are zero or null, not garbage" {
+    const t = std.testing;
+    const d: Dev = .{};
+    try t.expectEqual(@as(usize, 0), d.cap);
+    try t.expectEqual(@as(usize, 0), d.scr_cap);
+    try t.expectEqual(@as(u64, 0), d.bias_swaps);
+    try t.expectEqual(@as(u64, 0), d.ple_steps);
+    try t.expectEqual(@as(usize, 0), d.bank);
+    try t.expectEqual(@as(u32, 0), d.step_id);
+    try t.expect(d.fuse_hc);
+    try t.expectEqual(@as(usize, 0), d.host_xl.len);
+    try t.expectEqual(@as(usize, 0), d.host_ple.len);
+    try t.expectEqual(@as(Ptr, 0), d.scr);
+    try t.expectEqual(@as(Ptr, 0), d.hid_norm);
+    try t.expectEqual(@as(Ptr, 0), d.logits_dst);
+    try t.expectEqual(@as(Ptr, 0), d.am_part);
+    try t.expectEqual(@as(Ptr, 0), d.c_raw);
+    try t.expectEqual(@as(Ptr, 0), d.pf.streams);
+    try t.expectEqual(@as(usize, 0), d.pf.cap);
+    try t.expect(d.ad == null);
+    try t.expect(d.ad_cap == null);
+    try t.expect(d.xc == null);
+    try t.expect(d.xpf == null);
+    try t.expect(d.pfa == null);
+    try t.expect(d.pfs == null);
+    try t.expect(d.vf == null);
+    try t.expect(d.dfr == null);
+    try t.expect(d.qd == null);
+    try t.expect(d.xr == null);
+    try t.expect(d.ple_state == null);
+    try t.expect(d.k_ple == null);
+    try t.expect(d.k_argmax == null);
+    try t.expect(d.kn == null);
+    try t.expect(d.owned.items.len == 0);
+    try t.expect(d.pinned[0].host_ptr == null);
+    try t.expect(!d.gdn_on_dev);
+    try t.expect(!d.want_streams);
+    try t.expect(!d.greedy_step);
 }
 
 test "plan and planned() agree on what is built (min_slots, 256 MB steps)" {

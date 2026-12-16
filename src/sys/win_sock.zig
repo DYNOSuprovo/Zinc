@@ -154,36 +154,44 @@ pub fn setsockopt(fd: c_int, level: c_int, name: c_int, v: ?*const anyopaque, n:
 /// WSAPoll over sockets; a non-socket entry (a CRT fd) counts as always readable.
 pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
     var buf: [16]WSAPOLLFD = undefined;
-    var map: [16]usize = undefined;
+    var at: [16]usize = undefined; // buf[j] polls fds[at[j]]
     if (n > buf.len) return -1;
     var other: c_int = 0;
-    var ns: usize = 0;
+    var m: usize = 0;
     for (fds[0..n], 0..) |*p, i| {
         p.revents = 0;
-        if (p.fd < 0) continue; // POSIX ignores negative fds; WSAPoll returns POLLNVAL at once
-        if (isSock(p.fd)) {
-            buf[ns] = .{ .fd = s(p.fd), .events = p.events & (POLL.IN | POLL.OUT), .revents = 0 };
-            map[ns] = i;
-            ns += 1;
-        } else {
+        if (p.fd < 0) continue; // ignored, as POSIX does (WSAPoll would answer NVAL at once)
+        if (!isSock(p.fd)) {
             p.revents = p.events & POLL.IN;
             if (p.revents != 0) other += 1;
+            continue;
         }
+        buf[m] = .{ .fd = s(p.fd), .events = p.events & (POLL.IN | POLL.OUT), .revents = 0 };
+        at[m] = i;
+        m += 1;
     }
     // WSAPoll with no sockets fails: sleep out the timeout instead
-    if (ns == 0) {
+    if (m == 0) {
         if (other == 0 and timeout > 0) api.Sleep(@intCast(timeout));
         return other;
     }
-    const r = api.WSAPoll(&buf, @intCast(ns), if (other > 0) 0 else timeout);
+    const r = api.WSAPoll(&buf, @intCast(m), if (other > 0) 0 else timeout);
     if (r < 0) return fail();
-    for (buf[0..ns], map[0..ns]) |q, idx| {
+    var ready: c_int = other;
+    for (buf[0..m], at[0..m]) |q, i| {
+        const p = &fds[i];
         var rev = q.revents;
-        // WSAPoll signals POLLHUP without POLLIN on a peer FIN; report readable EOF as POSIX does
-        if ((rev & POLL.HUP) != 0 and (fds[idx].events & POLL.IN) != 0) rev |= POLL.IN;
-        fds[idx].revents = rev;
+        // WSAPoll says POLLHUP on the peer's FIN, half-close included; POSIX keeps that a
+        // readable EOF (read returns 0) and HUP for a dead connection, so do the same.
+        // Convert only when POLLIN was asked, so a HUP-only watch still sees the HUP.
+        if (rev & POLL.HUP != 0 and rev & POLL.ERR == 0 and p.events & POLL.IN != 0) {
+            rev &= ~@as(i16, POLL.HUP);
+            rev |= POLL.IN;
+        }
+        p.revents = rev;
+        if (rev != 0) ready += 1;
     }
-    return r + other;
+    return ready;
 }
 
 /// A connected loopback TCP pair (Windows has no socketpair).

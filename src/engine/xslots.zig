@@ -232,7 +232,7 @@ pub const Slots = struct {
                 }
                 const is_empty = s.vsc[li] < 0;
                 if (!is_empty and s.fills_left == 0) continue;
-                if (is_empty and empty_left == 0) continue;
+                if (empty_left == 0) continue; // total cap: every pick spends empty_left
                 const g = s.score(i) - s.vsc[li];
                 if (g > gain) {
                     best = ci;
@@ -242,13 +242,11 @@ pub const Slots = struct {
             }
             const i = s.cand[best orelse break];
             const li = i / s.experts;
-            if (best_empty) {
-                empty_left -= 1;
-                if (s.fills_left > 0) s.fills_left -= 1;
-            } else {
-                s.fills_left -= 1;
-                if (empty_left > 0) empty_left -= 1;
-            }
+            // empty_left is also the total cap (rowbuf is sized cap_empty slots): every pick
+            // spends it, but only evictions spend fills_left. The PR also spent fills_left on
+            // empty picks, so a burst into empty slots starved evictions in full layers.
+            empty_left -= 1;
+            if (!best_empty) s.fills_left -= 1;
             _ = s.take(li, i % s.experts, s.vic[li]);
             s.slot_of[i] = busy; // not a candidate again until it lands
             s.vok[li] = false;
@@ -338,6 +336,38 @@ pub const Slots = struct {
         s.n_pending = 0;
     }
 };
+
+test "empty_fills: burst into empty slots does not starve evictions in full layers" {
+    const gpa = std.testing.allocator;
+    var s = try Slots.init(gpa, 32, &.{ 4, 4 }, .{ .fills = 3, .empty_fills = 32, .half = std.math.inf(f32) });
+    defer s.deinit(gpa);
+    // layer 1 full: experts 0..3 landed once (score 1)
+    s.beginToken();
+    for (0..4) |e| {
+        _ = s.lookup(1, e);
+        _ = s.missed(1, e);
+    }
+    s.endToken();
+    s.land();
+    // token 2: layer 0 empty slots, hot candidates (score 20); layer 1 hot candidates (score 10)
+    s.beginToken();
+    for (0..4) |e| {
+        for (0..20) |_| _ = s.lookup(0, e);
+        _ = s.missed(0, e);
+    }
+    for (0..4) |e| {
+        for (0..10) |_| _ = s.lookup(1, 4 + e);
+        _ = s.missed(1, 4 + e);
+    }
+    s.endToken();
+    var l0: usize = 0;
+    var l1: usize = 0;
+    for (s.pending[0..s.n_pending]) |p| {
+        if (p.li == 0) l0 += 1 else l1 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), l0); // all empty slots burst-filled
+    try std.testing.expectEqual(@as(usize, 3), l1); // evictions still get the full fills budget
+}
 
 test "init: a half that is not > 0 becomes the default (inf keeps: no decay)" {
     const gpa = std.testing.allocator;

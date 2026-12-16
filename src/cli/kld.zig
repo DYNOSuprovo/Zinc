@@ -38,7 +38,13 @@ const usage =
     \\  the top-1-agreement delta. --rows N caps the rows a domain (default 65536, sized
     \\  for a 0.005 delta; 0 = every row in the reference). Env candidates share one
     \\  experts file (--experts, or the package's) and differ only in the named switch.
-    \\  --env-a is also accepted as --kv-a (ZINC_KV); any NAME=VALUE works.
+    \\  --env-a is also accepted as --kv-a (ZINC_KV); the switches honoured between
+    \\  candidates are ZINC_KV, ZINC_PLE_CODEC (bf16|q8|q8g128|q4, on BF16 rows)
+    \\  and ZINC_QCH (0|1: the correction head beside the experts, off|on).
+    \\  Any other NAME is refused -- it is read at load, so it would score one model twice.
+    \\  --experts-a/b also take `none`: the BF16 experts (raw checkpoint only).
+    \\  --bf16-layer L,... (paired only): those layers' routed experts run BF16 in
+    \\  both candidates -- packages lose that layer's quantized share of KL.
     \\
 ;
 
@@ -52,7 +58,7 @@ extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
 /// NAME=value: set NAME for this process (an empty value or `<unset>` removes it). Both
 /// halves are copied out NUL-terminated: inside "NAME=value" the name is not, and setenv
 /// refuses a name with '=' (so env mode once compared a switch with itself).
-fn setEnvPair(spec: ?[]const u8) void {
+pub fn setEnvPair(spec: ?[]const u8) void {
     const s = spec orelse return;
     const eq = std.mem.indexOfScalar(u8, s, '=') orelse return;
     var nb: [128:0]u8 = undefined;
@@ -91,19 +97,43 @@ const PairedCtx = struct {
     bytes: [2]?[]const u8,
     env: [2]?[]const u8,
     files: bool,
+    qchs: [2]?engine.qch_mod.Qch = .{ null, null },
 
     fn attach(self: *@This(), which: usize) anyerror!void {
         if (self.files) {
-            const b = self.bytes[which].?;
-            if (b.len >= 4 and std.mem.eql(u8, b[0..4], "Q4ZB")) {
-                try engine.bpx.attach(self.model, b);
+            self.model.qch = self.qchs[which]; // each file's own head; none: no head
+            if (self.bytes[which]) |b| {
+                self.st.bf16_experts = false;
+                if (b.len >= 4 and std.mem.eql(u8, b[0..4], "Q4ZB")) {
+                    try engine.bpx.attach(self.model, b);
+                } else {
+                    _ = try engine.xfile.attach(self.model, b);
+                }
             } else {
-                _ = try engine.xfile.attach(self.model, b);
+                self.st.bf16_experts = true; // --experts-a/b none: the BF16 experts
             }
             return;
         }
         setEnvPair(self.env[which]);
         self.st.kv_codec = kvFromEnv();
+        try self.applyPle(which);
+    }
+
+    /// ZINC_PLE_CODEC between candidates: toggle `recode` on every PLE layer
+    /// (BF16 shards only; a package's tables refuse via setRecode).
+    fn applyPle(self: *PairedCtx, which: usize) !void {
+        const spec = self.env[which] orelse return;
+        const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return;
+        if (!std.mem.eql(u8, spec[0..eq], "ZINC_PLE_CODEC")) return;
+        const rowq = @import("../quant/rowq.zig");
+        const val = spec[eq + 1 ..];
+        const codec: ?rowq.Codec = if (val.len == 0 or std.mem.eql(u8, val, "bf16") or std.mem.eql(u8, val, "<unset>"))
+            null
+        else
+            rowq.Codec.parse(val) orelse return error.BadPleCodec;
+        for (self.model.layers) |*l| if (l.ple) |*p| {
+            @import("../engine/ple.zig").setRecode(p, codec) catch return error.BadPleCodec;
+        };
     }
     fn attachFn(ptr: *anyopaque, which: usize) anyerror!void {
         const self: *PairedCtx = @ptrCast(@alignCast(ptr));
@@ -494,7 +524,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         engine.placement.mtp_pending = sm;
         @import("../engine/attn_dev.zig").max_cap = sa;
     }
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null, route_bias: ?f32 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null, route_bias: ?f32 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null, bf16_layer: ?[]const u8 = null } = .{};
     var rows_cap: usize = @import("kld_paired.zig").default_rows;
     var pairs_resamples: usize = @import("kld_paired.zig").default_resamples;
     var pairs_seed: u64 = @import("kld_paired.zig").default_seed;
@@ -534,6 +564,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             o.experts_a = v;
         } else if (std.mem.eql(u8, a, "--experts-b")) {
             o.experts_b = v;
+        } else if (std.mem.eql(u8, a, "--bf16-layer")) {
+            o.bf16_layer = v;
         } else if (std.mem.eql(u8, a, "--env-a") or std.mem.eql(u8, a, "--kv-a")) {
             o.env_a = v;
         } else if (std.mem.eql(u8, a, "--env-b") or std.mem.eql(u8, a, "--kv-b")) {
@@ -581,6 +613,22 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const fp = engine.xfile.fingerprint(&model);
     // Paired mode never combines with --baseline/--xsens, and pairs one kind of switch.
     if (paired_mode and (o.baseline != null or o.xsens != null or o.text != null or o.save != null)) return bad(out);
+    if (o.bf16_layer != null and (!paired_mode or !parseLayerList(o.bf16_layer.?))) return bad(out);
+    // env pairs honour only switches re-read between candidates; others are read
+    // at load (trunk tier, PLE extract, ...) and would score one model twice
+    for ([_]?[]const u8{ o.env_a, o.env_b }) |spec| {
+        const s = spec orelse continue;
+        const eq = std.mem.indexOfScalar(u8, s, '=') orelse return bad(out);
+        const name = s[0..eq];
+        if (!std.mem.eql(u8, name, "ZINC_KV") and !std.mem.eql(u8, name, "ZINC_PLE_CODEC") and !std.mem.eql(u8, name, "ZINC_QCH")) {
+            try out.print("zn kld: --env-a/--env-b '{s}' is read at load, not between candidates (it would score one model twice); honoured: ZINC_KV, ZINC_PLE_CODEC, ZINC_QCH. For the trunk tier use two --gpu runs with ZINC_GPU_WEIGHTS=bf16|q8 (docs/04 attribution)\n", .{name});
+            return bad(out);
+        }
+        if (std.mem.eql(u8, name, "ZINC_PLE_CODEC")) {
+            const v = s[eq + 1 ..];
+            if (!(v.len == 0 or std.mem.eql(u8, v, "bf16") or std.mem.eql(u8, v, "<unset>") or @import("../quant/rowq.zig").Codec.parse(v) != null)) return bad(out);
+        }
+    }
     if ((o.experts_a != null) != (o.experts_b != null)) return bad(out);
     if ((o.env_a != null) != (o.env_b != null)) return bad(out);
     if (paired_mode and o.experts_a != null and o.env_a != null) return bad(out);
@@ -609,12 +657,27 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     var positions: usize = 0;
     // saving takes experts only when named: never the default experts file
     var xbytes: ?[]const u8 = null;
-    if (comparing or o.experts != null) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
+    if (comparing or o.experts != null or (paired_mode and o.env_a != null)) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
     // Paired mode attaches both candidates up front (mapped, not copied/locked/tiered:
     // swapping tiers between passes is what attach() below cannot do safely).
+    var paired_qchs: [2]?engine.qch_mod.Qch = .{ null, null };
     const paired_bytes: [2]?[]const u8 = blk: {
         if (!paired_mode) break :blk .{ null, null };
         if (o.env_a != null) {
+            // --bf16-layer needs BF16 routed experts; a package has none (its
+            // experts are the file's), so it would score one model twice
+            if (o.bf16_layer != null and load.isPackage(&ckpt)) {
+                try out.print("zn kld: --bf16-layer needs the raw checkpoint's BF16 experts; a package's experts are fixed (use --env-a/b alone on the package)\n", .{});
+                return bad(out);
+            }
+            // a package's PLE rows are table-encoded: recode cannot toggle them
+            for ([_]?[]const u8{ o.env_a, o.env_b }) |spec| {
+                const s = spec orelse continue;
+                if (std.mem.startsWith(u8, s, "ZINC_PLE_CODEC=") and load.isPackage(&ckpt)) {
+                    try out.print("zn kld: ZINC_PLE_CODEC between candidates needs BF16 PLE rows (raw checkpoint); a package's tables are fixed\n", .{});
+                    return bad(out);
+                }
+            }
             // env pair: one shared experts file (already attached above, a package's if any)
             break :blk .{ xbytes, xbytes };
         }
@@ -623,8 +686,17 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             try out.print("zn kld: paired --experts-a/b needs the raw checkpoint, not a ZIR package (use --env-a/b on the package)\n", .{});
             return fail(out);
         }
-        const ba = load.experts(io, &ckpt, &model, o.experts_a.?, out) catch return fail(out);
-        const bb = load.experts(io, &ckpt, &model, o.experts_b.?, out) catch return fail(out);
+        const a_none = std.mem.eql(u8, o.experts_a.?, "none");
+        const b_none = std.mem.eql(u8, o.experts_b.?, "none");
+        if (a_none and b_none) {
+            try out.print("zn kld: --experts-a and --experts-b cannot both be none\n", .{});
+            return bad(out);
+        }
+        const ba: ?[]const u8 = if (a_none) null else load.experts(io, &ckpt, &model, o.experts_a.?, out) catch return fail(out);
+        const qa = if (a_none) null else model.qch;
+        const bb: ?[]const u8 = if (b_none) null else load.experts(io, &ckpt, &model, o.experts_b.?, out) catch return fail(out);
+        const qb = if (b_none) null else model.qch;
+        paired_qchs = .{ qa, qb };
         break :blk .{ ba, bb };
     };
     if (comparing and !topk_cmp) {
@@ -679,11 +751,16 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         st.route_hist = h;
     }
 
+    const bf16_layers: []const usize = if (o.bf16_layer) |spec| blk: {
+        const ls = try layerList(arena, spec);
+        for (ls) |l| if (l >= model.cfg.numLayers()) return bad(out);
+        break :blk ls;
+    } else &.{};
     const doms = @import("kld_domains.zig");
     if (paired_mode) {
         try shutdown.install();
         defer shutdown.uninstall();
-        return pairedRun(io, gpa, arena, &ckpt, &model, &st, dev, gpu, .{ .experts = o.experts, .ref_topk = o.ref_topk, .json = o.json, .experts_a = o.experts_a, .experts_b = o.experts_b, .env_a = o.env_a, .env_b = o.env_b }, pairs_seed, pairs_resamples, rows_cap, xbytes, paired_bytes, out);
+        return pairedRun(io, gpa, arena, &ckpt, &model, &st, dev, gpu, .{ .experts = o.experts, .ref_topk = o.ref_topk, .json = o.json, .experts_a = o.experts_a, .experts_b = o.experts_b, .env_a = o.env_a, .env_b = o.env_b, .bf16_layers = bf16_layers, .qchs = paired_qchs }, pairs_seed, pairs_resamples, rows_cap, xbytes, paired_bytes, out);
     }
     if (topk_cmp) {
         try shutdown.install();
@@ -749,7 +826,37 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
 }
 
 /// Paired mode: score A, then B, on the same cached windows; table + JSON.
-const PairedOpts = struct { experts: ?[]const u8 = null, ref_topk: ?[]const u8 = null, json: ?[]const u8 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null };
+const PairedOpts = struct { experts: ?[]const u8 = null, ref_topk: ?[]const u8 = null, json: ?[]const u8 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null, bf16_layers: []const usize = &.{}, qchs: [2]?engine.qch_mod.Qch = .{ null, null } };
+
+/// `0,2,5` is a layer list (syntax only; `run` bounds them against the model).
+fn parseLayerList(spec: []const u8) bool {
+    if (spec.len == 0) return false;
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |p| {
+        if (p.len == 0) return false;
+        _ = std.fmt.parseInt(usize, p, 10) catch return false;
+    }
+    return true;
+}
+
+fn layerList(a: std.mem.Allocator, spec: []const u8) ![]usize {
+    var it = std.mem.splitScalar(u8, spec, ',');
+    const n = std.mem.count(u8, spec, ",") + 1;
+    const out = try a.alloc(usize, n);
+    for (out) |*l| l.* = std.fmt.parseInt(usize, it.next().?, 10) catch unreachable;
+    return out;
+}
+
+test parseLayerList {
+    try std.testing.expect(parseLayerList("0,2,5"));
+    try std.testing.expect(parseLayerList("7"));
+    try std.testing.expect(!parseLayerList(""));
+    try std.testing.expect(!parseLayerList("a"));
+    try std.testing.expect(!parseLayerList("1,,2"));
+    try std.testing.expect(!parseLayerList("1,"));
+    const ls = try layerList(std.testing.allocator, "0,2,5");
+    defer std.testing.allocator.free(ls);
+}
 
 fn pairedRun(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, model: *engine.Model, st: *engine.State, dev: ?*engine.devstep.Dev, gpu: ?*engine.Gpu, o: PairedOpts, seed: u64, resamples: usize, rows_cap: usize, shared: ?[]const u8, bytes: [2]?[]const u8, out: *std.Io.Writer) !u8 {
     const pairs = @import("kld_paired.zig");
@@ -767,7 +874,9 @@ fn pairedRun(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, ckpt:
         engine.xtier.current = null;
     }
     const Ctx = PairedCtx;
-    var c: Ctx = .{ .model = model, .st = st, .bytes = bytes, .env = .{ o.env_a, o.env_b }, .files = o.experts_a != null };
+    var c: Ctx = .{ .model = model, .st = st, .bytes = bytes, .env = .{ o.env_a, o.env_b }, .files = o.experts_a != null, .qchs = o.qchs };
+    engine.moe_mod.bf16_layers = o.bf16_layers;
+    defer engine.moe_mod.bf16_layers = &.{};
     if (c.files) try c.attach(0);
     const got = try doms.comparePaired(io, arena, gpa, model, st, o.ref_topk.?, engine.xfile.fingerprint(model), 32, rows_cap, &c, &PairedCtx.attachFn, out);
     const cand_a: pairs.Candidate = .{ .experts = o.experts_a orelse o.experts orelse "the package's", .env = o.env_a };

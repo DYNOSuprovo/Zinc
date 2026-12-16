@@ -79,16 +79,6 @@ pub fn older(s: *Scheduler, t: *const Ticket) bool {
     return false;
 }
 
-/// Whether an older request (admitted before t) is paused for memory: t pauses at its
-/// next check too rather than claiming the forward window the older request just yielded.
-pub fn olderPaused(s: *Scheduler, t: *const Ticket) bool {
-    for (s.active.items) |x| {
-        if (x == t) return false;
-        if (!x.spec and !x.slot_released and x.mem_paused and !x.cancel.load(.acquire)) return true;
-    }
-    return false;
-}
-
 /// Set `slot`'s st.charge for its request growing to `total` tokens, freeing idle holders
 /// (reclaim) while the share is short. true: it fits beside the others. Still short with
 /// no other request in flight (nothing would free room): charge 0, today's count. The

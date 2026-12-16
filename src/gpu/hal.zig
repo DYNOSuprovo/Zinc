@@ -657,6 +657,27 @@ const Dispatch = struct {
     pub fn free(ptr: DevPtr) void {
         ledger.drop(ptr);
         if (vulkan()) Vk.free(ptr) else Cuda.free(ptr);
+        if (vulkan() and ptr != 0) graphsInvalidate();
+    }
+
+    /// Vulkan command-buffer graphs bake device addresses in push constants: freeing a
+    /// buffer may recycle its address, so every recorded graph on every stream is stale.
+    /// Hooks registered by gpu.zig (the graph owner) run here; a no-op on other backends.
+    pub fn graphsInvalidate() void {
+        if (!vulkan()) return;
+        var i: usize = 0;
+        while (i < n_graph_hooks) : (i += 1) graph_hooks[i]();
+    }
+    const max_graph_hooks = 8;
+    var graph_hooks: [max_graph_hooks]*const fn () void = @splat(&struct {
+        fn f() void {}
+    }.f);
+    var n_graph_hooks: usize = 0;
+    pub fn onGraphInvalidate(hook: *const fn () void) void {
+        if (n_graph_hooks < max_graph_hooks) {
+            graph_hooks[n_graph_hooks] = hook;
+            n_graph_hooks += 1;
+        }
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
         if (injectFailure()) return error.GpuTransferFailed;
@@ -758,19 +779,22 @@ const Dispatch = struct {
         return if (vulkan() or metal) 0 else Cuda.lastError();
     }
     pub fn graphsAvailable() bool {
-        return !vulkan() and Cuda.graphsAvailable();
+        return if (vulkan()) Vk.graphsAvailable() else Cuda.graphsAvailable();
+    }
+    pub fn noBarrier(s: Stream) void {
+        if (vulkan()) Vk.noBarrier(s);
     }
     pub fn captureBegin(s: Stream) bool {
-        return !vulkan() and Cuda.captureBegin(s);
+        return if (vulkan()) Vk.captureBegin(s) else Cuda.captureBegin(s);
     }
     pub fn captureEnd(s: Stream) ?*anyopaque {
-        return if (vulkan()) null else Cuda.captureEnd(s);
+        return if (vulkan()) Vk.captureEnd(s) else Cuda.captureEnd(s);
     }
     pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
-        return !vulkan() and Cuda.graphLaunch(exec, s);
+        return if (vulkan()) Vk.graphLaunch(exec, s) else Cuda.graphLaunch(exec, s);
     }
     pub fn graphDestroy(exec: ?*anyopaque) void {
-        if (!vulkan()) Cuda.graphDestroy(exec);
+        if (vulkan()) Vk.graphDestroy(exec) else Cuda.graphDestroy(exec);
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         return if (vulkan()) Vk.launch(f, grid, block, smem, s, params) else Cuda.launch(f, grid, block, smem, s, params);
@@ -1233,4 +1257,5 @@ test {
     _ = @import("metal.zig");
     if (!metal) _ = @import("hip_test.zig");
     if (!metal) _ = @import("vulkan.zig");
+    _ = @import("vk/smem_test.zig");
 }

@@ -14,6 +14,8 @@ const moe = @import("moe.zig");
 const groupRms = @import("math.zig").groupRms;
 const Config = @import("config.zig").Config;
 const now = @import("gpu.zig").Gpu.now;
+const ttft = @import("ttft.zig");
+const qch = @import("qch.zig");
 
 /// Per-chunk activations, [n][dim] each.
 pub const Chunk = struct {
@@ -98,6 +100,11 @@ pub const Sink = struct {
 /// `streams`, if set, gets each token's final HC streams ([n][hidden * hc_count]); `sink`
 /// gets them a chunk at a time.
 pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32, streams: ?[]f32, sink: ?Sink) !void {
+    const t_chunk = ttft.now();
+    defer ttft.add(.chunks, t_chunk);
+    const pstart = st.prof;
+    const bstart = if (st.gpu) |g| g.busy_ns else 0;
+    defer ttft.addProf(.{ bstart, pstart.attn, pstart.gdn, pstart.ple, pstart.hyper, pstart.moe }, st.prof, if (st.gpu) |g| g.busy_ns else 0);
     const rt = @import("route_trace.zig");
     const was = rt.prefill;
     rt.prefill = true;
@@ -156,7 +163,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             pre(c, st, &m.mixer, &ch, n, false);
             const V = c.vocab_size;
             const head_start = st.decodeNow();
-            if (m.qch) |*q| q.applyRows(n, ch.xs[0 .. n * H]);
+            if (m.qch) |*q| if (qch.enabled()) q.applyRows(n, ch.xs[0 .. n * H]);
             st.matmat(m.lm_head, n, ch.xs[0 .. n * H], all[done * V ..][0 .. n * V]);
             st.timeDecode(.head, head_start);
             @memcpy(st.x[0..H], row(ch.xs, n - 1, H));

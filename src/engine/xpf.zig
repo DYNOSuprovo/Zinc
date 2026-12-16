@@ -257,8 +257,10 @@ pub const XPf = struct {
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
     k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
+    tc120_pair: ?[2]hal.Func = null, // k_xpf_gu/dn_tc120 when tn=64 (both pairs or neither)
+    res_tc120_pair: ?[2]hal.Func = null,
     k_sum_120: ?hal.Func = null, // k_xpf_sum_120 (256-bit streaming sum)
-    tn: usize = TN, // slots per work item (64 on sm_120 TC, 32 otherwise)
+    tn: usize = TN, // slots per work item (64 on sm_120/Vulkan TC, 32 otherwise)
     xpf_smem: u32 = 0, // dynamic smem for 3-stage sm_120 expert kernels
 
     pub const Res = struct { ptrs: []const Ptr, stride: usize, off: [4]usize };
@@ -332,14 +334,26 @@ pub const XPf = struct {
             return refuse("no layer's experts in the streamable formats");
         }
         const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
-        const use_tc120 = use_tc and gpu.mod120 != null;
+        var use_tc120 = use_tc and gpu.mod120 != null;
+        if (use_tc120) { // the 120 tiles need tn=64 (below); commit only when both streamed and resident pairs load
+            const gu = try gpu.func120("k_xpf_gu_tc120");
+            const dn = try gpu.func120("k_xpf_dn_tc120");
+            const nofn: hal.Func = null;
+            const gu_r = if (x.n_res > 0) try gpu.func120("k_xpf_gu_res_tc120") else nofn;
+            const dn_r = if (x.n_res > 0) try gpu.func120("k_xpf_dn_res_tc120") else nofn;
+            if (gu == null or dn == null or (x.n_res > 0 and (gu_r == null or dn_r == null))) {
+                use_tc120 = false;
+            } else {
+                x.tc120_pair = .{ gu.?, dn.? };
+                if (x.n_res > 0) x.res_tc120_pair = .{ gu_r.?, dn_r.? };
+            }
+        }
         if (x.n_res > 0) {
             x.res_live = res.?.ptrs;
             x.res_stride = res.?.stride;
             x.res_off = res.?.off;
             if (use_tc120) {
-                x.k_res[0] = (try gpu.func120("k_xpf_gu_res_tc120")) orelse (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
-                x.k_res[1] = (try gpu.func120("k_xpf_dn_res_tc120")) orelse (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
+                x.k_res = x.res_tc120_pair.?;
             } else if (use_tc) {
                 x.k_res[0] = (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
                 x.k_res[1] = (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
@@ -403,20 +417,14 @@ pub const XPf = struct {
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
         if (use_tc120) {
-            const gu120 = try gpu.func120("k_xpf_gu_tc120");
-            const dn120 = try gpu.func120("k_xpf_dn_tc120");
-            if (gu120 != null and dn120 != null) {
-                x.k_[2] = gu120.?;
-                x.k_[5] = dn120.?;
-                x.tn = 64;
-                x.xpf_smem = 47616;
-            } else {
-                x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
-                x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
-            }
+            x.k_[2] = x.tc120_pair.?[0];
+            x.k_[5] = x.tc120_pair.?[1];
+            x.tn = 64;
+            x.xpf_smem = 47616;
         } else if (use_tc) { // the tensor cores, same floats
             x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
             x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
+            if (hal.vulkan()) x.tn = 64;
         }
         if (gpu.mod120 != null and H % 8 == 0 and k <= 64) {
             x.k_sum_120 = try gpu.func120("k_xpf_sum_120");
