@@ -184,8 +184,11 @@ run() {
     key=
     [ "$lane" = ember ] && key=$(jq -r '.openrouter.key' "$HOME/.pi/agent/auth.json")
     start=$(date +%s)
-    # env -C, not a subshell, so $! is timeout itself and the stall check can stop it by exact PID
-    env -C "$wt" PATH="$scratch/agent-lanes/bin-guard:$PATH" OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
+    # env -C, not a subshell, so $! is timeout itself and the stall check can stop it by exact PID.
+    # Own capped scope (systemd-run --scope execs, so $! stays timeout): a runaway tool is OOM-killed inside the
+    # lane, not globally, and the lane never lives in the launching terminal's scope (12-15 23:05 global OOM).
+    systemd-run --user --scope -q --collect --unit="zinc-lane-$job-$$" -p MemoryMax="${LANE_MEM:-3G}" \
+        -p MemorySwapMax=512M -p OOMPolicy=continue env -C "$wt" PATH="$scratch/agent-lanes/bin-guard:$PATH" OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
         --model "$model" "$(cat "$traces/brief.md")" &
     jp=$!
     stall_watch "$jp" &
