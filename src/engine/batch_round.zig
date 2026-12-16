@@ -363,12 +363,25 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         // when the multi-row call below will run); otherwise up front, as before
         var sd: ?xcache.Side = null;
         var ss: SharedSide(@TypeOf(c), @TypeOf(mo)) = .{ .d = d, .bf = &bf, .c = c, .mo = mo, .n = n, .scale = true };
-        const lap = host == null and !devstep.serial_shared and xcache.rowsBatched() and n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null) and k <= xcache.max_hits;
+        const lap = host == null and !devstep.serial_shared and xcache.rowsBatched() and n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null) and k <= xcache.max_hits and !(xcache.groupedOn() and n > 1);
         if (lap) {
             if (b.rx == null and gpu.mode == .direct) _ = b.scratch(H) catch {};
         }
         const will_batch = lap and b.rx != null and n <= b.rx.?.b_cap;
         if (host == null and !devstep.serial_shared and !will_batch) try shared(d, &bf, c, mo, n, true);
+        if (xcache.groupedOn() and n > 1) {
+            // one routing launch, the experts once per part for all rows (round_x.end)
+            const rx = try b.scratch(H);
+            const mh = xcache.max_hits;
+            if (mo.bp.?.rot) |rt| {
+                try xc.?.rotXGrouped(bf.x, n, rx.xq, rx.xs, rt.gu_seed);
+                xc.?.rot_seed = rt.dn_seed;
+            } else try round_x.quantFrom(d, rx, bf.x, H, n);
+            try xc.?.routeN(bf.logits, n, E, k, c.norm_topk_prob, rx.tw, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)));
+            try xc.?.hitsGrouped(xc.?.res[li], xc.?.slot_bytes, rx.tw, n, k, rx.xq, rx.xs, rx.yk, rx.ws());
+            try xc.?.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, 0, bf.y);
+            return;
+        }
         if (xcache.rowsBatched()) {
             try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
             var batched = false;
@@ -438,14 +451,21 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         mo: @TypeOf(mo),
         H: usize,
         r0: usize,
+        rx: *round_x.Scratch,
+        xp: Ptr, // this part's rows in pf.x (view base)
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.b, r.x, r.mo, r.H, r.r0 + i);
+        }
+        /// Every part row's int8 x in rx's slices for mixed's grouped launches.
+        pub fn quantAll(r: @This(), nr: usize) !void {
+            if (r.mo.bp.?.rot) |rt| try r.x.rotXGrouped(r.xp, nr, r.rx.xq, r.rx.xs, rt.gu_seed) else try round_x.quantFrom(r.b.d, r.rx, r.xp, r.H, nr);
         }
         pub fn xIn(r: @This()) Ptr {
             return off(r.b.d.pf.x, r.r0 * r.H);
         }
     };
-    _ = try round_x.mixed(d, xc.?, try b.scratch(H), c, st0, mo, li, &mb, n, xs, false, true, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0 }, bf.y);
+    const rx = try b.scratch(H);
+    _ = try round_x.mixed(d, xc.?, rx, c, st0, mo, li, &mb, n, xs, false, true, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0, .rx = rx, .xp = bf.x }, bf.y);
 }
 
 /// The gated shared expert's parts for n rows (add_sig adds them); scale: its gate's input

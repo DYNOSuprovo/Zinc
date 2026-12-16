@@ -17,6 +17,22 @@ const mem = @import("../mem/mem.zig");
 
 const Ptr = hal.DevPtr;
 pub const max_hits = 8;
+
+/// ZINC_XE_GROUP: grouped multi-row launches (routeN/hitsGrouped) on CUDA; read once
+/// (unset or 0: off, the default is main's batched path). Tests may set it directly.
+pub var xe_group: ?bool = null;
+pub fn groupedOn() bool {
+    if (xe_group == null) {
+        xe_group = if (std.c.getenv("ZINC_XE_GROUP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+    }
+    // CUDA only: Vulkan, HIP and Metal keep the per-row path (the grouped kernels are
+    // in the CUDA-only list of the Vulkan manifest test, gpu.zig).
+    return xe_group.? and !hal.metal and hal.api == .cuda and !hal.hip;
+}
+
+/// Device work buffers of hitsGrouped, caller-owned (round_x.Scratch, tests): gate_up
+/// [rows * max_hits][2I], act [rows * max_hits][I] i8 and its scales.
+pub const GroupWs = struct { gu: Ptr, aq: Ptr, as_: Ptr };
 /// Rows table/wts are sized for once, at init: a round's first reserveRows used to
 /// free and realloc them, moving the pointers every plain-step graph segment had
 /// hashed in - the next plain step re-recorded them all (80 on the 40-layer rig).
@@ -133,6 +149,7 @@ pub const XCache = struct {
     fills_waited: bool = false, // the main stream has waited on fdone since the last flush (tests read it)
     fill_pool: ?*@import("pool.zig").Pool = null, // worker pool for parallel fill staging
     k: [7]hal.Func,
+    kg: [5]hal.Func = .{ null, null, null, null, null }, // grouped kernels, fetched on first grouped use (CUDA only)
     kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
     kb: [6]hal.Func = .{ null, null, null, null, null, null }, // k_xe_group_rows, k_xe_mv_grp, k_xe_act_rows, k_xe_sum_routed_rows, k_xe_rot_x_rows, k_xe_act_rot_rows
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
@@ -783,6 +800,105 @@ pub const XCache = struct {
         var cols: u32 = @intCast(n * x.hidden);
         var p = [_]?*anyopaque{ &px, &pq, &ps, &cols };
         try x.gpu.launch(x.k[4], .{ @intCast((n * x.hidden / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    fn ensureGrouped(x: *XCache) !void {
+        if (x.kg[0] != null) return;
+        x.kg = .{ try x.gpu.func("k_xe_g_mv"), try x.gpu.func("k_xe_g_act"), try x.gpu.func("k_xe_g_act_rot"), try x.gpu.func("k_xe_g_route"), try x.gpu.func("k_xe_g_rot_x") };
+    }
+
+    /// moe.route for n rows in one launch (grid.x = n): row r's [k | ids..] into
+    /// tables + r (1 + max_hits), its weights into wts + r max_hits, and the hit indices
+    /// in routing order into ord + r (1 + max_hits) for sumRows. CUDA only (groupedOn).
+    pub fn routeN(x: *XCache, logits: Ptr, n: usize, experts: usize, k: usize, norm: bool, tables: Ptr, ord: Ptr, wts: Ptr) !void {
+        try x.ensureGrouped();
+        var lp = logits;
+        var e: u32 = @intCast(experts);
+        var kk: u32 = @intCast(k);
+        var nm: u32 = @intFromBool(norm);
+        var tb = tables;
+        var od = ord;
+        var wp = wts;
+        var mh: u32 = max_hits;
+        var p = [_]?*anyopaque{ &lp, &e, &kk, &nm, &tb, &od, &wp, &mh };
+        try x.gpu.launch(x.kg[3], .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+    }
+
+    /// R x for n rows at once (grid.y = n): each row's int8 into its own slice of xq/xs,
+    /// the grouped counterpart of xrot.XRot.x (which writes one shared buffer).
+    pub fn rotXGrouped(x: *XCache, xp: Ptr, n: usize, xq: Ptr, xs: Ptr, seed: u32) !void {
+        try x.ensureGrouped();
+        var px = xp;
+        var pq = xq;
+        var ps = xs;
+        var cols: u32 = @intCast(x.hidden);
+        var sd = seed;
+        var nr: u32 = @intCast(n);
+        var p = [_]?*anyopaque{ &px, &pq, &ps, &cols, &sd, &nr };
+        try x.gpu.launch(x.kg[4], .{ 1, @intCast(n), 1 }, .{ 1024, 1, 1 }, 0, &p);
+    }
+
+    /// n rows' hits (tables [n][1 + max_hits], as hitsRow's, at most kb <= max_hits a row):
+    /// gate_up, act and down once per layer for all rows (k_xe_g_mv/act), each distinct
+    /// expert read once for the rows that chose it. Row r's x is at xq + r hidden; each
+    /// (row, hit) lands in yk at (r max_hits + hit) hidden, where hitsRow puts it, for the
+    /// caller's sumRows to sum each row in routing order. grid.y is the n kb (row, hit)
+    /// pairs, not the data-dependent count of hits or experts: recorded launches replay.
+    pub fn hitsGrouped(x: *XCache, pool_: Ptr, stride: usize, tables: Ptr, n: usize, kb: usize, xq: Ptr, xs: Ptr, yk_: Ptr, ws: GroupWs) !void {
+        std.debug.assert(kb <= max_hits and n < 1 << 16);
+        if (pool_ == x.pool) try x.fillsReady();
+        try x.ensureGrouped();
+        if (n == 0 or kb == 0) return;
+        const I = x.inter;
+        const H = x.hidden;
+        const gy: u32 = @intCast(n * kb);
+        const tz: u32 = @intCast((n + 7) / 8); // an expert's rows, 8 a block
+        var pool = pool_;
+        var tb = tables;
+        var nu: u32 = @intCast(n);
+        var kbu: u32 = @intCast(kb);
+        var mhu: u32 = max_hits;
+        var sb: u64 = stride;
+        var pxq = xq;
+        var pxs = xs;
+        // gate_up: token rows in, (row, hit) rows out
+        var moff: u64 = x.off[0];
+        var soff: u64 = x.off[1];
+        var istride: u32 = @intCast(H);
+        var mode: u32 = 0;
+        var gu = ws.gu;
+        var nrow: u32 = @intCast(2 * I);
+        var cols: u32 = @intCast(H);
+        var zp: f32 = x.layer_zp[0];
+        var L1 = lanes(H);
+        var f1: u32 = x.kinds[0].bits();
+        var p1 = [_]?*anyopaque{ &pool, &tb, &nu, &kbu, &mhu, &sb, &moff, &soff, &pxq, &pxs, &istride, &mode, &gu, &nrow, &cols, &zp, &L1, &f1 };
+        try x.gpu.launch(x.kg[0], .{ blocks(2 * I), gy, tz }, .{ 256, 1, 1 }, 0, &p1);
+        // act, per (row, hit)
+        var aq = ws.aq;
+        var as_ = ws.as_;
+        var Iu: u32 = @intCast(I);
+        if (x.rot != null) {
+            var sd = x.rot_seed;
+            var p2 = [_]?*anyopaque{ &gu, &tb, &kbu, &mhu, &aq, &as_, &Iu, &sd };
+            try x.gpu.launch(x.kg[2], .{ gy, 1, 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+        } else {
+            var p2 = [_]?*anyopaque{ &gu, &tb, &kbu, &mhu, &aq, &as_, &Iu };
+            try x.gpu.launch(x.kg[1], .{ @intCast((I / 64 + 7) / 8), gy, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        }
+        // down: (row, hit) rows in and out
+        var moff2: u64 = x.off[2];
+        var soff2: u64 = x.off[3];
+        var istride2: u32 = @intCast(I);
+        var mode2: u32 = 1;
+        var yk = yk_;
+        var rows2: u32 = @intCast(H);
+        var cols2: u32 = @intCast(I);
+        var zp2: f32 = x.layer_zp[1];
+        var L2 = lanes(I);
+        var f2: u32 = x.kinds[1].bits();
+        var p3 = [_]?*anyopaque{ &pool, &tb, &nu, &kbu, &mhu, &sb, &moff2, &soff2, &aq, &as_, &istride2, &mode2, &yk, &rows2, &cols2, &zp2, &L2, &f2 };
+        try x.gpu.launch(x.kg[0], .{ blocks(H), gy, tz }, .{ 256, 1, 1 }, 0, &p3);
     }
 
     /// Batched gate_up, act, down across n <= 16 rows: groups distinct experts so each expert's weights load once.

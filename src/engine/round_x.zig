@@ -33,6 +33,9 @@ pub const Scratch = struct {
     b_as: Ptr = 0, // [b_cap * mh][I / 64] f32 batched act scales
     b_grp: Ptr = 0, // [1 + b_cap * mh * 18] u32 grouped distinct experts
     b_cap: usize = 0,
+    gu: Ptr = 0, // [cap][mh][2I] f32 grouped gate_up (ZINC_XE_GROUP)
+    aq: Ptr = 0, // [cap][mh][I] i8 grouped act
+    as_: Ptr = 0, // [cap][mh][I/64] f32 grouped act scales
     host: []u32, // tw's host copy, then [cap * mh] the CPU's slots (mixed)
     cap: usize,
     k_quant: hal.Func = null,
@@ -44,6 +47,7 @@ pub const Scratch = struct {
         const b_cap: usize = @min(cap, 16);
         const I: usize = if (d.xc) |xc_| xc_.inter else 0;
         const do_b = I > 0 and b_cap >= 2;
+        const do_g = I > 0 and xcache.groupedOn();
         return .{
             .xq = try v.alloc(d, cap * H / 4),
             .xs = try v.alloc(d, cap * H / 64),
@@ -55,9 +59,16 @@ pub const Scratch = struct {
             .b_as = if (do_b) try v.alloc(d, b_cap * mh * I / 64) else 0,
             .b_grp = if (do_b) try v.alloc(d, 1 + b_cap * mh * 18) else 0,
             .b_cap = if (do_b) b_cap else 0,
+            .gu = if (do_g) try v.alloc(d, cap * mh * 2 * I) else 0,
+            .aq = if (do_g) try v.alloc(d, cap * mh * I / 4) else 0,
+            .as_ = if (do_g) try v.alloc(d, cap * mh * I / 64) else 0,
             .host = try a.alloc(u32, tw + cap * mh),
             .cap = cap,
         };
+    }
+
+    pub fn ws(rx: *const Scratch) xcache.GroupWs {
+        return .{ .gu = rx.gu, .aq = rx.aq, .as_ = rx.as_ };
     }
 };
 
@@ -131,6 +142,19 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     x.setLayer(bp);
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
+        if (xcache.groupedOn() and n > 1) {
+            // one routing launch (grid = n), then the experts once per layer for all
+            // rows; sumRows sums each row's hits in routing order, as runRouted does
+            try quant(d, rx, bp, H, n);
+            if (bp.rot) |rt| {
+                try x.rotXGrouped(bf.x, n, rx.xq, rx.xs, rt.gu_seed);
+                x.rot_seed = rt.dn_seed;
+            }
+            try x.routeN(bf.logits, n, E, k, c.norm_topk_prob, rx.tw, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)));
+            try x.hitsGrouped(x.res[li], x.slot_bytes, rx.tw, n, k, rx.xq, rx.xs, rx.yk, rx.ws());
+            try x.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, 0, bf.y);
+            return cnt;
+        }
         if (xcache.rowsBatched()) {
             try x.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
             if (n >= 2 and n <= rx.b_cap and x.canBatchRows(bp.rot != null)) {
@@ -169,6 +193,11 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         }
         pub fn xIn(r: @This()) Ptr {
             return r.d.pf.x;
+        }
+        /// Every row's int8 x in rx's slices for the grouped launches: unrotated rows
+        /// were quantized by quant() before mixed; rotated rows are made here, at once.
+        pub fn quantAll(r: @This(), nr: usize) !void {
+            if (r.bp.rot) |rt| try r.x.rotXGrouped(r.d.pf.x, nr, r.rx.xq, r.rx.xs, rt.gu_seed);
         }
     };
     cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, true, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
@@ -218,7 +247,14 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     try d.gpu.put(rx.tw, @ptrCast(rx.host[0 .. 2 * rx.cap * (1 + mh) + n * mh]));
     const pool = if (resident) x.res[li] else x.pool;
     var batched = false;
-    if (n >= 2 and rx.b_cap >= 2 and x.canBatchRows(bp.rot != null)) {
+    if (xcache.groupedOn() and n > 1 and @hasDecl(@TypeOf(xr), "quantAll")) {
+        // the experts once per layer for all rows (xr.quantAll put every row's int8 x
+        // in rx's slices); sumRows below sums them in routing order, as the CPU does
+        try xr.quantAll(n);
+        if (bp.rot) |rt| x.rot_seed = rt.dn_seed;
+        try x.hitsGrouped(pool, if (resident) x.slot_bytes else x.stride, rx.tw, n, k, rx.xq, rx.xs, rx.yk, rx.ws());
+        batched = true;
+    } else if (n >= 2 and rx.b_cap >= 2 and x.canBatchRows(bp.rot != null)) {
         const dn_seed: ?u32 = if (bp.rot) |rt| rt.dn_seed else null;
         if (bp.rot == null and @hasDecl(@TypeOf(xr), "prequant") and @TypeOf(xr).prequant) {
             batched = true;
@@ -266,8 +302,13 @@ fn distinct(ch: *const prefill.Chunk, E: usize) u64 {
 /// Every row's x as int8 per 64, in one launch.
 fn quant(d: *Dev, rx: *Scratch, bp: bpx.Layer, H: usize, n: usize) !void {
     if (bp.rot != null) return; // rowX makes R x
+    try quantFrom(d, rx, d.pf.x, H, n);
+}
+
+/// quant for rows at xp (batch_round's part view): [n][H] in, rx's slices out.
+pub fn quantFrom(d: *Dev, rx: *Scratch, xp: Ptr, H: usize, n: usize) !void {
     if (rx.k_quant == null) rx.k_quant = try d.gpu.func("k_xe_quant");
-    var px = d.pf.x;
+    var px = xp;
     var pq = rx.xq;
     var ps = rx.xs;
     var cols: u32 = @intCast(n * H);

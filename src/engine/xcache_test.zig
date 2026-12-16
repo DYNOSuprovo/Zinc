@@ -588,6 +588,298 @@ test "fills on every other token leave the step's graphs replaying (D3)" {
     try testing.expect(gpu.replays > 0 and !gpu.failed);
 }
 
+test "grouped rows (n = 2, 3, 4, 8) match per-row rows bit for bit, resident and cached" {
+    const hal = @import("../gpu/hal.zig");
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    // the env switch reads once into xe_group: on here whatever ZINC_XE_GROUP says, restored after
+    const saved_group = xcache.xe_group;
+    defer xcache.xe_group = saved_group;
+    xcache.xe_group = true;
+    if (!xcache.groupedOn()) return @import("../testkit.zig").skip("grouped expert kernels are CUDA-only", .{});
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x7c6);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    const EE = 8;
+    var gus: [EE]bp3.Bp3Matrix = undefined;
+    var dns: [EE]q4.Q4Matrix = undefined;
+    for (0..EE) |e| {
+        const wg = try a.alloc(f32, 2 * I * H);
+        for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const wd = try a.alloc(f32, H * I);
+        for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
+        dns[e] = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+    }
+    var xg: [EE]bpx.XMat = undefined;
+    var xd: [EE]bpx.XMat = undefined;
+    for (0..EE) |e| {
+        xg[e] = .ofBp3(gus[e]);
+        xd[e] = .ofQ4(dns[e]);
+    }
+    const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
+    const slot_bytes = xcache.XCache.slotBytes(H, I);
+    const x = (try xcache.XCache.init(gpa, gpu, 1, EE, H, I, EE * slot_bytes, 8, .{})).?;
+    defer x.deinit();
+    x.setLayer(bp);
+    for (0..EE / 2) |t| {
+        x.beginToken();
+        for (0..2) |k| {
+            try x.missed(0, 2 * t + k, bp);
+            try x.missed(0, 2 * t + k, bp);
+        }
+        try x.flushFills();
+    }
+    try x.makeResident(0, bp, .experts);
+    const xrot = try @import("xrot.zig").XRot.init(gpa, gpu, H, I) orelse return error.SkipZigTest;
+    defer xrot.deinit(gpa);
+    defer x.rot = null; // (before x.deinit, which would free it too)
+    const mh = xcache.max_hits;
+    const nmax = 8;
+    var slot_of: [EE]u32 = undefined;
+    for (0..EE) |e| slot_of[e] = x.lookup(0, e).?;
+    const Rows = struct { xq: hal.DevPtr, xs: hal.DevPtr };
+    const rowsBuf = struct {
+        fn f(g: *Gpu) !Rows {
+            return .{ .xq = try g.allocF32(nmax * H / 4), .xs = try g.allocF32(nmax * H / 64) };
+        }
+    }.f;
+    // the rows' f32 x, their int8 copies (k_xe_quant), and the rotated ones made for all rows
+    const dx = try gpu.allocF32(nmax * H);
+    defer gpu.freeDev(dx);
+    const plain = try rowsBuf(gpu);
+    defer gpu.freeDev(plain.xq);
+    defer gpu.freeDev(plain.xs);
+    const rotd = try rowsBuf(gpu);
+    defer gpu.freeDev(rotd.xq);
+    defer gpu.freeDev(rotd.xs);
+    const xv = try a.alloc(f32, nmax * H);
+    for (xv) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(dx, xv);
+    {
+        var px = dx;
+        var pq = plain.xq;
+        var ps = plain.xs;
+        var cols: u32 = @intCast(nmax * H);
+        var p = [_]?*anyopaque{ &px, &pq, &ps, &cols };
+        try gpu.launch(try gpu.func("k_xe_quant"), .{ @intCast((nmax * H / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+    const gu_seed: u32 = 0x51ed;
+    const dn_seed: u32 = 0xd0e5;
+    // rotXGrouped: each row's slice as XRot.x makes it for that row alone
+    {
+        try x.rotXGrouped(dx, nmax, rotd.xq, rotd.xs, gu_seed);
+        const gq = try a.alloc(f32, nmax * H / 4);
+        const gsc = try a.alloc(f32, nmax * H / 64);
+        try gpu.get(gq, rotd.xq);
+        try gpu.get(gsc, rotd.xs);
+        const rq = try a.alloc(f32, H / 4);
+        const rs = try a.alloc(f32, H / 64);
+        for (0..nmax) |r| {
+            try xrot.x(dx + r * H * 4, gu_seed);
+            try gpu.get(rq, xrot.xq);
+            try gpu.get(rs, xrot.xs);
+            try testing.expectEqualSlices(u32, @ptrCast(rq), @ptrCast(gq[r * H / 4 ..][0 .. H / 4]));
+            try testing.expectEqualSlices(u32, @ptrCast(rs), @ptrCast(gsc[r * H / 64 ..][0 .. H / 64]));
+        }
+    }
+    const tbl = try a.alloc(u32, nmax * (1 + mh));
+    const tbl_dev = try gpu.allocF32(nmax * (1 + mh));
+    defer gpu.freeDev(tbl_dev);
+    const ord_dev = try gpu.allocF32(nmax * (1 + mh));
+    defer gpu.freeDev(ord_dev);
+    const w_dev = try gpu.allocF32(nmax * mh);
+    defer gpu.freeDev(w_dev);
+    const yk_g = try gpu.allocF32(nmax * mh * H);
+    defer gpu.freeDev(yk_g);
+    const yk_r = try gpu.allocF32(nmax * mh * H);
+    defer gpu.freeDev(yk_r);
+    const y_g = try gpu.allocF32(nmax * H);
+    defer gpu.freeDev(y_g);
+    const y_r = try gpu.allocF32(nmax * H);
+    defer gpu.freeDev(y_r);
+    const ws: xcache.GroupWs = .{
+        .gu = try gpu.allocF32(nmax * mh * 2 * I),
+        .aq = try gpu.allocF32(nmax * mh * I / 4),
+        .as_ = try gpu.allocF32(nmax * mh * (I / 64)),
+    };
+    defer gpu.freeDev(ws.gu);
+    defer gpu.freeDev(ws.aq);
+    defer gpu.freeDev(ws.as_);
+    const yk_host = try a.alloc(f32, nmax * mh * H);
+    const yk_ref = try a.alloc(f32, nmax * mh * H);
+    const y_host = try a.alloc(f32, nmax * H);
+    const y_ref = try a.alloc(f32, nmax * H);
+    // the slots neither path writes hold the same poison in both: a missed write shows
+    const poison: []f32 = @ptrCast(try a.alloc(u32, nmax * mh * H));
+    @memset(@as([]u32, @ptrCast(poison)), 0xffffffff);
+    const wts = try a.alloc(f32, nmax * mh);
+    for (wts) |*v| v.* = rnd.float(f32);
+    try gpu.put(w_dev, wts);
+    const ord = try a.alloc(u32, nmax * (1 + mh));
+    var cnts: [nmax]u32 = undefined;
+    var cases: usize = 0;
+    // choices per n: 0 disjoint (the rows split the experts), 1 partial overlap (varying
+    // counts, an empty row), 2 every row all 8 experts in its own order (k = 8, as the model)
+    for ([_]usize{ 2, 3, 4, 8 }) |n| for (0..3) |mode| {
+        for (0..n) |r| {
+            const per = EE / n;
+            const cnt: u32 = switch (mode) {
+                0 => @intCast(per),
+                1 => if (n > 2 and r == 1) 0 else @intCast(1 + (3 * r) % 5),
+                else => EE,
+            };
+            cnts[r] = cnt;
+            tbl[r * (1 + mh)] = cnt;
+            ord[r * (1 + mh)] = cnt;
+            for (0..cnt) |j| {
+                const e: usize = switch (mode) {
+                    0 => r * per + j,
+                    1 => (r + 3 * j) % EE,
+                    else => (EE - 1 - j + r) % EE,
+                };
+                tbl[r * (1 + mh) + 1 + j] = @intCast(e); // expert numbers; slots below
+                ord[r * (1 + mh) + 1 + j] = @intCast(j);
+            }
+        }
+        try gpu.put(ord_dev, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(ord[0 .. n * (1 + mh)])));
+        for (0..3) |kind| { // 0: cached slots, 1: resident (expert numbers), 2: cached, rotated
+            const resident = kind == 1;
+            const rot = kind == 2;
+            const t = try a.dupe(u32, tbl[0 .. n * (1 + mh)]);
+            if (!resident) for (0..n) |r| for (t[r * (1 + mh) + 1 ..][0..cnts[r]]) |*s| {
+                s.* = slot_of[s.*];
+            };
+            try gpu.put(tbl_dev, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(t)));
+            try gpu.put(yk_g, poison[0 .. n * mh * H]);
+            try gpu.put(yk_r, poison[0 .. n * mh * H]);
+            x.rot = if (rot) xrot else null;
+            x.rot_seed = dn_seed;
+            const pool = if (resident) x.res[0] else x.pool;
+            const stride = if (resident) x.slot_bytes else x.stride;
+            const in = if (rot) rotd else plain;
+            try x.hitsGrouped(pool, stride, tbl_dev, n, mh, in.xq, in.xs, yk_g, ws);
+            for (0..n) |r| {
+                const q: [2]hal.DevPtr = if (rot) blk: {
+                    try xrot.x(dx + r * H * 4, gu_seed);
+                    break :blk .{ xrot.xq, xrot.xs };
+                } else .{ plain.xq + r * H, plain.xs + r * (H / 64) * 4 };
+                try x.hitsRow(pool, tbl_dev + r * (1 + mh) * 4, q[0], q[1], yk_r + r * mh * H * 4);
+            }
+            x.rot = null;
+            try gpu.get(yk_host[0 .. n * mh * H], yk_g);
+            try gpu.get(yk_ref[0 .. n * mh * H], yk_r);
+            try testing.expectEqualSlices(u32, @ptrCast(yk_ref[0 .. n * mh * H]), @ptrCast(yk_host[0 .. n * mh * H]));
+            // each row's hits summed in its routing order
+            try x.sumRows(n, ord_dev, w_dev, yk_g, 0, y_g);
+            try x.sumRows(n, ord_dev, w_dev, yk_r, 0, y_r);
+            try gpu.get(y_host[0 .. n * H], y_g);
+            try gpu.get(y_ref[0 .. n * H], y_r);
+            try testing.expectEqualSlices(u32, @ptrCast(y_ref[0 .. n * H]), @ptrCast(y_host[0 .. n * H]));
+            cases += 1;
+        }
+    };
+    try testing.expectEqual(4 * 3 * 3, cases);
+    // routed resident layers: one routing launch for the rows vs route + runRouted per row
+    const lg = try gpu.allocF32(nmax * EE);
+    defer gpu.freeDev(lg);
+    const lv = try a.alloc(f32, nmax * EE);
+    for (lv) |*v| v.* = rnd.floatNorm(f32) * 2;
+    try gpu.put(lg, lv);
+    const one_ref = try a.alloc(f32, H);
+    const got_tbl = try a.alloc(u32, nmax * (1 + mh));
+    const got_w = try a.alloc(f32, nmax * mh);
+    for ([_]usize{ 3, 8 }) |k| for ([_]bool{ true, false }) |norm| for ([_]usize{ 2, 3, 4, 8 }) |n| {
+        try x.routeN(lg, n, EE, k, norm, tbl_dev, ord_dev, w_dev);
+        try x.hitsGrouped(x.res[0], x.slot_bytes, tbl_dev, n, k, plain.xq, plain.xs, yk_g, ws);
+        try x.sumRows(n, ord_dev, w_dev, yk_g, 0, y_g);
+        try gpu.get(y_host[0 .. n * H], y_g);
+        try gpu.get(std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(got_tbl[0 .. n * (1 + mh)])), tbl_dev);
+        try gpu.get(got_w[0 .. n * mh], w_dev);
+        for (0..n) |r| {
+            try x.route(lg + r * EE * 4, EE, k, norm);
+            var tb: [1 + mh]u32 = undefined;
+            var ref_w: [mh]f32 = undefined;
+            try gpu.get(std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&tb)), x.table);
+            try gpu.get(&ref_w, x.wts);
+            try testing.expectEqualSlices(u32, tb[0 .. k + 1], got_tbl[r * (1 + mh) ..][0 .. k + 1]);
+            try testing.expectEqualSlices(u32, @ptrCast(ref_w[0..k]), @ptrCast(got_w[r * mh ..][0..k]));
+            try x.runRouted(0, plain.xq + r * H, plain.xs + r * (H / 64) * 4, y_r + r * H * 4);
+            try gpu.get(one_ref, y_r + r * H * 4);
+            try testing.expectEqualSlices(u32, @ptrCast(one_ref), @ptrCast(y_host[r * H ..][0..H]));
+        }
+    };
+    // 1000 layers' launches as rounds issue them, n = 8, k = 8: routed resident (route +
+    // runRouted a row vs routeN + hitsGrouped + sumRows) and cached hits (hitsRow a row vs
+    // hitsGrouped, each then sumRows; the overlap table of mode 1 above at n = 8)
+    {
+        const n = 8;
+        const k = 8;
+        const sync = struct {
+            fn f(g: *Gpu) void {
+                hal.Backend.syncStream(g.stream) catch {};
+            }
+        }.f;
+        sync(gpu);
+        var t0 = Gpu.now();
+        for (0..1000) |_| {
+            try x.routeN(lg, n, EE, k, true, tbl_dev, ord_dev, w_dev);
+            try x.hitsGrouped(x.res[0], x.slot_bytes, tbl_dev, n, k, plain.xq, plain.xs, yk_g, ws);
+            try x.sumRows(n, ord_dev, w_dev, yk_g, 0, y_g);
+        }
+        sync(gpu);
+        const rg = Gpu.now() - t0;
+        t0 = Gpu.now();
+        for (0..1000) |_| for (0..n) |r| {
+            try x.route(lg + r * EE * 4, EE, k, true);
+            try x.runRouted(0, plain.xq + r * H, plain.xs + r * (H / 64) * 4, y_r + r * H * 4);
+        };
+        sync(gpu);
+        const rr = Gpu.now() - t0;
+        for (0..n) |r| {
+            tbl[r * (1 + mh)] = 1 + (3 * @as(u32, @intCast(r))) % 5;
+            for (0..tbl[r * (1 + mh)]) |j| tbl[r * (1 + mh) + 1 + j] = slot_of[(r + 3 * j) % EE];
+        }
+        try gpu.put(tbl_dev, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(tbl[0 .. n * (1 + mh)])));
+        sync(gpu);
+        t0 = Gpu.now();
+        for (0..1000) |_| {
+            try x.hitsGrouped(x.pool, x.stride, tbl_dev, n, k, plain.xq, plain.xs, yk_g, ws);
+            try x.sumRows(n, ord_dev, w_dev, yk_g, 0, y_g);
+        }
+        sync(gpu);
+        const cg = Gpu.now() - t0;
+        t0 = Gpu.now();
+        for (0..1000) |_| {
+            for (0..n) |r| try x.hitsRow(x.pool, tbl_dev + r * (1 + mh) * 4, plain.xq + r * H, plain.xs + r * (H / 64) * 4, yk_r + r * mh * H * 4);
+            try x.sumRows(n, ord_dev, w_dev, yk_r, 0, y_r);
+        }
+        sync(gpu);
+        const cr = Gpu.now() - t0;
+        const us = struct {
+            fn f(ns: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / 1e6; // 1000 layers: us a layer
+            }
+        }.f;
+        std.debug.print("a layer's experts, n = 8 rows, k = 8 (mean of 1000): routed resident {d:.1} us grouped, {d:.1} us per row; cached {d:.1} us grouped, {d:.1} us per row\n", .{ us(rg), us(rr), us(cg), us(cr) });
+    }
+    // the env switch: false forces the per-row path
+    xcache.xe_group = false;
+    try testing.expect(!xcache.groupedOn());
+    try testing.expect(!gpu.failed);
+}
+
 test "tcq3 layers stay off the VRAM cache (the CPU runs them)" {
     var d: [384]u8 = @splat(0);
     var s: [8]u16 = @splat(0);
