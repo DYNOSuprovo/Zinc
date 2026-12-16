@@ -9,6 +9,19 @@ const max_batch: usize = 256;
 pub const max_total_tokens: usize = 16_384;
 const default_embed_timeout_ns: i64 = 60 * std.time.ns_per_s;
 
+/// One embedding computation at a time: the BERT forward is CPU-heavy and shares the
+/// cores the scheduler's decode and its CPU MoE experts need. A second request is
+/// refused (429) instead of queueing behind the first.
+var in_flight: std.atomic.Value(u32) = .init(0);
+
+fn tryAcquire() bool {
+    return in_flight.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null;
+}
+
+fn release() void {
+    in_flight.store(0, .release);
+}
+
 fn errResp(alloc: std.mem.Allocator, status: []const u8, err_type: []const u8, msg: []const u8) !http.Response {
     var a = std.heap.ArenaAllocator.init(alloc);
     defer a.deinit();
@@ -96,6 +109,14 @@ pub fn handleEmbeddings(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: [
         },
         else => return errResp(alloc, "400 Bad Request", "invalid_request_error", "input must be a string or array of strings"),
     }
+
+    // the load, the tokenizing and the forward are the expensive part: one at a time
+    if (!tryAcquire()) {
+        var busy = try errResp(alloc, "429 Too Many Requests", "rate_limit_error", "another embedding request is running; retry");
+        busy.extra = "Retry-After: 1\r\n";
+        return busy;
+    }
+    defer release();
 
     const model = resolveModel(cfg) orelse {
         const msg = if (cfg.embed_lazy) |l|
@@ -240,6 +261,28 @@ test "POST /v1/embeddings returns 503 when unconfigured, 200 float and base64 wh
     const r499 = try http.handleRequest(a, cfg, "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\n\r\n{\"input\":\"cat\"}");
     defer a.free(r499.body);
     try std.testing.expectEqualStrings("499 Client Closed Request", r499.status);
+}
+
+test "a second concurrent embedding request gets 429 without loading the model" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try embed.bert.writeSyntheticDir(io, a, tmp.dir);
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var lazy: embed.Lazy = .{ .gpa = a, .io = io, .dir = root, .threads = 1 };
+    defer lazy.deinit();
+
+    try std.testing.expect(tryAcquire());
+    defer release();
+    const r = try http.handleRequest(a, .{ .embed_lazy = &lazy }, "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\n\r\n{\"input\":\"cat\"}");
+    defer a.free(r.body);
+    try std.testing.expectEqualStrings("429 Too Many Requests", r.status);
+    try std.testing.expectEqualStrings("Retry-After: 1\r\n", r.extra);
+    try std.testing.expect(!lazy.isLoaded());
 }
 
 test "POST /v1/requests/{id}/cancel enforces peer ownership and tailnet/remote auth matrix" {
