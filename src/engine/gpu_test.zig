@@ -3354,6 +3354,30 @@ test "Vulkan graph replay after its buffer is freed does not run" {
     try std.testing.expect(gpu.segs.items.len == 0);
 }
 
+test "an injected fault retires only its own Gpu: a fresh Gpu still grows" {
+    // Regression: gpuRecover's fail(GpuSyncFailed) on an injected fault
+    // latched the process-wide ctx_dead; a late worker re-latched it after
+    // the fault test's resetForTest, and every later test's grows failed
+    // GpuDead while memInfo reported gigabytes free (the five attention
+    // tests). An injected fault must not kill the context for anyone else.
+    defer hal.resetForTest();
+    {
+        const gpu1 = try gpuOrSkip();
+        defer gpu1.deinit();
+        hal.fail_ops = 1;
+        hal.Backend.syncStream(gpu1.stream) catch |e| try testing.expectEqual(error.GpuSyncFailed, e);
+        gpu1.fail(error.GpuSyncFailed);
+        gpu1.fail(error.GpuSyncFailed); // a second report must not latch either
+        try testing.expect(gpu1.failed);
+        try testing.expect(!hal.ctxDead());
+    }
+    const gpu2 = try gpuOrSkip();
+    defer gpu2.deinit();
+    const p = try gpu2.allocF32(1024); // a grow on the fresh Gpu
+    defer gpu2.freeDev(p);
+    try testing.expect(!gpu2.failed);
+}
+
 test "a refused scratch grow is logged once and keeps the old scratch working" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

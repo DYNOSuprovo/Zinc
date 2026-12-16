@@ -768,7 +768,7 @@ pub const Scheduler = struct {
                 t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
                 return s.finish(t);
             }
-            if ((e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead or e == error.GpuOom) and s.gpuRecover(t, &ss.st)) {
+            if ((e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead or e == error.GpuOom) and s.gpuRecover(t, &ss.st, e)) {
                 // host path from here: the state was rewound to 0 (t.fed/t.start reset),
                 // so re-feed the whole prompt prefix [0, end) on the CPU.
                 const retry = s.model.prefillFed(&ss.st, t.prompt[0..end], last, null, sink);
@@ -1319,10 +1319,10 @@ pub const Scheduler = struct {
     /// `fed` is the chunk start (it only advances on success), and `forget()`
     /// clears the half-advanced state (including any reused prefix, which the
     /// prompt slice re-feeds from t.start). Returns false without a device path.
-    pub fn gpuRecover(s: *Scheduler, t: *Ticket, st: *engine.State) bool {
+    pub fn gpuRecover(s: *Scheduler, t: *Ticket, st: *engine.State, e: anyerror) bool {
         _ = st;
         const bd = s.bd orelse return false;
-        bd.d.gpu.fail(error.GpuSyncFailed);
+        bd.d.gpu.fail(e); // the real error, not a sync: GpuOom must not latch ctx_dead
         var b = bd;
         b.retireAll();
         s.bd = null;

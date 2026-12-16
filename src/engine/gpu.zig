@@ -169,6 +169,7 @@ pub const Gpu = struct {
     busy_ns: u64 = 0, // wall time inside GPU calls, copies and waits included
     trips: u64 = 0, // upload-launch-download-wait round trips
     failed: bool = false,
+    failed_injected: bool = false, // retired by an injected fault only (tests)
     kind: enum { auto, warp, block } = .auto, // tests force one kernel
     // CUDA graphs for the device step: each run of launches between copies is a segment,
     // recorded once and replayed with one call while its launches stay the same.
@@ -1409,8 +1410,17 @@ pub const Gpu = struct {
     /// The host path then serves everything; the next request must not re-fail here.
     pub fn fail(self: *Gpu, e: anyerror) void {
         self.segAbort();
-        self.failed = true;
         hal.noteRetired(e);
+        // An injected fault (tests) retires only this Gpu: latching the
+        // process-wide context for it made every later Gpu in the same
+        // process fail its grows as GpuDead with gigabytes free (the
+        // scheduler's fault test outlived its own resetForTest). Only the
+        // The first report on a Gpu claims the injection when one is
+        // pending; later reports on the same Gpu stay with that verdict (a
+        // real fault's Gpu must still latch on its next report).
+        if (!self.failed and hal.consumeInjected()) self.failed_injected = true;
+        self.failed = true;
+        if (self.failed_injected) return;
         if (e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead) {
             hal.ctx_dead = true;
         }

@@ -231,6 +231,7 @@ pub fn resetForTest() void {
     retired.store(false, .release);
     retired_err.store(0, .release);
     fail_ops = 0;
+    injected_pending.store(0, .release);
     if (!metal and !vulkan() and api == .cuda) {
         zinc_cuda_clear_last_error();
         if (hip) zinc_hip_clear_last_error();
@@ -252,7 +253,25 @@ pub var fail_ops: usize = 0;
 pub fn injectFailure() bool {
     if (fail_ops == 0) return false;
     fail_ops -= 1;
+    _ = injected_pending.fetchAdd(1, .acq_rel);
     return true;
+}
+
+/// Injected failures not yet claimed by `Gpu.fail` (tests only): an injected
+/// fault retires only its own Gpu, never the process-wide context. Without
+/// this, the scheduler's fault test latched `ctx_dead` and every later
+/// test's grows failed GpuDead while memInfo reported gigabytes free.
+/// A counter, not a bool: `fail_ops = 64` injects many faults, and one
+/// incident is reported to `fail` more than once (matvec, then recovery).
+pub var injected_pending = std.atomic.Value(u64).init(0);
+
+/// Claim one injected failure; true if one was pending.
+pub fn consumeInjected() bool {
+    var cur = injected_pending.load(.acquire);
+    while (cur > 0) {
+        cur = injected_pending.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire) orelse return true;
+    }
+    return false;
 }
 
 /// ZINC_HIP=1 selects the AMD HIP HAL (hip_hal.c) over CUDA: the same calls, kernels from
