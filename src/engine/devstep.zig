@@ -876,7 +876,7 @@ pub const Dev = struct {
                 const xc = d.xc.?;
                 const rin = try expertIn(xc, m, d.xl);
                 xc.setLayer(m.bp.?);
-                if (groute) try xc.runRouted(li, c.top_k, rin[0], rin[1], d.y) else {
+                if (groute) try xc.runRouted(li, 0, rin[0], rin[1], d.y) else {
                     var es: [xcache.max_hits]u32 = undefined;
                     for (sel, 0..) |e, i| es[i] = @intCast(e);
                     try xc.runLayer(li, es[0..nsel], wts, rin[0], rin[1], d.y);

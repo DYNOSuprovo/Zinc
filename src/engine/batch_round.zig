@@ -357,7 +357,7 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
                 xc.?.rot_seed = rt.dn_seed;
             } else try round_x.quantFrom(d, rx, bf.x, H, n);
             try xc.?.routeN(bf.logits, n, E, k, c.norm_topk_prob, rx.tw, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)));
-            try xc.?.hitsGrouped(xc.?.res[li], xc.?.slot_bytes, rx.tw, n, rx.xq, rx.xs, rx.yk, rx.ws(), rx.cap * mh, @intCast(n * k));
+            try xc.?.hitsGrouped(xc.?.res[li], xc.?.slot_bytes, rx.tw, n, k, rx.xq, rx.xs, rx.yk, rx.ws());
             try xc.?.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, 0, bf.y);
             return;
         }

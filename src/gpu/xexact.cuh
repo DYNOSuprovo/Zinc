@@ -328,27 +328,52 @@ __device__ __forceinline__ void xeRowsGL(const unsigned char *tiles, const unsig
     }
 }
 
-// k_xe_mv for a layer's rows at once (grid.y: the experts, grid.z: token tiles of 8): hdr
-// [nu | total], uniq [nu] slots, offs [nu + 1] starts into occ (row << 16 | hit, grouped by
-// expert). Blocks past nu (grid.y is the caller's hit bound) return at once.
-extern "C" __global__ void __launch_bounds__(256) k_xe_g_mv(const unsigned char *pool, const unsigned *hdr, const unsigned *uniq,
-                                                            const unsigned *offs, const unsigned *occ,
-                                                            unsigned long long slot_bytes, unsigned long long moff, unsigned long long soff,
-                                                            const signed char *xq, const float *xs, unsigned in_stride, unsigned in_mode,
-                                                            float *out, unsigned rows, unsigned cols, float zp, unsigned L, unsigned fmt,
-                                                            unsigned mh) {
+// The (row, hit) entry y = r kb + h of the rows' tables (row r's [count | slots] at
+// tables + r (1 + mh)): when it is a hit and the first of its slot in entry order, the
+// slot's occurrences q0.. (8 at most, row << 16 | hit, in entry order) into oc, the slot into
+// *slot and their count returned; else 0. A warp's work (each warp of a block alike): the
+// tables are n kb entries at most, read in 32s.
+__device__ __forceinline__ unsigned xeGather(const unsigned *tables, unsigned n, unsigned kb, unsigned mh, unsigned y, unsigned q0,
+                                             unsigned *oc, unsigned *slot) {
+    unsigned lane = threadIdx.x & 31, r = y / kb, h = y % kb, ne = n * kb;
+    const unsigned *tb = tables + (size_t)r * (1 + mh);
+    if (r >= n || h >= tb[0]) return 0;
+    unsigned s = tb[1 + h], seen = 0;
+    for (unsigned b0 = 0; b0 < ne; b0 += 32) {
+        unsigned j = b0 + lane, rj = j / kb, hj = j % kb;
+        bool m = false;
+        if (j < ne) {
+            const unsigned *t = tables + (size_t)rj * (1 + mh);
+            m = hj < t[0] && t[1 + hj] == s;
+        }
+        if (__ballot_sync(0xffffffffu, m && j < y)) return 0; // an earlier entry has the slot
+        unsigned bal = __ballot_sync(0xffffffffu, m), idx = seen + __popc(bal & ((1u << lane) - 1));
+        if (m && idx >= q0 && idx < q0 + 8) oc[idx - q0] = rj << 16 | hj;
+        seen += __popc(bal);
+    }
+    __syncwarp();
+    *slot = s;
+    return seen > q0 ? min(8u, seen - q0) : 0;
+}
+
+// k_xe_mv for n rows at once: grid.y the n kb (row, hit) entries of tables (kb <= mh a row),
+// of which the first of each slot runs it for the slot's rows (grid.z: their tiles of 8), the
+// rest return. Each (row, hit) lands at out + (row mh + hit) rows, as k_xe_mv puts it.
+extern "C" __global__ void __launch_bounds__(256) k_xe_g_mv(const unsigned char *pool, const unsigned *tables, unsigned n, unsigned kb,
+                                                            unsigned mh, unsigned long long slot_bytes, unsigned long long moff,
+                                                            unsigned long long soff, const signed char *xq, const float *xs,
+                                                            unsigned in_stride, unsigned in_mode, float *out, unsigned rows, unsigned cols,
+                                                            float zp, unsigned L, unsigned fmt) {
     __shared__ float tm[8][XE_RW * 33];
-    unsigned u = blockIdx.y;
-    if (u >= hdr[0]) return;
-    unsigned start = offs[u], q0 = blockIdx.z * 8;
-    if (q0 >= offs[u + 1] - start) return;
-    unsigned qcnt = min(8u, offs[u + 1] - start - q0);
+    __shared__ unsigned og[8][8];
     unsigned row0 = (blockIdx.x * 8 + threadIdx.x / 32) * XE_RW;
     if (row0 >= rows) return; // the whole warp
-    const unsigned char *m = pool + (size_t)uniq[u] * slot_bytes;
+    unsigned *oc = og[threadIdx.x / 32], slot;
+    unsigned qcnt = xeGather(tables, n, kb, mh, blockIdx.y, blockIdx.z * 8, oc, &slot);
+    if (qcnt == 0) return;
+    const unsigned char *m = pool + (size_t)slot * slot_bytes;
     const unsigned short *sc = (const unsigned short *)(m + soff);
     float *T = tm[threadIdx.x / 32];
-    const unsigned *oc = occ + start + q0;
     if (fmt == 2) xeRowsGL<2>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
     else if (fmt == 3) xeRowsGL<3>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
     else xeRowsGL<4>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
@@ -366,13 +391,13 @@ extern "C" __global__ void k_xe_act(const float *gu, const unsigned *count, sign
     xeQuant64(v0, v1, aq + (size_t)i * I + g * 64, as + (size_t)i * (I / 64) + g, 1.f);
 }
 
-// k_xe_act for every occurrence of a layer's rows (grid.y: the occurrence): occ[i] packs
-// row << 16 | hit; gu/aq/as are indexed by row * mh + hit, as the grouped matvecs lay them.
-extern "C" __global__ void k_xe_g_act(const float *gu, const unsigned *hdr, const unsigned *occ, signed char *aq, float *as, unsigned I,
-                                      unsigned mh) {
-    unsigned i = blockIdx.y;
-    if (i >= hdr[1]) return;
-    unsigned e = occ[i], flat = (e >> 16) * mh + (e & 0xffffu);
+// k_xe_act for n rows' hits (grid.y: the n kb entries y = r kb + h of tables, as k_xe_g_mv;
+// the hits h < count): gu/aq/as indexed by r mh + h, as k_xe_g_mv lays them.
+extern "C" __global__ void k_xe_g_act(const float *gu, const unsigned *tables, unsigned kb, unsigned mh, signed char *aq, float *as,
+                                      unsigned I) {
+    unsigned r = blockIdx.y / kb, h = blockIdx.y % kb;
+    if (h >= tables[(size_t)r * (1 + mh)]) return;
+    unsigned flat = r * mh + h;
     unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (g * 64 >= I) return;
     const float *p = gu + (size_t)flat * 2 * I + g * 64;
@@ -427,14 +452,13 @@ extern "C" __global__ void __launch_bounds__(1024) k_xe_act_rot(const float *gu,
     xeRotQuant(s, I, aq + (size_t)i * I, as + (size_t)i * (I / 64));
 }
 
-// k_xe_act_rot for every occurrence of a layer's rows (grid.x: the occurrence): occ[i]
-// packs row << 16 | hit; gu/aq/as are indexed by row * mh + hit.
-extern "C" __global__ void __launch_bounds__(1024) k_xe_g_act_rot(const float *gu, const unsigned *hdr, const unsigned *occ, signed char *aq,
-                                                                  float *as, unsigned I, unsigned mh, unsigned seed) {
+// k_xe_act_rot for n rows' hits (grid.x: the n kb entries, as k_xe_g_act), by r mh + h.
+extern "C" __global__ void __launch_bounds__(1024) k_xe_g_act_rot(const float *gu, const unsigned *tables, unsigned kb, unsigned mh,
+                                                                  signed char *aq, float *as, unsigned I, unsigned seed) {
     __shared__ float s[ROT_MAX];
-    unsigned i = blockIdx.x;
-    if (i >= hdr[1]) return;
-    unsigned e = occ[i], flat = (e >> 16) * mh + (e & 0xffffu);
+    unsigned r = blockIdx.x / kb, h = blockIdx.x % kb;
+    if (h >= tables[(size_t)r * (1 + mh)]) return;
+    unsigned flat = r * mh + h;
     const float *p = gu + (size_t)flat * 2 * I;
     for (unsigned j = threadIdx.x; j < I; j += blockDim.x) s[j] = __fmul_rn(__fmul_rn(xeSilu(p[j]), p[I + j]), rotSign(seed, j));
     xeRotQuant(s, I, aq + (size_t)flat * I, as + (size_t)flat * (I / 64));
@@ -473,7 +497,7 @@ extern "C" __global__ void k_xe_sum_rows(const float *yk, const float *yc, const
     y[(size_t)r * H + j] = s;
 }
 
-// ---- grouped routing and grouping (one launch for all rows, then one build) ----
+// ---- grouped routing (one launch for all rows) ----
 // k_route for n rows (grid.x): row r's [k | ids..] at tables + r (1 + mh), its weights at
 // w + r mh, and its k_xe_sum_rows order (hit indices, routing order) at ord + r (1 + mh).
 extern "C" __global__ void k_xe_g_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *tables, unsigned *ord, float *w,
@@ -485,39 +509,4 @@ extern "C" __global__ void k_xe_g_route(const float *l, unsigned E, unsigned k, 
         tb[0] = k, od[0] = k;
         for (unsigned i = 0; i < k; i++) od[1 + i] = i;
     }
-}
-
-// The grouped matvecs' worklist from the rows' tables [count | slots..] (stride 1 + mh):
-// hdr [nu | total], uniq [nu] distinct slots in first-use order, offs [nu + 1] starts into
-// occ (row << 16 | hit, grouped by expert, each expert's rows in encounter order); cur is
-// scratch. One block, thread 0: the lists hold at most n * mh entries, and the grouped
-// launches that follow read them in stream order.
-extern "C" __global__ void k_xe_g_build(const unsigned *tables, unsigned *hdr, unsigned *uniq, unsigned *offs, unsigned *occ,
-                                        unsigned *cur, unsigned n, unsigned mh) {
-    if (threadIdx.x != 0) return;
-    unsigned nu = 0, total = 0;
-    for (unsigned r = 0; r < n; r++) {
-        const unsigned *tb = tables + (size_t)r * (1 + mh);
-        for (unsigned h = 0; h < tb[0]; h++) {
-            unsigned slot = tb[1 + h], u = 0;
-            while (u < nu && uniq[u] != slot) u++;
-            if (u == nu) uniq[nu++] = slot, offs[u] = 0;
-            offs[u]++, total++;
-        }
-    }
-    unsigned sum = 0;
-    for (unsigned u = 0; u < nu; u++) {
-        unsigned c = offs[u];
-        offs[u] = sum, cur[u] = sum, sum += c;
-    }
-    offs[nu] = sum;
-    for (unsigned r = 0; r < n; r++) {
-        const unsigned *tb = tables + (size_t)r * (1 + mh);
-        for (unsigned h = 0; h < tb[0]; h++) {
-            unsigned slot = tb[1 + h], u = 0;
-            while (u < nu && uniq[u] != slot) u++;
-            occ[cur[u]++] = (r << 16) | h;
-        }
-    }
-    hdr[0] = nu, hdr[1] = total;
 }
