@@ -917,6 +917,14 @@ pub const Dev = struct {
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
         const dv = c.v_head_dim;
+        // the fused rows kernel's commit at any n: the state is the pass's (gdn_tree.run) to the
+        // bit, which the 128-long sequential k_gdn_keep_n128 sums are not
+        if (n >= 1 and d.gdn_on_dev and gdnRowsShape(c)) {
+            const was = d.gdn_regs;
+            d.gdn_regs = true;
+            defer d.gdn_regs = was;
+            return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
+        }
         if (hal.metal or hal.vulkan() or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
         const key_dim = nk * dk;
         const cd = 2 * key_dim + nv * dv;
