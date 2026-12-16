@@ -4,6 +4,7 @@
 //! message or replaces the one with its id, {"t":"drop",id}, {"t":"title",title}. A torn
 //! or bad line is skipped. The index is a cache: entries whose file size changed are rebuilt.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Value = std.json.Value;
 
 pub const Conv = struct {
@@ -14,6 +15,9 @@ pub const Conv = struct {
     updated: i64 = 0,
     /// Objects: id, role, content, reasoning?, tools?, attachments?, stats?, settings?, time.
     msgs: std.ArrayList(Value) = .empty,
+    /// Compaction records in order, rewound ones removed (compact.zig). The messages are never changed by one.
+    compactions: std.ArrayList(Value) = .empty,
+    hold_until: usize = 0,
 
     pub fn deinit(c: *Conv) void {
         c.arena.deinit();
@@ -100,6 +104,43 @@ pub const Store = struct {
         try s.indexPut(a, &c);
     }
 
+    /// Compare-and-set under the store lock: error.Stale unless the active compaction
+    /// id still equals rec.base and rec.through is present.
+    pub fn putCompaction(s: *Store, a: std.mem.Allocator, id: []const u8, rec: Value) !void {
+        if (rec != .object) return error.Stale;
+        const base = str(rec.object, "base") orelse return error.Stale;
+        const through = str(rec.object, "through") orelse return error.Stale;
+        if (through.len == 0) return error.Stale;
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        var pb: [1024]u8 = undefined;
+        std.Io.Dir.cwd().access(s.io, try s.path(&pb, id, ".jsonl"), .{}) catch return error.NotFound;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var cur = try s.loadLocked(arena.allocator(), id);
+        defer cur.deinit();
+        const act = @import("compact.zig").active(cur.msgs.items, cur.compactions.items);
+        const cur_base = if (act) |x| str(x.rec.object, "id") orelse "" else "";
+        if (!std.mem.eql(u8, cur_base, base)) return error.Stale;
+        var found = false;
+        for (cur.msgs.items) |m| {
+            if (std.mem.eql(u8, str(m.object, "id") orelse "", through)) found = true;
+        }
+        if (!found) return error.Stale;
+        const line = try std.json.Stringify.valueAlloc(a, .{ .t = "compact", .rec = rec }, .{});
+        defer a.free(line);
+        try s.appendRaw(id, line);
+        var fresh = try s.loadLocked(a, id);
+        defer fresh.deinit();
+        try s.indexPut(a, &fresh);
+    }
+    pub fn rewindCompaction(s: *Store, a: std.mem.Allocator, id: []const u8, comp_id: []const u8) !void {
+        return s.append(a, id, .{ .t = "uncompact", .id = comp_id });
+    }
+    pub fn rewindCompactionHold(s: *Store, a: std.mem.Allocator, id: []const u8, comp_id: []const u8, hold_until: usize) !void {
+        return s.append(a, id, .{ .t = "uncompact", .id = comp_id, .hold_until = hold_until });
+    }
+
     /// Add a message, or replace the one with the same id.
     pub fn putMsg(s: *Store, a: std.mem.Allocator, id: []const u8, msg: Value) !void {
         return s.append(a, id, .{ .t = "msg", .msg = msg });
@@ -138,6 +179,7 @@ pub const Store = struct {
         var out: std.Io.Writer.Allocating = .init(a);
         try out.writer.print("{f}\n", .{std.json.fmt(.{ .t = "conv", .id = c.id, .created = c.created, .title = c.title }, .{})});
         for (c.msgs.items) |m| try out.writer.print("{f}\n", .{std.json.fmt(.{ .t = "msg", .msg = m }, .{})});
+        for (c.compactions.items) |r| try out.writer.print("{f}\n", .{std.json.fmt(.{ .t = "compact", .rec = r }, .{})});
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         std.Io.Dir.cwd().createDirPath(s.io, s.dir) catch {};
@@ -279,6 +321,18 @@ pub fn replay(c: *Conv, data: []const u8) !void {
             const mid = str(m.object, "id") orelse continue;
             if (indexOf(c, mid)) |i| c.msgs.items[i] = m else try c.msgs.append(a, m);
             c.updated = @max(c.updated, int(m.object, "time"));
+        } else if (std.mem.eql(u8, t, "compact")) {
+            const r = o.get("rec") orelse continue;
+            if (r == .object) try c.compactions.append(a, r);
+        } else if (std.mem.eql(u8, t, "uncompact")) {
+            const want = str(o, "id") orelse continue;
+            for (c.compactions.items, 0..) |r, i| if (std.mem.eql(u8, str(r.object, "id") orelse "", want)) {
+                _ = c.compactions.orderedRemove(i);
+                break;
+            };
+            if (o.get("hold_until")) |h| {
+                if (h == .integer and h.integer > 0) c.hold_until = @max(c.hold_until, @as(usize, @intCast(h.integer)));
+            }
         } else if (std.mem.eql(u8, t, "drop")) {
             if (indexOf(c, str(o, "id") orelse continue)) |i| _ = c.msgs.orderedRemove(i);
         }
@@ -338,8 +392,8 @@ pub fn newId(a: std.mem.Allocator, io: std.Io, prefix: u8) ![]u8 {
 }
 
 pub fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.REALTIME, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 

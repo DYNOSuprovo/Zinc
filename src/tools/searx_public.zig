@@ -3,6 +3,7 @@
 //! one that refuses JSON or rate-limits is skipped for a day. Most do: of 13 well-rated
 //! instances asked for JSON by a non-browser client on 2026-12-08, none answered.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const list_url = "https://searx.space/data/instances.json";
 pub const day_s: i64 = 24 * 3600;
@@ -85,8 +86,8 @@ pub fn mark(c: *Cache, url: []const u8, t: i64) void {
 
 /// Wall-clock seconds (the cache outlives the process).
 pub fn now() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.REALTIME, &ts);
     return @intCast(ts.sec);
 }
 

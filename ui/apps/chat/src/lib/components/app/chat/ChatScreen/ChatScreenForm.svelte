@@ -16,6 +16,7 @@
 		onFileRemove?: (fileId: string) => void;
 		onFileUpload?: (files: File[]) => void;
 		onSend?: (message: string, files?: ChatUploadedFile[]) => Promise<boolean>;
+		onAnswerNow?: () => void;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
 	}
@@ -27,6 +28,7 @@
 		onFileRemove,
 		onFileUpload,
 		onSend,
+		onAnswerNow,
 		onStop,
 		uploadedFiles = $bindable([])
 	}: Props = $props();
@@ -175,7 +177,7 @@
 		expandable
 		{isLoading}
 		onFilesAdd={handleFilesAdd}
-		{onStop}
+		{onAnswerNow} {onStop}
 		onSubmit={handleSubmit}
 		onUploadedFileRemove={handleUploadedFileRemove}
 	/>

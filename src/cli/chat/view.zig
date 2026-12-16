@@ -10,6 +10,9 @@ pub const View = struct {
     prompt: []const u8 = "› ",
     cont: []const u8 = "· ",
     color: bool = true,
+    /// Ctrl+R reverse-search indicator ("(reverse-i-search) `q': match")
+    searching: bool = false,
+    search_query: []const u8 = "",
 
     const Pos = struct { row: usize, col: usize };
 
@@ -40,6 +43,11 @@ pub const View = struct {
     pub fn draw(v: *View, w: *std.Io.Writer, buf: []const u8, cur: usize) !void {
         if (v.cursor_row > 0) try w.print("\x1b[{d}A", .{v.cursor_row});
         try w.writeAll("\r\x1b[J");
+        if (v.searching) {
+            if (v.color) try w.writeAll("\x1b[2m");
+            try w.print("(reverse-i-search) `{s}': ", .{v.search_query});
+            if (v.color) try w.writeAll("\x1b[0m");
+        }
         try v.styled(w, v.prompt);
         var col = text.width(v.prompt);
         var i: usize = 0;

@@ -2,6 +2,7 @@
 //! background): notify-send on a desktop session, else the terminal's own escape
 //! (OSC 777 for foot and rxvt, OSC 9 elsewhere; wrapped for tmux).
 const std = @import("std");
+const libc = @import("../../sys/pc.zig").c;
 
 /// Replies quicker than this notify nobody.
 pub const min_ns = 10 * std.time.ns_per_s;
@@ -54,7 +55,7 @@ fn clean(a: std.mem.Allocator, s: []const u8) ![]u8 {
 }
 
 fn getenv(name: [*:0]const u8) ?[]const u8 {
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+    return if (libc.getenv(name)) |v| std.mem.span(v) else null;
 }
 
 /// The environment as it is (notify-send looked up on PATH).

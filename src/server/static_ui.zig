@@ -71,6 +71,7 @@ pub const Asset = struct {
 };
 
 fn open(io: std.Io, root: std.Io.Dir, relative: []const u8) !Asset {
+    if (@import("builtin").os.tag == .windows) return openWin(io, root, relative);
     var parent = root.handle;
     defer if (parent != root.handle) {
         _ = std.c.close(parent);
@@ -96,6 +97,31 @@ fn open(io: std.Io, root: std.Io.Dir, relative: []const u8) !Asset {
             continue;
         }
         const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        errdefer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind == .directory) return error.FileNotFound;
+        if (stat.kind != .file) return error.InvalidAsset;
+        return .{ .file = file, .size = stat.size, .mime = mimeType(relative), .index = std.mem.eql(u8, relative, "index.html") };
+    }
+    return error.FileNotFound;
+}
+
+// Windows: one component at a time, links (reparse points) refused
+fn openWin(io: std.Io, root: std.Io.Dir, relative: []const u8) !Asset {
+    var dir = root;
+    defer if (dir.handle != root.handle) dir.close(io);
+    var parts = std.mem.splitScalar(u8, relative, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.indexOfAny(u8, part, ":\\") != null) return error.FileNotFound;
+        if (parts.peek() != null) {
+            const sub = dir.openDir(io, part, .{ .follow_symlinks = false }) catch return error.FileNotFound;
+            if (dir.handle != root.handle) dir.close(io);
+            dir = sub;
+            const st = (std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).stat(io) catch return error.InvalidAsset;
+            if (st.kind != .directory) return error.InvalidAsset;
+            continue;
+        }
+        const file = dir.openFile(io, part, .{ .follow_symlinks = false }) catch |e| return if (e == error.FileNotFound) e else error.InvalidAsset;
         errdefer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind == .directory) return error.FileNotFound;

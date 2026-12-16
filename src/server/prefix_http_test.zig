@@ -1,6 +1,7 @@
 //! The shared prefix cache over HTTP: a second conversation with the same system prompt
 //! (and tools) restores it, batched or serial, on /v1/chat/completions and /v1/messages.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const testing = std.testing;
 const http = @import("http.zig");
 const engine = @import("../engine/model.zig");
@@ -23,20 +24,20 @@ fn tokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {
 }
 
 fn send(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) ![]u8 {
-    var fds: [2]std.c.fd_t = undefined;
-    _ = std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds);
-    _ = std.c.write(fds[1], req.ptr, req.len);
-    _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+    var fds: [2]libc.fd_t = undefined;
+    _ = libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds);
+    _ = libc.write(fds[1], req.ptr, req.len);
+    _ = libc.shutdown(fds[1], libc.SHUT.WR);
     const t = try std.Thread.spawn(.{}, http.testConnection, .{ testing.allocator, cfg, fds[0] });
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var buf: [512]u8 = undefined;
     while (true) {
-        const n = std.c.read(fds[1], &buf, buf.len);
+        const n = libc.read(fds[1], &buf, buf.len);
         if (n <= 0) break;
         try out.appendSlice(alloc, buf[0..@intCast(n)]);
     }
-    _ = std.c.close(fds[1]);
+    _ = libc.close(fds[1]);
     t.join();
     return out.toOwnedSlice(alloc);
 }

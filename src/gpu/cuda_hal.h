@@ -16,6 +16,8 @@ typedef struct {
     uint64_t vram_free;
     int      cc_major, cc_minor, sm_count, warp_size;
     bool     has_int8_dot, has_fp16_mma;
+    /* DRAM peak: memory clock (kHz) x bus width (bits); 0 when the device does not say. */
+    uint32_t mem_clock_khz, mem_bus_bits;
 } ZincDevInfo;
 
 typedef struct {
@@ -29,6 +31,8 @@ int  zinc_cuda_device_count(void);
 bool zinc_cuda_set_device(int device_ordinal);
 void zinc_cuda_shutdown(void);
 bool zinc_cuda_dev_info(ZincDevInfo *out);
+/* 1: a display runs on this GPU (its kernel watchdog), 0: none, -1: unknown */
+int  zinc_cuda_display(void);
 bool zinc_cuda_mem_info(uint64_t *out_free, uint64_t *out_total);
 
 ZincDevPtr zinc_cuda_buf_alloc(size_t bytes);
@@ -56,8 +60,13 @@ void        zinc_cuda_event_destroy(ZincEvent e);
 bool        zinc_cuda_event_record(ZincEvent e, ZincStream s);
 bool        zinc_cuda_event_sync(ZincEvent e);
 bool        zinc_cuda_stream_wait_event(ZincStream s, ZincEvent e);
+/* The last driver failure's CUresult in this thread (0: none yet); 2 is OOM
+   (recoverable), 700/715/719-class codes are sticky context faults. Names only. */
+int         zinc_cuda_last_error(void);
+void        zinc_cuda_clear_last_error(void);
 bool        zinc_cuda_host_register(void *p, size_t bytes);
 void        zinc_cuda_host_unregister(void *p);
+uint64_t    zinc_cuda_host_map(void *p, size_t bytes, bool *owned);
 
 bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out);
 void zinc_cuda_host_ring_free(ZincHostRing *ring);

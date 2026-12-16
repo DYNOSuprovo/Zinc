@@ -160,6 +160,7 @@
 
 <CollapsibleContentBlock
 	class="my-2"
+	gentle
 	{onToggle}
 	{open}
 	pinnedChevron

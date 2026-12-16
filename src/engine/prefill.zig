@@ -3,6 +3,7 @@
 //! chunk (batched on the GPU when resident). Only the small sequential parts run token by
 //! token: the GDN recurrence, attention over the cache and the PLE conv ring.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const hyper = @import("hyper.zig");
@@ -13,6 +14,8 @@ const moe = @import("moe.zig");
 const groupRms = @import("math.zig").groupRms;
 const Config = @import("config.zig").Config;
 const now = @import("gpu.zig").Gpu.now;
+const ttft = @import("ttft.zig");
+const qch = @import("qch.zig");
 
 /// Per-chunk activations, [n][dim] each.
 pub const Chunk = struct {
@@ -97,6 +100,11 @@ pub const Sink = struct {
 /// `streams`, if set, gets each token's final HC streams ([n][hidden * hc_count]); `sink`
 /// gets them a chunk at a time.
 pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32, streams: ?[]f32, sink: ?Sink) !void {
+    const t_chunk = ttft.now();
+    defer ttft.add(.chunks, t_chunk);
+    const pstart = st.prof;
+    const bstart = if (st.gpu) |g| g.busy_ns else 0;
+    defer ttft.addProf(.{ bstart, pstart.attn, pstart.gdn, pstart.ple, pstart.hyper, pstart.moe }, st.prof, if (st.gpu) |g| g.busy_ns else 0);
     const rt = @import("route_trace.zig");
     const was = rt.prefill;
     rt.prefill = true;
@@ -105,7 +113,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     // a streams buffer use the host path)
     if (st.gdn_round != null and per < tokens.len) return error.RoundChunked; // one pass
     if (st.trunk) |d| {
-        if (logits == null and streams == null and st.calib == null and st.gdn_round == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
+        if (logits == null and streams == null and st.calib == null and st.gdn_round == null and libc.getenv("ZINC_NO_DEVPREFILL") == null) {
             const start = st.decodeNow();
             const profile = st.decode_profile;
             st.decode_profile = null;
@@ -129,6 +137,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
 
     const own = st.streams;
     defer st.streams = own;
@@ -154,7 +163,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             pre(c, st, &m.mixer, &ch, n, false);
             const V = c.vocab_size;
             const head_start = st.decodeNow();
-            if (m.qch) |*q| q.applyRows(n, ch.xs[0 .. n * H]);
+            if (m.qch) |*q| if (qch.enabled()) q.applyRows(n, ch.xs[0 .. n * H]);
             st.matmat(m.lm_head, n, ch.xs[0 .. n * H], all[done * V ..][0 .. n * V]);
             st.timeDecode(.head, head_start);
             @memcpy(st.x[0..H], row(ch.xs, n - 1, H));
@@ -257,6 +266,9 @@ pub fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void 
 }
 
 pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState, ch: *Chunk, chunk: []const u32) void {
+    // a GPU PLE step may hold this state's rings in VRAM (devstep.zig): bring them back
+    // first (a no-op unless they are resident for this state)
+    if (st.dev orelse st.trunk) |d| d.plePull(st) catch {};
     const start = st.decodeNow();
     defer st.timeDecode(.ple, start);
     const H = cfg.hidden_size;

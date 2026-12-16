@@ -54,12 +54,12 @@ pub fn priorDefault() bool {
 
 /// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
 pub fn adaptDefault() bool {
-    return std.c.getenv("ZINC_SPEC_FIXED") == null;
+    return libc.getenv("ZINC_SPEC_FIXED") == null;
 }
 
 /// Two-branch rounds at this temperature (ZINC_TREE_GREEDY=1: only greedy ones, as before).
 pub fn treeAt(temperature: f32) bool {
-    return temperature <= 0 or std.c.getenv("ZINC_TREE_GREEDY") == null;
+    return temperature <= 0 or libc.getenv("ZINC_TREE_GREEDY") == null;
 }
 
 /// Online draft depth (Options.adapt): each draft position's acceptance (given the ones
@@ -417,6 +417,38 @@ test "Depth: deep while drafts hold, plain once they miss, back after" {
     try std.testing.expect(e.usual(16) <= 1);
 }
 
+test "Depth: measured argmax-step costs gate drafting - misses back off, repeat prompts draft" {
+    // measured shape of the real-model run (n-lookup-2.out): a plain argmax step
+    // 15 ms, a round of 2 rows 35 ms. Expected accepted x plain ms must cover the
+    // round's extra ms for a draft to be worth it.
+    var d: Depth = .{};
+    for (0..2) |_| {
+        d.timed(1, 15 * std.time.ns_per_ms, 0, 0, null);
+        d.timed(2, 35 * std.time.ns_per_ms, 0, 0, null);
+    }
+    @memset(&d.p, 0.0); // drafts that never hold
+    for (0..64) |_| try std.testing.expectEqual(@as(usize, 0), d.usual(1));
+    // expected accepted 0.4 of the 1 extra row the 35 ms round buys over 15 ms:
+    // 0.4 * 15 = 6 < 35 ms: the regular pick stays plain (probes aside, <= 1 in 32)
+    @memset(&d.p, 0.4);
+    var probes: usize = 0;
+    for (0..64) |_| probes += @intFromBool(d.pick(8) > 0);
+    try std.testing.expect(probes * 16 <= 64); // at most 1 in 16 rounds is a probe
+    try std.testing.expectEqual(@as(usize, 0), d.usual(16));
+    // a repeat prompt: drafts hold (0.9): expected 0.9 * 15 > 35 - 15 pays
+    @memset(&d.p, 0.9);
+    var drafted: usize = 0;
+    for (0..64) |_| if (d.pick(8) > 0) {
+        drafted += 1;
+    };
+    try std.testing.expect(drafted > 0);
+    // cheap rounds (the tiny model): drafts pay at modest acceptance
+    var e: Depth = .{};
+    for (0..2) |_| for (1..10) |n| e.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0, null);
+    @memset(&e.p, 0.9);
+    try std.testing.expect(e.usual(64) >= 1);
+}
+
 pub const RoundTiming = struct {
     rounds: u64 = 0,
     total_ns: u64 = 0,
@@ -448,6 +480,8 @@ pub const Stats = struct {
     tree_rounds: u64 = 0,
     alt_wins: u64 = 0,
     head_trips: u64 = 0,
+    /// Rounds where spec_sel (fixed-depth/mix opt-in) verified fewer drafts than proposed.
+    sel_trimmed: u64 = 0,
 
     pub fn tokensPerRound(self: Stats) f64 {
         if (self.rounds == 0) return 0;
@@ -515,11 +549,22 @@ pub const MtpDrafter = struct {
         return n;
     }
 
-    /// Mtp.draftNext, the draft's top probability kept as conf[i].
-    fn next(self: *MtpDrafter, hidden: []const f32, token: u32, pos: usize, i: usize) !u32 {
+    /// Mtp.draftNext, the draft's top probability kept as conf[i]. hidden null: the
+    /// chained path, the previous draft's streams in VRAM.
+    fn next(self: *MtpDrafter, hidden: ?[]const f32, token: u32, pos: usize, i: usize) !u32 {
         const m = self.mtp;
-        if (!self.conf_on or i >= self.conf.len) return m.draftNext(hidden, token, pos);
-        const lg = try m.draftLogits(hidden, token, pos);
+        const want_conf = self.conf_on and i < self.conf.len;
+        if (hidden == null and m.chainOn()) {
+            const r = try m.draftChain(token, pos, want_conf);
+            if (want_conf) {
+                self.conf[i] = topProb(r.logits.?, r.index);
+                self.n_conf = i + 1;
+            }
+            return r.id;
+        }
+        const h = hidden.?;
+        if (!want_conf) return m.draftNext(h, token, pos);
+        const lg = try m.draftLogits(h, token, pos);
         const j = sampler.argmax(lg);
         self.conf[i] = topProb(lg, j);
         self.n_conf = i + 1;
@@ -573,13 +618,15 @@ pub const MtpDrafter = struct {
         self.sib_n = 0;
         var n: usize = 0;
         while (n < out.len) : (n += 1) {
-            const tok = self.next(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
+            const chained = n > 0 and m.chainOn();
+            const h: ?[]const f32 = if (n == 0) self.hidden else if (chained) null else m.hidden() catch break;
+            const tok = self.next(h, if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
             self.fed = true;
             if (n == 0 and self.sib_len > 0) if (self.runnerUp(tok)) |t| {
                 self.sib[0] = t;
                 self.sib_n = 1;
                 self.sib_at = history.len;
-                @memcpy(self.sib_hidden, m.hidden());
+                if (m.hidden()) |hh| @memcpy(self.sib_hidden, hh) else |_| self.sib_n = 0;
             };
             if (self.min_p > 0 and n < self.n_conf) {
                 path *= self.conf[n];
@@ -591,7 +638,7 @@ pub const MtpDrafter = struct {
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
         if (self.sib_n > 0 and self.sib_len > 1) { // the sibling's own chain, then cut back
             while (self.sib_n < @min(self.sib_len, self.sib.len)) : (self.sib_n += 1) {
-                const h = if (self.sib_n == 1) self.sib_hidden else m.hidden();
+                const h = if (self.sib_n == 1) self.sib_hidden else (m.hidden() catch break);
                 self.sib[self.sib_n] = m.draftNext(h, self.sib[self.sib_n - 1], pos + self.sib_n) catch break;
             }
             m.truncate(pos + 1) catch unreachable;
@@ -650,6 +697,7 @@ pub const MtpDrafter = struct {
 };
 
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const Mtp = @import("mtp.zig").Mtp;
 const sampler = @import("../tok/sampler.zig");
 

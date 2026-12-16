@@ -114,6 +114,10 @@ pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
 /// The last run's GPU-routed layers and, of them, those with every expert cached (xroute.zig).
 pub var last_xr: [2]u64 = .{ 0, 0 };
 pub var last_xr_made = false;
+/// The last run's host round trips (Gpu.trips: upload-launch-download-wait).
+pub var last_trips: u64 = 0;
+/// The last run's misses whose expert ran from mapped host memory (xroute.loop).
+pub var last_host_misses: u64 = 0;
 pub var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
@@ -128,7 +132,13 @@ pub fn tokens() [n_tok]u32 {
 /// Every position's logits from a fresh state (and a fresh device step with `slots` cache
 /// slots a layer, 0 for none, when gpu is set).
 pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
+    return runN(w, gpu, pool, slots, stats, n_tok);
+}
+
+/// run over the first n of tokens(), with the host round trips in last_trips.
+pub fn runN(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64, n: usize) ![]f32 {
     const gpa = testing.allocator;
+    const trips0 = if (gpu) |g| g.trips else 0;
     const m = &w.model;
     const V = m.cfg.vocab_size;
     var st = try qwen4.State.init(gpa, m);
@@ -153,11 +163,11 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         if (resident_mask != 0) {
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
         if (all_resident) {
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-            for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
         if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
             x.rot = try @import("xrot.zig").XRot.init(gpa, g, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;
@@ -165,15 +175,18 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         try d.push(&st);
         st.dev = d;
     }
-    const out = try gpa.alloc(f32, n_tok * V);
+    const out = try gpa.alloc(f32, n * V);
     errdefer gpa.free(out);
-    for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    const toks = tokens();
+    for (toks[0..n], 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    last_trips = if (gpu) |g| g.trips - trips0 else 0;
     if (dev) |d| if (d.dfr) |f| {
         last_dfr = .{ f.kicked, f.landed, f.wrong };
     };
     if (dev) |d| if (stats) |s| {
         s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
+    last_host_misses = if (dev) |d| if (d.xr) |r| r.misses else 0 else 0;
     last_xr = if (dev) |d| if (d.xr) |r| .{ r.routed, r.all_hit } else .{ 0, 0 } else .{ 0, 0 };
     last_xr_made = if (dev) |d| d.xr != null else false;
     return out;
@@ -282,6 +295,32 @@ test "decode on the CPU is the same with one thread or several, bit for bit" {
     }
 }
 
+test "decode on the CPU gives the same logits with every kernel table, bit for bit" {
+    const gpa = testing.allocator;
+    const kern = @import("../cpu/kern.zig");
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const prev = kern.active();
+    defer kern.use(prev);
+    kern.use(&kern.scalar);
+    const want = try run(&w, null, null, 0, null); // the oracles, one expert a task
+    defer gpa.free(want);
+    // 4 threads: top_k 3 runs as 3 row parts an expert (moe.defaultParts)
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    var buf: [5]*const kern.Table = undefined;
+    for (kern.available(&buf)) |k| {
+        kern.use(k);
+        const got = try run(&w, null, pool, 0, null);
+        defer gpa.free(got);
+        sameBits(want, got) catch |e| {
+            std.debug.print("table {s}\n", .{@tagName(k.isa)});
+            return e;
+        };
+    }
+}
+
 /// Mean KL(p || q) over the positions, and the worst logit difference relative to 1 + |p|.
 pub fn gap(p: []const f32, q: []const f32) [2]f64 {
     const kld = @import("kld.zig");
@@ -300,6 +339,7 @@ test "with cached experts decode is no further from the original experts than wi
     try w.init();
     defer w.deinit();
     bf16_experts = true; // the original weights: what both expert paths approximate
+    defer bf16_experts = false;
     const truth = try run(&w, null, null, 0, null);
     bf16_experts = false;
     defer gpa.free(truth);
@@ -340,6 +380,7 @@ fn residentGaps(seed: ?u64) ![2]f64 {
     const every = try ev;
     defer gpa.free(every);
     all_resident = true;
+    defer all_resident = false;
     const res = run(&w, gpu, null, 0, null);
     all_resident = false;
     const r = try res;
@@ -373,6 +414,7 @@ test "resident layers routed on the GPU decode exactly as when routed on the CPU
     const g = try run(&w, gpu, null, 0, null);
     defer gpa.free(g);
     qwen4.devstep.cpu_route = true;
+    defer qwen4.devstep.cpu_route = false;
     const h = run(&w, gpu, null, 0, null);
     qwen4.devstep.cpu_route = false;
     const cpu = try h;
@@ -405,6 +447,7 @@ test "a mixed-format file on the GPU: cached and resident layers stay as close a
     _ = try bpx.fillPlan(gpa, null, &w.model, null, null, &l.plan, false, &sink, null);
     try bpx.attach(&w.model, bytes);
     bf16_experts = true;
+    defer bf16_experts = false;
     const truth = try run(&w, null, null, 0, null);
     bf16_experts = false;
     defer gpa.free(truth);
@@ -414,6 +457,7 @@ test "a mixed-format file on the GPU: cached and resident layers stay as close a
     const every = try run(&w, gpu, null, 8, null);
     defer gpa.free(every);
     all_resident = true;
+    defer all_resident = false;
     const res = try run(&w, gpu, null, 0, null);
     all_resident = false;
     defer gpa.free(res);

@@ -2,6 +2,8 @@
 //! stderr in the middle of the live line. In the interactive chat stderr goes to a file
 //! instead; each new line, once, is shown dim above the prompt (`flush`).
 const std = @import("std");
+const libc = @import("../../sys/pc.zig").c;
+const win = @import("builtin").os.tag == .windows;
 
 pub const Capture = struct {
     fd: c_int = -1,
@@ -12,13 +14,14 @@ pub const Capture = struct {
     shown: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     pub fn start(c: *Capture, path: [:0]const u8) void {
+        if (win) return; // dup2'ing stderr under the CRT is not it (chat's caller knows)
         if (c.fd >= 0) return;
-        const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        const fd = libc.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(libc.mode_t, 0o600));
         if (fd < 0) return;
-        const saved = std.c.dup(2);
-        if (saved < 0 or std.c.dup2(fd, 2) < 0) {
-            _ = std.c.close(fd);
-            if (saved >= 0) _ = std.c.close(saved);
+        const saved = libc.dup(2);
+        if (saved < 0 or libc.dup2(fd, 2) < 0) {
+            _ = libc.close(fd);
+            if (saved >= 0) _ = libc.close(saved);
             return;
         }
         c.fd = fd;
@@ -29,9 +32,9 @@ pub const Capture = struct {
     /// stderr back where it was; the file stays (the owner may read it).
     pub fn stop(c: *Capture, gpa: std.mem.Allocator) void {
         if (c.fd >= 0) {
-            _ = std.c.dup2(c.saved, 2);
-            _ = std.c.close(c.saved);
-            _ = std.c.close(c.fd);
+            _ = libc.dup2(c.saved, 2);
+            _ = libc.close(c.saved);
+            _ = libc.close(c.fd);
             c.fd = -1;
             c.saved = -1;
         }
@@ -46,7 +49,7 @@ pub const Capture = struct {
         var carry: [512]u8 = undefined;
         var cn: usize = 0;
         while (true) {
-            const n = std.c.pread(c.fd, &buf, buf.len, @intCast(c.seen));
+            const n = libc.pread(c.fd, &buf, buf.len, @intCast(c.seen));
             if (n <= 0) break;
             const got: usize = @intCast(n);
             c.seen += got;
@@ -87,10 +90,10 @@ test "stderr lines are captured, shown once, and stderr comes back" {
     const gpa = std.testing.allocator;
     var c: Capture = .{};
     var pb: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&pb, "/tmp/zn_diag_test_{d}.log", .{std.c.getpid()}, 0);
+    const path = try std.fmt.bufPrintSentinel(&pb, "/tmp/zn_diag_test_{d}.log", .{libc.getpid()}, 0);
     c.start(path);
     if (c.fd < 0) return error.SkipZigTest;
-    defer _ = std.c.unlink(path);
+    defer _ = libc.unlink(path);
     defer if (c.fd >= 0) c.stop(gpa);
     std.debug.print("prefill experts on the GPU: 256 of 256\n", .{});
     std.debug.print("prefill experts on the GPU: 256 of 256\n", .{});

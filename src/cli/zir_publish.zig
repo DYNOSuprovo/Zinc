@@ -48,7 +48,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, a, "--yes")) yes = true else if (std.mem.eql(u8, a, "--private")) private = true else if ((std.mem.eql(u8, a, "--repo") or std.mem.eql(u8, a, "--variant")) and i + 1 < args.len) {
             i += 1;
             if (a[2] == 'r') repo = args[i] else variant = args[i];
-        } else if (dir == null and !std.mem.startsWith(u8, a, "--")) dir = a else return usage(out);
+        } else if (dir == null and !std.mem.startsWith(u8, a, "--")) dir = a else return badFlag(out, a);
     }
     const r = repo orelse return usage(out);
     const d = dir orelse return usage(out);
@@ -123,4 +123,8 @@ fn usage(out: *std.Io.Writer) !u8 {
     try out.writeAll("usage: zn zir publish --repo OWNER/NAME [--variant NAME] [--private] [--yes] DIR\n");
     try out.flush();
     return @backingInt(ExitCode.usage);
+}
+
+fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    return @import("cli_io.zig").badFlag(out, "zir publish", flag, "usage: zn zir publish --repo OWNER/NAME [--variant NAME] [--private] [--yes] DIR\n");
 }

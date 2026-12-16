@@ -19,6 +19,8 @@
 		variant?: 'default' | 'divider';
 		collapsible?: boolean;
 		flushBody?: boolean;
+		/** Thinking/tool blocks only: the gentler ~150 ms height + opacity open/close. */
+		gentle?: boolean;
 		/** Shown at the end of the header row, before the chevron. */
 		trailing?: Snippet;
 		/** Shown right after the title, e.g. a live timer. */
@@ -33,6 +35,7 @@
 		class: className = '',
 		collapsible = true,
 		flushBody = false,
+		gentle = false,
 		icon: IconComponent,
 		iconClass = ICON_CLASS_DEFAULT,
 		iconUrl = null,
@@ -185,7 +188,7 @@
 	{#if collapsible}
 		<!-- The body unmounts once the collapse is over, so a closed block costs
 		     nothing while tokens stream past it. -->
-		<Collapsible.Content>
+		<Collapsible.Content {gentle}>
 			<div class="pl-1.5 grid min-w-0" style="min-height: var(--min-message-height);">
 				<div
 					class={cn('min-w-0 pb-2 my-2', !flushBody && 'border-l border-muted-foreground/20 pl-4')}

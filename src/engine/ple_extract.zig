@@ -4,6 +4,7 @@
 //! boundary) resumes there.
 //! On btrfs the file is marked not to compress (FS_NOCOMP_FL, `chattr +m`).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const linux = std.os.linux;
 const shutdown = @import("../sys/shutdown.zig");
 const os = @import("../sys/os.zig");
@@ -86,7 +87,7 @@ pub fn headerFor(src: Src, fp: u64, codec: ?rowq.Codec, hot: []const u32) pf.Hea
 /// Rows already done in fd, a stopped run of the same file `want`; 0 if none.
 pub fn resumeAt(fd: std.posix.fd_t, want: pf.Header) usize {
     var b: [@sizeOf(pf.Header)]u8 = undefined;
-    if (std.c.pread(fd, &b, b.len, 0) != b.len) return 0;
+    if (libc.pread(fd, &b, b.len, 0) != b.len) return 0;
     const h = pf.read(&b) orelse return 0;
     if (!h.sameRows(want) or h.n_hot != want.n_hot or h.hot_hash != want.hot_hash or h.pending == 0) return 0;
     return @intCast(h.pending - 1);
@@ -174,7 +175,7 @@ const Job = struct {
 fn writeAll(fd: std.posix.fd_t, bytes: []const u8, at: usize) !void {
     var off: usize = 0;
     while (off < bytes.len) {
-        const r = std.c.pwrite(fd, bytes[off..].ptr, bytes.len - off, @intCast(at + off));
+        const r = libc.pwrite(fd, bytes[off..].ptr, bytes.len - off, @intCast(at + off));
         if (r <= 0) return error.WriteFailed;
         off += @intCast(r);
     }
@@ -189,7 +190,7 @@ fn putHeader(fd: std.posix.fd_t, h: pf.Header, pending: u64) !void {
 }
 
 fn sync(fd: std.posix.fd_t) !void {
-    if (if (os.linux) linux.errno(linux.fdatasync(fd)) != .SUCCESS else std.c.fsync(fd) != 0) return error.WriteFailed;
+    if (if (os.linux) linux.errno(linux.fdatasync(fd)) != .SUCCESS else libc.fsync(fd) != 0) return error.WriteFailed;
 }
 
 /// Write the first `rows` rows of src to fd as header h says (headerFor), from row
@@ -236,7 +237,7 @@ pub fn write(src: Src, h: pf.Header, fd: std.posix.fd_t, rows: usize, o: Opts) !
             if (o.progress) |f| f(@min(rows, mark * per_chunk));
         }
         if (all_out) break;
-        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+        _ = libc.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
     }
     for (ts) |t| if (t) |th| th.join();
     if (j.failed.load(.monotonic)) return error.WriteFailed;

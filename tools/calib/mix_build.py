@@ -1,26 +1,49 @@
 #!/usr/bin/env python3
 """Build the balanced calibration mix from the files mix_fetch.py downloaded.
-usage: mix_build.py SRCDIR TOKENIZER_JSON OUTDIR     (needs the `tokenizers` package)
-Writes OUTDIR/{prose,chat,code,math,tools,multi}.txt and OUTDIR/manifest.tsv, one row per
-segment. Each file rotates its sub-types, so any prefix of it is mixed (zn quant keeps the
-first tokens of each --text file)."""
-import json, os, re, sys
+usage: mix_build.py SRCDIR TOKENIZER_JSON OUTDIR [--tokens N] [--targets FMT]
+Writes OUTDIR/{prose,chat,code,math,tools,multi}.txt, OUTDIR/manifest.tsv (one row per
+segment: category, kind, source, license, url, tokens, sha256 of the source file) and
+OUTDIR/MANIFEST.md. Each file rotates its sub-types, so any prefix of it is mixed
+(zn quant keeps the first tokens of each --text file). --tokens scales the per-file
+targets proportionally (default 131072, the measured winner; docs/04). The corpus is
+downloaded on demand by mix_fetch.py and not kept in git past the 40K-token seed."""
+import argparse, hashlib, json, os, re, sys
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mixfmt import SYS, conv, preamble, call_xml
 
-src, tokjson, out = sys.argv[1:4]
+ap = argparse.ArgumentParser()
+ap.add_argument("src")
+ap.add_argument("tokjson")
+ap.add_argument("out")
+ap.add_argument("--tokens", type=int, default=131072)
+ap.add_argument("--targets", default="prose:3,chat:3,code:4,math:2,tools:2,multi:1",
+                help="category:weight shares of --tokens (comma list)")
+args = ap.parse_args()
+src, tokjson, out = args.src, args.tokjson, args.out
 tk = Tokenizer.from_file(tokjson)
 meta = {r["path"]: r for r in json.load(open(os.path.join(src, "src.json")))}
 ntok = lambda s: len(tk.encode(s).ids)
-TARGET = {"prose": 8000, "chat": 8000, "code": 10000, "math": 5000, "tools": 5000, "multi": 3200}
-rows = []  # (category, kind, source path, license, url, tokens)
+weights = dict(kv.split(":") for kv in args.targets.split(","))
+wsum = sum(int(w) for w in weights.values())
+TARGET = {c: int(args.tokens * int(w) / wsum) for c, w in weights.items()}
+rows = []  # (category, kind, source path, license, url, tokens, sha256)
+hashes = {}
+
+
+def sha(p):
+    if p not in hashes:
+        try:
+            hashes[p] = hashlib.sha256(open(os.path.join(src, p), "rb").read()).hexdigest()
+        except OSError:
+            hashes[p] = ""
+    return hashes[p]
 
 
 def seg(cat, kind, path, text):
     m = meta.get(path, {"license": "", "url": ""})
-    rows.append((cat, kind, path, m["license"], m["url"], ntok(text)))
+    rows.append((cat, kind, path, m["license"], m["url"], ntok(text), sha(path)))
 
 
 def rd(p):
@@ -137,7 +160,7 @@ write("chat", chat, sep="\n")
 math, trace = [], []
 for p in files("math"):
     for r in json.load(open(os.path.join(src, p))):
-        if p.endswith("openr1.json"):
+        if "openr1" in p:
             g = [x for x, ok in zip(r["generations"], r["correctness_math_verify"]) if ok and x.count("</think>") == 1]
             if not g or ntok(g[0]) > 3000:
                 continue
@@ -179,20 +202,30 @@ def glaive(r):
 
 
 tl = []
-for r in json.load(open(os.path.join(src, "tools/glaive.json"))):
-    try:
-        c = glaive(r)
-    except Exception:
-        c = None
-    if c and ntok(c) < 900:
-        tl.append(("glaive", "tools/glaive.json", c))
+for gp in files("tools"):
+    for r in json.load(open(os.path.join(src, gp))):
+        try:
+            c = glaive(r)
+        except Exception:
+            c = None
+        if c and ntok(c) < 900:
+            tl.append(("glaive", gp, c))
 write("tools", tl, sep="\n")
 
 with open(os.path.join(out, "manifest.tsv"), "w") as f:
-    f.write("category\tkind\tsource\tlicense\turl\ttokens\n")
+    f.write("category\tkind\tsource\tlicense\turl\ttokens\tsha256\n")
     for r in rows:
         f.write("\t".join(map(str, r)) + "\n")
 tot = {}
 for r in rows:
     tot[r[0]] = tot.get(r[0], 0) + r[5]
+lics = sorted({r[3] for r in rows if r[3]})
+with open(os.path.join(out, "MANIFEST.md"), "w") as f:
+    f.write("# Balanced calibration mix\n\n")
+    f.write(f"Built by mix_fetch.py + mix_build.py --tokens {args.tokens} "
+            f"(targets {args.targets}). Tokens: {sum(tot.values())} "
+            f"({', '.join(f'{k} {v}' for k, v in sorted(tot.items()))}).\n")
+    f.write(f"Licenses: {'; '.join(lics)}. Per-segment sources, licenses, URLs and "
+            "source sha256 in manifest.tsv. Held-out KL sources are not used "
+            "(mix_check.py is the 13-gram check).\n")
 print(tot, sum(tot.values()))

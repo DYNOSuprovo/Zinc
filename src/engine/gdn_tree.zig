@@ -87,17 +87,21 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     var tw = tree;
     var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn, &tw };
     try d.gpu.launch(kt[0], Dev.grid(cd), .{ 256, 1, 1 }, 0, &p1);
-    // the q/k norms as gdnRun's
+    // the q/k norms as gdnRun's: an inline copy rounds differently than k_l2norm_n
+    // on some targets (sm_61 clang) and a commit must match the pass to the bit
+    if (!inRegs(c) or hal.metal or !hal.vulkan()) {
+        var dku: u32 = @intCast(dk);
+        var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        var one: f32 = 1.0;
+        var nku: u32 = @intCast(nk);
+        const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
+        var kp = Dev.off(qkv, key_dim);
+        var pq = [_]?*anyopaque{ &qkvp, &dku, &qs, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
+        var pk = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
+    }
     var dku: u32 = @intCast(dk);
-    var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
-    var one: f32 = 1.0;
-    var nku: u32 = @intCast(nk);
-    const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
-    var kp = Dev.off(qkv, key_dim);
-    var pq = [_]?*anyopaque{ &qkvp, &dku, &qs, &nku, &cdu };
-    try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
-    var pk = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
-    try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
     var s = gd.s;
     var kd: u32 = @intCast(key_dim);
     var zz = zp;

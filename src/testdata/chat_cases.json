@@ -27,7 +27,7 @@
   "name": "openai_history_with_reasoning",
   "api": "openai",
   "request": "{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}, {\"role\": \"assistant\", \"reasoning_content\": \"  greet back \\n\", \"content\": \"\\n Hello!  \"}, {\"role\": \"user\", \"content\": \"More\"}]}",
-  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet back</think>Hello!<|im_end|>\n<|im_start|>user\nMore<|im_end|>\n<|im_start|>assistant\n<think>"
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>  greet back \n</think>\n Hello!  <|im_end|>\n<|im_start|>user\nMore<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
   "name": "openai_injection_is_data",

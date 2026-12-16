@@ -14,6 +14,7 @@ const engine = @import("../engine/model.zig");
 const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
 const shutdown = @import("../sys/shutdown.zig");
+const max_streams = @import("../engine/batch_dev.zig").max_streams;
 
 /// What every slot's Session gets (serve's settings).
 pub const Settings = struct {
@@ -74,6 +75,7 @@ pub const Slots = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, model: *const engine.Model, settings: Settings, n: usize, budget: usize) !Slots {
+        if (n > max_streams) return error.TooManySessions; // the rounds' stack arrays hold max_streams
         const sessions = try gpa.alloc(?Session, @max(1, n));
         errdefer gpa.free(sessions);
         @memset(sessions, null);
@@ -104,6 +106,52 @@ pub const Slots = struct {
     /// pick's slot index, marked busy until release (error.AllBusy: none free).
     pub fn pickIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
         return self.pickWith(prompt, images, false);
+    }
+
+    /// A free slot's index for streaming prefill: longest-prefix free slot, or a
+    /// never-used one; error.AllBusy when every slot is busy. Never evicts,
+    /// never waits: the caller refuses the stream instead (item 2's release
+    /// pairs with this take in agent.zig's doneHeld).
+    pub fn pickFreeIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
+        if (self.hook) |h| h.enter(h.ctx);
+        errdefer if (self.hook) |h| h.leave(h.ctx);
+        var best: ?usize = null;
+        var best_len: usize = 0;
+        var free: ?usize = null;
+        for (self.sessions, 0..) |*s, i| {
+            if (self.busy[i]) continue;
+            const x = &(s.* orelse {
+                if (free == null) free = i;
+                continue;
+            });
+            const h = prefixLen(x.history.items, prompt);
+            const p = prefixLen(x.snap_tokens.items, prompt);
+            const spans = x.st.spans.items.len;
+            const snap_spans = if (x.snap) |sn| @min(sn.spans_len, spans) else 0;
+            const n = @max(
+                if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
+                if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
+            );
+            if (n > best_len) {
+                best_len = n;
+                best = i;
+            }
+        }
+        const i = best orelse free orelse return error.AllBusy;
+        if (self.sessions[i] == null) self.sessions[i] = try self.make();
+        self.clock += 1;
+        self.take();
+        self.busy[i] = true;
+        self.stats[i].used = self.clock;
+        self.lock.unlock();
+        const s = &self.sessions[i].?;
+        const per_token = perConversation(self.model, 1) - perConversation(self.model, 0);
+        const snap_state = if (s.snap == null) stateBytes(s) else 0;
+        self.enforce(i, (prompt.len - best_len) * per_token + snap_state, prompt.len);
+        s.images = images;
+        return i;
     }
 
     /// pickIndex for a draft (speculative prefill): never evicts, never goes over the
@@ -141,7 +189,14 @@ pub const Slots = struct {
                 if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
                 if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
             );
-            if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
+            if (n == 0 and !spec) { // no exact extension: the slot sharing the longest common
+                // prefix (a rewritten early turn) still wins over a free one, so the
+                // periodic prefix cache can restore that shared part instead of
+                // re-prefilling it; drafts keep their home-slot rule below
+                const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
+                if (l > 0 and imagesMatch(x, images, l, spans) and (x.snap == null or imagesMatch(x, images, l, snap_spans)))
+                    n = l;
+            } else if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
                 const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
                 if (l > 0) n = l;
             }
@@ -152,7 +207,24 @@ pub const Slots = struct {
             if (lru == null or self.stats[i].used < self.stats[lru.?].used) lru = i;
         }
         if (spec and best == null and free == null) return error.NoRoom; // no one's slot to take
-        const i = best orelse free orelse lru orelse return error.AllBusy;
+        // a diverged prompt's LCP pick only stands as best when this request would
+        // otherwise evict: with a free slot to take, the free slot wins and the
+        // shared part comes from the prefix cache either way
+        const lcp_only = !spec and best != null and best_len < prompt.len and
+            !extendsExact(self.sessions[best.?].?.history.items, prompt) and
+            !extendsExact(self.sessions[best.?].?.snap_tokens.items, prompt);
+        // Under a tight budget the LCP slot must not stand either: enforce() would
+        // evict a second (LRU) conversation to make this one's room, so the LRU
+        // victim is taken instead, exactly as before this pick existed.
+        const per0 = if (lcp_only) perConversation(self.model, 1) - perConversation(self.model, 0) else 0;
+        const snap0 = if (lcp_only) (if (self.sessions[best.?]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 0) else 0;
+        const tight = lcp_only and free == null and self.usedBytes() +| (prompt.len - best_len) * per0 +| snap0 > self.budget;
+        const i = if (lcp_only and free != null)
+            free.?
+        else if (tight and lru != null)
+            lru.?
+        else
+            best orelse free orelse lru orelse return error.AllBusy;
         if (spec) { // room for the prefill without evicting anyone, in budget and in RAM
             const per = perConversation(self.model, 1) - perConversation(self.model, 0);
             const snap = if (self.sessions[i]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 2 * recurrentBytes(self.model);
@@ -171,7 +243,7 @@ pub const Slots = struct {
         // room for the prefill: KV of the tokens to feed, the snapshot's state copy if new
         const per_token = perConversation(self.model, 1) - perConversation(self.model, 0);
         const snap_state = if (s.snap == null) stateBytes(s) else 0;
-        self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
+        self.enforce(i, (prompt.len - best_len) * per_token + snap_state, prompt.len);
         s.images = images;
         return i;
     }
@@ -188,7 +260,7 @@ pub const Slots = struct {
         self.take();
         self.busy[i] = false;
         self.lock.unlock();
-        self.enforce(i, 0);
+        self.enforce(i, 0, self.stats[i].tokens);
         if (self.hook) |h| h.leave(h.ctx);
     }
 
@@ -202,7 +274,7 @@ pub const Slots = struct {
         for (self.sessions, 0..) |s, i| {
             if (s != null and (mru == null or self.stats[i].used > self.stats[mru.?].used)) mru = i;
         }
-        self.enforce(self.active orelse mru orelse return, 0);
+        self.enforce(self.active orelse mru orelse return, 0, null); // a lowered budget: no exception
     }
 
     fn make(self: *Slots) !Session {
@@ -232,6 +304,14 @@ pub const Slots = struct {
         defer self.lock.unlock();
         const st = &self.stats[i];
         st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .used_ns = nowNs(), .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
+    }
+
+    /// Evict slot i, not being served (saved first, as every eviction): the scheduler's
+    /// room for a request (kv_share.zig). false: busy or empty.
+    pub fn dropIdle(self: *Slots, i: usize) bool {
+        if (self.sessions[i] == null or self.processing(i)) return false;
+        self.evict(i);
+        return true;
     }
 
     fn evict(self: *Slots, i: usize) void {
@@ -304,18 +384,49 @@ pub const Slots = struct {
         return n;
     }
 
+    /// Room for `extra` more bytes on slot `keep` (a reply growing): idle conversations go
+    /// first, as for a prompt (pick), with enforce's side-request exception (`keep_tokens`:
+    /// the slot's history now, as release() judges it). The bytes left under the budget after.
+    pub fn makeRoom(self: *Slots, keep: usize, extra: usize, keep_tokens: ?usize) usize {
+        self.enforce(keep, extra, keep_tokens);
+        return self.budget -| self.usedBytes();
+    }
+
     /// Evict least recently used slots other than `keep` while they and `extra` bytes to
-    /// come are over budget.
-    fn enforce(self: *Slots, keep: usize, extra: usize) void {
+    /// come are over budget. One exception, for side requests (title, summary, classifier
+    /// between an agent's turns): while the serving slot is short, short idle slots go
+    /// first, and when the only idle slot left is one long conversation the newcomer's
+    /// small overage stands instead of evicting it. The budget is re-enforced on every
+    /// later release; a long newcomer, and a lowered budget, evict least recently used.
+    /// `keep_tokens`: the serving slot's whole history once this request is in (the
+    /// prompt at pick, the recorded history at release); null: no exception.
+    fn enforce(self: *Slots, keep: usize, extra: usize, keep_tokens: ?usize) void {
+        const side = if (keep_tokens) |kt| kt < side_keep_min_tokens else false;
         while (self.usedBytes() +| extra > self.budget) {
             var victim: ?usize = null;
+            var short: ?usize = null;
+            var idle: usize = 0;
             for (self.sessions, 0..) |s, i| {
                 if (s == null or i == keep or self.busy[i]) continue;
+                idle += 1;
                 if (victim == null or self.stats[i].used < self.stats[victim.?].used) victim = i;
+                if (self.stats[i].tokens < side_keep_min_tokens and (short == null or self.stats[i].used < self.stats[short.?].used)) short = i;
             }
-            self.evict(victim orelse return);
+            const v = victim orelse return;
+            if (side) {
+                if (short) |sv| {
+                    self.evict(sv);
+                    continue;
+                }
+                if (idle == 1) return; // only one long conversation left idle: it stays
+            }
+            self.evict(v);
         }
     }
+
+    /// Tokens at or above which a conversation counts as long (a side request's
+    /// whole prompt is far below this; a real conversation passes it quickly).
+    const side_keep_min_tokens: usize = 256;
 
     fn take(self: *Slots) void {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
@@ -366,6 +477,11 @@ fn imagesMatch(s: *const Session, images: []const Image, upto: usize, spans: usi
 }
 
 /// prefix.len if it starts prompt (an exact retry included), else 0.
+/// Whether saved `prefix` is a prefix of `prompt` (an exact extension or retry).
+fn extendsExact(prefix: []const u32, prompt: []const u32) bool {
+    return prefix.len > 0 and prefix.len <= prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
+}
+
 fn prefixLen(prefix: []const u32, prompt: []const u32) usize {
     if (prefix.len == 0 or prefix.len > prompt.len) return 0;
     return if (std.mem.eql(u32, prefix, prompt[0..prefix.len])) prefix.len else 0;
@@ -426,8 +542,11 @@ pub fn knownRam(io: std.Io) ?u64 {
     return if (r == std.math.maxInt(usize)) null else r;
 }
 
-/// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be).
+/// Available RAM in bytes (Windows/macOS via os.macMem, Linux via /proc/meminfo; unknown: maxInt).
 pub fn availableRam(io: std.Io) usize {
+    if (@import("../sys/os.zig").macMem()) |m| {
+        return @as(usize, @intCast(@min(m.avail, std.math.maxInt(usize)))) -| @import("../engine/warm.zig").pendingBytes();
+    }
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return std.math.maxInt(usize);
     var lines = std.mem.splitScalar(u8, raw, '\n');

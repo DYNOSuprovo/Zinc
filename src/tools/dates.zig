@@ -1,6 +1,7 @@
 //! Dates as pages write them -> YYYY-MM-DD: ISO and slashed forms, "Dec 8, 2026",
 //! "7th December 2026", RFC 822, epoch seconds or milliseconds.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 const months = [_][]const u8{ "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec" };
 
@@ -13,8 +14,8 @@ pub fn norm(a: std.mem.Allocator, raw: []const u8) ?[]const u8 {
 
 /// Today (UTC) as YYYY-MM-DD.
 pub fn today(buf: *[10]u8) []const u8 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(.REALTIME, &ts);
     const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(ts.sec) };
     const yd = es.getEpochDay().calculateYearDay();
     const md = yd.calculateMonthDay();

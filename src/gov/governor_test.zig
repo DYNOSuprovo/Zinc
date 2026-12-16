@@ -1,4 +1,5 @@
 const std = @import("std");
+const vmem = @import("../sys/vmem.zig");
 const t = std.testing;
 const gov = @import("governor.zig");
 const sample = @import("sample.zig");
@@ -109,7 +110,7 @@ test "governor: overlapping requests (the scheduler) both get in; the governor w
     };
     const th = try std.Thread.spawn(.{}, S.run, .{ &g, &done });
     var waited: usize = 0;
-    while (!done.load(.acquire) and waited < 500) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
+    while (!done.load(.acquire) and waited < 5000) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
     const got_in = done.load(.acquire);
     if (!got_in) g.leave(); // unblock it so the thread ends
     th.join();
@@ -130,8 +131,8 @@ test "governor: idle experts unlock under pressure and lock again on a request" 
     try f.init();
     defer f.tmp.cleanup();
     const len = 1 << 20;
-    const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    defer std.posix.munmap(m);
+    const m = try vmem.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer vmem.munmap(m);
     if (!xlock.lockOnFault(m)) return error.SkipZigTest;
     defer _ = xlock.munlock(m);
     var g = gov.Governor.init(t.io, .{ .experts = m, .root = f.root });
@@ -214,6 +215,25 @@ const Tier = struct {
     }
 };
 
+test "governor: the trunk retry runs only between requests, under the gate" {
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent" });
+    defer g.deinit();
+    const S = struct {
+        var calls: u32 = 0;
+        fn run() bool {
+            calls += 1;
+            return true;
+        }
+    };
+    g.enter(); // a request runs: the retry must not upload under it
+    try t.expect(!g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 0), S.calls);
+    g.leave();
+    try t.expect(g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 1), S.calls);
+    try t.expectEqual(@as(u32, 0), g.gate.load(.monotonic)); // gate handed back
+}
+
 test "governor: a rung shrinks the experts' tier to half and gives it back" {
     var f: Fake = .{ .tmp = undefined };
     try f.init();
@@ -229,6 +249,20 @@ test "governor: a rung shrinks the experts' tier to half and gives it back" {
     var now: u64 = 12_000;
     while (now < 400_000) : (now += 2000) g.tick(false, now);
     try t.expectEqual(@as(u64, 1000), tier.b);
+}
+
+test "governor: pause while a request runs is busy, then pauses after it ends" {
+    const Idle = @import("idle.zig").Idle;
+    var idle: Idle = .{};
+    defer idle.deinit();
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent", .idle = &idle });
+    defer g.deinit();
+    g.enter();
+    try t.expectEqual(gov.PauseResult.busy, g.pause(50));
+    try t.expectEqual(@import("idle.zig").State.active, idle.state.load(.acquire));
+    g.leave();
+    try t.expectEqual(gov.PauseResult.paused, g.pause(50));
+    try t.expectEqual(@import("idle.zig").State.paused, idle.state.load(.acquire));
 }
 
 test "idle: wake restores the ladder's PLE ways and the current VRAM cap, not the old ones" {

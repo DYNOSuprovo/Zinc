@@ -44,6 +44,7 @@ pub const Config = struct {
     ple_conv_kernel: usize,
     ngram_size: usize,
     heads_per_ngram: usize,
+    max_pos: usize = 0, // max_position_embeddings (0: not given): positions past it are untrained
 
     pub fn numLayers(self: *const Config) usize {
         return self.layer_kinds.len;
@@ -207,6 +208,9 @@ pub const Config = struct {
             cfg.ngram_size = try int(o, "ngram_size");
             cfg.heads_per_ngram = try int(o, "heads_per_ngram");
         }
+        if (o.get("max_position_embeddings")) |v| if (v == .integer and v.integer > 0) {
+            cfg.max_pos = @intCast(v.integer);
+        };
         try cfg.validate(o);
         return cfg;
     }
@@ -215,6 +219,26 @@ pub const Config = struct {
         const bad = Error.InvalidConfig;
         if (c.numLayers() == 0 or c.numLayers() > xl.max_layers) return bad;
         if (c.num_experts > xl.max_experts) return bad;
+        // CPU kernels hold fixed buffers indexed by these widths: moe.zig/bpx.zig [8192]
+        // activation rows (hidden and moe_inter), attn.zig attendGroup [16] head rows.
+        if (c.hidden_size > 8192 or c.moe_inter > 8192) return bad;
+        if (c.num_heads > 16 or c.num_kv_heads > 16 or c.head_dim > 256) return bad;
+        if (c.moe_inter == 0) {
+            diag.set("config.json: 'moe_intermediate_size' must be > 0", .{});
+            return bad;
+        }
+        if (c.shared_inter == 0) {
+            diag.set("config.json: 'shared_expert_intermediate_size' must be > 0", .{});
+            return bad;
+        }
+        if (!std.math.isFinite(c.rms_norm_eps) or !(c.rms_norm_eps > 0)) {
+            diag.set("config.json: 'rms_norm_eps' must be positive and finite", .{});
+            return bad;
+        }
+        if (!std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0)) {
+            diag.set("config.json: 'rope_theta' must be positive and finite", .{});
+            return bad;
+        }
         if (c.hidden_size == 0 or c.vocab_size == 0 or c.hc_count == 0 or c.hc_lowrank == 0) return bad;
         if (c.conv_kernel == 0 or c.num_k_heads == 0 or c.num_v_heads % c.num_k_heads != 0) return bad;
         if (c.k_head_dim == 0 or c.v_head_dim == 0) return bad;
@@ -232,7 +256,7 @@ pub const Config = struct {
             if (c.layer_kinds[id - 1] != .linear_attention) return bad;
         }
         if (c.ple_layer_ids.len > 0) {
-            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0) return bad;
+            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0 or c.ple_conv_kernel > 16) return bad; // ple.zig max_taps
             const heads = (c.ngram_size - 1) * c.heads_per_ngram;
             if (c.ple_embed_dim == 0 or c.ple_embed_dim % heads != 0) return bad;
         }
@@ -311,6 +335,24 @@ test "a config refused after its layer list frees what it allocated" {
     }
 }
 
+test "rope as the real config.json gives it: plain (no YaRN), theta 1e7, a quarter rotated, 1M positions" {
+    const a = std.testing.allocator;
+    // the tiny config carries the real model's rope_parameters and max_position_embeddings
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const real_rope = "\"mrope_interleaved\": true,\n      \"mrope_section\": [\n        11,\n        11,\n        10\n      ],\n      \"partial_rotary_factor\": 0.25,\n      \"rope_theta\": 10000000,\n      \"rope_type\": \"default\"";
+    try std.testing.expect(std.mem.indexOf(u8, tiny, real_rope) != null);
+    const c = try Config.parse(a, tiny);
+    defer a.free(c.layer_kinds);
+    defer a.free(c.ple_layer_ids);
+    try std.testing.expectEqual(@as(f64, 1e7), c.rope_theta);
+    try std.testing.expectEqual(c.head_dim / 4, c.rotary_dim);
+    try std.testing.expectEqual(@as(usize, 1 << 20), c.max_pos);
+    // a scaled rope would be computed wrong: refused
+    const yarn = try std.mem.replaceOwned(u8, a, tiny, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\"");
+    defer a.free(yarn);
+    try std.testing.expectError(Error.UnsupportedConfig, Config.parse(a, yarn));
+}
+
 test "config: an indexer wider than the CPU kernel's block is refused" {
     const a = std.testing.allocator;
     const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
@@ -333,4 +375,70 @@ test "config: more experts than the CPU router's tables hold are refused" {
     const bad = try std.mem.replaceOwned(u8, a, tiny, "\"num_experts\": 8", "\"num_experts\": 1025");
     defer a.free(bad);
     try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+}
+
+fn expectBadConfig(a: std.mem.Allocator, tiny: []const u8, from: []const u8, to: []const u8) !void {
+    const bad = try std.mem.replaceOwned(u8, a, tiny, from, to);
+    defer a.free(bad);
+    try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+}
+
+test "config: widths past the CPU kernels' fixed buffers are refused" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const ok = try Config.parse(a, tiny);
+    a.free(ok.layer_kinds);
+    a.free(ok.ple_layer_ids);
+    // moe.zig/bpx.zig hold [8192] activation rows in hidden / moe_inter
+    try expectBadConfig(a, tiny, "\"hidden_size\": 48", "\"hidden_size\": 8193");
+    try expectBadConfig(a, tiny, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 8193");
+    // attn.zig attendGroup: max_s/row/inv are [16], widened blocks are [16]V16 (head_dim/16)
+    try expectBadConfig(a, tiny, "\"num_attention_heads\": 4", "\"num_attention_heads\": 17");
+    try expectBadConfig(a, tiny, "\"num_key_value_heads\": 2", "\"num_key_value_heads\": 17");
+    try expectBadConfig(a, tiny, "\"head_dim\": 32", "\"head_dim\": 257");
+}
+
+test "config: zero moe/shared widths and bad eps/theta are refused by name" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const cases = [_][2][]const u8{
+        .{ "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 0" },
+        .{ "\"shared_expert_intermediate_size\": 24", "\"shared_expert_intermediate_size\": 0" },
+        .{ "\"rope_theta\": 10000000", "\"rope_theta\": 0" },
+        .{ "\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": -1" },
+    };
+    const names = [_][]const u8{ "moe_intermediate_size", "shared_expert_intermediate_size", "rope_theta", "rms_norm_eps" };
+    for (cases, names) |cs, name| {
+        const bad = try std.mem.replaceOwned(u8, a, tiny, cs[0], cs[1]);
+        defer a.free(bad);
+        try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+        try std.testing.expect(std.mem.indexOf(u8, diag.last, name) != null);
+    }
+}
+
+test "config: the real model's widths fit the CPU kernels' fixed buffers" {
+    // descr.zig qwen4_35b_a3b, the only real checkpoint's shapes (40 layers: xl.max_layers is 256)
+    const d = @import("descr.zig").qwen4_35b_a3b;
+    try std.testing.expect(d.hidden <= 8192);
+    try std.testing.expect(d.moe_inter <= 8192);
+    try std.testing.expect(d.q_heads <= 16 and d.kv_heads <= 16 and d.head_dim <= 256);
+    try std.testing.expect(@as(usize, 40) <= xl.max_layers);
+    // and a text_config carrying exactly those widths (tiny's layout) is accepted end to end
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const swaps = [_][2][]const u8{
+        .{ "\"hidden_size\": 48", "\"hidden_size\": 2048" },
+        .{ "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 512" },
+        .{ "\"num_attention_heads\": 4", "\"num_attention_heads\": 16" },
+        .{ "\"num_key_value_heads\": 2", "\"num_key_value_heads\": 2" },
+        .{ "\"head_dim\": 32", "\"head_dim\": 256" },
+        .{ "\"indexer_head_dim\": 16", "\"indexer_head_dim\": 128" }, // real width; rotary_dim must fit it
+    };
+    var txt = try aa.dupe(u8, tiny);
+    for (swaps) |s| txt = try std.mem.replaceOwned(u8, aa, txt, s[0], s[1]);
+    const cfg = try Config.parse(aa, txt);
+    try std.testing.expectEqual(@as(usize, d.hidden), cfg.hidden_size);
 }

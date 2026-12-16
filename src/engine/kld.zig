@@ -42,10 +42,17 @@ pub const Report = struct {
 
     /// One position: both models' logits and the token that actually came next.
     pub fn add(r: *Report, gpa: std.mem.Allocator, ref: []const f32, got: []const f32, next: u32) !void {
-        try r.kls.append(gpa, kl(ref, got));
+        _ = try r.addKl(gpa, ref, got, next);
+    }
+
+    /// `add`, returning this position's KL.
+    pub fn addKl(r: *Report, gpa: std.mem.Allocator, ref: []const f32, got: []const f32, next: u32) !f64 {
+        const v = kl(ref, got);
+        try r.kls.append(gpa, v);
         if (argmax(ref) == argmax(got)) r.top1_same += 1;
         r.nll_ref += nll(ref, next);
         r.nll_got += nll(got, next);
+        return v;
     }
 
     pub fn deinit(r: *Report, gpa: std.mem.Allocator) void {

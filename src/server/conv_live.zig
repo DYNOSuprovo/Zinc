@@ -1,6 +1,7 @@
 //! Turns in progress, one per conversation: the stop flag and everything streamed so far,
 //! which GET /zinc/conversations/:id/stream replays and then follows (a reload reattaches).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Live = struct {
     used: bool = false, // the slot is taken (a turn, or readers still on it)
@@ -8,6 +9,7 @@ pub const Live = struct {
     id: [64]u8 = undefined,
     len: usize = 0,
     stop: std.atomic.Value(bool) = .init(false),
+    answer_now: std.atomic.Value(bool) = .init(false),
     buf: std.ArrayList(u8) = .empty,
     readers: usize = 0,
 
@@ -39,6 +41,7 @@ pub fn claim(id: []const u8) ?*Live {
         l.len = id.len;
         @memcpy(l.id[0..id.len], id);
         l.stop.store(false, .release);
+        l.answer_now.store(false, .release);
         l.buf.clearRetainingCapacity();
         return l;
     };
@@ -72,6 +75,18 @@ pub fn stop(id: []const u8) bool {
     defer unlock();
     for (&lives) |*l| if (l.is(id) and l.running) {
         l.stop.store(true, .release);
+        return true;
+    };
+    return false;
+}
+
+/// POST /zinc/conversations/:id/answer-now: the turn stops thinking/tool use at the next
+/// safe point and answers with what it has; true when a turn was running.
+pub fn answerNow(id: []const u8) bool {
+    lock();
+    defer unlock();
+    for (&lives) |*l| if (l.is(id) and l.running) {
+        l.answer_now.store(true, .release);
         return true;
     };
     return false;
@@ -118,8 +133,8 @@ pub fn follow(id: []const u8, ctx: anytype, comptime write: fn (@TypeOf(ctx), []
         }
         if (over or @import("../sys/shutdown.zig").requested()) return true;
         if (n == 0) {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
+            var ts: libc.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
         }
     }
 }
@@ -135,8 +150,8 @@ test "live turns: one per conversation, replayed to a late reader" {
             return true;
         }
         fn late(l: *Live) void {
-            var ts: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
-            _ = std.c.nanosleep(&ts, null);
+            var ts: libc.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
             append(l, "data: two\n\n");
             finish(l);
         }
@@ -153,4 +168,8 @@ test "live turns: one per conversation, replayed to a late reader" {
     try std.testing.expect(stop("c1"));
     try std.testing.expect(b.stop.load(.acquire));
     finish(b);
+    const c = claim("c1").?;
+    try std.testing.expect(answerNow("c1") and c.answer_now.load(.acquire));
+    try std.testing.expect(!c.stop.load(.acquire));
+    finish(c);
 }

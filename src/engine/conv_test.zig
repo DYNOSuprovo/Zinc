@@ -73,7 +73,7 @@ test "conv: logits after restore equal logits after re-prefill, bit for bit" {
     var t: T = undefined;
     try t.init();
     defer t.deinit();
-    for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
+    for ([_]KvCodec{ .bf16, .nvfp4, .int8 }) |codec| {
         var s = t.store();
         const all = tokens(53, @backingInt(codec));
         const ref = try saveAndRef(&t, &s, codec, &all, 40);
@@ -266,7 +266,7 @@ test "conv: a save stops when a stop's time is nearly up and leaves no file" {
     const keep = shutdown.watchdog_ms;
     defer shutdown.watchdog_ms = keep;
     shutdown.watchdog_ms = shutdown.margin_ms;
-    shutdown.request();
+    shutdown.onSignalForTest(); // a signal stop arms the watchdog (a quiet request does not)
     defer shutdown.reset();
     try testing.expectError(error.Interrupted, saveAndRef(&t, &s, .bf16, &all, 40));
     var d = try std.Io.Dir.cwd().openDir(testing.io, t.dir, .{ .iterate = true });

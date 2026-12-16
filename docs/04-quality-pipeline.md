@@ -1,10 +1,10 @@
 # 04 — Quality pipeline
 
-**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, opt-in NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan.
+**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16; not opt-in at runtime — `kv_room.zig` keeps BF16 while it fits, uses NVFP4 from the first token past `--kv-nvfp4-after` (131072) only when BF16 would not fit, and otherwise refuses the request; docs/22; its real-model KL is unmeasured, decision D6) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
 
 ### Running the gate
 
-`zn gate --model DIR [--experts FILE|none] --refs DIR [--json OUT] [--thresholds FILE]` compares the model with every `DIR/<set>.logits` reference that `zn kld --save` wrote from the BF16 model. For each set and for all positions pooled it reports KL mean, median, p99 and max, top-1, top-5 (the reference's top token in our top 5), top-5 overlap and perplexity before and after. It judges mean KL (the code bound for `code*` sets), p99 KL, top-1, top-5 and non-finite logits against the ship gates below. Defaults are built in; `tools/gate/thresholds.json` holds the same values. A value between target and hard fail is a MISS. A hard fail, a missing set (prose, code, tools, math) or a NaN logit gives exit 3 (`gate_failed` in src/config.zig); a pass gives exit 0. The text report and the `--json` file record the commit, the model and experts fingerprints, the KV codec (`ZINC_KV`), the PLE codec, int8 activations, the GPU trunk weight format (bf16 or int8, picked by free VRAM) and the thresholds used.
+`zn gate --model DIR [--experts FILE|none] --refs DIR [--json OUT] [--thresholds FILE]` compares the model with every `DIR/<set>.logits` reference that `zn kld --save` wrote from the BF16 model. For each set and for all positions pooled it reports KL mean, median, p99 and max, top-1, top-5 (the reference's top token in our top 5), top-5 overlap and perplexity before and after. It judges mean KL (the code bound for `code*` sets), p99 KL, top-1, top-5 and non-finite logits against the ship gates below. Defaults are built in; `tools/gate/thresholds.json` holds the same values. A value between target and hard fail is a MISS. A hard fail, a missing set (prose, code, tools, math) or a NaN logit gives exit 3 (`gate_failed` in src/config.zig); a pass gives exit 0. The text report and the `--json` file record the commit, the model and experts fingerprints, the KV codec (`ZINC_KV`), the PLE codec, int8 activations, the GPU trunk weight format (bf16, int8 or tiered — hyper and GDN bf16 beside int8 elsewhere; picked by free VRAM) and the thresholds used. With `--prefill N` the first `N` tokens of each set go in as a prompt through the GPU-resident prefill (`st.trunk`, as serving runs it) and only the rest is scored, from position `N-1`; without it, decode is scored from token 0 and the GPU prefill path is never measured. When the trunk upload left matrices on the CPU, the report also records those bytes and says so on the codecs line: part of the trunk was exact BF16 on the CPU, which is not what serve runs after its retry.
 
 ```
 just gate-refs   # real model, BF16: tools/gate/*.txt -> ~/.zinc/gate/*.logits (~1 MB a token)
@@ -12,6 +12,66 @@ just gate        # real model: ~/.zinc/gate/report.txt and report.json, exit 3 o
 ```
 
 The texts in `tools/gate/` are held out: never use them for `zn calib`. The gate covers the five fast (unmarked) rows of the ship-gate table. Needle, IFEval, HumanEval+ and the agentic trace are not built.
+
+### Stale references: refused, not scored
+
+A reference whose own perplexity on its text is absurd (`max_ref_ppl`, default 100, in the thresholds) makes `zn gate` exit 3 and name the file instead of judging against it. This happened in practice: the `tools` reference in `~/.zinc/gate` was a stale v2 file with perplexity 1885, so every KL against it was meaningless. Perplexity is computed from the reference logits themselves, so no model run is needed to spot it. Regenerate that set (BF16 model, over its text) and re-run:
+
+```
+zn gate --model M --experts E --refs ~/.zinc/gate   # refuses a stale set, exit 3
+zn kld --model M --text tools/gate/tools.txt --save ~/.zinc/gate/tools.logits --tokens 512
+zn gate --model M --experts E --refs ~/.zinc/gate   # now judged for real
+```
+
+`just gate-refs` regenerates all four short sets the same way (the `tools` text is read whole, the others truncated to `--tokens`).
+
+### Long-context gate (`zn gate --long`)
+
+Short prompts cannot see quality loss that grows with context. `zn gate --long` judges the same thresholds per position bucket — 0-1k, 1-4k, 4-16k, 16k+ — on long references, so a pack that is fine at 500 tokens and rotten at 12k fails in the bucket where it rots. Two sets ship in `tools/gate/`: `long.txt` (natural long text, ~16k tokens at 4 chars a token) and `longneedle.txt` (a multi-hop needle text in the style of `tools/needle.py`: an access code, a named keeper, and a town-to-pet hop planted mid-document). Without `--thresholds`, `--long` wants exactly those two sets (`longprose`, `longneedle`); with one, its `sets` list wins.
+
+Make the references once, on the raw BF16 model (never `--experts`, never a package; `zn kld --save` refuses those), then gate:
+
+```
+mkdir -p ~/.zinc/gate-long
+zn kld --model M --text tools/gate/long.txt --save ~/.zinc/gate-long/longprose.logits --tokens 16384
+zn kld --model M --text tools/gate/longneedle.txt --save ~/.zinc/gate-long/longneedle.logits --tokens 32768
+zn gate --long --model M --experts E --refs ~/.zinc/gate-long --json ~/.zinc/gate-long/report.json
+```
+
+Each reference is ~1 MB a token (16 GB and 32 GB of logits); `--skip` exists for scoring only the tail if disk is short. The JSON report carries per-bucket KL mean/p99, top-1 and perplexities per set.
+
+### Small task set (`zn eval --only tasks`)
+
+Alongside the public suites, `evals/tasks/items.jsonl` is a tiny curated set scored by the same harness, one category (`tasks`): exact-answer math, code with a hidden test (run in the sandbox), and multi-hop retrieval from a generated haystack (`src/eval/recall.zig`). Run it with:
+
+```
+zn eval --local M --only tasks            # against a server it starts
+zn eval --only tasks                      # against a running `zn serve`
+zn eval --dry --local M --only tasks      # tiny model plumbing check (3 items)
+```
+
+The items are hand-written and few on purpose: they catch a pack that lost a capability outright, which KL averaged over positions can hide. They are not a benchmark score.
+
+### Paired decisions (`zn kld` paired mode)
+
+The quick gate above stays the default: 512 tokens a set, hard thresholds, fast enough for CI. It cannot resolve small differences, and its first real run was corrupted by a state bug (tools KL 1.10) that a mean alone could not call out. Decisions between two candidates use paired mode on the cached top-k references (docs/34):
+
+```
+zn kld --model RAW --refs-topk --experts-a old.q4zb --experts-b new.q4zb --ref-topk KLREF [--rows N] [--json OUT] --gpu off
+zn kld --model RAW --experts PKG --env-a ZINC_KV=bf16 --env-b ZINC_KV=nvfp4 --ref-topk KLREF --gpu off
+```
+
+Both candidates score the **same rows**; the report gives, per domain and pooled, each candidate's mean KL and the per-row delta B−A with a paired bootstrap 95% interval (rows resampled, fixed seed 42, 2,000 resamples by default), a window-block interval alongside it, and the top-1-agreement delta. An interval clear of zero is a decision; one covering zero is not, however the means look. `--rows N` caps the rows a domain (`0` = all); the reference logits are the cached `.topk` files, so reruns cost only the two candidate passes.
+
+**Sizing.** For a paired delta with per-row sd σ, the 95% interval half-width is ≈ 1.96σ/√n. Basalt's published paired intervals imply σ ≈ 0.25 (e.g. −0.0225 ± 0.0013 over ~2×10⁵ rows gives σ ≈ 0.0013·√200000/1.96 ≈ 0.30; their ±0.001-scale intervals at ~10⁵ rows give σ ≈ 0.16–0.30). Taking σ = 0.25, resolving a 0.005 delta (interval narrower than the delta, so the true value lands clear of zero) needs half-width ≤ 0.0025, i.e. n ≥ (1.96·0.25/0.0025)² = 38,416 rows. The default `--rows 65536` a domain gives half-width ≈ 0.0019 at that σ, with margin for σ up to ~0.33. The report also prints each run's own `required_rows` for a 0.005 delta at its measured σ, so an under-powered run says so. If your domains are smaller, `--rows 0` scores every cached row and the interval is what it is.
+
+Paired mode refuses the GPU (VRAM expert state would go stale when candidates swap; the candidates must also be alike in kind: two files, or one file under two env switches). Tonight's expert-file comparison, once both files exist and the top-k reference is dumped:
+
+```
+zn kld --model RAW --experts-a tonight-old.q4zb --experts-b tonight-new.q4zb --ref-topk ~/data/zinc-scratch/kl-ref --json paired.json --gpu off
+```
+
+needs the real-model check before any shipping decision (see the run report).
 
 The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
 
@@ -48,6 +108,68 @@ Expected KLD by tier, on the same corpus (estimates; measured translation-only i
 | + QAT + refit | 22 min | 0.036–0.043 | the "behaves like 4.5-bit" claim lives here |
 
 So the honest promise is: **the default run is translation, and it may well be enough.** The gate decides, not an assumption in either direction.
+
+## Calibration volume (measured 2026-12-09, real model, gate n=1, KL vs BF16)
+
+Calibrating the GPTQ+rotation experts on more balanced text keeps helping. Default is now the
+balanced mix (`calib/mix`, built by `tools/calib/mix_fetch.py` + `mix_build.py --tokens`,
+default 131072) at 128K tokens:
+
+| calibration | prose KL | code KL | math KL |
+|---|---|---|---|
+| current default (built-in text) | 0.161 | 0.041 | 0.030 |
+| full 40K-token mix corpus | 0.145 | 0.034 | 0.031 |
+| 128K tokens of the 257K-token mix | **0.127** | 0.037 | **0.019** |
+
+(source: night/RESULTS.md H2, gate tools ref caveat there applies; modelled/measured numbers
+stay separate — the table is measured, the times below are modelled from H2's 2000 s at 128K.)
+
+### Memory-bounded quantization
+
+`zn quant --gptq` (and `scripts/recal.sh`) now stream by default (`--stream DIR`,
+`--no-stream` for the old path; GPTAQ/AWQ/AutoRound/`--errors`/`--probe` still use the
+in-memory walk). Each expert's Hessian `X^T X` is accumulated in exactly-256-row flushes during the
+layer-major walk, the walk's HC streams spill under `--stream DIR` past 65536 tokens, and
+each finished layer is checkpointed under DIR (a rerun resumes, walking the checkpointed
+layers with collection off so later layers still see the right streams). 256 is `gemm`'s k-block,
+with the layer averages summed in the same 256-row block order over rotated rows, so streamed
+Grams, averages and codes are bit-identical to the in-memory ones at the same token count
+(tiny-model test: streamed vs in-memory Hessians/codes equal, rotated, multi-row chunks;
+`--balance` with a cap keeps the first rows past the cap instead of evenly spaced ones, so its counts differ).
+
+Peak RAM (excluding the mmap'd model itself) is
+
+```
+65536 tok head (H*hc*4 B) + E experts * (H^2 + I^2) * 4 B Grams + H^2*4 B average
++ 8 workers * O(rows*cols) weights/codes + chunk/state scratch
+```
+
+Modelled (arithmetic, not measured) for the real model (H=2048, I=512, E=256, hc=4): the head
+is 2.0 GiB and the Grams 4.25 GiB, so ~6.3 GiB plus workers/scratch -- roughly the ~7 GiB
+figure before. RAM no longer grows with the token count, but **disk does**: a token's HC stream
+is H*hc*4 B = 32 KiB, so the spill file (past the 65536-token head) is ~3.3 GB per 100K tokens
+of streams (131072 tokens: 2.0 GiB spilled, 4.0 GiB of streams in all; 512K: 14 GiB spilled).
+The earlier "~33 MB per 100K tokens" understated this by ~100x. Per-layer checkpoints sum to
+the experts-file size. The old in-memory form was `n*(H*hc + k*(H+I) + H)*4 B` (~29 GiB at 257K tokens,
+over the 24 GB cap).
+
+### Night runs: 256K and 512K tokens (exact commands)
+
+Fetch/build the bigger mix first (same sources, permissive licenses only; hashes and
+licenses land in the manifest):
+
+```
+python3 tools/calib/mix_fetch.py calib/mix-fetch --tokens 262144   # or 524288 for 512K
+python3 tools/calib/mix_build.py calib/mix-fetch ~/.zinc/models/raw/tokenizer.json calib/mix-fetch --tokens 262144
+TOKENS=262144 OUT=$HOME/.zinc/models/experts-mix256k.q4x scripts/recal.sh
+TOKENS=524288 OUT=$HOME/.zinc/models/experts-mix512k.q4x scripts/recal.sh
+```
+
+`recal.sh` quantizes (streamed, resumable under `$WORK/stream`) and gates old vs new against
+`$REFS` (gate-refs-new). Modelled from H2 (128K = 2000 s quant): **256K ≈ 67 min quant +
+~3 min gate, 512K ≈ 133 min quant + ~3 min gate**, both at the same modelled ~6–7 GiB RAM peak
+(plus the model's streamed pages inside the 26G scope; disk spill 6 GiB at 256K, 14 GiB at 512K). A killed 512K run resumes from the last
+checkpointed layer.
 
 ## The ladder (S0–S4)
 
