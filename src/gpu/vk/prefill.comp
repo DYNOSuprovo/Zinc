@@ -331,8 +331,8 @@ void main() {
         float ws = sws[ro + r_loc];
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1;
-            if (has2) c1 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            // (set even without a second half: AMD's Windows compiler crashes on an undefined matrix)
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
             for (uint k = 0u; k < 64u; k += CK) {
                 coopmat<int8_t, gl_ScopeSubgroup, 16, CK, gl_MatrixUseA> a;
                 coopmat<int8_t, gl_ScopeSubgroup, CK, 16, gl_MatrixUseB> x0;
