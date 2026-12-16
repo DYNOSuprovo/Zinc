@@ -117,6 +117,7 @@ pub const Want = struct {
     need: ?usize = null, // the context this run can reach (gen): the mirror past it goes to experts
     long_reserve: bool = false, // --long-reserve / ZINC_LONG_RESERVE=1: keys and gather at startup
     kv: enum { bf16, nvfp4, int8 } = .bf16, // the KV codec the mirror is sized for (--kv)
+    mirror_ctx: ?usize = null, // ZINC_MIRROR_CTX: tokens the plan reserves for the mirror (it grows past them)
     borrow: bool = false, // the cache may hold the mirror's unbuilt room (xadapt.borrow)
     adaptive: bool = false, // xadapt's runtime budgets: 1-7 slots a layer, 64 MB grains (never the startup plan)
     keep: ?u64 = null, // VRAM left free for other programs (keepSet): planned as if taken
@@ -133,6 +134,7 @@ pub const Want = struct {
         if (env("ZINC_GPU_ATTN")) |v| o.gpu_attn = !std.mem.eql(u8, v, "0");
         if (env("ZINC_LONG_RESERVE")) |v| o.long_reserve = !std.mem.eql(u8, v, "0");
         if (env("ZINC_MIRROR_BORROW")) |v| o.borrow = !std.mem.eql(u8, v, "0");
+        if (env("ZINC_MIRROR_CTX")) |v| o.mirror_ctx = std.fmt.parseInt(usize, v, 10) catch null;
         if (env("ZINC_KV")) |s| {
             if (std.mem.eql(u8, s, "int8")) o.kv = .int8 else if (std.mem.eql(u8, s, "nvfp4")) o.kv = .nvfp4;
         }
@@ -289,8 +291,8 @@ fn vram(p: *Plan, z: Sizes, free_vram: u64, w: Want) void {
         // `need` tokens are reserved; past them the mirror takes its room back.
         // Its first 16K of mirror comes first: if the head's experts fit beside
         // that alone (and the cache floor), they were taken above.
-        if (w.borrow and w.need == null) {
-            const keep = mirrorCap(@min(ctx, mirror_first), z.mirror_align) * mtok;
+        if ((w.borrow or w.mirror_ctx != null) and w.need == null) {
+            const keep = mirrorCap(@min(ctx, w.mirror_ctx orelse mirror_first), z.mirror_align) * mtok;
             const room = @min(p.attn_bytes, keep);
             left -= room;
             p.attn_bytes = room;
@@ -701,6 +703,9 @@ test "int8 kv mirror: the freed VRAM goes to xcache slots" {
     try t.expect(c.xcache_slots > a.xcache_slots and c.attn_cap == a.attn_cap);
     const d = plan(qwen4, owner_vram, null, .{ .kv = .int8, .borrow = true });
     try t.expect(d.xcache_slots >= c.xcache_slots and d.xcache_total > c.xcache_total);
+    // ZINC_MIRROR_CTX: that many tokens reserved, the ceiling unchanged
+    const m = plan(qwen4, owner_vram, null, .{ .mirror_ctx = 8192 });
+    try t.expect(m.attn_cap == a.attn_cap and m.attn_bytes == mirrorCap(8192, qwen4.mirror_align) * qwen4.mirror_tok and m.xcache_slots > a.xcache_slots);
     // need (gen): only what the run can reach is reserved, as before
     const e = plan(qwen4, owner_vram, null, .{ .need = 4096 });
     try t.expect(e.xcache_mb == 1280 and e.xcache_slots > a.xcache_slots);

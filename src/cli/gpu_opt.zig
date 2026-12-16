@@ -101,6 +101,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     }
     closeCache(gpu, out);
     engine.startup.mark("trunk");
+    @import("../engine/gpu.zig").noteVram(.trunk);
     const gib = 1024.0 * 1024.0 * 1024.0;
     const info = hal.Backend.info();
     const name = if (info) |*d| d.nameSlice() else "?";

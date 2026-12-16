@@ -402,11 +402,14 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     }
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
+    @import("gpu.zig").noteVram(.prefill);
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
     ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
     // raised chunks' buffers go back to decode afterwards (int8 slots may point into them),
-    // the GEMMs' F16 copy and the GDN scratch too (~50 KB a token: ~200 MB at 4096)
-    defer if (per > per_in and b.cap > per_in) {
+    // the GEMMs' F16 copy and the GDN scratch too (~50 KB a token: ~200 MB at 4096); with
+    // ZINC_PREFILL_RELEASE=1 after every prefill
+    const release_all = libc.getenv("ZINC_PREFILL_RELEASE") != null;
+    defer if (release_all or (per > per_in and b.cap > per_in)) {
         gpu.dropSlots();
         b.free(d);
         gpu.dropBq();
@@ -646,6 +649,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             defer gpu.bf_tc = true;
             try h.f(h.ctx);
         }
+        @import("gpu.zig").noteVram(.prefill);
     }
     const t_fin = ttft.now();
     defer ttft.add(.finish, t_fin);
@@ -662,6 +666,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     }
     try d.plePull(st);
     try d.pull(st);
+    @import("gpu.zig").noteVram(.finish);
 }
 
 /// The lm_head's bytes did not go back up: its region goes (the device step then fails as

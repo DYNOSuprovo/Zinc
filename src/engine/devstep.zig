@@ -320,6 +320,7 @@ pub const Dev = struct {
         // the cached layers' misses on the GPU too, nothing of them back to the host
         if (std.c.getenv("ZINC_GPU_LOOP")) |v| xroute.loop = v[0] != '0';
         d.xc = try makeCache(gpa, gpu, model);
+        @import("gpu.zig").noteVram(.cache);
         // split-link (tlsplit.zig): k of a cached layer's misses get their gate_up over PCIe
         tlsplit.fromEnv();
         if (tlsplit.on and d.xc != null and model.layers.len > 0) {
@@ -1183,6 +1184,7 @@ pub const Dev = struct {
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;
+        defer @import("gpu.zig").noteVram(.decode);
         const pinned_xl = d.pinned[0].host_ptr != null;
         const bank_off: usize = if (!want_logits) 1 else if (if (fuse) |f| f.hid_dev else false) 2 else 0;
         gpu.stepBeginAt(d.bank + bank_off);

@@ -59,6 +59,35 @@ pub var skinny_off = false;
 /// (the lm_head) are unpacked and multiplied in row chunks. Tests lower it.
 pub var q6_chunk_cap: usize = 64 << 20;
 
+/// ZINC_VRAM_LOG=1: sample free VRAM at the phases that can peak and print each phase's
+/// least at shutdown with the plan's free figure (what the headroom is measured against).
+pub var vram_log = false;
+pub const VramAt = enum { trunk, cache, mirror, prefill, finish, decode };
+var vram_low = std.EnumArray(VramAt, u64).initFill(std.math.maxInt(u64));
+var vram_total: u64 = 0;
+
+/// Record free VRAM now if logging (a no-op otherwise).
+pub fn noteVram(at: VramAt) void {
+    if (!vram_log) return;
+    const m = B.memInfo() orelse return;
+    vram_total = m.total;
+    vram_low.set(at, @min(vram_low.get(at), m.free));
+}
+
+fn printVram() void {
+    if (!vram_log) return;
+    var low: u64 = std.math.maxInt(u64);
+    std.debug.print("zn: VRAM least free (MiB of {d}):", .{vram_total >> 20});
+    var it = vram_low.iterator();
+    while (it.next()) |e| if (e.value.* != std.math.maxInt(u64)) {
+        std.debug.print(" {t} {d}", .{ e.key, e.value.* >> 20 });
+        low = @min(low, e.value.*);
+    };
+    const pl = @import("placement.zig");
+    const planned: u64 = if (pl.current) |p| (p.vram orelse 0) else 0;
+    std.debug.print("; planned on {d} free, headroom {d}; low {d}\n", .{ planned >> 20, pl.headroom >> 20, low >> 20 });
+}
+
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
 const handoff = @import("handoff.zig");
@@ -255,6 +284,9 @@ pub const Gpu = struct {
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
         handoff.Handoff.init();
+        vram_log = libc.getenv("ZINC_VRAM_LOG") != null;
+        vram_low = .initFill(std.math.maxInt(u64));
+        vram_total = 0;
         group_off = libc.getenv("ZINC_NO_GROUP") != null;
         gemm_off = libc.getenv("ZINC_NO_GEMM") != null;
         skinny_off = libc.getenv("ZINC_NO_SKINNY") != null;
@@ -985,6 +1017,7 @@ pub const Gpu = struct {
         B.unloadModule(self.mod);
         if (self.mod120 != null) B.unloadModule(self.mod120);
         if (self.mod80 != null) B.unloadModule(self.mod80);
+        printVram();
         if (self.src_owned) self.gpa.free(self.src);
         if (self.src80_owned) self.gpa.free(self.src80);
         if (self.src120_owned) self.gpa.free(self.src120);

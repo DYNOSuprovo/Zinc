@@ -545,6 +545,7 @@ pub const AttnDev = struct {
                 x.tail = try B.allocFor(.mirror, m.D * 4);
                 x.on = true;
             };
+            @import("gpu.zig").noteVram(.mirror);
         }
         try a.gpu.segEnd();
         for (st.layers, a.layers) |*ls, *l| if (l.*) |*x| {
