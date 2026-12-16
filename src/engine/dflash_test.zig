@@ -127,7 +127,8 @@ test "DFlash2 drafts leave greedy output unchanged; the drafter's context is the
 }
 
 test "the DFlash2 drafter on the GPU (BF16 and int8 weights) matches the CPU one, across the ring's wrap" {
-    // int8: only the matrices with a multiple of 64 columns (here o_proj) go int8, the rest BF16
+    // int8: only the matrices with a multiple of 64 columns (here o_proj) go int8, the rest
+    // BF16; its rounding (a scale per 64 weights) is past BF16's tolerance, not the argmax's
     for ([_]bool{ true, false }) |bf16| try devMatchesCpu(bf16);
 }
 
@@ -167,7 +168,7 @@ fn devMatchesCpu(bf16: bool) !void {
         for ([_]*dflash.DFlash{ cpu, dev }) |df| try feed(df, toks[at..][0..n], rows[at * W ..][0 .. n * W]);
         at += n;
         const anchor = toks[at];
-        try Heads.expectNear(try Heads.of(a, cpu, anchor, at), try Heads.of(a, dev, anchor, at), 2e-3);
+        try Heads.expectNear(try Heads.of(a, cpu, anchor, at), try Heads.of(a, dev, anchor, at), if (bf16) 2e-3 else 1e-2);
         var w1: [8]u32 = undefined;
         var w2: [8]u32 = undefined;
         const hist = toks[0 .. at + 1];
@@ -233,7 +234,7 @@ fn deviceTrunkGreedy(bf16: bool) !void {
             drafted += s.spec_stats.drafted;
             // the device's taps against CPU steps' (the trunk's own rounding apart)
             const got_heads = try Heads.of(a, df, 42, df.seen.items.len);
-            try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 2e-2);
+            try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, if (bf16) 2e-2 else 5e-2);
         }
     }
     try testing.expect(drafted > 0);
