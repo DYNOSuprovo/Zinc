@@ -895,6 +895,7 @@ test "gdnRun with ZINC_GDN_CONV2D on and off gives identical bits" {
     d.gdn = &gds;
     d.gdn_on_dev = false;
     d.kn = null;
+    d.krows = null;
     d.k128 = null;
     d.kc = null;
     d.scr = 0;
@@ -954,6 +955,7 @@ test "gdnRun default does not pick the TF32 tc80 kernels (PR75 afd1918d)" {
     d.gdn = &gds;
     d.gdn_on_dev = false;
     d.kn = null;
+    d.krows = null;
     d.k128 = null;
     d.kc = null;
     d.scr = 0;
@@ -1006,6 +1008,7 @@ test "gdnRun default (no ZINC_GDN_TC) matches the sequential FP32 recurrence (PR
     d.gdn = &gds;
     d.gdn_on_dev = false;
     d.kn = null;
+    d.krows = null;
     d.k128 = null;
     d.kc = null;
     d.scr = 0;
