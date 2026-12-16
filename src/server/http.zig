@@ -1833,6 +1833,7 @@ test "a failed Responses stream: response.error is {code, message}" {
 }
 
 test "RequestCancelled formats Anthropic and Responses streaming and buffered replies" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     // Anthropic streaming cancel -> event: error with type "cancelled"
     {
         var fds: [2]std.c.fd_t = undefined;
