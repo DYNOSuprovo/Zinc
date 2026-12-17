@@ -11,6 +11,7 @@ const prec = @import("gpu_prec.zig");
 const offload = @import("offload.zig");
 const model_zig = @import("model.zig");
 const tiny = @import("testdata.zig");
+const dt = @import("determinism_test.zig");
 
 test "q6q: ZINC_TRUNK_MIX parses classes and groups, the later entry wins, and bad strings fail" {
     const P = prec;
@@ -33,6 +34,7 @@ test "q6q: ZINC_TRUNK_MIX parses classes and groups, the later entry wins, and b
     try testing.expect(none == 0 and a != 0 and P.mixTag() != a);
 }
 
+/// The tiny model: few of its matrices can pack (hidden 48).
 const Fixture = struct {
     ckpt: model_zig.Checkpoint,
     model: model_zig.Model,
@@ -99,14 +101,14 @@ test "q6q: a mixed trunk gives each class its bits in the plan and the upload" {
     defer gpu.deinit();
     if (hal.metal or hal.hip) return @import("../testkit.zig").skip("CUDA and Vulkan only (q4/q6 kernels)", .{});
     gpu.act8 = true;
-    var f: Fixture = undefined;
+    var f: dt.Wide = undefined;
     try f.init();
     defer f.deinit();
     const saved = .{ prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any };
     defer {
         prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any = saved;
     }
-    prec.q6_test_any = true; // (the tiny model has no descriptor)
+    prec.q6_test_any = true; // (the model has no descriptor; hidden 128 has whole 64-groups)
     prec.mix = try prec.parseMix("attn=8,shared=8,gdn=6,lm_head=6,ple=4,mixer=4");
     prec.trunk_q4 = true;
     prec.trunk_q6 = true;

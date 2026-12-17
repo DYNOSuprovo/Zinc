@@ -110,7 +110,10 @@ test "q6q: weights with -32 codes and negative scales equal the CPU reference bi
     if (hal.metal or hal.hip) return @import("../testkit.zig").skip("CUDA and Vulkan only (q6 kernels)", .{});
     gpu.act8 = true;
     gpu.spec.model = &descr.qwen4_35b_a3b;
-    defer gz.q6tc_off = false;
+    defer {
+        gz.q6tc_off = false;
+        gz.q6tc_80 = false;
+    }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -134,8 +137,9 @@ test "q6q: weights with -32 codes and negative scales equal the CPU reference bi
         const m6: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
         try gpu.uploadQ6(m6);
         defer gpu.drop(m6);
-        for ([_]bool{ false, true }) |tc_off| { // the direct Tensor Core GEMM, then unpack + int8 GEMM
-            gz.q6tc_off = tc_off;
+        for ([_]bool{ false, true }) |direct| { // unpack + int8 GEMM, then the direct Tensor Core GEMM
+            gz.q6tc_off = false;
+            gz.q6tc_80 = direct;
             for ([_]usize{ 1, 4, 70 }) |n| {
                 const xh = try a.alloc(f32, n * cols);
                 for (0..n * cols / 64) |g| {

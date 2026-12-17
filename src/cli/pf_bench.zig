@@ -2,7 +2,9 @@
 //! model: the trunk's GEMMs on the GPU, the routed experts' copies to and from it, the CPU's
 //! batched experts and its chunk attention at a context. `zn bench experts --prefill-gpu`
 //! times the streamed experts. ZINC_BENCH_TOKENS: chunk sizes (default 512,1024,2048);
-//! ZINC_BENCH_THREADS: CPU threads (default 8); ZINC_BENCH_BF16=1: bf16 trunk (else int8).
+//! ZINC_BENCH_THREADS: CPU threads (default 8); ZINC_BENCH_BF16=1: bf16 trunk (else int8);
+//! ZINC_BENCH_PACK=q6|q4: the trunk packed; ZINC_BENCH_EACH=1: each matrix's GEMM alone;
+//! ZINC_BENCH_GPU_ONLY=1: stop after the GPU parts.
 const std = @import("std");
 const vmem = @import("../sys/vmem.zig");
 const libc = @import("../sys/pc.zig").c;
@@ -40,6 +42,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const gpu: ?*Gpu = Gpu.init(gpa, 0) catch null;
     defer if (gpu) |g| g.deinit();
     if (gpu) |g| try gpuParts(gpa, g, rnd, ns, out) else try out.writeAll("  no GPU: trunk skipped\n");
+    if (libc.getenv("ZINC_BENCH_GPU_ONLY") != null) return 0;
     try cpuExperts(gpa, pool, rnd, ns, out);
     try attnParts(gpa, pool, gpu, rnd, ns, out);
     return 0;
@@ -78,13 +81,14 @@ fn ms(t0: u64) f64 {
 fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usize, out: *std.Io.Writer) !void {
     gpu.act8 = true;
     const bf = std.c.getenv("ZINC_BENCH_BF16") != null; // the trunk as a bf16 plan keeps it
+    const pack: u8 = if (std.c.getenv("ZINC_BENCH_PACK")) |v| (if (std.mem.eql(u8, std.mem.span(v), "q6")) '6' else if (std.mem.eql(u8, std.mem.span(v), "q4")) '4' else 0) else 0;
     const all = hc ++ hc ++ moe_mm ++ gdn ++ att;
     var mats: [all.len]Mat = undefined;
     for (&mats, all) |*m, rc| {
         const raw = try gpa.alloc(u16, rc[0] * rc[1]);
         for (raw) |*v| v.* = f32ToBf16(rnd.floatNorm(f32) * 0.02);
         m.* = .{ .enc = .bf16, .rows = rc[0], .cols = rc[1], .data = std.mem.sliceAsBytes(raw) };
-        if (bf) try gpu.upload(m.*) else try gpu.uploadQ8G(m.*, 6, false);
+        if (bf) try gpu.upload(m.*) else if (pack == '6') try gpu.uploadQ6(m.*) else if (pack == '4') try gpu.uploadQ4(m.*) else try gpu.uploadQ8G(m.*, 6, false);
     }
     const nmax = std.mem.max(usize, ns);
     const xd = try gpu.allocF32(nmax * H4);

@@ -49,6 +49,10 @@ pub var bf_tc_off = false;
 var q4tc_off = true;
 /// ZINC_MM_Q6TC=0: disable direct q6g x q8 TC GEMM (A/B).
 pub var q6tc_off = false;
+/// ZINC_MM_Q6TC=1: the direct q6 GEMM of sm_80..sm_90 too. Off there: 2.4x the time of k_q6_unpack
+/// and the int8 GEMM (RTX 3070 Ti, 2048 tokens, GDN layer: 8.2 ms against 3.7; its warps each
+/// unpack the weights they read). The unpack path is as fast as q4's.
+pub var q6tc_80 = false;
 /// Fused prefill hyper-up mix TC kernel: opt-in ZINC_HC_PF=1 (default off, same reason:
 /// its reduction order differs from mmDev+k_mix_qn, so default prefill logits stay put).
 var hcpf_off = true;
@@ -303,6 +307,7 @@ pub const Gpu = struct {
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
         q6tc_off = if (libc.getenv("ZINC_MM_Q6TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        q6tc_80 = if (libc.getenv("ZINC_MM_Q6TC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
         if (!B.init(ordinal)) {
             if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else if (ordinal == hal.auto_ordinal) diag.set("no capable GPU (need compute 6.1+; see zn doctor)", .{}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
@@ -2059,7 +2064,7 @@ pub const Gpu = struct {
             }
         }
         // direct q6g x q8 Tensor Core GEMM: skips k_q6_unpack and q6w/q6y scratch
-        if (w.q6 and !q6tc_off and !self.k_q6_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
+        if (w.q6 and !q6tc_off and (self.mod120 != null or q6tc_80) and !self.k_q6_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
             if (self.k_q6_80 == null) {
                 if (self.mod120 != null) {
                     const f0 = try self.func120("mm_q6q8_tc120");
