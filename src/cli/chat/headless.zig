@@ -198,6 +198,22 @@ pub fn useSavedTools(io: std.Io, home: []const u8) bool {
     return tools_settings.get().enabled;
 }
 
+pub const ToolsPlan = struct { on: bool, note: ?[]const u8 = null };
+
+/// What -p does with the saved tools switch and mode: --no-tools wins; --allowed-tools names
+/// the tools this command line approves even when the saved switch is off; otherwise the
+/// saved setting rules, and says so on stderr when it takes something away.
+pub fn toolsPlan(enabled: bool, mode: tools_settings.Mode, no_tools: bool, allowed_given: bool) ToolsPlan {
+    if (no_tools) return .{ .on = false };
+    if (!enabled) {
+        if (allowed_given) return .{ .on = true };
+        return .{ .on = false, .note = "zn chat: tools are off in the saved settings, so -p runs without them; turn them on in the Settings page of `zn serve`, or name tools with --allowed-tools" };
+    }
+    if (mode == .manual and !allowed_given)
+        return .{ .on = true, .note = "zn chat: the saved tool mode asks before non-free calls and -p cannot ask, so those are refused; --allowed-tools NAME pre-approves tools, or set the mode to auto in the Settings page" };
+    return .{ .on = true };
+}
+
 /// One headless task (chat.zig's driveHeadless calls this): the message goes in as a
 /// user turn, the agent loop runs it with zn's tools, and the reply is rendered in the
 /// chosen --output-format. Exit 0 on a final answer, non-zero on error/timeout.
@@ -206,7 +222,13 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
     const io = x.io;
     const gpa = x.gpa;
     const deadline = Deadline.init(io, x.o.timeout_s);
-    const tools_on = useSavedTools(io, x.home) and !x.o.no_tools;
+    const allowed = try allowedList(a, x.o.allowed_tools);
+    const plan = toolsPlan(useSavedTools(io, x.home), tools_settings.get().mode, x.o.no_tools, allowed != null);
+    if (plan.note) |n| { // best effort: the run does not depend on stderr
+        x.stderr.print("{s}\n", .{n}) catch {};
+        x.stderr.flush() catch {};
+    }
+    const tools_on = plan.on;
     // the built-ins (and the user's MCP servers), as serve registers them
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ x.home, config.dataDirName(io, x.home) });
     var store: tools_mod.files.Store = .{ .root = data, .io = io };
@@ -254,7 +276,6 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
     if (c.image) |img| gpa.free(img.b64);
     c.image = null;
 
-    const allowed = try allowedList(a, x.o.allowed_tools);
     var agent: agent_turn.Agent = .{
         .gpa = gpa,
         .io = io,
@@ -545,4 +566,17 @@ test "a tool argument that says tool_approval does not end a stream-json run; bi
     defer arena.deinit();
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), std.mem.trim(u8, out.written(), "\n"), .{});
     try std.testing.expectEqualStrings("a\u{fffd}b\u{fffd}\u{fffd}", v.object.get("text").?.string);
+}
+
+test "-p tools plan: saved off or manual says so; --allowed-tools wins for what it names" {
+    const off = toolsPlan(false, .auto, false, false);
+    try std.testing.expect(!off.on and off.note != null and std.mem.indexOf(u8, off.note.?, "--allowed-tools") != null);
+    const named = toolsPlan(false, .manual, false, true);
+    try std.testing.expect(named.on and named.note == null);
+    const manual = toolsPlan(true, .manual, false, false);
+    try std.testing.expect(manual.on and manual.note != null);
+    try std.testing.expect(toolsPlan(true, .manual, false, true).note == null);
+    try std.testing.expect(!toolsPlan(true, .auto, true, true).on); // --no-tools beats everything
+    const auto = toolsPlan(true, .auto, false, false);
+    try std.testing.expect(auto.on and auto.note == null);
 }
