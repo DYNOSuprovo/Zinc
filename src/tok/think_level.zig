@@ -58,6 +58,10 @@ pub fn budgetFor(root: Obj, msg: []const u8, allow_auto: bool) ?usize {
     return budget(l, msg);
 }
 
+fn find(head: []const u8, tail: []const u8, n: []const u8) bool {
+    return std.ascii.findIgnoreCase(head, n) != null or std.ascii.findIgnoreCase(tail, n) != null;
+}
+
 /// Auto: greetings and chat think little, creative writing a little more, plain questions
 /// some, code, math and proofs the most. Cheap word matching on the message, no model call.
 pub fn adaptive(msg: []const u8) usize {
@@ -66,10 +70,13 @@ pub fn adaptive(msg: []const u8) usize {
     var words: usize = 0;
     var it = std.mem.tokenizeAny(u8, t, " \t\r\n");
     while (it.next()) |_| words += 1;
-    const head = t[0..@min(t.len, 16 << 10)];
-    const fence = std.mem.indexOf(u8, head, "```") != null;
+    // the question is at one end of a long paste: look at the first and last 768 bytes
+    const end = 768;
+    const head = t[0..@min(t.len, end)];
+    const tail = if (t.len > 2 * end) t[t.len - end ..] else t[head.len..];
+    const fence = std.mem.indexOf(u8, head, "```") != null or std.mem.indexOf(u8, tail, "```") != null;
     const creative = [_][]const u8{ "story", "poem", "haiku", "joke", "lyrics", "song ", "limerick", "fairy tale", "roleplay", "role-play" };
-    if (!fence) for (creative) |c| if (std.ascii.findIgnoreCase(head, c) != null) return low * 2;
+    if (!fence) for (creative) |c| if (find(head, tail, c)) return low * 2;
     const hard = [_][]const u8{
         "prove",     "proof",       "debug",      "step by step", "algorithm", "optimi",    "derive", "complexity", "why does", "bug",
         "rust",      "python",      "javascript", "typescript",   "c++",       "golang",    "java ",  "zig ",       "code",     "function",
@@ -77,7 +84,7 @@ pub fn adaptive(msg: []const u8) usize {
         "calculate", "probability", "theorem",    "matrix",       "refactor",  "unit test",
     };
     if (fence) return if (words > 60) high else high / 2;
-    for (hard) |h| if (std.ascii.findIgnoreCase(head, h) != null) return if (words > 60) high else high / 2;
+    for (hard) |h| if (find(head, tail, h)) return if (words > 60) high else high / 2;
     if (words <= 6) return low;
     if (words <= 12) return low * 2;
     if (words <= 60) return medium;
@@ -330,4 +337,19 @@ test "API fields map to levels" {
     const owned_none = try lastUserAlloc(std.testing.allocator, noun.value.object);
     defer std.testing.allocator.free(owned_none);
     try std.testing.expectEqualStrings("", owned_none);
+}
+
+test "adaptive: the first and last 768 bytes decide, not a keyword in the middle of a paste" {
+    const a = std.testing.allocator;
+    const filler = "the quick brown fox jumps over the lazy dog and keeps going. ";
+    var rep: std.ArrayList(u8) = .empty;
+    defer rep.deinit(a);
+    for (0..40) |_| try rep.appendSlice(a, filler);
+    const f40 = rep.items;
+    const mid = try std.mem.concat(a, u8, &.{ "what happened here? ", f40, " there was a bug in the code ", f40, " thanks" });
+    defer a.free(mid);
+    try std.testing.expect(adaptive(mid) == medium * 2);
+    const end = try std.mem.concat(a, u8, &.{ f40, "please debug this function" });
+    defer a.free(end);
+    try std.testing.expect(adaptive(end) == high);
 }
