@@ -243,3 +243,104 @@ test "GPU trunk prefill with file-mapped experts: the helpers run, the logits ar
     }
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(outs[0]), std.mem.sliceAsBytes(outs[1]));
 }
+
+test "a chunk's experts over the pool are the caller's alone, bit for bit (every token, a CPU share's ids)" {
+    const moe = @import("moe.zig");
+    const Pool = @import("pool.zig").Pool;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(9);
+    const rnd = prng.random();
+    const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), lay.fileBytes());
+    rnd.bytes(bytes);
+    for (0..lay.experts) |e| { // sane scales
+        for (std.mem.bytesAsSlice(u16, bytes[lay.guScalesAt(0, e)..][0 .. 2 * lay.guScales()])) |*s| s.* = @bitCast(@as(f16, 0.01));
+        for (std.mem.bytesAsSlice(u16, bytes[lay.dnScalesAt(0, e)..][0 .. 2 * lay.dnScales()])) |*s| s.* = @bitCast(@as(f16, 0.01));
+    }
+    const l = try bpx.layerAt(a, bytes, lay, 0, null);
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.hidden_size = lay.hidden;
+    cfg.top_k = 2;
+    cfg.moe_inter = lay.inter;
+    cfg.num_experts = lay.experts;
+    cfg.shared_inter = lay.inter;
+    cfg.norm_topk_prob = true;
+    var st: @import("state.zig").State = undefined;
+    const pool = try Pool.create(testing.allocator, testing.io, 4);
+    defer pool.destroy();
+    const saved = xtier.current;
+    xtier.current = null;
+    defer xtier.current = saved;
+    for ([_]usize{ 5, 63, 64, 203 }) |n| { // under, at and past the split, a short last block
+        var b = try moe.Batch.init(a, &cfg, n);
+        const x = try a.alloc(f32, n * lay.hidden);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        for (0..n) |t| {
+            var lg: [8]f32 = undefined;
+            for (&lg) |*v| v.* = rnd.floatNorm(f32);
+            moe.route(&cfg, &lg, b.sel[t * 2 ..][0..2], b.wts[t * 2 ..][0..2]);
+        }
+        moe.sortSlots(&b, n * 2, 8);
+        var y: [4][]f32 = undefined;
+        for (&y, 0..) |*o, i| {
+            st.pool = if (i & 1 == 1) pool else null;
+            o.* = try a.alloc(f32, n * lay.hidden);
+            @memset(o.*, if (i < 2) 0.25 else 99); // bpBatch adds to out; the ids' form starts it at zero
+            if (i < 2) moe.bpBatch(&cfg, &st, l, &b, n, x, o.*, 0, 8) else moe.bpBatchIds(&cfg, &st, l, &b, n, x, o.*, &.{ 1, 2, 5 });
+        }
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(y[0]), std.mem.sliceAsBytes(y[1]));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(y[2]), std.mem.sliceAsBytes(y[3]));
+        try testing.expect(std.mem.indexOfNone(f32, y[0], &.{0.25}) != null and std.mem.indexOfScalar(f32, y[2], 99) == null);
+    }
+}
+
+test "ZINC_MOE_BENCH=1: a 4096-token chunk's rotate + quantize, one thread and the pool" {
+    if (std.c.getenv("ZINC_MOE_BENCH") == null) return error.SkipZigTest;
+    const H = 2048;
+    const n = 4096;
+    const gpa = testing.allocator;
+    const Pool = @import("pool.zig").Pool;
+    const signs = try gpa.alloc(f32, H);
+    defer gpa.free(signs);
+    for (signs, 0..) |*s, i| s.* = if (i * 7 % 3 == 0) -1 else 1;
+    const x = try gpa.alloc(f32, n * H);
+    defer gpa.free(x);
+    for (x, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i * 31 % 201)) - 100);
+    const aq = try gpa.alignedAlloc(i8, .fromByteUnits(64), n * H);
+    defer gpa.free(aq);
+    const g = bpx.actGroups(H);
+    const sum = try gpa.alloc(i32, n * g);
+    defer gpa.free(sum);
+    const sc = try gpa.alloc(f32, n * g);
+    defer gpa.free(sc);
+    const J = struct {
+        s: []const f32,
+        x: []const f32,
+        aq: []i8,
+        sum: []i32,
+        sc: []f32,
+        g: usize,
+        fn f(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            var xr: [8192]f32 align(64) = undefined;
+            for (i * 16..(i + 1) * 16) |t| {
+                @memcpy(xr[0..H], j.x[t * H ..][0..H]);
+                bpx.quantRot(j.s, xr[0..H], j.aq[t * H ..][0..H], j.sum[t * j.g ..][0..j.g], j.sc[t * j.g ..][0..j.g]);
+            }
+        }
+    };
+    var j: J = .{ .s = signs, .x = x, .aq = aq, .sum = sum, .sc = sc, .g = g };
+    const now = @import("gpu.zig").Gpu.now;
+    for ([_]usize{ 1, 4, 8 }) |th| {
+        const pool = try Pool.create(gpa, testing.io, th);
+        defer pool.destroy();
+        var best: u64 = std.math.maxInt(u64);
+        for (0..20) |_| {
+            const t0 = now();
+            pool.run(n / 16, &j, J.f);
+            best = @min(best, now() - t0);
+        }
+        std.debug.print("  {d} threads: {d:.2} ms a layer, {d:.1} ms over 40 layers\n", .{ th, @as(f64, @floatFromInt(best)) / 1e6, @as(f64, @floatFromInt(best)) * 40 / 1e6 });
+    }
+}

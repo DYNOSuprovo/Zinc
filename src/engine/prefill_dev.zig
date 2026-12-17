@@ -1062,7 +1062,6 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     ttft.experts(used, x.eg, x.copied - c0);
     if (share) {
         const ys = ch.ys[0 .. n * H];
-        @memset(ys, 0);
         const t1 = @import("gpu.zig").Gpu.now();
         moe.bpBatchIds(c, st, mo.bp.?, &ch.mb, n, ch.xs[0 .. n * H], ys, x.cpuIds(li));
         x.noteCpu(li, &ch.mb, @as(f64, @floatFromInt(@import("gpu.zig").Gpu.now() - t1)) / 1e6);

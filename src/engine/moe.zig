@@ -645,20 +645,66 @@ pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: 
     bpBatchOf(c, st, bp, b, n, x, out_, e_lo, e_hi, null);
 }
 
-/// bpBatch over the experts `ids` (xpf's CPU share).
+/// bpBatch over the experts `ids` (xpf's CPU share); out is overwritten.
 pub fn bpBatchIds(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, ids: []const u16) void {
     bpBatchOf(c, st, bp, b, n, x, out, 0, ids.len, ids);
 }
 
-fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out_: ?[]f32, e_lo: usize, e_hi: usize, ids: ?[]const u16) void {
-    const H = c.hidden_size;
-    const k = c.top_k;
-    const gH = bpx.actGroups(H);
-    var xr: [8192]f32 align(64) = undefined;
-    for (0..n) |t| {
-        @memcpy(xr[0..H], x[t * H ..][0..H]);
-        bpx.quantRot(bpx.guSigns(bp), xr[0..H], b.aqx[t * H ..][0..H], b.sumx[t * gH ..][0..gH], b.scx[t * gH ..][0..gH]);
+/// Tokens a pool task of PerToken takes (1-2 us each; decode's rounds stay on the caller).
+const token_block = 16;
+
+/// The per-token work around a batch's experts, over the pool: each token touches its own rows only
+/// and its slots in order, so any split gives the same bits.
+const PerToken = struct {
+    c: *const Config,
+    bp: bpx.Layer,
+    b: *const Batch,
+    n: usize,
+    x: []const f32,
+    out: []f32 = &.{},
+    e_lo: usize,
+    e_hi: usize,
+    mine: ?*const [1024]bool = null, // the experts whose slots are summed, in place of [e_lo, e_hi)
+    zero: bool = false, // out starts at zero
+
+    fn run(j: *PerToken, st: *State, f: *const fn (*anyopaque, usize) void) void {
+        const tasks = (j.n + token_block - 1) / token_block;
+        if (tasks >= 4) if (st.pool) |pl| return pl.run(tasks, j, f);
+        for (0..tasks) |i| f(j, i);
     }
+
+    /// x rotated and quantized, the experts' input.
+    fn quant(p: *anyopaque, i: usize) void {
+        const j: *PerToken = @ptrCast(@alignCast(p));
+        const H = j.c.hidden_size;
+        const gH = bpx.actGroups(H);
+        var xr: [8192]f32 align(64) = undefined;
+        for (i * token_block..@min(j.n, (i + 1) * token_block)) |t| {
+            @memcpy(xr[0..H], j.x[t * H ..][0..H]);
+            bpx.quantRot(bpx.guSigns(j.bp), xr[0..H], j.b.aqx[t * H ..][0..H], j.b.sumx[t * gH ..][0..gH], j.b.scx[t * gH ..][0..gH]);
+        }
+    }
+
+    /// out += the weighted outputs of the token's slots.
+    fn sum(p: *anyopaque, i: usize) void {
+        const j: *PerToken = @ptrCast(@alignCast(p));
+        const H = j.c.hidden_size;
+        const k = j.c.top_k;
+        for (i * token_block..@min(j.n, (i + 1) * token_block)) |t| {
+            const y = j.out[t * H ..][0..H];
+            if (j.zero) @memset(y, 0);
+            for (t * k..(t + 1) * k) |slot| {
+                const e = j.b.sel[slot];
+                if (if (j.mine) |m| !m[e] else e < j.e_lo or e >= j.e_hi) continue;
+                axpy(j.b.wts[slot], j.b.slot_y[slot * H ..][0..H], y);
+            }
+        }
+    }
+};
+
+fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out_: ?[]f32, e_lo: usize, e_hi: usize, ids: ?[]const u16) void {
+    var per: PerToken = .{ .c = c, .bp = bp, .b = b, .n = n, .x = x, .e_lo = e_lo, .e_hi = e_hi };
+    per.run(st, PerToken.quant);
     const Job = struct {
         c: *const Config,
         bp: bpx.Layer,
@@ -696,17 +742,15 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
     var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids, .pf = b.prefill };
     const split = ids == null and (if (st.pool) |pl| bpSplit(c, pl, bp, b, n, e_lo, e_hi) else false);
     if (!split) if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
-    const out = out_ orelse return; // the caller sums slot_y
+    per.out = out_ orelse return; // the caller sums slot_y
     var mine: [1024]bool = undefined;
     if (ids) |d| {
         @memset(mine[0..c.num_experts], false);
         for (d) |e| mine[e] = true;
+        per.mine = &mine;
+        per.zero = true;
     }
-    for (0..n * k) |slot| {
-        const e = b.sel[slot];
-        if (if (ids != null) !mine[e] else e < e_lo or e >= e_hi) continue;
-        axpy(b.wts[slot], b.slot_y[slot * H ..][0..H], out[(slot / k) * H ..][0..H]);
-    }
+    per.run(st, PerToken.sum);
 }
 
 /// Batch rows bpSplit takes (its scratch is sized for them; decode's rounds are smaller).
