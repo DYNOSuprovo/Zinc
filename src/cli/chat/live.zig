@@ -103,7 +103,7 @@ pub fn frame(w: *std.Io.Writer, st: *State, tick: usize, secs: f64, width: usize
     var cut: [200]u8 = undefined;
     const room = @max(width, 12) - 3;
     const lab = wrap.truncate(&cut, label, room);
-    try w.print("\r\x1b[36m{s}\x1b[0m \x1b[2m{s}\x1b[0m\x1b[K", .{ spin[tick % spin.len], lab });
+    try w.print("\r\x1b[36m{s}\x1b[0m \x1b[2m{f}\x1b[0m\x1b[K", .{ spin[tick % spin.len], text.safe(lab) });
     widths[0] = 2 + text.width(lab);
     return 1;
 }
@@ -225,4 +225,16 @@ pub fn strip(buf: []u8, s: []const u8) []const u8 {
         }
     }
     return buf[0..n];
+}
+
+test "the live line drops control bytes from a tool call's text" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var st: State = .{};
+    st.setTool("Bash x\x1b]52;c;QQ==\x07y");
+    st.phase = .tool;
+    var ws: [1 + preview_lines]usize = undefined;
+    _ = try frame(&out.writer, &st, 0, 1.0, 80, &ws);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Bash x]52;c;QQ==y") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 7) == null);
 }

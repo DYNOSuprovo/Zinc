@@ -2,6 +2,7 @@
 //! conversation. No terminal handling here (chat.zig and the editor do that).
 const std = @import("std");
 const cmds = @import("commands.zig");
+const text_mod = @import("text.zig");
 const convo_zig = @import("convo.zig");
 const turn = @import("turn.zig");
 const sampler = @import("../../tok/sampler.zig");
@@ -162,8 +163,9 @@ pub const Chat = struct {
             try r.feed(s);
             try r.finish();
         } else {
-            try w.print(fmt, args);
-            try w.writeAll("\n");
+            const s = try std.fmt.allocPrint(c.gpa, fmt, args);
+            defer c.gpa.free(s);
+            try w.print("{f}\n", .{text_mod.safe(s)});
         }
         try w.flush();
     }
@@ -171,14 +173,15 @@ pub const Chat = struct {
     pub fn fail(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
         const w = c.log;
         try w.writeAll(if (c.log_color) "\x1b[31merror:\x1b[0m " else "error: ");
-        try w.print(fmt, args);
-        try w.writeAll("\n");
+        const s = try std.fmt.allocPrint(c.gpa, fmt, args);
+        defer c.gpa.free(s);
+        try w.print("{f}\n", .{text_mod.safe(s)});
         try w.flush();
     }
 
     pub fn banner(c: *Chat) !void {
         const w = c.log;
-        try w.print("{s}ZInC chat{s} · {s}\n", .{ if (c.disp.color) "\x1b[1;36m" else "", if (c.disp.color) "\x1b[0m" else "", c.info.model });
+        try w.print("{s}ZInC chat{s} · {f}\n", .{ if (c.disp.color) "\x1b[1;36m" else "", if (c.disp.color) "\x1b[0m" else "", text_mod.safe(c.info.model) });
         if (c.eng == .remote) try info.banner(c.eng.remote, c) else try c.note("experts {s} · trunk {s} · context {d} · images {s}{s}", .{
             c.info.experts, c.info.trunk, c.eng.limit(), if (c.eng.vision()) "on" else "off",
             if (c.info.mtp) " · MTP drafts" else "",

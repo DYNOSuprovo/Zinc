@@ -6,6 +6,7 @@
 const std = @import("std");
 const loop = @import("../../tools/loop.zig");
 const turn = @import("turn.zig");
+const text_mod = @import("text.zig");
 const agent_turn = @import("agent_turn.zig");
 const tools_mod = @import("../../tools/tools.zig");
 const vocab_zig = @import("../../tok/grammar_vocab.zig");
@@ -155,7 +156,7 @@ pub const Headless = struct {
         try w.print("zn chat: {d} tool call(s) were refused (nobody can approve in -p): ", .{h.refused.items.len});
         for (h.refused.items, 0..) |n, i| {
             if (i > 0) try w.writeAll(", ");
-            try w.writeAll(n);
+            try w.print("{f}", .{text_mod.safe(n)});
         }
         try w.writeAll(". --allowed-tools pre-approves tools; fetch_url and MCP calls after AGENTS.md or web content still need approval.\n");
         try w.flush();
@@ -274,7 +275,7 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
         }
         const oc: Outcome = if (deadline.expired(io)) .timeout else .error_reply;
         failed_oc = oc;
-        try x.stderr.print("zn chat: {s}{s}\n", .{ @errorName(e), if (hl.err_msg.len > 0) hl.err_msg else "" });
+        try x.stderr.print("zn chat: {s}{f}\n", .{ @errorName(e), text_mod.safe(if (hl.err_msg.len > 0) hl.err_msg else "") });
         try x.stderr.flush();
         break :blk loop.Outcome{ .arena = .init(gpa) };
     };

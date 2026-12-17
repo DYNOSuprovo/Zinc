@@ -93,11 +93,11 @@ pub const Display = struct {
             return d.out.flush();
         };
         try d.out.writeAll(if (d.color) "\x1b[2m" else "");
-        try d.out.writeAll(call);
+        try d.out.print("{f}", .{text.safe(call)});
         if (d.color) try d.out.writeAll("\x1b[0m");
         try d.out.writeAll("\n");
         if (d.last_tool_out) |o| {
-            try d.out.writeAll(o);
+            try d.out.print("{f}", .{text.safe(o)});
             if (!std.mem.endsWith(u8, o, "\n")) try d.out.writeAll("\n");
         }
         try d.out.flush();
@@ -138,7 +138,7 @@ pub const Display = struct {
             } else |_| {}
         }
         const line = tools.oneLine(a, &buf, name, args, sum, ok, ms);
-        if (d.color) try d.out.print("\x1b[36m{s}\x1b[0m\n", .{line}) else try d.out.print("{s}\n", .{line});
+        if (d.color) try d.out.print("\x1b[36m{f}\x1b[0m\n", .{text.safe(line)}) else try d.out.print("{f}\n", .{text.safe(line)});
         // edit/write results: the diff (+counts on the line, the diff below) when the
         // output carries both an old and a new text; errors keep their first lines.
         if (ok and tools.isEdit(name, args)) {
@@ -149,13 +149,13 @@ pub const Display = struct {
                 try tools.renderDiff(d.out, ed.old, ed.new, d.color);
                 _ = &cb;
             } else if (output.len > 0) {
-                try d.out.writeAll(output);
+                try d.out.print("{f}", .{text.safe(output)});
                 if (!std.mem.endsWith(u8, output, "\n")) try d.out.writeAll("\n");
             }
         } else if (!ok and output.len > 0) { // errors show their first lines
             var cut: [200]u8 = undefined;
             const first = firstLines(&cut, output, 3);
-            try d.out.writeAll(first);
+            try d.out.print("{f}", .{text.safe(first)});
             if (!std.mem.endsWith(u8, first, "\n")) try d.out.writeAll("\n");
         }
         try d.out.flush();
@@ -180,7 +180,7 @@ pub const Display = struct {
         defer d.lock.unlock(d.io);
         d.stopLiveLocked();
         var buf: [256]u8 = undefined;
-        try d.out.print("{s}", .{tools.approvalLine(&buf, name, args, d.width)});
+        try d.out.print("{f}", .{text.safe(tools.approvalLine(&buf, name, args, d.width))});
         try d.out.flush();
         const ask = d.ask orelse return error.NoApproval;
         const ans = try ask.f(ask.ctx, d.out);
@@ -407,7 +407,7 @@ pub const Display = struct {
         if (std.mem.indexOf(u8, gist, ". ")) |dot| gist = gist[0 .. dot + 1];
         var cut: [256]u8 = undefined;
         const g = if (d.width > used + 8) wrap.truncate(&cut, gist, d.width - used) else "";
-        return std.fmt.bufPrint(buf, "\x1b[2m{s}{s}{s}{s}\x1b[0m\n", .{ p, if (g.len > 0) " · " else "", g, hint }) catch "";
+        return std.fmt.bufPrint(buf, "\x1b[2m{s}{s}{f}{s}\x1b[0m\n", .{ p, if (g.len > 0) " · " else "", text.safe(g), hint }) catch "";
     }
 };
 
@@ -512,4 +512,60 @@ test "plain output is the reply alone; a terminal gets the spinner and its curso
         try std.testing.expect(std.mem.indexOf(u8, got, "∴ thought") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, "\x1b[1mthere") != null);
     }
+}
+
+test "tool text never reaches the terminal with control bytes; our colours and UTF-8 stay" {
+    const evil = "a\x1b]52;c;QUJD\x07b\x1b[2Jc\xc2\x9bd\r e\xe6\x97\xa5 \xf0\x9f\x91\x8d";
+    const clean = "a]52;c;QUJDb[2Jcd e日 👍";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var d: Display = .{ .out = &out.writer, .io = std.testing.io, .color = true, .width = 80, .gpa = std.testing.allocator };
+    // the summary line (model-supplied command), a failed result, a non-diff edit result
+    try d.sink().tool.?(d.sink().ctx, "{\"name\":\"run_code\",\"arguments\":{\"cmd\":\"" ++ "x\\u001b]0;t\\u0007y" ++ "\"}}", "", evil, false, 5);
+    try d.sink().tool.?(d.sink().ctx, "{\"name\":\"write_file\",\"arguments\":{\"path\":\"a\"}}", "Edit a", evil, true, 5);
+    try d.expandLast();
+    var bad: usize = 0;
+    var i: usize = 0;
+    const w = out.written();
+    while (i < w.len) : (i += 1) {
+        if (w[i] == 0x1b) { // only our own SGR colours: ESC [ digits/; m
+            var j = i + 1;
+            if (j < w.len and w[j] == '[') j += 1 else bad += 1;
+            while (j < w.len and (std.ascii.isDigit(w[j]) or w[j] == ';')) j += 1;
+            if (j < w.len and w[j] == 'm') i = j else bad += 1;
+        } else if (w[i] == 7 or w[i] == '\r') bad += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+    try std.testing.expect(std.mem.indexOf(u8, w, clean) != null);
+    try std.testing.expect(std.mem.indexOf(u8, w, "\x1b[36m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w, "]0;t") != null); // the ESC went, the rest is plain text
+    d.deinit();
+}
+
+test "the approval question is filtered too" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var d: Display = .{ .out = &out.writer, .io = std.testing.io, .color = false, .width = 100, .gpa = std.testing.allocator };
+    const Ask = struct {
+        fn f(_: *anyopaque, _: ?*std.Io.Writer) anyerror![]const u8 {
+            return "n";
+        }
+    };
+    var dummy: u8 = 0;
+    d.ask = .{ .ctx = &dummy, .f = Ask.f };
+    _ = try d.sink().approve.?(d.sink().ctx, "run_code", "{\"cmd\":\"ls\\u001b]52;c;QQ==\\u0007\"}", "c");
+    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 7) == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "ls]52") != null);
+}
+
+test "the collapsed thought's gist drops control bytes" {
+    var d: Display = .{ .out = undefined, .io = std.testing.io, .color = true, .width = 76, .think_n = 3 };
+    const r = "Plan \x1b]52;c;QQ==\x07it now.";
+    @memcpy(d.head[0..r.len], r);
+    d.hn = r.len;
+    var buf: [512]u8 = undefined;
+    const got = d.summary(&buf, 1.0, true);
+    try std.testing.expect(std.mem.indexOfScalar(u8, got, 7) == null);
+    try std.testing.expect(std.mem.count(u8, got, "\x1b") == 2); // our own dim and reset
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const term = @import("term.zig");
 const cmds = @import("commands.zig");
+const text_mod = @import("text.zig");
 const ed_zig = @import("editor.zig");
 const View = @import("view.zig").View;
 const Chat = @import("repl.zig").Chat;
@@ -172,7 +173,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                         } else if (list.items.len > 1) {
                             try view.finish(out, ed.line());
                             try out.writeAll("\x1b[2m");
-                            for (list.items) |n| try out.print("{s}  ", .{n});
+                            for (list.items) |n| try out.print("{f}  ", .{text_mod.safe(n)});
                             try out.writeAll("\x1b[0m\n");
                         }
                     } else if (try cmds.complete(ed.line(), &cbuf, list, c.gpa)) |s| {
@@ -180,7 +181,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                     } else if (list.items.len > 1) {
                         try view.finish(out, ed.line());
                         try out.writeAll("\x1b[2m");
-                        for (list.items) |n| try out.print("{s}  ", .{n});
+                        for (list.items) |n| try out.print("{f}  ", .{text_mod.safe(n)});
                         try out.writeAll("\x1b[0m\n");
                     }
                 },

@@ -12,6 +12,43 @@ pub fn c1(b: u8) bool {
     return b >= 0x80 and b <= 0x9f;
 }
 
+/// Text from the model, a tool or a web page, printed as `{f}`: ESC, CR and the other C0
+/// controls but \n and \t, DEL, the C1 controls and invalid UTF-8 are dropped, so it cannot
+/// drive the terminal (OSC 52 clipboard, title, cursor moves). Every such print goes through
+/// here; our own colours are written around it, and the user's typed text is not filtered.
+pub const Safe = struct {
+    s: []const u8,
+
+    pub fn format(self: Safe, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const s = self.s;
+        var i: usize = 0;
+        var run: usize = 0; // start of the bytes kept so far
+        while (i < s.len) {
+            const b = s[i];
+            var n: usize = 1;
+            var keep = true;
+            if (b < 0x80) {
+                keep = !((b < 0x20 and b != '\n' and b != '\t') or b == 0x7f);
+            } else {
+                n = @min(seqLen(b), s.len - i);
+                const cp = if (n > 1 and n == seqLen(b)) std.unicode.utf8Decode(s[i..][0..n]) catch null else null;
+                keep = cp != null and !(cp.? >= 0x80 and cp.? <= 0x9f);
+                if (!keep and cp == null) n = 1;
+            }
+            if (!keep) {
+                try w.writeAll(s[run..i]);
+                run = i + n;
+            }
+            i += n;
+        }
+        try w.writeAll(s[run..]);
+    }
+};
+
+pub fn safe(s: []const u8) Safe {
+    return .{ .s = s };
+}
+
 /// Terminal columns for a codepoint: 0 for combining marks, 2 for wide East Asian and emoji.
 pub fn cpWidth(cp: u21) usize {
     if (cp < 0x20 or cp == 0x7f) return 0;
@@ -100,4 +137,15 @@ test "widths and incomplete tails" {
     try std.testing.expectEqualStrings("a日", completePrefix("a日"));
     try std.testing.expectEqual(@as(usize, 1), prev("a日", 4));
     try std.testing.expectEqual(@as(usize, 4), next("a日", 1));
+}
+
+test "safe drops terminal controls and keeps UTF-8" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const keep = "a\tb\n héllo 日本 ✅ 👍 e\u{301} \u{200d}";
+    try out.writer.print("{f}", .{safe(keep)});
+    try std.testing.expectEqualStrings(keep, out.written());
+    out.clearRetainingCapacity();
+    try out.writer.print("{f}", .{safe("x\x1b]52;c;QUJD\x07y\r\x7f\xc2\x9b2Jz\x9b\xff\xe6\x97")});
+    try std.testing.expectEqualStrings("x]52;c;QUJDy2Jz", out.written());
 }

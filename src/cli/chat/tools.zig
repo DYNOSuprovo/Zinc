@@ -107,10 +107,10 @@ pub fn renderDiff(w: *std.Io.Writer, old: []const u8, new: []const u8, color: bo
     while (suf < o.len - pre and suf < n.len - pre and std.mem.eql(u8, o[o.len - 1 - suf], n[n.len - 1 - suf])) suf += 1;
     const ctx = if (color) "\x1b[2m" else "";
     const rst = if (color) "\x1b[0m" else "";
-    for (o[0..pre]) |l| try w.print("{s}  {s}{s}\n", .{ ctx, l, rst });
-    for (o[pre .. o.len - suf]) |l| try w.print("{s}- {s}{s}\n", .{ if (color) "\x1b[31m" else "", l, rst });
-    for (n[pre .. n.len - suf]) |l| try w.print("{s}+ {s}{s}\n", .{ if (color) "\x1b[32m" else "", l, rst });
-    for (o[o.len - suf ..]) |l| try w.print("{s}  {s}{s}\n", .{ ctx, l, rst });
+    for (o[0..pre]) |l| try w.print("{s}  {f}{s}\n", .{ ctx, text.safe(l), rst });
+    for (o[pre .. o.len - suf]) |l| try w.print("{s}- {f}{s}\n", .{ if (color) "\x1b[31m" else "", text.safe(l), rst });
+    for (n[pre .. n.len - suf]) |l| try w.print("{s}+ {f}{s}\n", .{ if (color) "\x1b[32m" else "", text.safe(l), rst });
+    for (o[o.len - suf ..]) |l| try w.print("{s}  {f}{s}\n", .{ ctx, text.safe(l), rst });
 }
 
 /// The inline approval question (one line, fits `width`).
