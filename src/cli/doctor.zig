@@ -99,7 +99,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     }
 
     try r.section("Storage");
-    try storage(io, a, &r, data, p.model, pf.ram_total);
+    try storage(io, a, &r, data, model_dir, pf.ram_total);
 
     try r.section("Files");
     try files(io, gpa, a, &r, model_dir, experts, p, deep);
@@ -149,6 +149,8 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
     } else if (!v.noInfo and chk.hasFlag(info, "avx2") and chk.hasFlag(info, "f16c")) {
         try r.line(.info, "kernels", "AVX2 + F16C (no AVX-512): the AVX2 expert kernels are the default here; expect them slower than AVX-512, and DRAM-bound decode closer than the gap suggests", .{});
         try r.fix("ZINC_ISA=avx2 forces these kernels on any x86-64 v3 CPU (already the default on this one)", .{});
+    } else if (v.noInfo) { // Windows: no cpuinfo, so AVX2 is unknown, not missing
+        try r.line(.info, "kernels", "AVX2 + F16C not checked (no /proc/cpuinfo)", .{});
     } else {
         try r.line(.warn, "kernels", "no AVX2 + F16C: the experts run on the scalar kernels, much slower", .{});
     }
@@ -317,11 +319,13 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
     const m = chk.mountFor(mi, at) orelse return;
     const c = chk.compression(m) orelse return;
     // an existing raw/ does not inherit +m from models/: both need it
+    var checked = false; // a dir not made yet has no +m to read: it will be compressed
     const nocomp = for ([_][]const u8{ models, raw }) |d| {
         const f = fsinfo.flags(d) orelse continue;
+        checked = true;
         if (!f.nocomp) break false;
     } else true;
-    if (nocomp and !c.force) {
+    if (nocomp and checked and !c.force) {
         try r.line(.ok, "compression", "btrfs compress={s}, but {s} has +m (no compression)", .{ c.algo, models });
         return;
     }

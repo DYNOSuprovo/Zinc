@@ -22,9 +22,15 @@ pub fn progressLine(out: *std.Io.Writer, ready_s: f64) !void {
 
 fn tailLine(log: []const u8) []const u8 {
     const t = std.mem.trimEnd(u8, log, " \t\r\n");
-    const at = std.mem.lastIndexOfScalar(u8, t, '\n') orelse return t;
-    const line = t[at + 1 ..];
+    const at = std.mem.lastIndexOfScalar(u8, t, '\n');
+    const line = if (at) |i| t[i + 1 ..] else t;
     return if (line.len > 200) line[line.len - 200 ..] else line;
+}
+
+test "tailLine caps a last line that has no newline" {
+    const long: [500]u8 = @splat('x');
+    try std.testing.expectEqual(@as(usize, 200), tailLine(&long).len);
+    try std.testing.expectEqualStrings("b", tailLine("a\nb\n"));
 }
 
 /// One `zn chat` progress line while the server loads (percent when the log

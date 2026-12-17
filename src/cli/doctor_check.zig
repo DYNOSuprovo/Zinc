@@ -179,8 +179,8 @@ pub fn checkExperts(head: []const u8, size: u64, l: bpx.Layout) Experts {
     // v2/v3: exact size of the plan the header names (item 8), not the default
     // bp3/q4 layout's size: a smaller valid file is the 8 GB case.
     {
-        const h = std.mem.bytesToValue(bpx.Header, head[0..@min(head.len, @sizeOf(bpx.Header))]);
         if (head.len >= @sizeOf(bpx.Header)) {
+            const h = std.mem.bytesToValue(bpx.Header, head[0..@sizeOf(bpx.Header)]);
             var ll = l;
             if (h.plan()) |pl| {
                 ll.plan = pl;

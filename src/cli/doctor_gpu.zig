@@ -55,7 +55,12 @@ pub fn ask(kind: Kind) Probe {
                 @memcpy(&e.name, &d.name);
                 p.vk_devs[@intCast(i)] = e;
             }
-            if (!V.init(0)) return p;
+            // the card zn would pick (hal.zig's auto rule), not always device 0
+            const hal = @import("../gpu/hal.zig");
+            var cbuf: [16]hal.Cand = undefined;
+            const cs = V.candidatesInto(cbuf[0..@intCast(@min(@max(n, 0), 16))]);
+            const picked = hal.pickVulkan(cs);
+            if (!V.init(if (picked.idx) |ix| cs[ix].ordinal else return p)) return p;
             const m = V.memInfo() orelse return p;
             p.vk = true;
             p.vk_free = m.free;

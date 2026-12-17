@@ -41,7 +41,9 @@ pub fn explain(out: *std.Io.Writer, err: anyerror, detail: []const u8, dir: []co
             try out.print("interrupted{s}; nothing was loaded yet\n", .{detail});
         },
         else => {
-            try out.print("could not start: {s}{s}; run `zn doctor` for what to fix\n", .{ @errorName(err), detail });
+            const why = if (err == error.ServerDidNotStart) "the server did not start" else @errorName(err);
+            const sep = if (detail.len > 0 and detail[0] != ' ' and detail[0] != ':') ": " else "";
+            try out.print("could not start: {s}{s}{s}; run `zn doctor` for what to fix\n", .{ why, sep, detail });
         },
     }
 }
@@ -89,9 +91,14 @@ pub fn listenInode(tcp: []const u8, port: u16) ?[]const u8 {
 /// Who listens on 127.0.0.1:`port`: "pid N (exe)" for the listening socket's owner, else null.
 /// Linux: /proc/net/tcp's inode, then a scan of /proc/<pid>/fd for `socket:[inode]` links.
 pub fn portOwner(a: std.mem.Allocator, port: u16) ?[]const u8 {
-    const tcp = fileBytes("/proc/net/tcp", a) orelse return null;
-    const inode = listenInode(tcp, port) orelse return null;
-    return ownerName(a, inode);
+    // v4 and v6 tables: a dual-stack listener on :: shows only in tcp6
+    for ([_][:0]const u8{ "/proc/net/tcp", "/proc/net/tcp6" }) |f| {
+        const tcp = fileBytes(f, a) orelse continue;
+        const inode = listenInode(tcp, port) orelse continue;
+        // a root or other-user owner cannot be read: the port is still taken
+        return ownerName(a, inode) orelse "another user's process";
+    }
+    return null;
 }
 
 fn ownerName(a: std.mem.Allocator, inode: []const u8) ?[]const u8 {
@@ -150,6 +157,15 @@ test "listenInode finds the LISTEN socket's inode, skips other states" {
         "   1: 0100007F:1F90 0100007F:9C40 01 00000000:00000000 00:00000000 00:00000000  1000        0 999999 1 0000 100 0 0 10 0\n";
     try std.testing.expectEqualStrings("424242", listenInode(tcp, 8080).?);
     try std.testing.expect(listenInode(tcp, 9090) == null);
+}
+
+test "a failed autostart reads as a sentence, and a tcp6 LISTEN line is found" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try explain(&aw.writer, error.ServerDidNotStart, "error: boom", "/m");
+    try std.testing.expectEqualStrings("could not start: the server did not start: error: boom; run `zn doctor` for what to fix\n", aw.written());
+    const tcp6 = "   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 0000 100 0 0 10 0\n";
+    try std.testing.expectEqualStrings("777", listenInode(tcp6, 8080).?);
 }
 
 test "explain names the fix for missing model, OOM and bind failures" {
