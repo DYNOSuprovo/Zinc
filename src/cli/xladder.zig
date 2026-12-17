@@ -84,6 +84,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         }
     }
     if (o.model == null or o.dir == null or o.tokens < 2 or o.chunk == 0 or o.threads == 0 or o.checks < 1) return help(out);
+    // NaN, infinite and negative limits would panic the size cast or fail every check silently
+    if (!(o.target_gib > 0 and o.target_gib < 4096) or !(o.kl >= 0 and std.math.isFinite(o.kl)) or !(o.ppl >= 0 and std.math.isFinite(o.ppl))) return help(out);
     const stage = args[0];
     if (std.mem.eql(u8, stage, "ref")) {
         if (o.corpus == null) return help(out);
@@ -684,7 +686,9 @@ fn searchStage(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: 
     const at_target = s.prefixFor(target);
     used += 1;
     const first = try s.measure(at_target, tag, refs);
-    ladder.target_passed = first.passed;
+    // prefixFor stops at the all-BP2 plan when the target is below it: that plan is over the target
+    const fits = sums[at_target] <= target;
+    ladder.target_passed = first.passed and fits;
     var result: ?usize = if (first.passed) at_target else null;
     if (!first.passed and used < o.checks and at_target < top) {
         used += 1;
@@ -733,7 +737,7 @@ fn searchStage(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: 
     };
     try writeJson(io, journal, ladder);
 
-    try out.print("\nexpert-ladder: target {d:.3} GiB {s}", .{ gib(target), if (first.passed) "PASSES" else "FAILS" });
+    try out.print("\nexpert-ladder: target {d:.3} GiB {s}", .{ gib(target), if (first.passed and fits) "PASSES" else if (first.passed) "is below the smallest plan (checked, over the target)" else "FAILS" });
     if (result) |p| try out.print("; smallest passing size checked {d:.3} GiB", .{gib(sums[p])}) else if (!first.passed) try out.writeAll("; no checked size passes");
     try out.print("\nplan ({s}): gate_up", .{if (result != null) "passing size" else "target size"});
     for (kinds, ladder.counts_gate_up) |k, n| try out.print(" {s} {d}", .{ @tagName(k), n });
@@ -741,10 +745,21 @@ fn searchStage(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: 
     for (kinds, ladder.counts_down) |k, n| try out.print(" {s} {d}", .{ @tagName(k), n });
     try out.print("\n{d} checks; wrote {s}\n", .{ ladder.checks.len, journal });
     try out.flush();
-    return if (first.passed) 0 else if (result != null) 2 else 3;
+    return if (first.passed and fits) 0 else if (result != null) 2 else 3;
 }
 
 fn gainOf(cost: [nk]f64, lay: [nk]Layout, half: usize, a: u8, b: u8) f64 {
     const db: f64 = @floatFromInt(halfBytes(lay[b], half) - halfBytes(lay[a], half));
     return (cost[a] - cost[b]) / db;
+}
+
+test "xladder: a NaN, negative or infinite limit is a usage error" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const base = [_][]const u8{ "search", "--model", "m", "--dir", "d", "--calib-tag", "c", "--ref-tag", "r" };
+    for ([_][2][]const u8{ .{ "--target-gib", "-1" }, .{ "--target-gib", "nan" }, .{ "--target-gib", "inf" }, .{ "--kl", "nan" }, .{ "--ppl", "-1" } }) |f| {
+        try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, ar.allocator(), &(base ++ f), &out.writer));
+    }
 }
