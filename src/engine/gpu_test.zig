@@ -1383,6 +1383,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var rawp = draw;
             var conv = dconv;
             var hist = dh;
+            var cntp = dcnt;
             var zp = dz;
             var ap = da;
             var bp = db;
@@ -1394,7 +1395,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var Ku: u32 = K;
             var nn: u32 = @intCast(n);
             var inplace: u64 = std.math.maxInt(u64);
-            var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap, &Ku, &rep, &nn, &eps, &gsl, &qs, &inplace };
+            var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cntp, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap, &Ku, &rep, &nn, &eps, &gsl, &qs, &inplace };
             try gpu.launch(frows, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &params);
         }
         const o_fused = try a.alloc(f32, n * vd);
@@ -1421,6 +1422,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var rawp = draw;
             var conv = dconv;
             var hist = dh;
+            var cntp = dcnt;
             var zp = dz;
             var ap = da;
             var bp = db;
@@ -1432,7 +1434,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var Ku: u32 = K;
             var nn: u32 = @intCast(n);
             var tree0: u64 = 0;
-            var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap0, &Ku, &rep, &nn, &eps, &gsl, &qs, &tree0 };
+            var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cntp, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap0, &Ku, &rep, &nn, &eps, &gsl, &qs, &tree0 };
             try gpu.launch(frows, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &params);
         }
         const o_ro = try a.alloc(f32, n * vd);
@@ -1481,6 +1483,7 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var rawp = draw;
             var conv = dconv;
             var hist = dh;
+            var cntp = dcnt;
             var zp = dz;
             var ap = da;
             var bp = db;
@@ -1492,12 +1495,153 @@ test "fused multi-row GDN matches sequential 1-row launches: outputs, final stat
             var Ku: u32 = K;
             var nn: u32 = @intCast(n);
             var inplace: u64 = std.math.maxInt(u64);
-            var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap0, &Ku, &rep, &nn, &eps, &gsl, &qs, &inplace };
+            var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cntp, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap0, &Ku, &rep, &nn, &eps, &gsl, &qs, &inplace };
             try gpu.launch(frows, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &params);
         }
         try gpu.get(dummy[0..1], do_);
         const new_us = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / 1000;
         std.debug.print("GDN rows n={d}: {d:.1} us/round sequential 1-row launches, {d:.1} us fused (1000 rounds each)\n", .{ n, old_us, new_us });
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "fused multi-row GDN: more blocks than the GPU holds at once still read the base history" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.api != .cuda or hal.hip) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x9da);
+    const r = prng.random();
+    const nv = 512; // 512 blocks of 512 threads: several waves on any card
+    const nk = 2; // rep = 256 blocks share a key head's history: more than are resident at once
+    const dk = 128;
+    const K = 4;
+    const n = 4;
+    const key_dim = nk * dk;
+    const vd = nv * dk;
+    const cd = 2 * key_dim + vd;
+    const state_len = nv * dk * dk;
+    const hist_len = (K - 1) * cd;
+    const rowlen = cd + vd + 2 * nv;
+    var rep: u32 = nv / nk;
+    var eps: f32 = 1e-6;
+    var gsl: u32 = 1;
+    var qs: f32 = 1.0 / @sqrt(@as(f32, dk));
+    const f1 = try gpu.func("k_gdn_conv_head1n");
+    const frows = try gpu.func("k_gdn_conv_head_rowsn");
+    const s0 = try gdnFill(a, r, state_len, 0.05);
+    const h0 = try gdnFill(a, r, hist_len, 1);
+    const convw = try gdnFill(a, r, cd * K, 0.5);
+    const aexp = try gdnFill(a, r, nv, 0.5);
+    for (aexp) |*x| x.* = @abs(x.*);
+    const dtb = try gdnFill(a, r, nv, 0.5);
+    const nw = try gdnFill(a, r, dk, 1);
+    const raw = try gdnFill(a, r, n * cd, 1);
+    const zz = try gdnFill(a, r, n * vd, 1);
+    const av = try gdnFill(a, r, n * nv, 1);
+    const bv = try gdnFill(a, r, n * nv, 1);
+    const pkd = try a.alloc(f32, n * rowlen);
+    for (0..n) |t| {
+        const dst = pkd[t * rowlen ..][0..rowlen];
+        @memcpy(dst[0..cd], raw[t * cd ..][0..cd]);
+        @memcpy(dst[cd..][0..vd], zz[t * vd ..][0..vd]);
+        @memcpy(dst[cd + vd ..][0..nv], av[t * nv ..][0..nv]);
+        @memcpy(dst[cd + vd + nv ..][0..nv], bv[t * nv ..][0..nv]);
+    }
+    const zeros = try a.alloc(f32, nk);
+    @memset(zeros, 0);
+    const up = struct {
+        fn f(g: *Gpu, v: []const f32) !hal.DevPtr {
+            const p = try g.allocF32(v.len);
+            try g.put(p, v);
+            return p;
+        }
+    }.f;
+    const ds = try gpu.allocF32(state_len);
+    defer gpu.freeDev(ds);
+    const dh = try gpu.allocF32(hist_len);
+    defer gpu.freeDev(dh);
+    const do_ = try gpu.allocF32(n * vd);
+    defer gpu.freeDev(do_);
+    const dcnt = try up(gpu, zeros);
+    defer gpu.freeDev(dcnt);
+    const dconv = try up(gpu, convw);
+    defer gpu.freeDev(dconv);
+    const daexp = try up(gpu, aexp);
+    defer gpu.freeDev(daexp);
+    const ddtb = try up(gpu, dtb);
+    defer gpu.freeDev(ddtb);
+    const dnw = try up(gpu, nw);
+    defer gpu.freeDev(dnw);
+    const dpacked = try up(gpu, pkd);
+    defer gpu.freeDev(dpacked);
+    const draw = try up(gpu, raw);
+    defer gpu.freeDev(draw);
+    const dz = try up(gpu, zz);
+    defer gpu.freeDev(dz);
+    const da = try up(gpu, av);
+    defer gpu.freeDev(da);
+    const db = try up(gpu, bv);
+    defer gpu.freeDev(db);
+    // n sequential 1-row launches: the reference
+    try gpu.put(ds, s0);
+    try gpu.put(dh, h0);
+    for (0..n) |t| {
+        var s = ds;
+        var rawp = dpacked + t * rowlen * 4;
+        var conv = dconv;
+        var hist = dh;
+        var cnt = dcnt;
+        var ae = daexp;
+        var dt = ddtb;
+        var nwp = dnw;
+        var oo = do_ + t * vd * 4;
+        var xq0: hal.DevPtr = 0;
+        var xs0: hal.DevPtr = 0;
+        var cdu: u32 = @intCast(cd);
+        var kd: u32 = @intCast(key_dim);
+        var Ku: u32 = K;
+        var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cnt, &ae, &dt, &nwp, &oo, &xq0, &xs0, &cdu, &kd, &Ku, &rep, &eps, &gsl, &qs };
+        try gpu.launch(f1, .{ nv, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    }
+    const o_ref = try a.alloc(f32, n * vd);
+    const s_ref = try a.alloc(f32, state_len);
+    const h_ref = try a.alloc(f32, hist_len);
+    try gpu.get(o_ref, do_);
+    try gpu.get(s_ref, ds);
+    try gpu.get(h_ref, dh);
+    const o_got = try a.alloc(f32, n * vd);
+    const s_got = try a.alloc(f32, state_len);
+    const h_got = try a.alloc(f32, hist_len);
+    for (0..6) |_| { // the race is timing: several fused launches, each compared
+        try gpu.put(ds, s0);
+        try gpu.put(dh, h0);
+        var s = ds;
+        var rawp = draw;
+        var conv = dconv;
+        var hist = dh;
+        var cntp = dcnt;
+        var zp = dz;
+        var ap = da;
+        var bp = db;
+        var ae = daexp;
+        var dt = ddtb;
+        var nwp = dnw;
+        var oo = do_;
+        var snap0: hal.DevPtr = 0;
+        var Ku: u32 = K;
+        var nn: u32 = n;
+        var inplace: u64 = std.math.maxInt(u64);
+        var params = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cntp, &zp, &ap, &bp, &ae, &dt, &nwp, &oo, &snap0, &Ku, &rep, &nn, &eps, &gsl, &qs, &inplace };
+        try gpu.launch(frows, .{ nv, 1, 1 }, .{ 512, 1, 1 }, 44 * 1024, &params); // unused dynamic smem: fewer resident blocks, a key head's blocks span waves
+        try gpu.get(o_got, do_);
+        try gpu.get(s_got, ds);
+        try gpu.get(h_got, dh);
+        try testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(o_ref)), @as([]const u32, @ptrCast(o_got)));
+        try testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(s_ref)), @as([]const u32, @ptrCast(s_got)));
+        try testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(h_ref)), @as([]const u32, @ptrCast(h_got)));
     }
     try testing.expect(!gpu.failed);
 }

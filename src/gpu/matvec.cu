@@ -2411,8 +2411,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gdn_conv_head1n(float *S_
 // kernel, each row's arithmetic and reduction order exactly k_gdn_conv_head1n's, so n rows
 // here are bit-identical to n launches of that kernel. The state column and the conv
 // histories stay in registers across rows (the history shift is a register shift; the rep
-// blocks of a key head hold identical q/k registers, so only the first writes the final
-// history), and the state is read once and written once. raw/z/a/b are the round layout
+// blocks of a key head hold identical q/k registers; the last to have read the base history
+// writes the final one, cnt[kh] as in k_gdn_conv_head1n, zero between launches), and the state is read once and written once. raw/z/a/b are the round layout
 // ([n][cd], [n][vd], [n][nv] twice); cd/key_dim/nv come from rep and the grid.
 // tree == ~0: in place (final state and history written). Otherwise tree is a gdn_tree
 // word: the base state/history are read only, reloaded at each branch's first row, and
@@ -2439,11 +2439,12 @@ __device__ __forceinline__ void histStore(float *dst, unsigned cd, unsigned K, u
 }
 
 extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head_rowsn(float *S_all, const float *raw, const float *conv, float *hist,
-                                                                       const float *z, const float *a, const float *b, const float *a_exp,
+                                                                       unsigned *cnt, const float *z, const float *a, const float *b, const float *a_exp,
                                                                        const float *dt_bias, const float *normw, float *o_all, float *snap,
                                                                        unsigned K, unsigned rep, unsigned n, float eps, unsigned gate_silu,
                                                                        float qscale, unsigned long long tree) {
     __shared__ float sq[128], sk[128], sv[128], red[4][128], nrm[4], nq[4], nk[4];
+    __shared__ unsigned last;
     if (n == 0) return;
     unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
     unsigned h = blockIdx.x, j = cg * 32 + lane, kh = h / rep, nv = gridDim.x;
@@ -2485,6 +2486,9 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head_rowsn(float *S
             sk[t] = kv;
         }
         __syncthreads();
+        // in place: this block's row-0 history reads are done; the last reader of the key
+        // head stores its q/k history at the end (cnt[kh], reset there), as k_gdn_conv_head1n
+        if (row == 0 && inplace && t == 0) last = atomicAdd(cnt + kh, 1u) == rep - 1;
         if (t < 128) {
             sq[t] *= qscale * rsqrtf(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
             sk[t] *= rsqrtf(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
@@ -2548,9 +2552,10 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head_rowsn(float *S
 #pragma unroll
     for (int r = 0; r < 32; r++) S[r * 128] = c[r];
     if (t < 128) {
-        if (h % rep == 0) {
+        if (last) {
             histStore(hist, cd, K, cq, hq);
             histStore(hist, cd, K, ck, hk);
+            if (t == 0) cnt[kh] = 0;
         }
         histStore(hist, cd, K, cv, hv);
     }

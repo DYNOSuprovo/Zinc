@@ -64,6 +64,7 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
         var nw = gd.norm;
         var oo = op;
         var snap: Ptr = 0;
+        var cntp = d.cnt;
         var Ku: u32 = @intCast(c.conv_kernel);
         var repu: u32 = @intCast(nv / nk);
         var nn: u32 = @intCast(n);
@@ -71,7 +72,7 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
         var gsl: u32 = if (c.gate_act == .silu) 1 else 0;
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var tw = tree;
-        var pr = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &snap, &Ku, &repu, &nn, &eps, &gsl, &qs, &tw };
+        var pr = [_]?*anyopaque{ &s, &rawp, &conv, &hist, &cntp, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &snap, &Ku, &repu, &nn, &eps, &gsl, &qs, &tw };
         return d.gpu.launch(d.krows.?, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &pr);
     }
     if (d.kn == null) d.kn = .{ try d.gpu.func("k_gdn_conv_n"), try d.gpu.func("k_l2norm_n"), try d.gpu.func("k_gdn_head_n") };
