@@ -94,7 +94,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const o = parse(args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "bench model", args, usage, &.{ "--compare", "--no-save", "--force", "--dry", "--model", "--experts", "--mtp", "--ref", "--history", "--json", "--gpu", "--max-load", "--threads", "--spec", "--repeats", "--long", "--decode", "--max-majflt", "--max-swap" });
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/perf/{s}.jsonl", .{ data, if (o.dry) "dry" else "history" });
     const model_dir = o.model orelse if (o.dry) "src/testdata/qwen4_tiny" else try std.fmt.allocPrint(a, "{s}/models/raw", .{data});
@@ -218,7 +218,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 
     // KL reference for --dry: the tiny model's own logits (KL 0), so the path runs
     var ref: ?[]const u8 = null;
-    if (ref_path) |p| ref = ckpt.mapFile(io, p) catch null else if (o.dry) ref = try suite.selfRef(a, gpa, &model, ids.long[0..@min(64, ids.long.len)]);
+    if (ref_path) |p| ref = ckpt.mapFile(io, p) catch |e| blk: {
+        // a path the user named that cannot be read: not a quiet run without the KL they asked for
+        if (o.ref == null) break :blk null;
+        try out.print("zn bench model: cannot read --ref '{s}': {s}\n", .{ p, @errorName(e) });
+        try out.flush();
+        return 4;
+    } else if (o.dry) ref = try suite.selfRef(a, gpa, &model, ids.long[0..@min(64, ids.long.len)]);
 
     var s: suite.Suite = .{ .session = &session, .arena = a, .decode = o.decode, .spec = spec, .lookup = &lookup, .out = out };
     try s.measure(io, &r, ids, o.repeats);

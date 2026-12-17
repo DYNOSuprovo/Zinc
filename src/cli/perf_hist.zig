@@ -18,7 +18,7 @@ pub const Stat = struct {
     }
 };
 
-pub const Kl = struct { positions: usize = 0, mean: f64 = 0, p99: f64 = 0, top1: f64 = 0, ppl: f64 = 0, ppl_ref: f64 = 0 };
+pub const Kl = struct { positions: usize = 0, mean: f64 = 0, p99: f64 = 0, top1: f64 = 0, ppl: f64 = 0, ppl_ref: f64 = 0, nonfinite: usize = 0 };
 pub const Spec = struct { decode: Stat = .{}, tokens_per_round: f64 = 0, accepted: f64 = 0 };
 
 pub const Record = struct {
@@ -100,6 +100,7 @@ pub fn judge(a: std.mem.Allocator, r: *Record, l: Limits, extra: []const []const
         if (trunk_short) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB): trunk did not fit whole on the GPU though it fits at this card's total", .{r.vram_other >> 20}));
         if (heavy) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB) over 45% of this card's total", .{r.vram_other >> 20}));
     };
+    if (r.kl) |k| if (k.nonfinite > 0) try why.append(a, try std.fmt.allocPrint(a, "KL: {d} positions had NaN or Inf logits (read as 0, so the mean is biased low)", .{k.nonfinite}));
     if (r.load_start > l.max_load) try why.append(a, try std.fmt.allocPrint(a, "load average {d:.1} > {d:.1}", .{ r.load_start, l.max_load }));
     if (r.anon_refaults_run > l.max_majflt) try why.append(a, try std.fmt.allocPrint(a, "{d} anonymous pages faulted back from swap while measuring > {d}", .{ r.anon_refaults_run, l.max_majflt }));
     if (r.swap_out_run > l.max_swap_pages) try why.append(a, try std.fmt.allocPrint(a, "{d} pages swapped out while measuring > {d}", .{ r.swap_out_run, l.max_swap_pages }));
@@ -119,7 +120,13 @@ pub fn append(io: std.Io, a: std.mem.Allocator, path: []const u8, r: Record) !vo
         else => return e,
     };
     const body = try std.mem.concat(a, u8, &.{ old, try line(a, r), "\n" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = body });
+    // a temp file renamed over it: a failed or killed write keeps every earlier record
+    const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = body });
+    std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io) catch |e| {
+        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        return e;
+    };
 }
 
 /// Every record in the history file, oldest first; unreadable lines are skipped.
@@ -230,6 +237,25 @@ test "median and spread" {
     try std.testing.expectApproxEqAbs(@as(f64, 4.0 / 52.0), s.spread, 1e-12);
     try std.testing.expectEqual(@as(f64, 50), s.runs[0]);
     try std.testing.expectEqual(@as(f64, 2.5), (try Stat.of(a.allocator(), &.{ 3, 2 })).median);
+}
+
+test "append keeps earlier records and leaves no temp file; NaN logits make a record invalid" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/h.jsonl", .{tmp.sub_path});
+    var r: Record = .{};
+    try append(io, a, path, r);
+    try append(io, a, path, r);
+    const txt = try tmp.dir.readFileAlloc(io, "h.jsonl", a, .unlimited);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, txt, "\n"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "h.jsonl.tmp", .{}));
+    r.kl = .{ .positions = 10, .nonfinite = 2 };
+    try judge(a, &r, .{}, &.{});
+    try std.testing.expect(!r.valid);
 }
 
 test "validity rules" {

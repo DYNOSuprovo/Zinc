@@ -168,7 +168,7 @@ pub fn kl(gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool
     const rs = try gate.measure(gpa, model, &st, engine.xfile.fingerprint(model), &.{ref}, null);
     defer gate.freeResults(gpa, rs);
     const m = rs[0].summary();
-    return .{ .positions = m.positions, .mean = m.kl_mean, .p99 = m.kl_p99, .top1 = m.top1, .ppl = m.ppl_got, .ppl_ref = m.ppl_ref };
+    return .{ .positions = m.positions, .mean = m.kl_mean, .p99 = m.kl_p99, .top1 = m.top1, .ppl = m.ppl_got, .ppl_ref = m.ppl_ref, .nonfinite = m.nonfinite };
 }
 
 const gib = 1024.0 * 1024.0 * 1024.0;

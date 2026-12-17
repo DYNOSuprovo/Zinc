@@ -124,7 +124,7 @@ pub fn runBenchRss(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8,
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch return 4;
@@ -132,7 +132,7 @@ pub fn runBenchRss(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8,
     defer model.deinit();
     defer @import("../engine/xtier.zig").stop();
     _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
-    const plan = ceiling();
+    var plan = ceiling();
     try report(out, "after load", plan, selfMeasured());
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
@@ -142,6 +142,7 @@ pub fn runBenchRss(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8,
     defer if (gpu) |g| g.deinit();
     session.st.gpu = gpu;
     model.preload(gpu);
+    plan = ceiling(); // the GPU setup is what makes the startup plan; before it there may be none
     const dev = @import("gpu_opt.zig").devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     session.st.dev = dev;
@@ -157,6 +158,7 @@ pub fn runBenchRss(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8,
     const after = selfMeasured();
     try report(out, "after generation", plan, after);
     try out.flush();
+    if (plan == null) return 2; // nothing to compare with: not an OVER PLAN (3)
     return if (withinPlan(plan, after)) 0 else 3;
 }
 
