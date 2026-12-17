@@ -161,5 +161,6 @@ test {
     _ = @import("server/reqlog.zig");
     _ = @import("cli/quant_gptq.zig"); // reached from root only through quant.zig's run
     _ = @import("cli/conv_setup.zig"); // variant's tests
+    _ = @import("cli/gpu_opt.zig"); // setup's tests (the GPU-fallback and int8-retry ones)
     _ = @import("server/placement.zig"); // not reached from root: http imports it non-pub
 }

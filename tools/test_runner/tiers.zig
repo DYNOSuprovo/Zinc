@@ -80,6 +80,7 @@ const gpu = [_][]const u8{
     "gpu.vulkan.",
     "cli.gpu_opt.test.item 3",
     "cli.gpu_opt.test.gpu auto: a failed weight upload",
+    "cli.gpu_opt.test.gpu auto: a default 4-bit trunk",
     "cli.gpu_opt.test.offload group: a failed group upload",
     "gate --prefill sets st.trunk",
 };
