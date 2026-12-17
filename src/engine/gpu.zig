@@ -3312,6 +3312,7 @@ test "every kernel gpu.zig asks for by name is in the Metal library, or listed a
         i = e;
         const name = src[a..e];
         if (name.len > 60 or std.mem.indexOfScalar(u8, name, '\\') != null) continue;
+        if (src[e + 1] != ')') continue; // the first part of a name put together with ++
         var key: [96]u8 = undefined;
         const k = std.fmt.bufPrint(&key, "kernel void {s}(", .{name}) catch continue;
         if (std.mem.indexOf(u8, metal, k) != null) continue;
