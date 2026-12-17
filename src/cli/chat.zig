@@ -202,10 +202,14 @@ test "remote -p: ignored flags are named; a bad --timeout is a usage error" {
     var o: Opts = .{ .threads = 1 };
     var buf: [160]u8 = undefined;
     try std.testing.expectEqualStrings("", remoteIgnored(o, &buf));
-    o.max_turns = 3;
-    o.allowed_tools = "x";
     o.seed = "1";
-    try std.testing.expectEqualStrings("--allowed-tools, --max-turns, --seed", remoteIgnored(o, &buf));
+    o.image = "a.png";
+    try std.testing.expectEqualStrings("--image, --seed", remoteIgnored(o, &buf));
+    try std.testing.expect(remoteRefused(o) == null);
+    o.max_turns = 3;
+    try std.testing.expectEqualStrings("--max-turns", remoteRefused(o).?);
+    o.allowed_tools = "x";
+    try std.testing.expectEqualStrings("--allowed-tools", remoteRefused(o).?);
     for ([_][]const u8{ "-5", "nan", "inf" }) |bad| try std.testing.expect(parseArgs(std.testing.io, "/nonexistent", &.{ "--timeout", bad }) == null);
     try std.testing.expectEqual(@as(f64, 2.5), parseArgs(std.testing.io, "/nonexistent", &.{ "--timeout", "2.5" }).?.timeout_s);
 }
@@ -537,14 +541,20 @@ fn remote(x: Ctx, t: running.Target) !u8 {
     return x.drive(&c);
 }
 
-/// The -p flags a running server cannot honour for a remote turn (named, not dropped silently).
+/// -p restrictions a running server cannot honour: dropping them would run with more
+/// freedom than the user asked for, so they refuse (use --local).
+fn remoteRefused(o: Opts) ?[]const u8 {
+    if (o.allowed_tools != null) return "--allowed-tools";
+    if (o.max_turns != 0) return "--max-turns";
+    return null;
+}
+
+/// The harmless -p flags a running server ignores for a remote turn (named, not dropped silently).
 fn remoteIgnored(o: Opts, buf: []u8) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    const names = .{ .{ "allowed_tools", "--allowed-tools" }, .{ "max_turns", "--max-turns" }, .{ "image", "--image" }, .{ "resume_id", "--resume" }, .{ "temp", "--temp" }, .{ "top_p", "--top-p" }, .{ "top_k", "--top-k" }, .{ "presence", "--presence" }, .{ "frequency", "--frequency" }, .{ "repetition", "--repetition" }, .{ "seed", "--seed" }, .{ "max", "--max-tokens" } };
+    const names = .{ .{ "image", "--image" }, .{ "resume_id", "--resume" }, .{ "temp", "--temp" }, .{ "top_p", "--top-p" }, .{ "top_k", "--top-k" }, .{ "presence", "--presence" }, .{ "frequency", "--frequency" }, .{ "repetition", "--repetition" }, .{ "seed", "--seed" }, .{ "max", "--max-tokens" } };
     inline for (names) |n| {
-        const v = @field(o, n[0]);
-        const set = if (@TypeOf(v) == usize) v != 0 else v != null;
-        if (set) w.print("{s}{s}", .{ if (w.end == 0) "" else ", ", n[1] }) catch {};
+        if (@field(o, n[0]) != null) w.print("{s}{s}", .{ if (w.end == 0) "" else ", ", n[1] }) catch {};
     }
     return w.buffered();
 }
@@ -585,6 +595,11 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     const msg = std.mem.trim(u8, message, " \t\r\n");
     if (msg.len == 0) {
         try x.stderr.writeAll("zn chat: empty message\n");
+        try x.stderr.flush();
+        return @backingInt(config.ExitCode.usage);
+    }
+    if (remoteRefused(x.o)) |flag| {
+        try x.stderr.print("zn chat: the running server cannot apply {s} to a -p turn (it would offer every tool); add --local to run it in this process\n", .{flag});
         try x.stderr.flush();
         return @backingInt(config.ExitCode.usage);
     }
