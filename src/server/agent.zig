@@ -156,14 +156,14 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     o.harness_warm = turn_mode.features(.{ .mode = req.mode }).builtin_tools and req.mode == .harness;
     const body = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 
-    var prompt = try http.promptIds(alloc, tok, req.api, body, cfg.chat);
+    var prompt = try http.promptIdsCapped(alloc, tok, req.api, body, cfg.chat, @max(http.contextSize(cfg), 1));
     defer prompt.deinit(alloc);
     if (req.msgs.len > 0) {
         const ids = try alloc.dupe(u32, try conv_ids.spliceTok(a, tok, prompt.ids, req.msgs));
         alloc.free(prompt.ids);
         prompt.ids = ids;
     }
-    var vis = try http.withImages(alloc, cfg, tok, &prompt);
+    var vis = try http.withImagesFit(alloc, cfg, tok, &prompt);
     defer if (vis) |*v| v.deinit(alloc);
     var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
     // sampling by turn mode: harness fills unset fields from generation_config over
@@ -516,7 +516,10 @@ const Gen = struct {
             if (g.grow_released) try g.reacquire();
             const ga = g.schedGpa();
             t.take();
-            try t.grow.appendSlice(ga, ids);
+            t.grow.appendSlice(ga, ids) catch |e| {
+                t.lock.unlock(); // rollback takes the ticket again on this thread
+                return e;
+            };
             t.grow_done = true;
             t.lock.unlock();
             g.waitGrow(t);
@@ -553,6 +556,7 @@ const Gen = struct {
         // tool appends its full schema after the head (the head itself is
         // unchanged), so the grammar and the parser see the real schema.
         if (g.reg) |reg| g.tools = refreshTools(a, g.tools, g.head_tools, reg);
+        if (g.held_ss == null and g.grow_t != null) g.cancelGrow(); // a streamer that never started: run fresh
         const fresh = g.held_ss == null and g.grow_t == null;
         const lm = if (fresh) try http.sessionFor(g.cfg, prompt, g.images) else b: {
             if (g.grow_t) |t| {
@@ -850,6 +854,8 @@ const Out = struct {
             try calls.append(a, .{ .id = ids.items[i], .function = c });
         }
         const prompt = if (r.gens.len > 0) r.gens[0].prompt else 0;
+        var produced: usize = 0; // generated tokens only, as the streamed end counts (not tool results)
+        for (r.gens) |g| produced += g.produced;
         const content = if (o.raw and r.reasoning.len > 0) try std.mem.concat(a, u8, &.{ "<think>", r.reasoning, "</think>", r.content }) else r.content;
         defer if (content.ptr != r.content.ptr) a.free(content);
         const msg: struct { role: []const u8 = "assistant", content: []const u8, reasoning_content: ?[]const u8 = null, tool_calls: ?@TypeOf(calls.items) = null } = .{
@@ -865,7 +871,7 @@ const Out = struct {
             .created = http.created_at,
             .model = http.model_id,
             .choices = .{.{ .index = 0, .message = msg, .finish_reason = r.finish() }},
-            .usage = .{ .prompt_tokens = prompt, .completion_tokens = r.ids.len -| prompt, .total_tokens = r.ids.len },
+            .usage = .{ .prompt_tokens = prompt, .completion_tokens = produced, .total_tokens = prompt + produced },
             .timings = timingsOf(r),
             .content_parts = r.content_parts,
             .zinc_tools = r.steps,

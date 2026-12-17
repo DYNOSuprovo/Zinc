@@ -972,7 +972,7 @@ fn formatAnthropicSsePol(alloc: std.mem.Allocator, raw_model_output: []const u8,
                 .tool_call => {
                     if (self.pol.no_tools) return;
                     if (self.pol.single_call and self.saw_tool) return;
-                    if (!self.saw_tool) reqlog.tool();
+                    reqlog.tool();
                     self.saw_tool = true;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
@@ -1277,6 +1277,14 @@ pub fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.T
 }
 
 /// withImages with an extra per-layer abort check (read-ahead: the scheduler's preempt).
+/// withImages that refuses before encoding when the expanded prompt cannot fit the context.
+pub fn withImagesFit(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
+    var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
+    defer p.deinit(alloc);
+    if (prompt.ids.len - p.ones.len + engine.vision_input.tokens(p, visionOf(cfg).?) >= maxContext(cfg)) return error.ContextTooLong;
+    return try encodeImages(alloc, cfg, tok, prompt, &p, null);
+}
+
 pub fn withImagesHook(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, abort: ?*const std.atomic.Value(bool)) !?engine.vision_input.Out {
     var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
     defer p.deinit(alloc);
@@ -2109,7 +2117,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             // /v1: a client sending any sampling field gets no injected defaults;
             // one sending none gets default_sample over the mode defaults
             gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
-            var vis = try withImages(alloc, cfg, tok, &prompt);
+            var vis = try withImagesFit(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
             if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
             const lm = try sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{});
@@ -2581,7 +2589,7 @@ fn streamLiveAnthropic(fd: libc.fd_t, alloc: std.mem.Allocator, lm: *engine.Sess
                         return;
                     }
                     try self.close();
-                    if (!self.saw_tool) reqlog.tool();
+                    reqlog.tool();
                     self.saw_tool = true;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
@@ -2935,7 +2943,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
             sendHttp(cfd, "499 Client Closed Request", "application/json", "{\"error\":{\"type\":\"cancelled\",\"message\":\"request cancelled\"}}");
             return;
         },
-        .shutdown => return sendShuttingDown(cfd, api.?),
+        .shutdown => return sendShuttingDown(cfd, api orelse .openai), // a conversation turn has no api
         .timeout => {
             const route = api orelse { // a conversation turn
                 sendHttpWith(cfd, "503 Service Unavailable", "application/json", "Retry-After: 10\r\n", "{\"error\":{\"type\":\"overloaded\",\"message\":\"the model is busy; retry later\"}}");
@@ -3313,7 +3321,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         } else null;
         defer if (vis) |*o| o.deinit(alloc);
         const room = ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg)) catch |err| {
-            reportChatFailure(fd, api.?, err, false, null);
+            reportChatFailure(fd, api.?, err, hs, null);
             return;
         };
         const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
@@ -3367,7 +3375,10 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     // B7 (C9): stream /zinc/files downloads instead of holding the file in RAM
     if (serveFileDownload(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd, .{ .root = doc }) catch |err| {
-        if (api) |route| reportChatFailure(fd, route, err, false, frontFit());
+        if (api) |route| reportChatFailure(fd, route, err, false, frontFit()) else {
+            var eb: [160]u8 = undefined;
+            sendHttp(fd, "500 Internal Server Error", "application/json", std.fmt.bufPrint(&eb, "{{\"error\":{{\"type\":\"server_error\",\"message\":\"{s}\"}}}}", .{@errorName(err)}) catch "{\"error\":{\"type\":\"server_error\"}}");
+        }
         return;
     };
     defer alloc.free(resp.body);
