@@ -145,13 +145,24 @@ pub fn trimWorkingSet() void {
     _ = k.SetProcessWorkingSetSizeEx(k.GetCurrentProcess(), max, max, 0);
 }
 
+/// Where VirtualQuery's region starts: a free region at address 0 reports a null base.
+fn regionBase(addr: usize, p: ?*anyopaque) usize {
+    return if (p) |b| @intFromPtr(b) else addr;
+}
+
+test "trimViews scan: a null BaseAddress (free region at 0) continues from the queried address" {
+    try std.testing.expectEqual(@as(usize, 0), regionBase(0, null));
+    try std.testing.expectEqual(@as(usize, 0x10000), regionBase(0x10000, null));
+    try std.testing.expectEqual(@as(usize, 0x20000), regionBase(0x21000, @ptrFromInt(0x20000)));
+}
+
 /// Drop unlocked read-only file views from the working set (never touches private KV or locked ranges).
 pub fn trimViews() void {
     var addr: usize = 0;
     var q: MBI = undefined;
     while (k.VirtualQuery(@ptrFromInt(addr), &q, @sizeOf(MBI)) != 0) {
         if (q.RegionSize == 0) break;
-        const base = @intFromPtr(q.BaseAddress orelse break);
+        const base = regionBase(addr, q.BaseAddress);
         const end = base +| q.RegionSize;
         if (q.State == MEM_COMMIT and q.Type == MEM_MAPPED and q.Protect == PAGE_READONLY and !overlapsLocked(base, end)) {
             _ = k.VirtualUnlock(q.BaseAddress.?, q.RegionSize);

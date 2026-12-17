@@ -157,6 +157,7 @@ test {
     _ = @import("server/think_req.zig");
     _ = @import("eval/tests.zig");
     _ = @import("sys/ui.zig");
+    _ = @import("sys/win_mem.zig"); // its pure helpers; the kernel32 calls are never reached here
     _ = @import("cli/startup_ui.zig");
     _ = @import("server/reqlog.zig");
     _ = @import("cli/quant_gptq.zig"); // reached from root only through quant.zig's run
