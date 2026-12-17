@@ -54,7 +54,7 @@ pub var q6tc_off = false;
 /// unpack the weights they read). The unpack path is as fast as q4's.
 pub var q6tc_80 = false;
 /// The smallest row chunk the q6/q4 unpack path shrinks to when its scratch does not fit.
-const q6_min_chunk: usize = 256;
+const q6_min_chunk: usize = 64;
 /// Tests: the scratch (q6w + q6y) fits only up to this many bytes.
 pub var test_q6_room: usize = std.math.maxInt(usize);
 /// Fused prefill hyper-up mix TC kernel: opt-in ZINC_HC_PF=1 (default off, same reason:

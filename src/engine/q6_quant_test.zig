@@ -202,7 +202,7 @@ test "q6q: an unpack scratch that does not fit shrinks the chunks, then falls to
     const rb8 = @import("mat.zig").q8RowBytes(cols);
     // all fits; half the rows fit; only a quarter of that fits (still chunked); nothing fits
     for ([_]usize{ std.math.maxInt(usize), 256 * rb8 + n * 256 * 4, 64 * rb8 + n * 64 * 4, 0 }) |room| {
-        if (room == 0 and !hal.vulkan() and gpu.mod80 == null) continue; // (no direct kernel: the error stands)
+        if (room == 0 and gpu.mod80 == null and !(hal.vulkan() and gpu.coop)) continue; // (no direct kernel: the error stands)
         gz.test_q6_room = room;
         gpu.q6_direct_forced = false;
         try gpu.mmDev(m6, n, dx, dy);
@@ -213,6 +213,6 @@ test "q6q: an unpack scratch that does not fit shrinks the chunks, then falls to
             for (0..cols) |c| s += @as(f64, wf[r * cols + c]) * xh[t * cols + c];
             try testing.expectEqual(@as(f32, @floatCast(s)), got[t * rows + r]);
         };
-        try testing.expectEqual(room == 0, gpu.q6_direct_forced);
+        if (!hal.vulkan()) try testing.expectEqual(room == 0, gpu.q6_direct_forced); // (Vulkan's coop GEMM is the default: no scratch)
     }
 }
