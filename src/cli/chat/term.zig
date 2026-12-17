@@ -94,6 +94,13 @@ pub const Raw = struct {
     }
 };
 
+/// Whether more input is waiting on `fd` right now (a paste still arriving).
+pub fn moreInput(fd: libc.fd_t) bool {
+    if (win) return con.waitKey(0);
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    return libc.poll(&fds, fds.len, 0) > 0 and fds[0].revents & posix.POLL.IN != 0;
+}
+
 /// Wait up to `ms` (-1: forever) for input; read what is there. 0 bytes: timeout or EOF
 /// (`eof` tells which; SIGTERM / SIGINT count as EOF).
 pub fn readSome(fd: libc.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
@@ -136,6 +143,8 @@ pub const Poller = struct {
     fd: libc.fd_t = 0,
     gpa: std.mem.Allocator,
     typeahead: std.ArrayList(u8) = .empty,
+    /// the last approval answer (readApprovalLine fills it; the caller reads it after)
+    answer: [64]u8 = undefined,
     /// when Ctrl+C last stopped a reply (a second tap right after does not quit)
     stopped_ms: i64 = 0,
     /// when Ctrl+C last cleared an empty prompt (a second one quits)
@@ -185,12 +194,16 @@ pub const Poller = struct {
             }
             if (b == '\r' or b == '\n') {
                 const t = std.mem.trim(u8, p.line.items, " \t");
-                if (std.mem.eql(u8, t, "/now")) {
-                    p.now = true;
-                    p.line.clearRetainingCapacity();
+                const now = std.mem.eql(u8, t, "/now");
+                if (now) p.now = true;
+                p.line.clearRetainingCapacity(); // the next typed line starts fresh
+                if (now) {
                     i += 1;
                     continue;
                 }
+                p.typeahead.append(p.gpa, b) catch {};
+                i += 1;
+                continue;
             }
             if (b == 0x7f or b == 0x08) {
                 if (p.line.items.len > 0) p.line.shrinkRetainingCapacity(p.line.items.len - 1);
@@ -256,7 +269,7 @@ pub fn readApprovalLine(fd: libc.fd_t, out: ?*std.Io.Writer, buf: []u8) []const 
         var one: [1]u8 = undefined;
         const got = readSome(fd, &one, 200, &eof);
         if (got == 0) {
-            if (eof) break;
+            if (eof) return ""; // hung up or stopped mid-answer: not an approval
             continue;
         }
         const b = one[0];
@@ -356,4 +369,26 @@ test "a stop request reads as EOF and stops a reply" {
     try std.testing.expect(eof);
     var p: Poller = .{ .fd = 0, .gpa = std.testing.allocator };
     try std.testing.expect(Poller.check(&p));
+}
+
+test "/now matches after earlier lines typed during the reply" {
+    var p: Poller = .{ .fd = 0, .gpa = std.testing.allocator };
+    defer p.typeahead.deinit(std.testing.allocator);
+    defer p.line.deinit(std.testing.allocator);
+    try std.testing.expect(!p.feed("hello\r"));
+    try std.testing.expect(!p.now);
+    try std.testing.expect(!p.feed("/now\r"));
+    try std.testing.expect(p.now);
+    try std.testing.expect(std.mem.startsWith(u8, p.typeahead.items, "hello\r"));
+}
+
+test "an approval cut off by EOF is a denial, not the half-typed answer" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.write(fds[1], "always", 6);
+    _ = libc.close(fds[1]);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("", readApprovalLine(fds[0], null, &buf));
 }

@@ -75,7 +75,7 @@ pub const Editor = struct {
     pub fn apply(e: *Editor, k: keys.Key) !Action {
         if (e.searching) return e.applySearch(k);
         if (e.pasting) switch (k) {
-            .enter, .newline => {
+            .enter, .newline, .newline_ctrl => {
                 try e.insert("\n");
                 return .none;
             },
@@ -83,7 +83,8 @@ pub const Editor = struct {
                 try e.insert("    ");
                 return .none;
             },
-            else => {},
+            .char, .paste_end => {},
+            else => return .none, // control keys pasted as text are not commands
         };
         switch (k) {
             .char => try e.insert(k.bytes()),
@@ -161,11 +162,14 @@ pub const Editor = struct {
                 return .search;
             },
             .backspace => {
-                if (e.search_query.items.len > 0) {
-                    const p = text.prev(e.search_query.items, e.search_query.items.len);
-                    e.search_query.items.len = p;
-                    e.search_idx = e.hist.items.items.len;
-                }
+                if (e.search_query.items.len == 0) return .search; // nothing to delete: the match stays
+                const p = text.prev(e.search_query.items, e.search_query.items.len);
+                e.search_query.items.len = p;
+                e.search_idx = e.hist.items.items.len;
+            },
+            .paste_end => {
+                e.pasting = false;
+                return .search;
             },
             .char => {
                 try e.search_query.appendSlice(e.gpa, k.bytes());
@@ -370,4 +374,30 @@ test "Ctrl+J inserts a newline, Esc is its own action, Ctrl+R filters history" {
     const esc = e.parser.timeout().?;
     try std.testing.expectEqual(Action.search, try e.apply(esc));
     try std.testing.expectEqualStrings("alpha first", e.line());
+}
+
+test "control bytes inside a bracketed paste are text, not commands" {
+    var t: T = undefined;
+    t.init();
+    defer t.deinit();
+    const e = &t.ed;
+    _ = try e.feedAll("\x1b[200~ab\x03cd\x12ef\x04\x17gh\x1b[201~");
+    try std.testing.expectEqualStrings("abcdefgh", e.line());
+    try std.testing.expect(!e.pasting and !e.searching);
+}
+
+test "Backspace on an empty search query keeps the match" {
+    var t: T = undefined;
+    t.init();
+    defer t.deinit();
+    const e = &t.ed;
+    try t.hist.add("a");
+    try t.hist.add("b");
+    _ = try e.feedAll("\x12"); // Ctrl+R, then Up twice: the newest, then "a"
+    _ = try e.feedAll("\x1b[A");
+    try std.testing.expectEqualStrings("b", e.line());
+    _ = try e.feedAll("\x1b[A");
+    try std.testing.expectEqualStrings("a", e.line());
+    _ = try e.feedAll("\x7f");
+    try std.testing.expectEqualStrings("a", e.line());
 }

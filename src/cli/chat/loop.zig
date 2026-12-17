@@ -78,11 +78,28 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
 /// echoed answer sits under the approval line.
 fn readApproval(ctx: *anyopaque, out: ?*std.Io.Writer) anyerror![]const u8 {
     const p: *term.Poller = @ptrCast(@alignCast(ctx));
-    var buf: [64]u8 = undefined;
     // what was typed before this prompt appeared (queued, or still unread) is not an
     // answer to it: it goes to the typeahead, for the composer
     if (term.Poller.check(p)) return ""; // Ctrl+C typed ahead: deny
-    return term.readApprovalLine(p.fd, out, &buf);
+    return term.readApprovalLine(p.fd, out, &p.answer); // the answer lives in the Poller, not on this frame
+}
+
+/// `before` + "@" + the completed path + `tail`, whatever their length.
+fn joinCompleted(gpa: std.mem.Allocator, before: []const u8, done: []const u8, tail: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}@{s}{s}", .{ before, done, tail });
+}
+
+/// A key that resolved on the timeout (a lone Esc): Esc clears the line, or ends a Ctrl+R
+/// search (then the search header must go too).
+fn timedKey(ed: *ed_zig.Editor, view: *View, out: *std.Io.Writer, tk: @import("keys.zig").Key) !void {
+    const act = try ed.apply(tk);
+    view.searching = ed.searching;
+    view.search_query = ed.search_query.items;
+    if (act == .escape) try ed.setLine(""); // Esc at the prompt clears the line (like Ctrl+C once)
+    if (act == .escape or act == .search or ed.searching) {
+        try view.draw(out, ed.line(), ed.cur);
+        try out.flush();
+    }
 }
 
 /// Edit one line; returns .submit, .eof or .cancel.
@@ -94,6 +111,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
     var buf: [1024]u8 = undefined;
     while (true) {
         var chunk: []const u8 = undefined;
+        var more = false; // a paste is still arriving: draw once at its end
         if (poller.typeahead.items.len > 0) { // typed during the last reply
             const n = @min(buf.len, poller.typeahead.items.len);
             @memcpy(buf[0..n], poller.typeahead.items[0..n]);
@@ -104,18 +122,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
             const n = term.readSome(0, &buf, if (ed.parser.pending()) 40 else -1, &eof);
             if (n == 0) {
                 if (eof) return .eof;
-                if (ed.parser.timeout()) |tk| {
-                    if (try ed.apply(tk) == .escape) {
-                        // Esc at the prompt clears the line (like Ctrl+C once)
-                        try ed.setLine("");
-                        view.cursor_row = 0;
-                        try view.draw(out, ed.line(), ed.cur);
-                        try out.flush();
-                    } else if (ed.searching) {
-                        try view.draw(out, ed.line(), ed.cur);
-                        try out.flush();
-                    }
-                }
+                if (ed.parser.timeout()) |tk| try timedKey(ed, view, out, tk);
                 if (!term.resized()) continue;
                 view.width = term.width(1); // SIGWINCH: redraw at the new width now
                 try view.draw(out, ed.line(), ed.cur);
@@ -123,6 +130,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 continue;
             }
             chunk = buf[0..n];
+            more = n == buf.len and term.moreInput(0);
         }
         for (chunk, 0..) |b, i| {
             const was_empty = ed.line().len == 0;
@@ -157,11 +165,9 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                         defer if (listing.len > 0) c.gpa.free(listing);
                         var fbuf: [512]u8 = undefined;
                         if (try files.completeWord(listing, aw.word, &fbuf, list, c.gpa)) |done| {
-                            var nl: [600]u8 = undefined;
-                            const joined = std.fmt.bufPrint(&nl, "{s}{s}{s}", .{ ed.line()[0..aw.start], "@", done }) catch done;
-                            // keep the tail after the completed word
-                            const tail = ed.line()[ed.cur..];
-                            const full = std.fmt.bufPrint(&cbuf, "{s}{s}", .{ joined, tail }) catch joined;
+                            // the line before the word, the completion, then the tail after the cursor (any length)
+                            const full = try joinCompleted(c.gpa, ed.line()[0..aw.start], done, ed.line()[ed.cur..]);
+                            defer c.gpa.free(full);
                             try ed.setLine(full);
                         } else if (list.items.len > 1) {
                             try view.finish(out, ed.line());
@@ -196,6 +202,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 },
             }
         }
+        if (more) continue;
         view.width = term.width(1);
         try view.draw(out, ed.line(), ed.cur);
         try out.flush();
@@ -218,8 +225,15 @@ fn cooked(c: *Chat, hist: *History) !void {
         const eof = if (r.interface.streamDelimiter(&lb.writer, '\n')) |_| blk: {
             r.interface.toss(1);
             break :blk false;
-        } else |e| if (e == error.EndOfStream) true else return;
-        if (eof and lb.written().len == 0) return;
+        } else |e| if (e == error.EndOfStream) true else return e;
+        if (eof and lb.written().len == 0) {
+            if (msg.items.len > 0) { // a last line ending in a backslash is still a message
+                const m = std.mem.trimEnd(u8, msg.items, "\n");
+                try hist.add(m);
+                _ = try c.line(m);
+            }
+            return;
+        }
         const t = std.mem.trimEnd(u8, lb.written(), "\r");
         if (std.mem.endsWith(u8, t, "\\")) {
             try msg.appendSlice(c.gpa, t[0 .. t.len - 1]);
@@ -256,5 +270,33 @@ test "typed-ahead text does not answer an approval prompt and is kept for the co
     defer th.join();
     const got = try readApproval(&p, null);
     try std.testing.expectEqualStrings("n", got);
+    // the answer is Poller storage, not the dead frame of readApproval
+    try std.testing.expect(@intFromPtr(got.ptr) == @intFromPtr(&p.answer));
     try std.testing.expectEqualStrings("yes please\ny\nalways\n", p.typeahead.items);
+}
+
+test "Esc out of Ctrl+R takes the search header off the later prompts" {
+    var hist = ed_zig.History.init(std.testing.allocator, 10);
+    defer hist.deinit();
+    try hist.add("older");
+    var ed = ed_zig.Editor.init(std.testing.allocator, &hist);
+    defer ed.deinit();
+    var view: View = .{ .color = false };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(ed_zig.Action.search, try ed.feed(0x12)); // Ctrl+R
+    view.searching = ed.searching; // the .search arm of readLine
+    try std.testing.expect(view.searching);
+    try std.testing.expectEqual(ed_zig.Action.none, try ed.feed(0x1b)); // a lone Esc waits for the timeout
+    try timedKey(&ed, &view, &out.writer, ed.parser.timeout().?);
+    try std.testing.expect(!view.searching and !ed.searching);
+}
+
+test "@-completion keeps the text around the word on long lines" {
+    const before: [700]u8 = @splat('b');
+    const tail: [700]u8 = @splat('t');
+    const got = try joinCompleted(std.testing.allocator, &before, "src/file.zig", &tail);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqual(@as(usize, 700 + 1 + "src/file.zig".len + 700), got.len);
+    try std.testing.expect(std.mem.indexOf(u8, got, "file.zigtt") != null and std.mem.indexOf(u8, got, "b@src/file") != null);
 }

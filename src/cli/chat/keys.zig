@@ -56,6 +56,8 @@ pub const Parser = struct {
                 p.un += 1;
                 if (p.un < p.uneed) return null;
                 p.state = .ground;
+                // overlong, surrogate, above U+10FFFF and C1 sequences are not typed characters
+                if (!std.unicode.utf8ValidateSlice(p.u[0..p.un]) or (p.un == 2 and p.u[0] == 0xc2 and text.c1(p.u[1]))) return null;
                 return .{ .char = .{ .b = p.u, .n = p.un } };
             },
             .esc => {
@@ -105,6 +107,10 @@ pub const Parser = struct {
         if (p.state == .esc) {
             p.state = .ground;
             return .escape;
+        }
+        if (p.state != .ground) { // Alt+[ / Alt+O or a cut sequence: give up, do not eat the next keys
+            p.state = .ground;
+            p.np = 0;
         }
         return null;
     }
@@ -210,4 +216,18 @@ test "escape sequences, UTF-8 and paste marks" {
     const extra = keysOf("\n\x12\x0f", &buf);
     try std.testing.expectEqual(@as(usize, 3), extra.len);
     try std.testing.expect(extra[0] == .newline_ctrl and extra[1] == .history_search and extra[2] == .expand_last);
+}
+
+test "invalid UTF-8 and C1 sequences are not typed characters; a cut Alt+[ does not eat the next key" {
+    var p: Parser = .{};
+    for ([_]u8{ 0xe0, 0x80, 0x80 }) |b| try std.testing.expect(p.feed(b) == null); // overlong
+    for ([_]u8{ 0xed, 0xa0, 0x80 }) |b| try std.testing.expect(p.feed(b) == null); // surrogate
+    for ([_]u8{ 0xc2, 0x9b }) |b| try std.testing.expect(p.feed(b) == null); // C1 CSI
+    try std.testing.expect(p.feed('h').? == .char);
+    for ([_]u8{ 0xe6, 0x97, 0xa5 }) |b| _ = p.feed(b); // 日 still types
+    try std.testing.expect(p.feed(0x1b) == null);
+    try std.testing.expect(p.feed('[') == null);
+    try std.testing.expect(p.timeout() == null);
+    try std.testing.expect(!p.pending());
+    try std.testing.expect(p.feed('h').? == .char);
 }
