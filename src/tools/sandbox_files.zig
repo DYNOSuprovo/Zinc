@@ -15,7 +15,7 @@ const Sig = struct { size: u64, mtime: i96, ctime: i96, inode: u64 };
 pub const Snapshot = std.StringHashMapUnmanaged(Sig);
 
 pub const max_files = 256;
-pub const max_walk = 100_000;
+pub var max_walk: usize = 100_000; // a var only so a test can lower it
 
 /// `<base>/workspaces/<conversation>/`, created; ids are [A-Za-z0-9_-]{1,128}.
 pub fn workspaceDir(a: std.mem.Allocator, io: std.Io, base: []const u8, conversation: []const u8) ![]u8 {

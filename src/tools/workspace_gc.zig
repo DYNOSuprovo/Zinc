@@ -15,7 +15,27 @@ pub const remote_prefix = "chatremote-";
 
 pub const Stats = struct { removed: usize = 0, bytes: u64 = 0, kept: usize = 0 };
 
-const Ws = struct { name: []const u8, bytes: u64, newest_s: i64 };
+const Ws = struct { name: []const u8, bytes: u64, newest_s: i64, cut: bool };
+
+const Meas = struct { bytes: u64, newest_s: i64, cut: bool };
+
+/// Size and newest write time (seconds) of one workspace; null if it cannot be read. A guest can
+/// stamp any mtime, so one after `now_s` is ignored; the dir's ctime (not settable) is the floor.
+fn measure(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, path: []const u8, now_s: i64) ?Meas {
+    var cut = false;
+    const snap = sf.snapshotCut(a, io, path, &cut) catch return null;
+    const st = dir.statFile(io, name, .{}) catch return null;
+    const ns = std.time.ns_per_s;
+    const limit: i96 = @as(i96, now_s) * ns;
+    var newest: i96 = @min(st.ctime.nanoseconds, limit);
+    if (st.mtime.nanoseconds <= limit) newest = @max(newest, st.mtime.nanoseconds);
+    var vit = snap.valueIterator();
+    while (vit.next()) |v| {
+        newest = @max(newest, @min(v.ctime, limit));
+        if (v.mtime <= limit) newest = @max(newest, v.mtime);
+    }
+    return .{ .bytes = if (cut) 0 else sf.usage(snap, false), .newest_s = @intCast(@divTrunc(newest, ns)), .cut = cut };
+}
 
 fn oldestFirst(_: void, x: Ws, y: Ws) bool {
     return x.newest_s < y.newest_s;
@@ -36,12 +56,9 @@ pub fn sweep(gpa: std.mem.Allocator, io: std.Io, data: []const u8, referenced: [
         for (referenced) |r| if (std.mem.eql(u8, r, e.name)) continue :outer;
         const name = try a.dupe(u8, e.name);
         const path = try std.fs.path.join(a, &.{ root, name });
-        var cut = false;
-        const snap = sf.snapshotCut(a, io, path, &cut) catch continue;
-        var newest: i96 = (dir.statFile(io, name, .{}) catch continue).mtime.nanoseconds;
-        var vit = snap.valueIterator();
-        while (vit.next()) |v| newest = @max(newest, v.mtime);
-        try list.append(a, .{ .name = name, .bytes = if (cut) std.math.maxInt(u64) / 4 else sf.usage(snap, false), .newest_s = @intCast(@divTrunc(newest, std.time.ns_per_s)) });
+        const m = measure(a, io, dir, name, path, now_s) orelse continue;
+        // a walk that hit its cap has no size: it stays out of the cap sum and goes by age alone
+        try list.append(a, .{ .name = name, .bytes = m.bytes, .newest_s = m.newest_s, .cut = m.cut });
     }
     std.mem.sort(Ws, list.items, {}, oldestFirst);
     var total: u64 = 0;
@@ -50,7 +67,17 @@ pub fn sweep(gpa: std.mem.Allocator, io: std.Io, data: []const u8, referenced: [
     for (list.items) |w| {
         const old = now_s - w.newest_s > age_s;
         const recent = now_s - w.newest_s < recent_s; // the cap never takes one in use
-        if (!old and (total <= cap or recent)) {
+        if (!old and (total <= cap or recent or w.cut)) {
+            st.kept += 1;
+            continue;
+        }
+        // the snapshot may be minutes old: a workspace written since, or now fresh, is in use
+        const path = std.fs.path.join(a, &.{ root, w.name }) catch continue;
+        const again = measure(a, io, dir, w.name, path, now_s) orelse {
+            st.kept += 1;
+            continue;
+        };
+        if (again.newest_s > w.newest_s or now_s - again.newest_s < recent_s) {
             st.kept += 1;
             continue;
         }
@@ -190,4 +217,45 @@ test "B7: stale chatremote- workspaces are swept, referenced and fresh ones stay
     const keep = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, cap_bytes);
     try std.testing.expectEqual(@as(usize, 0), keep.removed);
     try std.testing.expect(!std.meta.isError(ws.statFile(io, "chatremote-fresh", .{})));
+}
+
+fn mk(a: std.mem.Allocator, io: std.Io, data: []const u8, name: []const u8, n: usize) !void {
+    const p = try std.fmt.allocPrint(a, "{s}/workspaces/{s}", .{ data, name });
+    try std.Io.Dir.cwd().createDirPath(io, p);
+    for (0..n) |i| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/f{d}.txt", .{ p, i }), .data = "0123456789" });
+}
+
+test "a future mtime does not keep a workspace forever (tools1 #32)" {
+    if (@import("builtin").os.tag == .windows) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try mk(a, io, data, "chat-future", 1);
+    const f = try std.Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(a, "{s}/workspaces/chat-future/f0.txt", .{data}), .{});
+    defer f.close(io);
+    try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 4_102_444_800 * std.time.ns_per_s } } });
+    const st = try sweep(std.testing.allocator, io, data, &.{}, nowS(io) + max_age_s + 60, max_age_s, cap_bytes);
+    try std.testing.expectEqual(@as(usize, 1), st.removed);
+}
+
+test "a cut walk does not make every idle workspace over the cap (tools1 #33)" {
+    if (@import("builtin").os.tag == .windows) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try mk(a, io, data, "chat-big", 5);
+    try mk(a, io, data, "chat-small", 1);
+    sf.max_walk = 3;
+    defer sf.max_walk = 100_000;
+    // a day and a half on: neither is old (7 days), neither recent; only the cap could take them
+    const st = try sweep(std.testing.allocator, io, data, &.{}, nowS(io) + recent_s + 3600, max_age_s, cap_bytes);
+    try std.testing.expectEqual(@as(usize, 0), st.removed);
 }
