@@ -89,6 +89,10 @@ pub const Plan = struct {
     }
 };
 
+/// Tokens of the context kept for the reply when the images are fitted (`Opts.room` is the
+/// context less the text and this).
+pub const reply_reserve = 1024;
+
 /// Pixels each of n images may have.
 pub fn budget(v: *const vision.Vision, o: Opts, n: usize) usize {
     if (o.max_pixels) |px| return px;
@@ -114,7 +118,9 @@ pub fn plan(a: std.mem.Allocator, v: *const vision.Vision, ids: []const u32, pad
         a.free(ones);
     }
     const px_max = budget(v, o, images_b64.len);
+    var toks: usize = 0; // image tokens so far: past the context, refuse before holding more patches
     for (ones, images_b64) |*one, b64| {
+        if (o.room) |r| if (toks > r +| reply_reserve) return error.ContextTooLong;
         const raw = try decodeBase64(a, b64);
         defer a.free(raw);
         one.* = .{ .hash = std.hash.Wyhash.hash(0, raw), .key = std.hash.Wyhash.hash(px_max, raw) };
@@ -123,6 +129,7 @@ pub fn plan(a: std.mem.Allocator, v: *const vision.Vision, ids: []const u32, pad
             one.gw = e.w * v.c.merge;
             one.emb = try a.dupe(f32, e.emb);
             done += 1;
+            toks += e.h * e.w;
             continue;
         };
         const rgb = try image.decode(raw);
@@ -134,6 +141,7 @@ pub fn plan(a: std.mem.Allocator, v: *const vision.Vision, ids: []const u32, pad
         one.gw = g[1];
         one.patches = try px.toOwnedSlice(a);
         done += 1;
+        toks += g[0] * g[1] / (v.c.merge * v.c.merge);
     }
     return .{ .ones = ones };
 }

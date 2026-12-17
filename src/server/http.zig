@@ -1264,7 +1264,7 @@ fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
     const pad = tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
     var o = imageOpts(cfg, null);
     // an unset budget leaves the reply 1024 tokens of the context
-    const text = prompt.ids.len - prompt.images.len + 1024;
+    const text = prompt.ids.len - prompt.images.len + engine.vision_input.reply_reserve;
     o.room = if (maxContext(cfg) > text) maxContext(cfg) - text else 0;
     return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, o);
 }

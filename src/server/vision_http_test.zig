@@ -256,3 +256,24 @@ test "with the scheduler an image encode waits for its pause (pool, GPU, image c
     try std.testing.expectStringStartsWith(reply.items, "HTTP/1.1 200 OK");
     try std.testing.expect(std.mem.endsWith(u8, reply.items, "data: [DONE]\n\n"));
 }
+
+test "plan refuses once the images alone pass the context, before decoding the rest" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const vc: engine.vision.VConfig = .{ .depth = 1, .hidden = 8, .heads = 2, .inter = 8, .out = 8, .pos_side = 2 };
+    const v = try engine.vision_rand.make(arena.allocator(), 1, vc, .f32, false);
+    const b64 = try screenshot(gpa, 1, 1);
+    defer gpa.free(b64);
+    const pad = 9;
+    const vi = engine.vision_input;
+    var many: [40][]const u8 = undefined; // each floors to min_pixels: 64 tokens, 2560 in all
+    for (&many) |*m| m.* = b64;
+    var ids: [40]u32 = undefined;
+    @memset(&ids, pad);
+    try std.testing.expectError(error.ContextTooLong, vi.plan(gpa, &v, &ids, pad, &many, .{ .room = 100 }));
+    var p = try vi.plan(gpa, &v, ids[0..2], pad, many[0..2], .{ .room = 100 }); // two fit
+    p.deinit(gpa);
+    var q = try vi.plan(gpa, &v, &ids, pad, &many, .{}); // no room set: no cap here
+    q.deinit(gpa);
+}
