@@ -157,14 +157,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(r.trace).?);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.trace, .data = x.trace.items });
     r.key = try std.fmt.allocPrint(a, "{s}|{s}|{s}|g{d}|{s}|{s}", .{ r.suite, r.host, std.fs.path.basename(r.model), @intFromBool(r.grammar), r.config, r.data });
-    var why: std.ArrayList([]const u8) = .empty;
-    for (r.cats) |k| {
-        if (k.errors > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {d} items failed to run", .{ k.name, k.errors }));
-        if (std.mem.eql(u8, k.name, "coding") and k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "coding: {s}", .{k.skipped}));
-        if (std.mem.eql(u8, k.name, "tasks") and k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "tasks: {s}", .{k.skipped}));
-    }
-    r.invalid = why.items;
-    r.valid = why.items.len == 0;
+    const why = try invalidReasons(a, r.cats);
+    r.invalid = why;
+    r.valid = why.len == 0;
 
     try rec.summary(r, out);
     const prev = try rec.load(io, a, hpath, r.key);
@@ -176,6 +171,28 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try out.print("replies in {s}\n", .{r.trace});
     try out.flush();
     return if (!r.valid) 2 else if (regressed) 3 else 0;
+}
+
+/// Why a run's record cannot be compared: an item that failed to run, a category that did
+/// not run (small n_ctx, ...), or nothing ran at all (an --only that matched no category).
+fn invalidReasons(a: std.mem.Allocator, cats: []const rec.Cat) ![]const []const u8 {
+    var why: std.ArrayList([]const u8) = .empty;
+    if (cats.len == 0) try why.append(a, "no category ran (does --only name one?)");
+    for (cats) |k| {
+        if (k.errors > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {d} items failed to run", .{ k.name, k.errors }));
+        if (k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ k.name, k.skipped }));
+    }
+    return why.items;
+}
+
+test "eval: a skipped category, a failed item or an empty run makes the record invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{})).len);
+    try std.testing.expectEqual(@as(usize, 0), (try invalidReasons(a, &.{.{ .name = "math", .n = 3 }})).len);
+    try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{.{ .name = "recall_8k", .skipped = "needs 9216 tokens" }})).len);
+    try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{.{ .name = "tools", .errors = 1 }})).len);
 }
 
 pub fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
@@ -285,6 +302,10 @@ fn freePort() !u16 {
     var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
     _ = libc.getsockname(fd, @ptrCast(&addr), &len);
     return std.mem.bigToNative(u16, addr.port);
+}
+
+test {
+    _ = @import("eval_check.zig");
 }
 
 test "eval: options" {

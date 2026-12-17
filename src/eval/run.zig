@@ -242,13 +242,35 @@ pub fn runCompaction(x: *Ctx) ![]const Cat {
     return l.items;
 }
 
+/// A category that died on its own error: one error, so the record is invalid but the rest survives.
+fn died(x: *Ctx, name: []const u8, e: anyerror) !Cat {
+    try x.out.print("  {s}: {s} (data in '{s}'?)\n", .{ name, @errorName(e), x.o.data });
+    try x.out.flush();
+    return .{ .name = name, .errors = 1, .err = try x.a.dupe([]const u8, &.{@errorName(e)}) };
+}
+
 pub fn every(x: *Ctx) ![]const Cat {
     var l: std.ArrayList(Cat) = .empty;
-    if (x.o.wants("coding")) try l.append(x.a, try runCoding(x));
-    if (x.o.wants("tasks")) try l.append(x.a, try runTasks(x));
-    if (x.o.wants("tools")) try l.append(x.a, try runTools(x));
-    if (x.o.wants("recall")) for (x.o.recall) |s| try l.append(x.a, try runRecall(x, s));
-    if (x.o.wants("math")) try l.append(x.a, try runMath(x));
-    if (x.o.compaction > 0 and x.o.wants("compaction")) try l.appendSlice(x.a, try runCompaction(x));
+    if (x.o.wants("coding")) try l.append(x.a, runCoding(x) catch |e| try died(x, "coding", e));
+    if (x.o.wants("tasks")) try l.append(x.a, runTasks(x) catch |e| try died(x, "tasks", e));
+    if (x.o.wants("tools")) try l.append(x.a, runTools(x) catch |e| try died(x, "tools", e));
+    if (x.o.wants("recall")) for (x.o.recall) |s| try l.append(x.a, runRecall(x, s) catch |e| try died(x, "recall", e));
+    if (x.o.wants("math")) try l.append(x.a, runMath(x) catch |e| try died(x, "math", e));
+    if (x.o.compaction > 0 and x.o.wants("compaction")) {
+        if (runCompaction(x)) |cs| try l.appendSlice(x.a, cs) else |e| try l.append(x.a, try died(x, "compaction", e));
+    }
     return l.items;
+}
+
+test "a category that errors does not discard the others (the record turns invalid instead)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var c: client.Client = .{ .port = 1, .key = null, .seed = 0, .temperature = 0 };
+    var x: Ctx = .{ .io = std.testing.io, .a = arena_state.allocator(), .c = &c, .o = .{ .data = "/nonexistent-zinc-eval-data", .only = "tools" }, .out = &w, .n_ctx = 0 };
+    const cats = try every(&x);
+    try std.testing.expectEqual(@as(usize, 1), cats.len);
+    try std.testing.expectEqualStrings("tools", cats[0].name);
+    try std.testing.expectEqual(@as(usize, 1), cats[0].errors);
 }
