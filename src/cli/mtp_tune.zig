@@ -79,8 +79,10 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
             o.t.steps = int(v) orelse return null;
         } else if (eq(flag, "--lr")) {
             o.t.lr = std.fmt.parseFloat(f32, v) catch return null;
+            if (!std.math.isFinite(o.t.lr) or o.t.lr <= 0) return null;
         } else if (eq(flag, "--minutes")) {
             o.minutes = std.fmt.parseFloat(f64, v) catch return null;
+            if (!(o.minutes.? >= 0 and o.minutes.? <= 1e6)) return null; // NaN fails too; the ns product stays in u64
         } else if (eq(flag, "--patience")) {
             o.t.patience = int(v) orelse return null;
         } else if (eq(flag, "--accept-windows")) {
@@ -158,7 +160,7 @@ fn collect(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts
     st.gpu = gpu; // no device step: collection reads every position's streams
     const f = try std.Io.Dir.cwd().createFile(io, dpath, .{ .truncate = false, .read = true });
     defer f.close(io);
-    const want: data.Header = .{ .n = @intCast(o.window), .width = @intCast(st.streams.len), .vocab = @intCast(model.cfg.vocab_size), .k = @intCast(o.topk), .windows = 0, .src = data.srcHash(use[0 .. use.len / (o.window + 1) * (o.window + 1)]) };
+    const want = wantHeader(o, st.streams.len, model.cfg.vocab_size, use);
     const start = resumeAt(io, f, want) catch |e| {
         if (e == error.DataMismatch) try out.print("zn mtp-tune: '{s}' holds windows of another text or shape; move it or name another --data\n", .{dpath});
         return e;
@@ -177,12 +179,17 @@ fn collect(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts
     try out.flush();
 }
 
+/// The header a resume must find: collectFrom hashes all of `use`, not just whole windows.
+fn wantHeader(o: Opts, width: usize, vocab: usize, use: []const u32) data.Header {
+    return .{ .n = @intCast(o.window), .width = @intCast(width), .vocab = @intCast(vocab), .k = @intCast(o.topk), .windows = 0, .src = data.srcHash(use) };
+}
+
 /// Windows already in f for this stream (0: a new file); error.DataMismatch if f holds
 /// another text's or shape's (never wiped: a changed text is a new --data).
 fn resumeAt(io: std.Io, f: std.Io.File, want: data.Header) !u32 {
     var hb: [@sizeOf(data.Header)]u8 = undefined;
     const got = try f.readPositionalAll(io, &hb, 0);
-    if (got == 0) return 0;
+    if (got == 0 or (got == hb.len and std.mem.allEqual(u8, &hb, 0))) return 0; // a kill before the first window left a hole
     const h = std.mem.bytesToValue(data.Header, &hb);
     if (got != hb.len or !std.mem.eql(u8, &h.magic, "ZMTD") or h.n != want.n or h.width != want.width or h.vocab != want.vocab or h.k != want.k or h.src != want.src) return error.DataMismatch;
     return @min(try data.records(io, f, h), h.windows);
@@ -202,7 +209,7 @@ fn writeVocab(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, tok:
     var inside: u64 = 0;
     const map = try dv.index(gpa, V, v);
     defer gpa.free(map);
-    for (ids) |t| inside += @intFromBool(map[t] != null);
+    for (ids) |t| inside += @intFromBool(t < V and map[t] != null); // an id past the vocab is the collector's error to name
     const path = try dv.sidePath(arena, out_path);
     try dv.save(io, path, v);
     try out.print("zn mtp-tune: draft vocabulary of {d} in '{s}' covers {d:.2}% of the text's tokens\n", .{ v.len, path, 100 * @as(f64, @floatFromInt(inside)) / @as(f64, @floatFromInt(@max(1, ids.len))) });
@@ -223,7 +230,8 @@ fn train(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts, 
     mtp.setPool(pool);
     // the draft vocabulary: OUT.vocab (from collection), else the head's
     const out_vocab = try dv.sidePath(arena, o.out.?);
-    const vocab = (dv.load(io, arena, out_vocab, V) catch null) orelse (dv.load(io, arena, try dv.sidePath(arena, o.mtp.?), V) catch null);
+    // a missing file is no vocabulary; a corrupt one is an error, not a silent other vocabulary
+    const vocab = (try dv.load(io, arena, out_vocab, V)) orelse (try dv.load(io, arena, try dv.sidePath(arena, o.mtp.?), V));
     var t = o.t;
     if (vocab) |v| {
         try mtp.setVocab(v);
@@ -346,6 +354,31 @@ test "mtp-tune: collection resumes after the windows on disk" {
     const got = try tmp.dir.readFileAlloc(io, "d.bin", gpa, .unlimited);
     defer gpa.free(got);
     try std.testing.expectEqualSlices(u8, whole, got);
+}
+
+test "mtp-tune: resume header matches a text that is not whole windows; bad --lr/--minutes refused" {
+    const tt = @import("../train/test.zig");
+    const gpa = std.testing.allocator;
+    var t: tt.Tiny = undefined;
+    try t.init(gpa, 1);
+    defer t.deinit();
+    const text = try tt.sample(gpa, &t.model, 6 * 9 + 4, 4); // 4 tokens past the last window
+    defer gpa.free(text);
+    var st = try engine.State.init(gpa, &t.model);
+    defer st.deinit();
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    _ = try data.collectFrom(gpa, &t.model, &st, text, 8, 4, &w.writer, null, .{ .until_ns = 0 });
+    const h = std.mem.bytesToValue(data.Header, w.written()[0..@sizeOf(data.Header)]);
+    const o: Opts = .{ .window = 8, .topk = 4 };
+    try std.testing.expectEqual(h.src, wantHeader(o, st.streams.len, t.model.cfg.vocab_size, text).src);
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const base = [_][]const u8{ "--model", "m", "--out", "o", "--collect-only" };
+    for ([_][]const []const u8{ &.{ "--lr", "-1" }, &.{ "--lr", "nan" }, &.{ "--lr", "0" }, &.{ "--minutes", "-2" }, &.{ "--minutes", "inf" }, &.{ "--minutes", "nan" } }) |extra| {
+        try std.testing.expect(parse(ar.allocator(), &(base ++ extra[0..2].*)) == null);
+    }
+    try std.testing.expect(parse(ar.allocator(), &(base ++ [_][]const u8{ "--lr", "1e-4", "--minutes", "2.5" })) != null);
 }
 
 test "mtp-tune: an unknown flag names the flag, shows usage, exits nonzero" {
