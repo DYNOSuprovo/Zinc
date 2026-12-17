@@ -138,7 +138,11 @@ const Shards = struct {
     fn openShard(s: *Shards, i: u32) !std.Io.File {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const path = try zv.shardPath(&pb, s.dir, s.m.shards[i]);
-        const file = std.Io.Dir.cwd().openFile(s.io, path, .{}) catch {
+        const file = std.Io.Dir.cwd().openFile(s.io, path, .{}) catch |oe| {
+            if (oe != error.FileNotFound) {
+                diag.set("shard {s} cannot be opened: {s}", .{ s.m.shards[i].sha256, @errorName(oe) });
+                return oe;
+            }
             diag.set("shard {s} is missing", .{s.m.shards[i].sha256});
             return error.MissingShard;
         };
@@ -187,8 +191,11 @@ const Shards = struct {
         const pg = std.heap.pageSize();
         const win = @import("builtin").os.tag == .windows;
         const res = try vmem.mmap(null, std.mem.alignForward(usize, total, pg), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer vmem.munmap(res);
-        try s.ck.mappings.append(s.ck.arena.allocator(), res);
+        // ck.deinit unmaps it from here on
+        s.ck.mappings.append(s.ck.arena.allocator(), res) catch |ae| {
+            vmem.munmap(res);
+            return ae;
+        };
         // Interior pages become file-backed; edge bytes stay in the anonymous
         // reservation and are filled below. Demand faults: mmap itself reads nothing.
         // (Advice for the views goes on each view: filemap.viewAdvice.)

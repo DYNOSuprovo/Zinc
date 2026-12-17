@@ -106,11 +106,11 @@ pub fn verifyWith(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, o: Option
         r.shards += 1;
         r.bytes += s.bytes;
         if (log) |w| {
-            try w.print("\r  {d}/{d} shards ok", .{ r.shards, n });
-            try w.flush();
+            w.print("\r  {d}/{d} shards ok", .{ r.shards, n }) catch {}; // a closed pipe must not leave the package unstamped
+            w.flush() catch {};
         }
     }
-    if (log) |w| try w.writeByte('\n');
+    if (log) |w| w.writeByte('\n') catch {};
     if (mf.component(m, "experts")) |c| for (c.entries) |*e| if (e.kind == .q4zb) try checkExperts(io, dir, m, e);
     try stamp.write(io, gpa, dir, pkg.raw, m, set); // loading checks this instead of the hashes
     return r;

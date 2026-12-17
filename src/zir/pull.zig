@@ -65,7 +65,7 @@ pub fn isLite(v: *const Variant) bool {
 pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64, have: u64) ?*const Variant {
     for (vs) |*v| {
         if (isLite(v)) continue;
-        const disk_ok = v.bytes == 0 or v.bytes -| have + (1 << 30) <= free_bytes;
+        const disk_ok = v.bytes == 0 or v.bytes -| have +| (1 << 30) <= free_bytes;
         if (v.min_ram_gib <= ram_gib and disk_ok) return v;
     }
     for (vs) |*v| if (!isLite(v)) return v;
@@ -328,7 +328,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     }
     const free = free_at_dest;
     if (o.log) |w| try w.print("zn pull: {d} shards, {d:.2} GiB ({d:.2} GiB to fetch), {d:.1} GiB free{s}{s}\n", .{ r.shards, gib(total), gib(need), gib(free), if (r.name_len > 0) ", variant " else "", r.name_buf[0..r.name_len] });
-    if (need + (1 << 30) > free) {
+    if (need > 0 and need +| (1 << 30) > free) {
         diag.set("needs {d:.2} GiB + 1 GiB spare in '{s}', {d:.2} GiB free", .{ gib(need), o.dest, gib(free) });
         return error.NoSpace;
     }
@@ -341,7 +341,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     var started: usize = 0;
     defer for (threads[0..started]) |t| t.join();
     for (threads) |*t| {
-        t.* = try std.Thread.spawn(.{}, worker, .{&job});
+        t.* = std.Thread.spawn(.{}, worker, .{&job}) catch |e| {
+            job.failed.store(true, .release); // the started workers stop claiming shards
+            return e;
+        };
         started += 1;
     }
     // done counts each shard's bytes as they are hashed, the old part's included
@@ -389,8 +392,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
         var damaged2: ?u32 = null;
         const rep2 = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged2 }, o.log) catch |e2| {
             // name the shard that failed this time (another may be damaged too)
-            const which = if (damaged2) |d2| m.shards[d2].sha256 else s.sha256;
-            diag.set("shard {s} is damaged; delete {s}/shards/{s} and pull again", .{ which, o.dest, which });
+            if (e2 == error.HashMismatch and damaged2 != null) {
+                const which = m.shards[damaged2.?].sha256;
+                diag.set("shard {s} is damaged; delete {s}/shards/{s} and pull again", .{ which, o.dest, which });
+            }
             return e2;
         };
         r.rehashed = rep2.rehashed;

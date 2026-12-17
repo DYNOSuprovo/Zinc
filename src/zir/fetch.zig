@@ -213,7 +213,7 @@ fn open(c: *Client, arena: std.mem.Allocator, url: []const u8, range_from: u64, 
             extra[n] = .{ .name = "Range", .value = hb[0] };
             n += 1;
         }
-        const auth: std.http.Client.Request.Headers.Value = if (c.o.token != null and hfHost(uri)) .{ .override = try std.fmt.allocPrint(arena, "Bearer {s}", .{c.o.token.?}) } else .omit;
+        const auth: std.http.Client.Request.Headers.Value = if (c.o.token != null and hfHost(uri) and std.mem.eql(u8, uri.scheme, "https")) .{ .override = try std.fmt.allocPrint(arena, "Bearer {s}", .{c.o.token.?}) } else .omit;
         const req = boundedRequest(c, c.http.io, uri, extra[0..n], auth) catch |e| return watch.mapErr(e);
         if (fdOfReq(&req)) |fd| watch.hand(fd);
         out.req = req;

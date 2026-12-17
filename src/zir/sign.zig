@@ -109,6 +109,7 @@ pub fn keygen(io: std.Io, a: std.mem.Allocator, path: []const u8) ![32]u8 {
     }
     const f = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer f.close(io);
+    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {}; // a half-written key blocks a retry
     try f.writeStreamingAll(io, text);
     return kp.public_key.toBytes();
 }

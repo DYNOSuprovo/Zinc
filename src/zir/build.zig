@@ -64,7 +64,7 @@ const exact_suffixes = [_][]const u8{ ".mlp.gate.weight", ".shared_expert_gate.w
 pub const Class = struct { comp: []const u8, codec: mf.Codec = .raw, exact: bool = false };
 
 fn q8able(t: ckpt_zig.Tensor) bool {
-    return (t.dtype == .bf16 or t.dtype == .f16 or t.dtype == .f32) and t.shape.len >= 2 and t.shape[t.shape.len - 1] % 64 == 0;
+    return (t.dtype == .bf16 or t.dtype == .f16 or t.dtype == .f32) and t.shape.len >= 2 and t.shape[t.shape.len - 1] % 64 == 0 and t.shape[t.shape.len - 1] <= 1 << 20; // a wider row is left raw, not a 16 GiB scratch row
 }
 
 fn endsAny(s: []const u8, list: []const []const u8) bool {
@@ -372,7 +372,8 @@ fn checkExperts(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const Co
     if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 4)) return badExperts("not a Q4ZB bitplane experts file");
     if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return badExperts("unknown header fields");
     var l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
-    if (h.version == 4) return badExperts("per-expert experts files are not packaged yet");
+    // v3 (tcq3) names a capability the manifest does not know yet: refuse now, not after the shards
+    if (h.version >= 3) return badExperts("trellis and per-expert experts files are not packaged yet");
     l.plan = h.plan() orelse return badExperts("unknown expert formats");
     if (l.layers != c.numLayers() or l.experts != c.num_experts or l.hidden != c.hidden_size or l.inter != c.moe_inter or !l.ok())
         return badExperts("made for another model shape");

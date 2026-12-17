@@ -127,8 +127,8 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) Error!std.json.Parsed(Ma
     if (bytes.len > max_manifest) return fail(Error.BadManifest, "manifest larger than {d} bytes", .{max_manifest});
     // version gate first, so a newer layout fails as "unsupported", not "malformed"
     const Head = struct { format: []const u8, schema: u32 };
-    const head = std.json.parseFromSlice(Head, gpa, bytes, .{ .ignore_unknown_fields = true }) catch
-        return fail(Error.BadManifest, "manifest is not JSON with format and schema", .{});
+    const head = std.json.parseFromSlice(Head, gpa, bytes, .{ .ignore_unknown_fields = true }) catch |e|
+        return if (e == error.OutOfMemory) Error.OutOfMemory else fail(Error.BadManifest, "manifest is not JSON with format and schema", .{});
     defer head.deinit();
     if (!std.mem.eql(u8, head.value.format, format)) return fail(Error.UnsupportedFormat, "format is '{s}', not 'zir'", .{head.value.format});
     if (head.value.schema != schema) return fail(Error.UnsupportedSchema, "schema {d}; this reader knows {d}", .{ head.value.schema, schema });
