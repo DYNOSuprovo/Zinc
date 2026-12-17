@@ -385,6 +385,72 @@ test "zn chat saves to the conversation store; /history and resume continue one"
     try std.testing.expectError(error.NoConversation, @import("saved.zig").resumeFrom(&d, "no-such-id"));
 }
 
+test "the store keeps only the user's system text; 1.1.1 saves with the old block resume sensibly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 4 };
+    defer eng.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store: Store = .{ .io = io, .dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/conv", .{tmp.sub_path}) };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const Block = struct {
+        fn of(a: std.mem.Allocator, rules: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(a, "[Instructions from /proj/AGENTS.md]\n{s}", .{rules});
+        }
+    };
+
+    var c = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
+    c.store = &store;
+    try std.testing.expect(try c.line("/think off"));
+    try std.testing.expect(try c.line("/system be brief"));
+    c.instructions = .{ .labels = &.{}, .text = try Block.of(arena, "old rules") };
+    try c.setSystemText(c.system_user);
+    try std.testing.expect(try c.line("hi"));
+    const id = try arena.dupe(u8, c.conv_id.?);
+    c.deinit();
+    {
+        var s0 = try store.load(gpa, id);
+        defer s0.deinit();
+        try std.testing.expectEqualStrings("be brief", s0.msgs.items[0].object.get("content").?.string);
+    }
+
+    // a 1.1.1 save: the system record holds the user's text and the block, joined
+    var legacy = try store.load(gpa, id);
+    const sid = legacy.msgs.items[0].object.get("id").?.string;
+    try store.putMsg(arena, id, try @import("../../server/conv_store.zig").message(arena, sid, "system", try std.fmt.allocPrint(arena, "be brief\n\n{s}", .{try Block.of(arena, "old rules")})));
+    legacy.deinit();
+
+    // resumed from another directory: the new block replaces the old one, it does not stack
+    var d = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
+    defer d.deinit();
+    d.store = &store;
+    try @import("saved.zig").resumeFrom(&d, id);
+    try std.testing.expectEqualStrings("be brief", d.system_user);
+    d.instructions = .{ .labels = &.{}, .text = try Block.of(arena, "new rules") };
+    try d.setSystemText(d.system_user);
+    try std.testing.expect(std.mem.indexOf(u8, d.convo.system, "new rules") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.convo.system, "old rules") == null);
+    try std.testing.expect(try d.line("again"));
+    var s1 = try store.load(gpa, id);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("be brief", s1.msgs.items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("be brief", @import("saved.zig").userPart("be brief\n\n[Instructions from /x]\nstale"));
+    try std.testing.expectEqualStrings("my [Instructions from notes", @import("saved.zig").userPart("my [Instructions from notes"));
+}
+
 test "continue after a cut inside the thinking has the cap's remainder, not a fresh one" {
     const T = turn.Engine;
     try std.testing.expectEqual(@as(?usize, null), T.contCap(false, 4096, 100));

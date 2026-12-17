@@ -28,6 +28,18 @@ fn hashOf(role: []const u8, content: []const u8, reasoning: []const u8) u64 {
     return h.final();
 }
 
+/// The user's own part of a system text: what comes before a project-instructions block
+/// ("[Instructions from ..." at the start or after a blank line), as 1.1.1 stored them joined.
+pub fn userPart(s: []const u8) []const u8 {
+    const marker = "[Instructions from ";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, s, from, marker)) |at| {
+        if (at == 0 or std.mem.endsWith(u8, s[0..at], "\n\n")) return std.mem.trim(u8, s[0..at], " \t\r\n");
+        from = at + marker.len;
+    }
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
 /// Bring the store up to the conversation by appending: new messages, changed ones (a
 /// retry) under their ids, dropped ones (/undo). What else the server stored on a message
 /// (tools, stats, attachments) stays.
@@ -39,11 +51,14 @@ pub fn persist(c: *Chat) !void {
     const a = arena.allocator();
     if (c.conv_id == null) c.conv_id = try store.create(c.gpa, firstWords(c.convo));
     const id = c.conv_id.?;
-    if (c.convo.system.len > 0 or c.saved_system != null) {
-        const h = hashOf("system", c.convo.system, "");
+    // the store keeps the user's own system text, never the project-instructions block
+    // (it is re-read from the files on every start, so an edit or another directory counts)
+    const sys = userPart(if (c.system_user.len > 0) c.system_user else c.convo.system);
+    if (sys.len > 0 or c.saved_system != null) {
+        const h = hashOf("system", sys, "");
         if (c.saved_system == null or c.saved_system.?.hash != h) {
             const sid = if (c.saved_system) |x| x.id else try cs.newId(c.gpa, c.io, 'm');
-            try store.putMsg(a, id, try cs.message(a, sid, "system", c.convo.system));
+            try store.putMsg(a, id, try cs.message(a, sid, "system", sys));
             c.saved_system = .{ .id = sid, .hash = h };
         }
     }
@@ -125,14 +140,10 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
         const content = cs.str(o, "content") orelse "";
         const mid = cs.str(o, "id") orelse "";
         if (std.mem.eql(u8, role, "system")) {
-            try c.convo.setSystem(content);
-            // no --system: the stored prompt is the user's part, so the instructions loaded
-            // after a --resume join it instead of replacing it (and the store keeps it)
-            if (c.system_user.len == 0) {
-                const d = try c.gpa.dupe(u8, content);
-                c.gpa.free(c.system_user);
-                c.system_user = d;
-            }
+            // no --system: the stored prompt's user part (a 1.1.1 save also holds the old
+            // instructions block: dropped) is the session's own; the instructions loaded now
+            // join it, and the store keeps only the user part
+            if (c.system_user.len == 0) try c.setSystemText(userPart(content)) else try c.convo.setSystem(content);
             if (c.saved_system) |x| c.gpa.free(x.id);
             c.saved_system = .{ .id = try c.gpa.dupe(u8, mid), .hash = hashOf("system", content, "") };
             continue;
