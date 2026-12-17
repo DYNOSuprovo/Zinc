@@ -147,10 +147,10 @@ fn roundSnaps() bool {
 
 /// Tests: after `skip` more rounds, the next `n` rounds fail with `err` once they ran
 /// (their states half advanced, as a pass that died late).
-pub var test_fault: struct { skip: u32 = 0, n: u32 = 0, err: anyerror = error.GpuOom } = .{};
+pub var test_fault: struct { skip: u32 = 0, n: u32 = 0, err: anyerror = error.GpuOom, keep: bool = false } = .{};
 
 fn injected() ?anyerror {
-    if (!builtin.is_test or test_fault.n == 0) return null;
+    if (!builtin.is_test or test_fault.n == 0 or test_fault.keep) return null;
     if (test_fault.skip > 0) {
         test_fault.skip -= 1;
         return null;
@@ -161,13 +161,26 @@ fn injected() ?anyerror {
     return test_fault.err;
 }
 
-/// A device round of `rows` rows failed mid-pass: the device first (replay.deviceHit), then
-/// each stream of the round. A dead device takes every VRAM-held recurrent state with it:
-/// streams outside the round land theirs first, and are rebuilt too when that fails.
-fn deviceFault(s: *Scheduler, ts: []const *Ticket, e: anyerror, rows: usize) void {
+/// Tests (test_fault.keep): the cut-back of a round with drafts fails, after the walk.
+fn injectedKeep() ?anyerror {
+    if (test_fault.n == 0 or !test_fault.keep) return null;
+    if (test_fault.skip > 0) {
+        test_fault.skip -= 1;
+        return null;
+    }
+    test_fault.n -= 1;
+    if (test_fault.err != error.GpuOom) _ = @import("../gpu/hal.zig").injected_pending.fetchAdd(1, .acq_rel);
+    return test_fault.err;
+}
+
+/// The device failed `rows` rows into a pass for ts: out of memory keeps it (replay.deviceHit)
+/// unless it keeps happening. A dead device takes every VRAM-held recurrent state with it:
+/// streams outside ts land theirs first, and are rebuilt (replay) when that fails.
+pub fn deviceDown(s: *Scheduler, ts: []const *Ticket, e: anyerror, rows: usize) void {
     var lost: [64]*Ticket = undefined;
     var nl: usize = 0;
-    if (s.bd) |*b| if (e == error.GpuOom) {
+    const dead = replay.dies(s, e);
+    if (s.bd) |*b| if (!dead) {
         for (ts) |t| if (b.find(&s.sessionOf(t.slot).st)) |slot| if (slot.ad) |a| a.dropMirror();
     } else for (s.active.items) |o| {
         if (nl == lost.len or o.replay.len > 0 or !o.ended or o.parkedGrow()) continue;
@@ -179,19 +192,19 @@ fn deviceFault(s: *Scheduler, ts: []const *Ticket, e: anyerror, rows: usize) voi
             nl += 1;
         };
     };
-    replay.deviceHit(s, e, rows);
-    recoverRound(s, ts, e);
-    for (lost[0..nl]) |o| replay.begin(s, o, e);
+    replay.deviceHit(s, e, rows, dead);
+    for (lost[0..nl]) |o| _ = replay.begin(s, o, e); // may end o: never touched again here
 }
 
-/// finish after a device round: a failure in its cut-back (keep) is the device's; a stream
-/// whose round another's fault voided (replay) waits for its history to be rebuilt.
-fn finishDev(s: *Scheduler, t: *Ticket) void {
-    if (t.replay.len > 0) return;
-    finish(s, t) catch |e| {
-        if (gpuFault(e)) return deviceFault(s, &.{t}, e, t.rd.?.len);
-        s.fail(t, e);
-    };
+fn deviceFault(s: *Scheduler, ts: []const *Ticket, e: anyerror, rows: usize) void {
+    deviceDown(s, ts, e, rows);
+    recoverRound(s, ts, e);
+}
+
+/// Whether t is still in flight: a failed ticket is freed by its connection, never touched.
+fn runnable(s: *Scheduler, t: *Ticket) bool {
+    for (s.active.items) |x| if (x == t) return t.replay.len == 0;
+    return false;
 }
 
 /// A round failed mid-pass. With roundSnaps and a snapshot of this round, rewind each stream
@@ -205,10 +218,10 @@ fn recoverRound(s: *Scheduler, ts: []const *Ticket, fault: anyerror) void {
         const ss = s.sessionOf(t.slot);
         const st = &ss.st;
         st.gdn_round = null; // the chain was for the device round; the host replay is plain
-        if (r.snap != null and r.snap_live and fault != error.GpuOom and s.bd == null) {
+        if (r.snap != null and r.snap_live and s.bd == null) {
             r.snap.?.restore(st) catch ss.forget();
         } else {
-            replay.begin(s, t, fault);
+            _ = replay.begin(s, t, fault);
             continue;
         }
         undraft(s, r);
@@ -423,11 +436,22 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             r.lg = s.logits[r.o * V ..][0 .. r.len * V];
             r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
         }
-        for (group[0..k]) |t| finishDev(s, t);
+        s.oom_streak = 0;
+        for (group[0..k]) |t| if (runnable(s, t)) finish(s, t) catch |e| s.fail(t, e);
         s.max_batch = @max(s.max_batch, k);
     }
     for (rest[0..nr], 0..) |t, i| {
-        if (s.bd == null) return hostOr(s, rest[i..nr]); // the device went down above
+        if (s.bd == null) { // the device went down above
+            var host: [64]*Ticket = undefined;
+            var nh: usize = 0;
+            for (rest[i..nr]) |x| if (runnable(s, x)) {
+                host[nh] = x;
+                nh += 1;
+            };
+            if (nh > 0) hostOr(s, host[0..nh]);
+            return;
+        }
+        if (!runnable(s, t)) continue;
         t.rd.?.batched = false;
         t.rd.?.dev = true;
         t.rd.?.t0 = Gpu.now();
@@ -446,7 +470,8 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             }
             continue;
         }
-        finishDev(s, t);
+        s.oom_streak = 0;
+        finish(s, t) catch |e| s.fail(t, e);
     }
 }
 
@@ -642,8 +667,14 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     };
     const stop_tok = if (cut) |j| path[j] else 0;
     const consumed = cut orelse w.pos + 1;
+    // The walk spent the sampler (rng, counts, grammar, stop watch): the round is committed.
+    // A keep that fails (or cannot run, device gone) loses only the state: the tokens go on
+    // into the history and out, then the state is rebuilt from it (replay.zig).
+    var lost: ?anyerror = null;
     if (r.alt_n > 0) {
-        if (s.bd) |*b| try b.soloKeep(m, st, @intFromBool(bo > 0), path[0..consumed], consumed);
+        if (s.bd) |*b| b.soloKeep(m, st, @intFromBool(bo > 0), path[0..consumed], consumed) catch |e| {
+            lost = e;
+        };
         @memcpy(r.toks[0..consumed], path[0..consumed]);
         s.trees += 1;
         if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[bo * W ..];
@@ -654,11 +685,16 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     } else if (r.len > 1) {
         if (r.dev) { // the round ran on the device: keep on it (bd may have retired: then host-keep)
             if (s.bd) |*b| {
-                if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
+                (if (r.batched) b.keep(m, st, path, consumed) else b.soloKeep(m, st, 0, path, consumed)) catch |e| {
+                    lost = e;
+                };
             } else if (consumed < r.len) {
-                if (!r.snap_live) return replay.begin(s, t, error.GpuDead); // no cut back to restore
-                try r.snap.?.restore(st);
-                try m.decodeBatch(st, path[0..consumed], null);
+                if (!r.snap_live) {
+                    lost = error.GpuDead; // no cut back to restore
+                } else {
+                    try r.snap.?.restore(st);
+                    try m.decodeBatch(st, path[0..consumed], null);
+                }
             }
         } else if (consumed < r.len) {
             try r.snap.?.restore(st);
@@ -666,6 +702,11 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         } else if (!r.snap.?.gdn) gdn_round.commitChain(&r.gdn_rd.?, m, st, consumed);
     }
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
+    if (builtin.is_test and lost == null and r.len > 1) lost = injectedKeep();
+    if (lost) |e| {
+        if (gpuFault(e)) deviceDown(s, &.{t}, e, r.len);
+        if (!replay.begin(s, t, e)) return; // failed: its request is over
+    }
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);

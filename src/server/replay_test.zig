@@ -104,3 +104,100 @@ test "replay: the GPU trunk, a dead device retires it and every stream goes on o
     try run(.{ .gpu = true, .err = error.GpuSyncFailed });
     try run(.{ .gpu = true, .spec = true, .err = error.GpuTransferFailed, .skip = 2 });
 }
+
+/// Four clients, spec rounds with seeded sampling and penalties, once undisturbed and once
+/// with `fault`: the same tokens (the walk's sampler state is spent once, not twice).
+fn same(on_gpu: bool, fault: @TypeOf(decode.test_fault)) !void {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, on_gpu);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = on_gpu;
+    var mtp: @import("../engine/session.zig").TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    if (on_gpu) mtp.head.useGpu(rig.gpu.?);
+    var set = rig.settings();
+    set.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+    var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5, .mtp = &mtp.head });
+    defer s.destroy();
+    if (s.bd) |*b| b.margin = 0;
+    try s.start();
+    defer s.stop();
+    defer hal.resetForTest();
+    defer decode.test_fault = .{};
+    var rep: [24]u32 = undefined;
+    for (&rep, 0..) |*t, i| t.* = @intCast(10 + i % 6);
+    const pen: @import("../tok/sampler.zig").SampleParams = .{ .temperature = 0.8, .top_k = 20, .presence_penalty = 0.5, .frequency_penalty = 0.3, .repetition_penalty = 1.1 };
+    var got: [2][5]Client = undefined;
+    for (&got, 0..) |*round, i| {
+        round.* = .{
+            .{ .prompt = &rep, .max = 40 },
+            .{ .prompt = st.long[0..14], .max = 36, .params = pen, .seed = 9 },
+            .{ .prompt = &.{ 11, 22, 33, 11, 22, 33, 11, 22 }, .max = 30, .params = .{ .presence_penalty = 0.5, .frequency_penalty = 0.3, .repetition_penalty = 1.1 } },
+            .{ .prompt = &.{200}, .max = 24, .params = .{ .temperature = 0.7 }, .seed = 3 },
+            // alone, as the rounds with drafts run (batched rounds draft none here)
+            .{ .prompt = &rep, .max = 30 },
+        };
+        decode.test_fault = if (i == 1 and !fault.keep) fault else .{};
+        try st.runAll(s, &rig.model, round[0..4]);
+        decode.test_fault = if (i == 1 and fault.keep) fault else .{};
+        try st.runAll(s, &rig.model, round[4..5]);
+        decode.test_fault = .{};
+    }
+    defer for (&got) |*r| for (r) |*c| c.got.deinit(gpa);
+    try testing.expect(s.drafted > 0);
+    for (got[1]) |b| try testing.expectEqual(@as(?anyerror, null), b.err);
+    try testing.expect(s.replays >= 1);
+    for (got[0], got[1]) |a, b| {
+        try testing.expectEqualSlices(u32, a.got.items, b.got.items);
+    }
+}
+
+test "replay: a cut-back that fails after the walk (drafts, seeded sampling, penalties) changes no token" {
+    try same(false, .{ .skip = 0, .n = 2, .err = error.GpuSyncFailed, .keep = true });
+}
+
+test "replay: the GPU trunk, a failed keep after the walk changes no token" {
+    try same(true, .{ .skip = 1, .n = 2, .err = error.GpuOom, .keep = true });
+    try same(true, .{ .skip = 1, .n = 1, .err = error.GpuTransferFailed, .keep = true });
+    try same(true, .{ .skip = 1, .n = 1, .err = error.GpuOom }); // (a host round with drafts rewinds its snapshot instead)
+}
+
+test "replay: out of memory again and again retires the device, every stream ends cleanly, the host serves" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    if (s.bd) |*b| b.margin = 0;
+    try s.start();
+    defer s.stop();
+    defer hal.resetForTest();
+    defer decode.test_fault = .{};
+    decode.test_fault = .{ .n = 1000, .err = error.GpuOom };
+    var cs = [_]Client{
+        .{ .prompt = st.long[0..14], .max = 36 },
+        .{ .prompt = &.{ 11, 22, 33, 44, 55 }, .max = 30 },
+        .{ .prompt = &.{200}, .max = 24 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try st.runAll(s, &rig.model, &cs);
+    decode.test_fault = .{};
+    for (&cs) |*c| try testing.expectEqual(@as(?anyerror, error.GpuOom), c.err);
+    try testing.expect(s.bd == null);
+    for (slots.busy) |b| try testing.expect(!b);
+    var one = [_]Client{.{ .prompt = st.long[0..12], .max = 20 }};
+    defer one[0].got.deinit(gpa);
+    try st.runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    try testing.expectEqual(@as(usize, 20), one[0].got.items.len);
+}

@@ -1814,7 +1814,7 @@ pub fn reportChatFailureMode(fd: libc.fd_t, api: chat.Api, err: anyerror, stream
 
     const failure = ChatFailure.fromErrorMode(api, err, fit, mode);
     if (!streaming) {
-        if (err == error.MemoryBusy or std.mem.startsWith(u8, @errorName(err), "Gpu")) return sendHttpWith(fd, failure.status, "application/json", "Retry-After: 10\r\n", failure.body);
+        if (err == error.MemoryBusy or err == error.GpuOom or err == error.GpuSyncFailed or err == error.GpuTransferFailed or err == error.GpuLaunchFailed or err == error.GpuGraphFailed or err == error.GpuEventFailed or err == error.GpuDead) return sendHttpWith(fd, failure.status, "application/json", "Retry-After: 10\r\n", failure.body);
         sendHttp(fd, failure.status, "application/json", failure.body);
         return;
     }

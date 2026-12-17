@@ -94,6 +94,7 @@ pub const Scheduler = struct {
     mem_pauses: u64 = 0, // replies paused for a window younger requests held
     mem_cuts: u64 = 0, // replies cut beside requests in flight (for now: they may recover)
     mem_overruns: u64 = 0, // oldest-paused windows granted past the share (e-pause-2)
+    oom_streak: u8 = 0, // device rounds in a row that ran out of memory (replay.dies)
     replays: u64 = 0, // replies rebuilt from their history after a failed GPU round (replay.zig)
     reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
     kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
@@ -888,7 +889,7 @@ pub const Scheduler = struct {
     }
 
     /// The slots' own budget: idle conversations make room for t's next stretch (#73).
-    fn makeRoomFor(s: *Scheduler, t: *const Ticket) void {
+    pub fn makeRoomFor(s: *Scheduler, t: *const Ticket) void {
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
         _ = s.slots.makeRoom(t.slot, @min(t.mem_alone -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
