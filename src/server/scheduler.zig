@@ -94,6 +94,8 @@ pub const Scheduler = struct {
     mem_pauses: u64 = 0, // replies paused for a window younger requests held
     mem_cuts: u64 = 0, // replies cut beside requests in flight (for now: they may recover)
     mem_overruns: u64 = 0, // oldest-paused windows granted past the share (e-pause-2)
+    commit_ok: u32 = 0, // device-round members that committed this tick / lost their state (decode.finish)
+    commit_lost: u32 = 0,
     oom_streak: u8 = 0, // device rounds in a row that ran out of memory (replay.dies)
     replays: u64 = 0, // replies rebuilt from their history after a failed GPU round (replay.zig)
     reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
@@ -1328,8 +1330,8 @@ pub const Scheduler = struct {
         bd.d.gpu.fail(e); // the real error, not a sync: GpuOom must not latch ctx_dead
         var b = bd;
         b.retireAll();
+        s.bd = null; // before the free: /health reads it without the lock
         b.deinit();
-        s.bd = null;
         s.retireDevices();
         const ss = s.sessionOf(t.slot);
         ss.forget();

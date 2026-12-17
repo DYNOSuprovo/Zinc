@@ -12,7 +12,7 @@ const st = @import("scheduler_test.zig");
 const Rig = st.Rig;
 const Client = st.Client;
 
-const Mode = struct { gpu: bool, spec: bool = false, err: anyerror, skip: u32 = 3, n: u32 = 1 };
+const Mode = struct { gpu: bool, spec: bool = false, err: anyerror, skip: u32 = 3, n: u32 = 1, keep: bool = false, plain: bool = false };
 
 fn run(m: Mode) !void {
     const gpa = testing.allocator;
@@ -41,7 +41,7 @@ fn run(m: Mode) !void {
         .{ .prompt = &.{200}, .max = 24 },
     };
     defer for (&cs) |*c| c.got.deinit(gpa);
-    decode.test_fault = .{ .skip = m.skip, .n = m.n, .err = m.err };
+    decode.test_fault = .{ .skip = m.skip, .n = m.n, .err = m.err, .keep = m.keep, .plain = m.plain };
     try st.runAll(s, &rig.model, &cs);
     decode.test_fault = .{};
     try testing.expect(s.replays >= 1);
@@ -202,4 +202,9 @@ test "replay: out of memory again and again retires the device, every stream end
     try st.runAll(s, &rig.model, &one);
     try testing.expectEqual(@as(?anyerror, null), one[0].err);
     try testing.expectEqual(@as(usize, 20), one[0].got.items.len);
+}
+
+test "replay: a plain batch, one member's cut-back fails after the round: the others finish after the device died and still give the undisturbed text" {
+    try run(.{ .gpu = true, .err = error.GpuTransferFailed, .skip = 4, .keep = true, .plain = true });
+    try run(.{ .gpu = false, .err = error.GpuSyncFailed, .skip = 4, .keep = true, .plain = true });
 }

@@ -147,7 +147,7 @@ fn roundSnaps() bool {
 
 /// Tests: after `skip` more rounds, the next `n` rounds fail with `err` once they ran
 /// (their states half advanced, as a pass that died late).
-pub var test_fault: struct { skip: u32 = 0, n: u32 = 0, err: anyerror = error.GpuOom, keep: bool = false } = .{};
+pub var test_fault: struct { skip: u32 = 0, n: u32 = 0, err: anyerror = error.GpuOom, keep: bool = false, plain: bool = false } = .{};
 
 fn injected() ?anyerror {
     if (!builtin.is_test or test_fault.n == 0 or test_fault.keep) return null;
@@ -236,7 +236,10 @@ fn recoverRound(s: *Scheduler, ts: []const *Ticket, fault: anyerror) void {
             s.fail(t, e);
             continue;
         };
+        s.commit_ok = 0;
+        s.commit_lost = 0;
         finish(s, t) catch |e| s.fail(t, e);
+        if (s.commit_lost == 0 and s.commit_ok == 1) s.oom_streak = 0;
     }
 }
 
@@ -442,7 +445,10 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             r.lg = s.logits[r.o * V ..][0 .. r.len * V];
             r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
         }
+        s.commit_ok = 0;
+        s.commit_lost = 0;
         for (group[0..k]) |t| if (runnable(s, t)) finish(s, t) catch |e| s.fail(t, e);
+        if (s.commit_lost == 0 and s.commit_ok == k) s.oom_streak = 0; // the whole round committed
         s.max_batch = @max(s.max_batch, k);
     }
     for (rest[0..nr], 0..) |t, i| {
@@ -703,12 +709,15 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             try m.decodeBatch(st, path[0..consumed], null);
         } else if (!r.snap.?.gdn) gdn_round.commitChain(&r.gdn_rd.?, m, st, consumed);
     }
+    // a plain device member after the device went down: nothing shows its host state current
+    if (lost == null and r.dev and r.len == 1 and s.bd == null and !r.snap_live) lost = error.GpuDead;
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
-    if (builtin.is_test and lost == null and r.len > 1) lost = injectedKeep();
+    if (builtin.is_test and lost == null and (r.len > 1) != test_fault.plain) lost = injectedKeep(); // (plain: rounds of one row)
     if (lost) |e| {
         if (gpuFault(e)) deviceDown(s, &.{t}, e, r.len);
         if (!replay.begin(s, t, e)) return; // failed: its request is over
-    } else if (r.dev) s.oom_streak = 0; // a round committed with nothing lost
+        s.commit_lost += 1;
+    } else if (r.dev) s.commit_ok += 1;
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);
