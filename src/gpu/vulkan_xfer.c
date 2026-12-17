@@ -35,7 +35,11 @@ static bool import_piece(uintptr_t at, size_t len, uintptr_t tag) {
         vkDestroyBuffer(dev, h.buf, NULL);
         return false;
     }
-    vkBindBufferMemory(dev, h.buf, h.mem, 0);
+    if (vkBindBufferMemory(dev, h.buf, h.mem, 0) != 0) { /* unbound, it would read undefined memory: not registered */
+        vkFreeMemory(dev, h.mem, NULL);
+        vkDestroyBuffer(dev, h.buf, NULL);
+        return false;
+    }
     if (nhosts == caphosts) caphosts = caphosts ? 2 * caphosts : 16, hosts = realloc(hosts, caphosts * sizeof *hosts);
     hosts[nhosts++] = h;
     return true;
@@ -82,7 +86,7 @@ static bool upload_direct(Stream *s, uint64_t dst, const void *src, size_t n) {
         VkCommandBuffer cb = cmd_copy(s, dst + (p - (uintptr_t)src), 0, k);
         if (!cb) return false;
         vkCmdCopyBuffer(cb, h->buf, d->buf, 1, &r);
-        after_xfer(s);
+        if (!after_xfer(s)) return false;
         p += k;
     }
     return true;
@@ -112,8 +116,7 @@ static bool copy_cmd(Stream *s, uint64_t dst, uint64_t src, uint64_t n) {
     VkCommandBuffer cb = cmd_copy(s, dst, src, n);
     if (!cb) return false;
     vkCmdCopyBuffer(cb, a->buf, d->buf, 1, &r);
-    after_xfer(s);
-    return true;
+    return after_xfer(s);
 }
 
 bool zinc_vk_buf_upload(uint64_t dst, const void *src, size_t n, void *sp) {

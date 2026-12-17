@@ -1,7 +1,7 @@
 /* Part of vulkan_hal.c (included there): kernels. */
 /* ---- kernels: SPIR-V per kernel; parameters are the push-constant block's members ---- */
 typedef struct { const char *name; const uint8_t *spv; size_t len; } Entry;
-typedef struct { const Entry *e; size_t n; } Module;
+typedef struct { const Entry *e; size_t n; void **made; } Module; /* made[i]: entry i's Func, once asked for */
 enum { MAXP = 24, MAXPIPE = 64 };
 typedef struct { uint32_t key[4]; VkPipeline p; } Pipe;
 typedef struct {
@@ -19,10 +19,10 @@ typedef struct {
 void *zinc_vk_load(const Entry *e, size_t n) {
     if (!dev) return NULL;
     Module *m = malloc(sizeof *m);
-    m->e = e, m->n = n;
+    m->e = e, m->n = n, m->made = calloc(n ? n : 1, sizeof *m->made);
     return m;
 }
-void zinc_vk_unload_module(void *m) { free(m); }
+void zinc_vk_unload_module(void *m) { if (m) free(((Module *)m)->made); free(m); }
 
 /* the push-constant struct: each member's offset and byte size (pointers are 8) */
 static bool reflect(const uint32_t *w, size_t nw, Func *f) {
@@ -83,6 +83,11 @@ void *zinc_vk_get_func(void *mp, const char *name) {
     Module *m = mp;
     const Entry *e = m ? lookup(m, name) : NULL;
     if (!e) return NULL;
+    size_t at = (size_t)(e - m->e); /* a kernel asked for twice is the same Func: a shader module, layout and pipelines each time otherwise, never freed */
+    lock(&mu);
+    void *had = m->made[at];
+    unlock(&mu);
+    if (had) return had;
     uint32_t *w = malloc(e->len + 4);
     memcpy(w, e->spv, e->len);
     Func *f = calloc(1, sizeof *f);
@@ -98,6 +103,15 @@ void *zinc_vk_get_func(void *mp, const char *name) {
     unlock(&mu);
     free(w);
     if (!ok) return free(f), NULL;
+    lock(&mu);
+    if (m->made[at]) { /* another thread built it first (this one's driver objects leak: no destroy is loaded) */
+        void *o = m->made[at];
+        unlock(&mu);
+        free(f);
+        return o;
+    }
+    m->made[at] = f;
+    unlock(&mu);
     return f;
 }
 
@@ -327,6 +341,7 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     Stream *s = st(sp);
     VkPipeline p = pipeline(f, bx, by, bz, smem);
     VkCommandBuffer cb = p ? cmd_compute(s) : NULL;
+    bool ok = true;
     if (cb) {
         if (!f->traced) trace(f);
         vkCmdBindPipeline(cb, BIND_COMPUTE, p);
@@ -344,10 +359,10 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
         prof_mark(cb, pn, false);
         vkCmdDispatch(cb, gx, gy, gz);
         prof_mark(cb, pn, true);
-        after_compute(s);
+        ok = after_compute(s);
     } else if (s->cap) {
         s->cap->failed = true;
     }
     unlock(&mu);
-    return cb != NULL;
+    return cb != NULL && ok;
 }

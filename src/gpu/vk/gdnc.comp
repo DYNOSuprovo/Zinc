@@ -76,7 +76,7 @@ void main() {
     }
     uint64_t dst = tid < 128 ? W + tid * 4 : U + (tid - 128) * 4;
     for (uint i = 0; i < GC; i++) F32(dst + uint64_t(t0 + i) * 128 * 4).v[0] = x[i];
-    if (tid < GC) F32(p.scr).v[2 * nv * np * 128 + h * np + t0 + tid] = sL[tid];
+    if (tid < GC) F32(p.scr + (uint64_t(2) * nv * np * 128 + uint64_t(h) * np) * 4).v[t0 + tid] = sL[tid];
 }
 #endif
 
@@ -192,7 +192,7 @@ shared float sb[GC * 96], sL[GC]; // Q/K tiles, then P [j*64+i] over them; Delta
 void main() {
     uint h = BID.x, t0 = BID.y * GC, tid = TID.x, np = GDIM.y * GC, n = p.n, nv = p.nv, cd = p.cd;
     uint64_t U = p.scr + (uint64_t(nv) + h) * np * 128 * 4, qg = p.qkv + uint64_t(h / p.rep) * 128 * 4, kg = qg + uint64_t(p.key_dim) * 4;
-    if (tid < GC) sL[tid] = F32(p.scr).v[2 * nv * np * 128 + h * np + t0 + tid];
+    if (tid < GC) sL[tid] = F32(p.scr + (uint64_t(2) * nv * np * 128 + uint64_t(h) * np) * 4).v[t0 + tid];
     uint ti = tid / 16, tj = tid % 16;
     float g[4][4];
     for (int r = 0; r < 4; r++)

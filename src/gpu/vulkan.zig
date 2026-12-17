@@ -98,8 +98,9 @@ pub const Backend = struct {
     }
     pub fn candidatesInto(buf: []hal.Cand) []hal.Cand {
         var k: usize = 0;
-        for (buf, 0..) |*c, i| {
+        for (0..buf.len) |i| {
             const d = deviceInfo(@intCast(i)) orelse continue;
+            const c = &buf[k]; // (k <= i: a device that did not answer leaves no hole)
             c.* = .{ .ordinal = @intCast(i), .vram_total = d.vram_total, .vram_free = d.vram_free, .cc = d.cc_major * 10 + d.cc_minor, .usable = d.usable, .rank = d.rank };
             @memcpy(&c.name, &d.name);
             k += 1;
@@ -299,6 +300,16 @@ test "Vulkan HAL: transfers, a kernel, mapped memory, events" {
     var back: [C]f32 = undefined;
     try B.download(std.mem.asBytes(&back), dw + 4, null);
     try std.testing.expectEqualSlices(f32, &x, &back);
+}
+
+test "Vulkan getFunc: a kernel asked for twice is the same Func" {
+    const B = Backend;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
+    const m = try B.loadModule();
+    defer B.unloadModule(m);
+    const a = try B.getFunc(m, "mv_warp_f32");
+    const b = try B.getFunc(m, "mv_warp_f32");
+    try std.testing.expectEqual(a, b);
 }
 
 test "Vulkan pipeline smem rounding: growing smem reuses pipelines" {

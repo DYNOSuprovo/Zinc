@@ -338,16 +338,18 @@ static bool flush(Stream *s) {
 }
 
 /* submit at FLUSH_COMPUTE commands, or early on compute when the GPU has run dry */
-static void after_compute(Stream *s) {
-    if (s->cap) return;
+static bool after_compute(Stream *s) { /* false: a submit failed, the batch never ran */
+    if (s->cap) return true;
     uint64_t done = 0;
-    if (s->n >= FLUSH_COMPUTE || (s->n >= eager && sem_value(s->tl, &done) == 0 && done >= s->submitted)) flush(s);
+    if (s->n >= FLUSH_COMPUTE || (s->n >= eager && sem_value(s->tl, &done) == 0 && done >= s->submitted)) return flush(s);
+    return true;
 }
 
 /* transfers batch up to FLUSH_XFER (recordEvent/sync flushes the whole burst in one submit) */
-static void after_xfer(Stream *s) {
-    if (s->cap) return;
-    if (s->n >= FLUSH_XFER) flush(s);
+static bool after_xfer(Stream *s) {
+    if (s->cap) return true;
+    if (s->n >= FLUSH_XFER) return flush(s);
+    return true;
 }
 
 bool zinc_vk_graphs_available(void) { return dev != NULL && !getenv("ZINC_VK_NO_GRAPHS"); }
