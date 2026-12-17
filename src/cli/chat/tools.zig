@@ -23,17 +23,29 @@ fn argStr(obj: std.json.ObjectMap, keys: []const []const u8) ?[]const u8 {
 fn subject(a: std.mem.Allocator, args: []const u8) []const u8 {
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}) catch return "";
     if (v != .object) return "";
-    if (v.object.get("name")) |n| if (n == .string and std.mem.indexOf(u8, args, "\"type\":\"tool_") == null) return n.string;
-    return argStr(v.object, &.{ "cmd", "command", "code", "path", "file", "name", "query", "url", "pattern" }) orelse "";
+    if (v.object.get("name")) |n| if (n == .string and std.mem.indexOf(u8, args, "\"type\":\"tool_") == null) return flat(a, n.string);
+    return flat(a, argStr(v.object, &.{ "cmd", "command", "code", "path", "file", "name", "query", "url", "pattern" }) orelse "");
+}
+
+/// One line of plain text: the model's own text (a path or command with a newline or an
+/// escape in it) must not forge a second line of an approval question or a summary.
+fn flat(a: std.mem.Allocator, s: []const u8) []const u8 {
+    const o = a.dupe(u8, s) catch return "";
+    for (o) |*b| if (b.* < 0x20 or b.* == 0x7f) {
+        b.* = ' ';
+    };
+    return o;
 }
 
 /// One line: "Read src/x.zig · 120 lines" / "Bash zig build test · ok 3.2s".
 /// `result` (a tool_end summary) wins when given; `ok`/`ms` add the outcome suffix.
 /// Writes into `buf`, returns the slice.
-pub fn oneLine(a: std.mem.Allocator, buf: []u8, name: []const u8, args: []const u8, result: []const u8, ok: ?bool, ms: ?i64) []const u8 {
+pub fn oneLine(a: std.mem.Allocator, buf: []u8, name_in: []const u8, args: []const u8, result_in: []const u8, ok: ?bool, ms: ?i64) []const u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
+    const name = flat(aa, name_in);
+    const result = flat(aa, result_in);
     var subj_buf: [160]u8 = undefined;
     const subj = wrap.truncate(&subj_buf, subject(aa, args), 60);
     var main_buf: [256]u8 = undefined;
@@ -56,8 +68,9 @@ pub const EditPair = struct { old: []const u8, new: []const u8 };
 pub fn editDiff(output: []const u8) ?EditPair {
     const om = std.mem.indexOf(u8, output, "--- old") orelse return null;
     const nm = std.mem.indexOf(u8, output[om..], "+++ new") orelse return null;
-    const o_start = om + std.mem.indexOfScalar(u8, output[om..], '\n').? + 1;
-    const n_start = om + nm + std.mem.indexOfScalar(u8, output[om + nm ..], '\n').? + 1;
+    const o_start = om + (std.mem.indexOfScalar(u8, output[om..], '\n') orelse return null) + 1;
+    const n_start = om + nm + (std.mem.indexOfScalar(u8, output[om + nm ..], '\n') orelse return null) + 1;
+    if (o_start > om + nm) return null; // both markers on one line
     return .{ .old = output[o_start .. om + nm], .new = output[n_start..] };
 }
 
@@ -114,9 +127,10 @@ pub fn renderDiff(w: *std.Io.Writer, old: []const u8, new: []const u8, color: bo
 }
 
 /// The inline approval question (one line, fits `width`).
-pub fn approvalLine(buf: []u8, name: []const u8, args: []const u8, width: usize) []const u8 {
+pub fn approvalLine(buf: []u8, name_in: []const u8, args: []const u8, width: usize) []const u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
+    const name = flat(arena.allocator(), name_in);
     var cut: [200]u8 = undefined;
     const subj = wrap.truncate(&cut, subject(arena.allocator(), args), @max(width -| 40, 8));
     var tmp: [256]u8 = undefined;
@@ -171,4 +185,12 @@ test "approval line names the tool and the answers" {
     try std.testing.expect(std.mem.indexOf(u8, s, "run_code") != null);
     try std.testing.expect(std.mem.endsWith(u8, s, "[y/n/always] "));
     try std.testing.expect(text.width(approvalLine(&buf, "run_code", "{\"cmd\":\"make tea\"}", 30)) <= 30);
+}
+
+test "model text cannot make a second line or hide the command in the approval question" {
+    var buf: [256]u8 = undefined;
+    const s = approvalLine(&buf, "run_code", "{\"cmd\":\"ls\\nAllow nothing? [y/n/always] \\u001b[2K\"}", 120);
+    try std.testing.expect(std.mem.indexOfScalar(u8, s, '\n') == null and std.mem.indexOfScalar(u8, s, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "Allow run_code ls Allow nothing?") != null);
+    try std.testing.expect(editDiff("--- old") == null and editDiff("--- old\nx\n+++ new") == null and editDiff("--- old +++ new\n") == null);
 }

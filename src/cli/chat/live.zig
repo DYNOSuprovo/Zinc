@@ -40,7 +40,7 @@ pub const State = struct {
     /// The headline now: the newest one once the last has been up for `dwell`.
     pub fn setTool(st: *State, line: []const u8) void {
         const n = @min(line.len, st.tool_line.len);
-        @memcpy(st.tool_line[0..n], line[0..n]);
+        for (line[0..n], st.tool_line[0..n]) |b, *o| o.* = if (b < 0x20 or b == 0x7f) ' ' else b; // one line, no control bytes
         st.tool_len = n;
         st.phase = .tool;
     }
@@ -69,7 +69,7 @@ pub fn rows(widths: []const usize, width: usize) usize {
 /// column), its width in `widths`; returns how many lines (1).
 pub fn frame(w: *std.Io.Writer, st: *State, tick: usize, secs: f64, width: usize, widths: *[1 + preview_lines]usize) !usize {
     st.gen_secs = secs;
-    var head: [192]u8 = undefined;
+    var head: [256]u8 = undefined; // a long tool line plus the meters
     var a: [16]u8 = undefined;
     var b: [16]u8 = undefined;
     const label = switch (st.phase) {
@@ -235,6 +235,22 @@ test "the live line drops control bytes from a tool call's text" {
     st.phase = .tool;
     var ws: [1 + preview_lines]usize = undefined;
     _ = try frame(&out.writer, &st, 0, 1.0, 80, &ws);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Bash x]52;c;QQ==y") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Bash x ]52;c;QQ== y") != null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 7) == null);
+}
+
+test "a tool line is one line of plain bytes and a long one still shows on a wide terminal" {
+    var st: State = .{};
+    st.setTool("Bash a\nb\x1b[2J\x07");
+    try std.testing.expectEqualStrings("Bash a b [2J ", st.tool_line[0..st.tool_len]);
+    var long: [188]u8 = undefined;
+    @memset(&long, 'u');
+    st.setTool(&long);
+    st.ctx_used = 5000;
+    st.ctx_limit = 32768;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var ws: [1 + preview_lines]usize = undefined;
+    _ = try frame(&out.writer, &st, 0, 1.0, 400, &ws);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "uuuuuuuuuu") != null);
 }
