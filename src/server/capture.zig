@@ -90,7 +90,10 @@ fn nextIdx(io: std.Io, dir: []const u8) u64 {
 pub fn write(io: std.Io, a: std.mem.Allocator, dir: []const u8, headers: []const u8, rendered: []const u8) !u64 {
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     var idx = nextIdx(io, dir);
+    var tries: u8 = 0;
     while (true) : (idx = nextIdx(io, dir)) {
+        tries += 1;
+        if (tries > 64) return error.PathAlreadyExists; // lost the race too often (or the disk fails)
         const req_name = try std.fmt.allocPrint(a, "{s}/{d:0>4}.request.json", .{ dir, idx });
         const txt_name = try std.fmt.allocPrint(a, "{s}/{d:0>4}.prompt.txt", .{ dir, idx });
         const req_data = try redactHeaders(a, headers);
@@ -98,9 +101,10 @@ pub fn write(io: std.Io, a: std.mem.Allocator, dir: []const u8, headers: []const
             error.PathAlreadyExists => continue,
             else => return err,
         };
-        writeFileExclusive(io, txt_name, rendered) catch {
+        writeFileExclusive(io, txt_name, rendered) catch |err| {
             std.Io.Dir.cwd().deleteFile(io, req_name) catch {};
-            continue;
+            if (err == error.PathAlreadyExists) continue;
+            return err; // a full disk would otherwise loop here for ever
         };
         return idx;
     }

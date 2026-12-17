@@ -283,7 +283,7 @@ pub fn ungrounded(line: []const u8, broad: []const u8, narrow: []const u8) ?[]co
         const e = std.mem.indexOfScalarPos(u8, line, s + 1, '`') orelse break;
         const span = line[s + 1 .. e];
         const norm = normalizeWord(span);
-        if (span.len >= 2 and span.len <= 120 and (std.mem.indexOf(u8, narrow, span) == null and std.mem.indexOf(u8, narrow, norm) == null)) return span;
+        if (span.len >= 2 and (std.mem.indexOf(u8, narrow, span) == null and std.mem.indexOf(u8, narrow, norm) == null)) return span;
         i = e + 1;
     }
     // `"quoted error"` of three or more words
@@ -405,11 +405,16 @@ fn requests(a: std.mem.Allocator, w: *std.Io.Writer, span: []const Value, budget
         return;
     }
     // too many for the budget: the first and the newest stay, the middle is left out and counted
-    var front: usize = 0;
-    var used: usize = 0;
+    // (the first and the newest are written even when one alone passes half the budget)
+    var front: usize = 1;
+    var used: usize = lines.items[0].len;
     while (front < lines.items.len and used + lines.items[front].len <= budget / 2) : (front += 1) used += lines.items[front].len;
     var back: usize = lines.items.len;
     used = 0;
+    if (back > front) {
+        back -= 1;
+        used = lines.items[back].len;
+    }
     while (back > front and used + lines.items[back - 1].len <= budget / 2) : (back -= 1) used += lines.items[back - 1].len;
     for (lines.items[0..front]) |l| try w.writeAll(l);
     try w.print("[{d} requests left out here; they are in the saved conversation]\n", .{back - front});
@@ -530,6 +535,28 @@ test "cut: only before a user message, the newest turns stay, the tail budget ho
     try std.testing.expect(chooseCut(m, 10, 100, 2) == null);
     // a tiny budget never drops the newest turns
     try std.testing.expectEqual(@as(usize, 8), chooseCut(m, 0, 10, 2).?);
+}
+
+test "requests: in a small budget the first and newest long requests are still written" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try a.alloc(u8, 2900);
+    @memset(first, 'a');
+    const last = try a.alloc(u8, 2900);
+    @memset(last, 'z');
+    const span = [_]Value{ try tmsg(a, "u1", "user", first), try tmsg(a, "u2", "user", "middle one"), try tmsg(a, "u3", "user", last) };
+    var w: std.Io.Writer.Allocating = .init(a);
+    try requests(a, &w.writer, &span, 5000);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "1. aaaa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "3. zzzz") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "1 requests left out") != null);
+    // a backticked span of 121+ bytes is checked like a short one
+    const long = try a.alloc(u8, 132);
+    @memset(long, 'x');
+    long[0] = '`';
+    long[131] = '`';
+    try std.testing.expect(ungrounded(long, "hay", "hay") != null);
 }
 
 test "grounding: an invented path, identifier or number drops the line" {
