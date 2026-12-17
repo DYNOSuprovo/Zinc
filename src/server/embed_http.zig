@@ -9,17 +9,12 @@ const max_batch: usize = 256;
 pub const max_total_tokens: usize = 16_384;
 const default_embed_timeout_ns: i64 = 60 * std.time.ns_per_s;
 
-/// One embedding computation at a time: the BERT forward is CPU-heavy and shares the
-/// cores the scheduler's decode and its CPU MoE experts need. A second request is
-/// refused (429) instead of queueing behind the first.
-var in_flight: std.atomic.Value(u32) = .init(0);
-
 fn tryAcquire() bool {
-    return in_flight.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null;
+    return embed.tryAcquire();
 }
 
 fn release() void {
-    in_flight.store(0, .release);
+    embed.release();
 }
 
 fn errResp(alloc: std.mem.Allocator, status: []const u8, err_type: []const u8, msg: []const u8) !http.Response {

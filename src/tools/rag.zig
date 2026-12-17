@@ -71,15 +71,22 @@ pub fn chunkLines(a: std.mem.Allocator, path: []const u8, text: []const u8, size
             if (std.mem.lastIndexOfScalar(u8, text[start..end], '\n')) |nl| {
                 if (nl > step / 3) end = start + nl + 1;
             }
+            // a hard cut must not split a UTF-8 character (invalid bytes: keep the cut)
+            if (end == start + step) {
+                var back: usize = 0;
+                while (back < 3 and end - back > start + 1 and text[end - back] & 0xC0 == 0x80) back += 1;
+                if (text[end - back] & 0xC0 != 0x80) end -= back;
+            }
         }
         const slice = text[start..end];
         const nl_total = std.mem.count(u8, slice, "\n");
         if (std.mem.trim(u8, slice, " \t\r\n").len > 0) {
             const trimmed_tail = std.mem.trimEnd(u8, slice, "\n");
             const span_nl = std.mem.count(u8, trimmed_tail, "\n");
+            const lead = slice.len - std.mem.trimStart(u8, slice, "\n").len;
             try out.append(a, .{
                 .path = path,
-                .start_line = line,
+                .start_line = line + lead,
                 .end_line = line + span_nl,
                 .text = slice,
             });
@@ -119,8 +126,9 @@ pub fn indexZipBudget(a: std.mem.Allocator, io: ?std.Io, zip_bytes: []const u8, 
         defer scratch.deinit();
         const sa = scratch.allocator();
 
-        const raw = z.read(sa, e, room) catch {
-            budget.bytes_seen +|= room;
+        const raw = z.read(sa, e, room) catch |re| {
+            // an over-limit entry did `room` bytes of work; a corrupt one only its packed size
+            budget.bytes_seen +|= if (re == error.TooLarge) room else @min(room, @max(e.csize, 1));
             budget.truncated = true;
             continue;
         };
@@ -437,6 +445,39 @@ fn embedChunkCached(a: std.mem.Allocator, model: *const embed.Model, text: []con
 /// Rank `list` for `query`, returning up to `k` hits. Uses BM25 always and upgrades to
 /// cached hybrid BM25 + dense cosine (RRF) when `embed_model` is provided.
 pub fn search(a: std.mem.Allocator, list: []Chunk, query: []const u8, k: usize, embed_model: ?*const embed.Model) !SearchResult {
+    return searchCtl(a, list, query, k, embed_model, .{});
+}
+
+/// Limits for the dense half: a taken gate, a passed deadline or a cancel gives plain BM25.
+pub const Ctl = struct {
+    io: ?std.Io = null,
+    cancel: ?*const std.atomic.Value(bool) = null,
+    budget_ns: i64 = 30 * std.time.ns_per_s,
+
+    fn stop(self: Ctl, t0: ?i64) bool {
+        if (self.cancel) |c| if (c.load(.acquire)) return true;
+        const t = t0 orelse return false;
+        return nowNs(self.io.?) - t >= self.budget_ns;
+    }
+};
+
+fn nowNs(io: std.Io) i64 {
+    return @intCast(@min(std.Io.Clock.awake.now(io).nanoseconds, std.math.maxInt(i64)));
+}
+
+fn bm25Only(list: []Chunk, bm_scores: []const f32, k: usize) SearchResult {
+    for (list, bm_scores) |*c, s| c.score = s;
+    std.mem.sort(Chunk, list, {}, struct {
+        fn gt(_: void, x: Chunk, y: Chunk) bool {
+            return x.score > y.score;
+        }
+    }.gt);
+    var m: usize = 0;
+    while (m < @min(k, list.len) and list[m].score > 0) m += 1;
+    return .{ .hits = list[0..m], .mode = .bm25 };
+}
+
+pub fn searchCtl(a: std.mem.Allocator, list: []Chunk, query: []const u8, k: usize, embed_model: ?*const embed.Model, ctl: Ctl) !SearchResult {
     if (list.len == 0 or k == 0) return .{ .hits = &.{}, .mode = .bm25 };
     var q_map: std.StringHashMapUnmanaged(usize) = .empty;
     const nq = try queryTerms(a, query, &q_map);
@@ -496,17 +537,11 @@ pub fn search(a: std.mem.Allocator, list: []Chunk, query: []const u8, k: usize, 
         }
     }
 
-    if (embed_model == null) {
-        for (list, bm_scores) |*c, s| c.score = s;
-        std.mem.sort(Chunk, list, {}, struct {
-            fn gt(_: void, x: Chunk, y: Chunk) bool {
-                return x.score > y.score;
-            }
-        }.gt);
-        var m: usize = 0;
-        while (m < @min(k, list.len) and list[m].score > 0) m += 1;
-        return .{ .hits = list[0..m], .mode = .bm25 };
-    }
+    if (embed_model == null) return bm25Only(list, bm_scores, k);
+    // one embedding job at a time; a busy gate or a cancelled caller gets BM25
+    if (ctl.stop(null) or !embed.tryAcquire()) return bm25Only(list, bm_scores, k);
+    defer embed.release();
+    const t0: ?i64 = if (ctl.io) |io| nowNs(io) else null;
 
     const model = embed_model.?;
     const q_emb = try model.embedText(a, query, null);
@@ -554,6 +589,7 @@ pub fn search(a: std.mem.Allocator, list: []Chunk, query: []const u8, k: usize, 
     const dense_scores = try a.alloc(f32, cands.len);
     const dense_order = try a.alloc(usize, cands.len);
     for (cands, 0..) |idx, ci| {
+        if (ctl.stop(t0)) return bm25Only(list, bm_scores, k);
         const ce = try embedChunkCached(a, model, list[idx].text);
         dense_scores[ci] = embed.cosine(q_emb.vec, ce);
         dense_order[ci] = ci;
@@ -803,4 +839,79 @@ test "rag indexes local folder, ignores symlinks, and hybrid mode finds semantic
     try std.testing.expect(res.hits.len >= 1);
     try std.testing.expectEqualStrings("sub/animals.txt", res.hits[0].path);
     try std.testing.expectEqual(@as(usize, 1), res.hits[0].start_line);
+}
+
+test "chunkLines never splits a UTF-8 character and cites the first real line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cjk: std.ArrayList(u8) = .empty;
+    for (0..100) |_| try cjk.appendSlice(a, "漢字"); // 600 bytes, no newline
+    var out: std.ArrayList(Chunk) = .empty;
+    try chunkLines(a, "c.txt", cjk.items, 64, &out);
+    var total: usize = 0;
+    for (out.items) |c| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(c.text));
+        total += c.text.len;
+    }
+    try std.testing.expectEqual(cjk.items.len, total);
+    // invalid bytes still make progress
+    const bad = try a.alloc(u8, 300);
+    @memset(bad, 0x80);
+    var out2: std.ArrayList(Chunk) = .empty;
+    try chunkLines(a, "b.bin", bad, 64, &out2);
+    try std.testing.expect(out2.items.len > 0);
+
+    var out3: std.ArrayList(Chunk) = .empty;
+    try chunkLines(a, "l.txt", "\n\n\nfoo\nbar\n", 128, &out3);
+    try std.testing.expectEqual(@as(usize, 4), out3.items[0].start_line);
+    try std.testing.expectEqual(@as(usize, 5), out3.items[0].end_line);
+}
+
+test "unreadable zip entries do not hide the files after them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zb = try buildTestZip(a, &.{
+        .{ .name = "b1.txt", .body = "x" }, .{ .name = "b2.txt", .body = "x" },
+        .{ .name = "b3.txt", .body = "x" }, .{ .name = "ok.txt", .body = "needle here\n" },
+    });
+    // break the local headers of the first three entries: z.read fails with NotZip
+    var at: usize = 0;
+    for (0..3) |_| {
+        at = std.mem.indexOfPos(u8, zb, at, "PK\x03\x04").?;
+        zb[at] = 'X';
+        at += 4;
+    }
+    var budget: Budget = .{};
+    var chunks: std.ArrayList(Chunk) = .empty;
+    try indexZipBudget(a, std.testing.io, zb, "", .{ .max_file_bytes = 64, .max_total_bytes = 128 }, &budget, &chunks);
+    try std.testing.expectEqual(@as(usize, 1), chunks.items.len);
+}
+
+test "hybrid search falls back to BM25 when the embed gate is taken or cancelled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var em_dir = std.testing.tmpDir(.{});
+    defer em_dir.cleanup();
+    try embed.bert.writeSyntheticDir(io, a, em_dir.dir);
+    var ebuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const e_root = ebuf[0..try em_dir.dir.realPath(io, &ebuf)];
+    var model = try embed.Model.loadDir(std.testing.allocator, io, e_root, 1);
+    defer model.deinit();
+    var list: std.ArrayList(Chunk) = .empty;
+    try chunkLines(a, "a.txt", "cat needle\n", 128, &list);
+    {
+        try std.testing.expect(embed.tryAcquire());
+        defer embed.release();
+        const r = try searchCtl(a, list.items, "needle", 3, &model, .{});
+        try std.testing.expectEqual(Mode.bm25, r.mode);
+        try std.testing.expectEqual(@as(usize, 1), r.hits.len);
+    }
+    var flag: std.atomic.Value(bool) = .init(true);
+    const r = try searchCtl(a, list.items, "needle", 3, &model, .{ .cancel = &flag });
+    try std.testing.expectEqual(Mode.bm25, r.mode);
+    try std.testing.expectEqual(@as(usize, 1), r.hits.len);
 }

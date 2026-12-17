@@ -3,6 +3,7 @@ const std = @import("std");
 const http = @import("http.zig");
 const tools = @import("../tools/tools.zig");
 const embed_http = @import("embed_http.zig");
+const request_cancel = @import("request_cancel.zig");
 
 fn reply(alloc: std.mem.Allocator, status: []const u8, ctype: []const u8, body: []const u8) !http.Response {
     return .{ .status = status, .content_type = ctype, .body = try alloc.dupe(u8, body) };
@@ -300,7 +301,7 @@ fn ragSearch(alloc: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8)
     }
 
     const embed_model = embed_http.resolveModel(cfg);
-    const res = try tools.rag.search(a, chunks.items, query, top_k, embed_model);
+    const res = try tools.rag.searchCtl(a, chunks.items, query, top_k, embed_model, .{ .io = cfg.io, .cancel = request_cancel.currentFlag() });
 
     const HitJson = struct {
         path: []const u8,
