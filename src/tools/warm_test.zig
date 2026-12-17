@@ -734,3 +734,17 @@ test "warm stream: two bursts, marker never fed, past-cap output not fed" {
         try t.expect(!has(got.items, "done"));
     }
 }
+
+test "warm: a command that exits the shell with a status is not run twice (tools2 #36)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    var r = try pool.run(t.allocator, "c1", w.path, .bash, "echo x >> log; exit 3", .{});
+    defer r.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 3), r.exit_code);
+    const log = try w.tmp.dir.readFileAlloc(t.io, "log", t.allocator, .limited(1024));
+    defer t.allocator.free(log);
+    try t.expectEqualStrings("x\n", log);
+}

@@ -271,7 +271,7 @@ pub const Pool = struct {
     fn refillSpareLocked(p: *Pool, key: []const u8, work: []const u8, limits: Limits) void {
         if (p.spare != null or p.liveCount() >= max_live + 1 or p.spare_queued) return;
         p.spare_queued = true;
-        _ = p.requestSpawn(.async_spare, key, work, .bash, limits);
+        if (p.requestSpawn(.async_spare, key, work, .bash, limits) == null) p.spare_queued = false; // not queued: allow the next try
     }
 
     /// The shell's stored workspace is its realpath (bound at launch); compare likewise.
@@ -1067,12 +1067,28 @@ fn heredocsClosed(code: []const u8) bool {
             var k = j;
             while (k < code.len and code[k] != '\n') k += 1;
             const line = std.mem.trim(u8, code[j..k], " \t\r");
-            if (open.items.len > 0 and std.mem.eql(u8, line, open.items[0])) {
-                _ = open.orderedRemove(0);
+            if (open.items.len > 0) {
+                // a heredoc body is text: only its terminator matters (an apostrophe or '<<' in it is not shell)
+                if (std.mem.eql(u8, line, open.items[0])) std.heap.page_allocator.free(open.orderedRemove(0));
                 i = if (k < code.len) k + 1 else k;
                 line_start = true;
                 continue;
             }
+        }
+        if (c == '$' and std.mem.startsWith(u8, code[i..], "$((")) { // arithmetic: its '<<' is a shift
+            var depth: usize = 0;
+            while (i < code.len) : (i += 1) {
+                if (code[i] == '(') depth += 1;
+                if (code[i] == ')') {
+                    depth -|= 1;
+                    if (depth == 0) {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            line_start = false;
+            continue;
         }
         if (c == '#' and (i == 0 or code[i - 1] == '\n' or code[i - 1] == ' ' or code[i - 1] == '\t' or code[i - 1] == ';')) {
             while (i < code.len and code[i] != '\n') i += 1;
@@ -1205,6 +1221,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     var died = !sent;
     var exit_code: i32 = 128 + 9;
     var have_rc = false;
+    var clean_exit = false; // the shell itself exited with a status (`exit 3`): the command ran
 
     if (sent) pump: {
         var fds = [2]libc.pollfd{
@@ -1346,12 +1363,16 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
         }
     }
     if (!have_rc and !s.reaped) {
+        const waited = s.child.id != null; // wait() clears it
         const term: std.process.Child.Term = blk: {
             if (s.child.id == null) break :blk std.process.Child.Term{ .exited = @intCast(@min(@max(exit_code, 0), 255)) };
             break :blk s.child.wait(io) catch .{ .exited = 0 };
         };
         switch (term) {
-            .exited => |c| exit_code = c,
+            .exited => |c| {
+                exit_code = c;
+                clean_exit = waited;
+            },
             .signal => |sg| exit_code = 128 + @as(i32, @intCast(@backingInt(sg))),
             else => {},
         }
@@ -1381,7 +1402,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     return .{
         .died = died,
         .emitted = live.fed,
-        .died_before_output = died and !have_rc and out.items.len == 0 and err.items.len == 0 and !timed_out and !cpu_hit and !quota_hit,
+        .died_before_output = died and !have_rc and !clean_exit and out.items.len == 0 and err.items.len == 0 and !timed_out and !cpu_hit and !quota_hit,
         .result = .{
             .stdout = owned(a, out.items),
             .stderr = owned(a, err.items),
@@ -1557,4 +1578,13 @@ test "emitter: byte at a time, marker split across writes, cap on a utf-8 bounda
         try std.testing.expectEqualStrings("ab", got.items);
         try std.testing.expectEqual(@as(usize, 0), e.buf.items.len);
     }
+}
+
+test "heredocsClosed: quotes and << inside a body or arithmetic are not shell (tools2 #1 #37)" {
+    try std.testing.expect(heredocsClosed("cat > n.md <<EOF\nDon't stop\nEOF\n"));
+    try std.testing.expect(heredocsClosed("cat <<'X'\nsay \"hi\n<<Y\nX\necho done"));
+    try std.testing.expect(heredocsClosed("echo $((1 << 3))\n"));
+    try std.testing.expect(!heredocsClosed("cat <<EOF\nDon't stop\n"));
+    try std.testing.expect(!heredocsClosed("cat <<EOF\nEOF2\n"));
+    try std.testing.expect(heredocsClosed("cat <<A; cat <<-B\na\nA\n\tb\n\tB\n"));
 }
