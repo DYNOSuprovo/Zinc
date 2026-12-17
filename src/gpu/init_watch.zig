@@ -13,8 +13,13 @@ pub const default_s: u32 = 15;
 
 pub fn limitS() u32 {
     const v = std.c.getenv("ZINC_GPU_INIT_TIMEOUT") orelse return default_s;
-    const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return default_s;
-    return std.math.clamp(n, 1, 3600);
+    return parseLimit(std.mem.span(v));
+}
+
+/// A number clamps to 1..3600 however large; anything else is the default.
+fn parseLimit(v: []const u8) u32 {
+    const n = std.fmt.parseInt(u64, v, 10) catch |e| return if (e == error.Overflow) 3600 else default_s;
+    return @intCast(std.math.clamp(n, 1, 3600));
 }
 
 pub fn message(buf: []u8, w: What, s: u32) []const u8 {
@@ -45,6 +50,7 @@ var label: What = .cuda;
 var done = std.atomic.Value(u32).init(0);
 var watcher: ?std.Thread = null;
 var said = std.atomic.Value(bool).init(false); // once a process
+var saying = std.atomic.Value(bool).init(false); // the watcher is in its (possibly blocking) stderr write
 var hung = std.atomic.Value(bool).init(false);
 
 /// Tests: limit in ms, a sink for the line, the fake hang (ms) the first call takes.
@@ -61,6 +67,7 @@ pub fn begin(w: What) Token {
     depth += 1;
     if (depth == 1) {
         done.store(0, .release);
+        saying.store(false, .release);
         const ms = test_limit_ms orelse @as(u64, limitS()) * 1000;
         // the default stack: a 64 KiB one is EINVAL (the HAL's thread-locals are bigger)
         watcher = std.Thread.spawn(.{}, watch, .{ms}) catch null;
@@ -78,7 +85,8 @@ pub fn end(t: Token) void {
     if (depth > 0) return;
     done.store(1, .release);
     io().futexWake(u32, &done.raw, 1);
-    if (watcher) |th| th.join();
+    // a watcher blocked on a stderr nobody drains must not hold up the guarded call (it touches nothing after the write)
+    if (watcher) |th| if (saying.load(.acquire)) th.detach() else th.join();
     watcher = null;
 }
 
@@ -101,6 +109,7 @@ fn watch(ms: u64) void {
 
 fn say(ms: u64) void {
     if (said.swap(true, .acq_rel)) return;
+    saying.store(true, .release);
     var buf: [512]u8 = undefined;
     const s: u32 = @intCast(@max(1, ms / 1000));
     const line = message(&buf, @atomicLoad(What, &label, .acquire), s);
@@ -112,10 +121,10 @@ fn say(ms: u64) void {
 fn hangHook() void {
     const ms = test_hang_ms orelse blk: {
         const v = std.c.getenv("ZINC_TEST_GPU_HANG") orelse return;
-        break :blk (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return) * 1000;
+        break :blk (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return) *| 1000;
     };
     if (hung.swap(true, .acq_rel)) return;
-    io().sleep(.fromMilliseconds(@intCast(ms)), .awake) catch {};
+    io().sleep(.fromMilliseconds(@intCast(@min(ms, std.math.maxInt(i64)))), .awake) catch {};
 }
 
 fn resetForTest() void {
@@ -195,4 +204,12 @@ test "the uvm hint is for CUDA on Linux only" {
     const m = message(&b, .cuda, 15);
     try std.testing.expectEqual(builtin.os.tag == .linux, std.mem.indexOf(u8, m, "nvidia_uvm") != null);
     try std.testing.expect(std.mem.startsWith(u8, m, "zn: the GPU driver has not answered for 15 s"));
+}
+
+test "ZINC_GPU_INIT_TIMEOUT: any number clamps to 1..3600, junk is the default" {
+    try std.testing.expectEqual(@as(u32, 3600), parseLimit("4294967296"));
+    try std.testing.expectEqual(@as(u32, 3600), parseLimit("99999999999999999999999"));
+    try std.testing.expectEqual(@as(u32, 1), parseLimit("0"));
+    try std.testing.expectEqual(@as(u32, 20), parseLimit("20"));
+    try std.testing.expectEqual(default_s, parseLimit("abc"));
 }

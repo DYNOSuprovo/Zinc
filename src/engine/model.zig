@@ -212,7 +212,7 @@ pub const Model = struct {
             switch (layer.kind) {
                 .linear_attention => {
                     const a_log = try ld.vec("linear_attn.A_log", &.{c.num_v_heads});
-                    for (a_log) |*v| v.* = @exp(v.*);
+                    try expALog(a_log);
                     layer.gdn = .{
                         .qkv = try ld.mat("linear_attn.in_proj_qkv.weight", &.{ conv_dim, H }),
                         .z = try ld.mat("linear_attn.in_proj_z.weight", &.{ value_dim, H }),
@@ -721,4 +721,23 @@ test "pleHeadsOk checks every head, empty ones and overflow" {
     try std.testing.expect(!pleHeadsOk(&.{ 9, 4 }, &.{ 0, 4 }, 8)); // not only the last head
     try std.testing.expect(!pleHeadsOk(&.{ 0, 4 }, &.{ 0, 4 }, 8));
     try std.testing.expect(!pleHeadsOk(&.{ 2, 4 }, &.{ std.math.maxInt(u64), 4 }, 8));
+}
+
+/// A_log to a_exp = exp(A_log) in place. A NaN, or a value past ln(f32 max) (88.7), would make
+/// a_exp inf or NaN and the GDN state NaN (the GPU chunk kernels subtract inf - inf).
+fn expALog(v: []f32) !void {
+    for (v) |*x| {
+        if (!(x.* <= 80)) return error.BadALog; // (also NaN)
+        x.* = @exp(x.*);
+    }
+}
+
+test "A_log: a value that overflows exp or is NaN fails the load" {
+    var ok = [_]f32{ 0, 1, -3 };
+    try expALog(&ok);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), ok[0], 1e-6);
+    var big = [_]f32{ 1, 89 };
+    try std.testing.expectError(error.BadALog, expALog(&big));
+    var nan = [_]f32{std.math.nan(f32)};
+    try std.testing.expectError(error.BadALog, expALog(&nan));
 }
