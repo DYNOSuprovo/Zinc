@@ -164,6 +164,9 @@ pub fn arg(a: Allocator, prev: ?[]const u8, s: []const u8) ![]const u8 {
 }
 
 fn value(a: Allocator, s: []const u8) ![]const u8 {
+    // an HTTP header given as one arg ("Authorization: Bearer x", after -H / --header)
+    if (std.mem.indexOfScalar(u8, s, ':')) |c| if (c > 0 and std.mem.indexOfAny(u8, s[0..c], " /=") == null and secretName(s[0..c]) and !std.mem.startsWith(u8, s[c..], "://"))
+        return std.mem.concat(a, u8, &.{ s[0 .. c + 1], " ", hidden });
     if (tokenShape(s) or looksRandom(s)) return hidden;
     return if (std.mem.indexOf(u8, s, "://") != null) url(a, s) else s;
 }
@@ -228,6 +231,10 @@ test "keyless views hide args and url secrets, keep the rest" {
         .{ .prev = "-y", .s = "@modelcontextprotocol/server-filesystem", .want = "@modelcontextprotocol/server-filesystem" },
         .{ .prev = "--root", .s = "/srv/repo", .want = "/srv/repo" },
         .{ .prev = null, .s = "--verbose", .want = "--verbose" },
+        .{ .prev = "--header", .s = "Authorization: Bearer abc", .want = "Authorization: (hidden)" },
+        .{ .prev = "-H", .s = "X-Api-Key: abc", .want = "X-Api-Key: (hidden)" },
+        .{ .prev = null, .s = "--header=Authorization: Bearer abc", .want = "--header=Authorization: (hidden)" },
+        .{ .prev = "--header", .s = "Accept: text/event-stream", .want = "Accept: text/event-stream" },
     }) |c| try std.testing.expectEqualStrings(c.want, try arg(a, c.prev, c.s));
 }
 

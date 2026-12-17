@@ -16,7 +16,8 @@ const Req = struct {
     decode_ms: f64 = 0,
     tools: usize = 0,
     timed: bool = false,
-    src: ?Source = null, // where the cached prefix came from
+    src: ?Source = null, // where the cached prefix came from (the first generation's)
+    src_set: bool = false,
     // the tool round (decode / execute / prefill / next-token, ms); 0 = not measured
     rd_decode: f64 = 0,
     rd_execute: f64 = 0,
@@ -28,6 +29,8 @@ const Source = @import("../engine/prefix_cache.zig").Source;
 
 /// Where the request's cached prompt prefix came from (slot, shared, disk).
 pub fn source(src: ?Source) void {
+    if (cur.src_set) return; // cached_n is the first generation's
+    cur.src_set = true;
     cur.src = src;
 }
 
@@ -48,6 +51,9 @@ pub fn begin(req: []const u8) void {
 fn set(buf: []u8, len: *usize, s: []const u8) void {
     len.* = @min(s.len, buf.len);
     @memcpy(buf[0..len.*], s[0..len.*]);
+    for (buf[0..len.*]) |*c| if (c.* < 0x20 or c.* > 0x7e) {
+        c.* = '?'; // a client's bytes must not reach the terminal as escapes or forged lines
+    };
 }
 
 fn header(req: []const u8, name: []const u8) ?[]const u8 {
@@ -151,6 +157,14 @@ test "a request line, aligned, plain" {
     var w2: std.Io.Writer = .fixed(&buf2);
     try format(&w2, .{}, .{ 14, 2, 7 }, cur, "stop");
     try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "round dec 1.5 exec 12.3 pre 0.5 next 3.0ms") != null);
+}
+
+test "client bytes are plain, the first generation's source stays" {
+    begin("POST /v1/chat/completions HTTP/1.1\r\nUser-Agent: \x1b]0;x\x07cu\nrl/8\r\n\r\n{}");
+    try std.testing.expectEqualStrings("?]0;x?cu?rl", cur.client[0..cur.client_len]);
+    source(.slot);
+    source(null);
+    try std.testing.expect(cur.src.? == .slot);
 }
 
 test "routes get short names" {

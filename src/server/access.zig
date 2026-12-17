@@ -285,6 +285,12 @@ fn loopName(v: []const u8) bool {
     return std.ascii.eqlIgnoreCase(h, "localhost") or std.mem.eql(u8, h, "127.0.0.1") or std.mem.eql(u8, h, "[::1]");
 }
 
+/// The port of a host[:port] ("" when none; the bracket of an IPv6 literal is not a port).
+fn portOf(v: []const u8) []const u8 {
+    const c = std.mem.lastIndexOfScalar(u8, v, ':') orelse return "";
+    return if (std.mem.endsWith(u8, v, "]")) "" else v[c + 1 ..];
+}
+
 fn hostsOk(peer: Peer, req: []const u8) bool {
     var hosts: usize = 0;
     var origins: usize = 0;
@@ -302,9 +308,9 @@ fn hostsOk(peer: Peer, req: []const u8) bool {
             origin = rest;
         }
     }
-    // a page of this origin (or loopback to loopback): any *.ts.net (anyone's Funnel
+    // a page of this origin (or loopback to loopback on the same port): any *.ts.net (anyone's Funnel
     // site) could otherwise POST here (simple requests need no preflight)
-    if (origin) |o| if (!std.ascii.eqlIgnoreCase(o, host) and !(loopName(o) and loopName(host))) return false;
+    if (origin) |o| if (!std.ascii.eqlIgnoreCase(o, host) and !(loopName(o) and loopName(host) and std.mem.eql(u8, portOf(o), portOf(host)))) return false;
     return hosts == 1 and origins <= 1;
 }
 
@@ -481,6 +487,9 @@ test "access: keyless for loopback, chat-only for Tailscale, key for the rest" {
         .{ .key = null, .peer = .tailscale, .req = chat ++ "Host: 100.101.1.2:8080\r\nOrigin: https://evil.tail99.ts.net\r\n\r\n", .want = .forbidden },
         .{ .key = null, .peer = .tailscale, .req = chat ++ "Host: box:8080\r\nOrigin: http://other:8080\r\n\r\n", .want = .forbidden },
         .{ .key = null, .peer = .loopback, .req = get ++ "Host: localhost:8080\r\nOrigin: http://100.64.0.7:8080\r\n\r\n", .want = .forbidden },
+        // another local page (a dev server on :3000) is not this origin; same port, other spelling is
+        .{ .key = null, .peer = .loopback, .req = chat ++ "Host: 127.0.0.1:8080\r\nOrigin: http://localhost:3000\r\n\r\n", .want = .forbidden },
+        .{ .key = null, .peer = .loopback, .req = chat ++ "Host: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\n\r\n", .want = .ok },
         .{ .key = null, .peer = .tailscale, .req = chat ++ "Host: Box:8080\r\nOrigin: http://box:8080\r\n\r\n", .want = .ok },
         .{ .key = null, .peer = .other, .req = get ++ "Host: 192.168.1.5\r\n\r\n", .want = .forbidden },
         .{ .key = "k", .peer = .other, .req = get ++ "Host: 192.168.1.5\r\n\r\n", .want = .unauthorized },

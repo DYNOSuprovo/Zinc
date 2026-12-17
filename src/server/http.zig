@@ -61,7 +61,7 @@ fn noteForeignModel(root: ?std.json.ObjectMap) void {
     if (!std.mem.eql(u8, m.string, model_id) and !std.mem.startsWith(u8, m.string, "claude-") and
         !foreign_model_logged.swap(true, .acq_rel))
     {
-        std.debug.print("zn serve: model '{s}' mapped to {s} (only model served)\n", .{ m.string, model_id });
+        std.debug.print("zn serve: model {f} mapped to {s} (only model served)\n", .{ std.json.fmt(m.string[0..@min(m.string.len, 80)], .{}), model_id });
     }
 }
 const static_ui = @import("static_ui.zig");
@@ -2035,7 +2035,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .owned_by = "zinc",
             .created = started_s.load(.monotonic),
             .status = .{ .value = "loaded" },
-            .path = cfg.model_path orelse "",
+            .path = if (who.peer == .loopback or who.keyed) cfg.model_path orelse "" else std.fs.path.basename(cfg.model_path orelse ""),
             .context_length = contextSize(cfg),
             .architecture = .{ .input_modalities = if (hasVision(cfg))
                 @as([]const []const u8, &.{ "text", "image" })
