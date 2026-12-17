@@ -111,7 +111,7 @@ fn judge(a: std.mem.Allocator, m: *const engine.Model, fp: u64, refs: []const []
     defer st.deinit();
     const rs = try gate.measure(gpa, m, &st, fp, refs, null);
     defer gate.freeResults(gpa, rs);
-    return check.build(a, gpa, &.{ "code", "prose" }, &.{ "r/code.logits", "r/prose.logits" }, rs, th, false);
+    return check.build(a, gpa, &.{ "code", "prose" }, &.{ "r/code.logits", "r/prose.logits" }, rs, th);
 }
 
 test "gate: the same model passes, a noisy lm_head fails, the JSON report has the fields" {

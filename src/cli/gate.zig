@@ -237,7 +237,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             return 4;
         }
     }
-    const rep = try check.build(arena, gpa, names.items, paths, rs, &th, o.long);
+    const rep = try check.build(arena, gpa, names.items, paths, rs, &th);
     const meta: report.Meta = .{
         .commit = commit(io, arena),
         .model = o.model.?,
