@@ -212,3 +212,27 @@ test "q6q: a layer run over q4, q6 and int8 matrices of one width gives each one
         };
     }
 }
+
+test "q6q: ZINC_TRUNK_Q4_KEEP does not apply under a mix" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const setenv = @import("../sys/pc.zig").setenv;
+    const unsetenv = struct {
+        extern "c" fn unsetenv(n: [*:0]const u8) c_int;
+    }.unsetenv;
+    const saved = .{ prec.mix, prec.trunk_q4 };
+    defer {
+        prec.mix, prec.trunk_q4 = saved;
+        _ = unsetenv("ZINC_TRUNK_Q4_KEEP");
+    }
+    _ = setenv("ZINC_TRUNK_Q4_KEEP", "lm_head", 1);
+    const lm = f.model.lm_head;
+    prec.mix = null;
+    prec.trunk_q4 = true;
+    try testing.expect(prec.q4Excluded(&f.model, lm));
+    try testing.expectEqual(@as(u8, 8), prec.packBits(&f.model, lm));
+    prec.mix = try prec.parseMix("lm_head=4");
+    try testing.expect(!prec.q4Excluded(&f.model, lm));
+    try testing.expectEqual(if (Gpu.q8Ok(lm)) @as(u8, 4) else 8, prec.packBits(&f.model, lm));
+}

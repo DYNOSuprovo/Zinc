@@ -208,11 +208,11 @@ pub fn q6Excluded(model: *const Model, m: Mat) bool {
 }
 
 /// Matrices excluded from 4-bit trunk: precision-sensitive hyper-connections, gdn_ab, and routers,
-/// and the classes named in ZINC_TRUNK_Q4_KEEP (inList names; default none).
+/// and without a mix the classes named in ZINC_TRUNK_Q4_KEEP (inList names; default none).
 pub fn q4Excluded(model: *const Model, m: Mat) bool {
     if (q6Excluded(model, m)) return true;
     const c = classOf(model, m) orelse return true;
-    if (inList(env("ZINC_TRUNK_Q4_KEEP", ""), c)) return true; // sweeps: these classes stay int8
+    if (mix == null and inList(env("ZINC_TRUNK_Q4_KEEP", ""), c)) return true; // sweeps: these classes stay int8 (a mix says it itself)
     return sensitive(model, m, c);
 }
 
