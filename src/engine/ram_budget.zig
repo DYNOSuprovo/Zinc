@@ -205,6 +205,22 @@ pub fn strip(a: std.mem.Allocator, args: []const []const u8, err: *std.Io.Writer
 
 const t = std.testing;
 
+test "--ram auto keeps request unset, which main's automatic lite must not override" {
+    const saved = .{ request, auto };
+    defer {
+        request = saved[0];
+        auto = saved[1];
+    }
+    request = null;
+    auto = false;
+    var sink: std.Io.Writer.Allocating = .init(t.allocator);
+    defer sink.deinit();
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    _ = (try strip(ar.allocator(), &.{ "--ram", "auto", "x" }, &sink.writer)).?;
+    try t.expect(request == null and auto); // main.zig gates automatic lite on !auto
+}
+
 test "budget: monotonic, sums within N, minimums, refusal" {
     const z = placement.qwen4;
     const p: Params = .{};

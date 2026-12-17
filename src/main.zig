@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !u8 {
     return run(init) catch |e| {
         if (e == error.Interrupted) return zinc.shutdown.forced_code;
         // fatal error exit: leave an opt-in report (never blocks, never when off)
-        const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+        const home = zinc.config.homeDir();
         const cmd = blk: {
             const args = init.minimal.args.toSlice(init.arena.allocator()) catch break :blk "zn";
             break :blk if (args.len > 1) args[1] else "zn";
@@ -55,7 +55,7 @@ fn run(init: std.process.Init) !u8 {
     var unmirrored = zinc.telemetry.Unmirrored.init(&err_w.interface, &unmirrored_buf);
     const raw_stderr = &unmirrored.w;
 
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = zinc.config.homeDir();
     // telemetry: remember home + command for the panic handler; start the sender when on
     zinc.telemetry.initFor(io, arena, home, zinc.telemetry.safeCommand(if (args.len > 1) args[1] else "zn"));
     // `zn telemetry ...` (on/off/status/preview; never sends except via the outbox drain)
@@ -87,7 +87,7 @@ fn run(init: std.process.Init) !u8 {
     } else @ptrCast(args[2..]);
     // automatic lite: on a machine whose RAM cannot hold the experts beside the working set,
     // take the lite budget unless the user already chose one (ZINC_NO_LITE=1 opts out)
-    if (takes_ram and rb.request == null) {
+    if (takes_ram and rb.request == null and !rb.auto) {
         const total_gib = zinc.preflight.probeTotalRamGib(io);
         const total: u64 = @intFromFloat(total_gib * (1 << 30));
         if (rb.autoLite(total)) |n| {
@@ -169,7 +169,8 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "pull") and zinc.zir_pull.wanted(args[2..])) return zinc.zir_pull.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "pull")) {
         var repo: []const u8 = zinc.pull.default_repo;
-        var out_dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, zinc.config.dataDirName(io, home) });
+        const default_dir = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, zinc.config.dataDirName(io, home) });
+        var out_dir: []const u8 = default_dir;
         var run_now = false;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
@@ -202,7 +203,7 @@ fn run(init: std.process.Init) !u8 {
                 try stderr.flush();
                 return @backingInt(zinc.config.ExitCode.refused_resource);
             };
-        } else try zinc.pull.printPullPlan(repo, out_dir, stdout);
+        } else try zinc.pull.printPullPlan(repo, out_dir, default_dir, stdout);
         return 0;
     }
 

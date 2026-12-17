@@ -33,6 +33,8 @@ pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8
         const v = entry.value_ptr;
         if (v.* != .string) continue;
         if (!isSafeShardName(v.string)) return error.UnsafeShardPath;
+        // a shard is a .safetensors file: never the config or tokenizer the pull also writes
+        if (!std.mem.endsWith(u8, v.string, ".safetensors")) return error.UnsafeShardPath;
         if (!seen.contains(v.string)) {
             const dup = try alloc.dupe(u8, v.string);
             try seen.put(dup, {});
@@ -45,6 +47,7 @@ pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lt);
+    if (list.items.len == 0) return error.InvalidIndexJson; // a pull of zero shards is not a pull
     return list.toOwnedSlice(alloc);
 }
 
@@ -83,11 +86,15 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: 
 
     try out.print("zn pull: {s} -> {s}\n", .{ repo, dir });
     try out.flush();
-    for ([_][]const u8{ "config.json", "generation_config.json", "model.safetensors.index.json" }) |f| {
+    for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |f| {
         const dest = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, f });
         defer alloc.free(dest);
         if (!try curl(alloc, repo, f, dest, "-s")) return error.DownloadFailed;
     }
+    // not every repo has one
+    const gen_dest = try std.fmt.allocPrint(alloc, "{s}/generation_config.json", .{dir});
+    defer alloc.free(gen_dest);
+    _ = try curl(alloc, repo, "generation_config.json", gen_dest, "-s");
     const tok_dest = try std.fmt.allocPrint(alloc, "{s}/tokenizer.json", .{dir});
     defer alloc.free(tok_dest);
     if (!try curl(alloc, repo, "tokenizer.json", tok_dest, "-s") and
@@ -113,21 +120,38 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: 
         }
         try out.print("  [{d}/{d}] {s}\n", .{ i + 1, shards.len, sh });
         try out.flush();
-        _ = try curl(alloc, repo, sh, local, "-C - --progress-bar");
+        const finished = try curl(alloc, repo, sh, local, "-C - --progress-bar");
+        // a whole transfer that still has no valid header was corrupt before: fetch it afresh once
+        if (finished and !shardComplete(io, alloc, local)) {
+            std.Io.Dir.cwd().deleteFile(io, local) catch {};
+            _ = try curl(alloc, repo, sh, local, "--progress-bar");
+        }
         if (!shardComplete(io, alloc, local)) return error.DownloadFailed;
     }
     try out.print("zn pull: done. Next: zn serve --model {s}\n", .{dir});
     try out.flush();
 }
 
-pub fn printPullPlan(repo: []const u8, dir: []const u8, out: *std.Io.Writer) !void {
+/// What to type for `zn pull --run` with this repo and directory (flags only when not the defaults).
+fn runLine(buf: []u8, repo: []const u8, dir: []const u8, default_dir: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll("zn pull");
+    if (!std.mem.eql(u8, repo, default_repo)) try w.print(" --repo {s}", .{repo});
+    if (!std.mem.eql(u8, dir, default_dir)) try w.print(" --out '{s}'", .{dir});
+    try w.writeAll(" --run");
+    return w.buffered();
+}
+
+pub fn printPullPlan(repo: []const u8, dir: []const u8, default_dir: []const u8, out: *std.Io.Writer) !void {
+    var lb: [1024]u8 = undefined;
+    const line = runLine(&lb, repo, dir, default_dir) catch "zn pull --run";
     try out.print(
         \\zn pull: would download https://huggingface.co/{s}
         \\  into {s}  (about 112 GB for the default model; resumable, nothing is deleted)
         \\
-        \\Run it with:  zn pull --run
+        \\Run it with:  {s}
         \\
-    , .{ repo, dir });
+    , .{ repo, dir, line });
     try out.flush();
 }
 
@@ -154,6 +178,18 @@ test "parseShardIndex extracts sorted unique safetensors shards" {
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"/tmp/evil.safetensors\"}}"));
     // a quote would end the shell word curl's URL is in
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"a'$(id)'.safetensors\"}}"));
+}
+
+test "the plan's run line keeps --repo and --out" {
+    var b: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("zn pull --run", try runLine(&b, default_repo, "/d", "/d"));
+    try std.testing.expectEqualStrings("zn pull --repo a/b --out '/x y' --run", try runLine(&b, "a/b", "/x y", "/d"));
+}
+
+test "an index with no shards, or a shard that is not .safetensors, is refused" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.InvalidIndexJson, parseShardIndex(alloc, "{\"weight_map\":{}}"));
+    try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"config.json\"}}"));
 }
 
 test "curl command carries stall bounds" {
