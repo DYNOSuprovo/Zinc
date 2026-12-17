@@ -145,6 +145,8 @@ pub const Turn = struct {
     content_parts: std.ArrayList([]const u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     reasoning_parts: std.ArrayList([]const u8) = .empty,
+    /// Spare room behind a part's buffer (start address -> capacity), so a streamed part grows in place.
+    part_cap: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     /// Tool steps (the tool_end records), stored on the message as `tools`.
     tools: std.ArrayList(Value) = .empty,
     stats: Stats = .{},
@@ -262,12 +264,12 @@ const Gen = struct {
         switch (ev.kind) {
             .thinking => {
                 try g.t.reasoning.appendSlice(g.t.a, ev.data);
-                try extendPart(g.t.a, &g.t.reasoning_parts, 0, ev.data);
+                try extendPart(g.t, &g.t.reasoning_parts, 0, ev.data);
                 g.t.sink.delta(g.t.a, "reasoning_content", ev.data);
             },
             .text, .tool_call => {
                 try g.t.content.appendSlice(g.t.a, ev.data);
-                try extendPart(g.t.a, &g.t.content_parts, 0, ev.data);
+                try extendPart(g.t, &g.t.content_parts, 0, ev.data);
                 g.t.sink.delta(g.t.a, "content", ev.data);
             },
             .stop => {},
@@ -281,9 +283,27 @@ const Gen = struct {
 };
 
 /// Append `s` to part `k` of a parts list (creating "" parts up to k).
-fn extendPart(a: std.mem.Allocator, parts: *std.ArrayList([]const u8), k: usize, s: []const u8) !void {
-    while (parts.items.len <= k) try parts.append(a, try a.dupe(u8, ""));
-    parts.items[k] = try std.mem.concat(a, u8, &.{ parts.items[k], s });
+fn extendPart(t: *Turn, parts: *std.ArrayList([]const u8), k: usize, s: []const u8) !void {
+    while (parts.items.len <= k) try parts.append(t.a, try t.a.dupe(u8, ""));
+    try extend(t, &parts.items[k], s);
+}
+
+/// Append `s` to a part, in place while its buffer has room (earlier snapshots only see
+/// their own length), else into a buffer twice as big: no copy of the part per delta.
+pub fn extend(t: *Turn, dst: *[]const u8, s: []const u8) !void {
+    const n = dst.len + s.len;
+    if (t.part_cap.get(@intFromPtr(dst.ptr))) |cap| if (dst.len > 0 and n <= cap) {
+        const buf: [*]u8 = @constCast(dst.ptr);
+        @memcpy(buf[dst.len..n], s);
+        dst.* = buf[0..n];
+        return;
+    };
+    const cap = @max(256, n * 2);
+    const buf = try t.a.alloc(u8, cap);
+    @memcpy(buf[0..dst.len], dst.*);
+    @memcpy(buf[dst.len..n], s);
+    try t.part_cap.put(t.a, @intFromPtr(buf.ptr), cap);
+    dst.* = buf[0..n];
 }
 
 /// Turn settings: the saved /zinc/settings under the request's `settings`.
@@ -1039,4 +1059,23 @@ test "imported content_parts that is empty or not an array falls back to content
         const b = try requestBody(a, &msgs, .{ .thinking = "off" }, null);
         try std.testing.expect(std.mem.indexOf(u8, b, "\"content\":\"kept answer\"") != null);
     }
+}
+
+test "a streamed part grows in place: deltas do not copy the whole part each time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var halt: std.atomic.Value(bool) = .init(false);
+    var sink: Sink = .{ .fd = -1, .gone = true };
+    var t: Turn = .{ .a = a, .cfg = .{}, .conv_id = "c", .body = "{}", .sink = &sink, .stop = &halt };
+    try t.content_parts.append(a, "start ");
+    var snap: []const u8 = "";
+    for (0..20_000) |i| {
+        try extend(&t, &t.content_parts.items[0], "abcd");
+        if (i == 99) snap = t.content_parts.items[0];
+    }
+    try std.testing.expectEqual(@as(usize, 6 + 80_000), t.content_parts.items[0].len);
+    try std.testing.expectEqual(@as(usize, 6 + 400), snap.len);
+    try std.testing.expect(std.mem.startsWith(u8, t.content_parts.items[0], "start abcdabcd"));
+    try std.testing.expect(arena.queryCapacity() < 4 << 20); // copying every prefix needs 3 GB
 }

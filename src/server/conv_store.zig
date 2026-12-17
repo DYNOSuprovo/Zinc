@@ -245,7 +245,7 @@ pub const Store = struct {
                 if (at) |i| idx.items[i] = ent else try idx.append(a, ent);
                 changed = true;
             }
-        } else |_| {}
+        } else |e| if (e != error.FileNotFound) return e; // a transient failure must not prune the index
         var i: usize = 0;
         while (i < idx.items.len) {
             if (seen.contains(idx.items[i].id)) i += 1 else {
@@ -305,7 +305,7 @@ pub fn replay(c: *Conv, data: []const u8) !void {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
-        const v = std.json.parseFromSliceLeaky(Value, a, line, .{}) catch continue; // torn or bad
+        const v = std.json.parseFromSliceLeaky(Value, a, line, .{}) catch |e| if (e == error.OutOfMemory) return e else continue; // torn or bad
         if (v != .object) continue;
         const o = v.object;
         const t = str(o, "t") orelse continue;
@@ -386,9 +386,9 @@ pub fn validId(id: []const u8) bool {
 
 /// `prefix` + milliseconds + random, in hex.
 pub fn newId(a: std.mem.Allocator, io: std.Io, prefix: u8) ![]u8 {
-    var r: [3]u8 = undefined;
+    var r: [8]u8 = undefined;
     io.random(&r);
-    return std.fmt.allocPrint(a, "{c}{x}{x:0>6}", .{ prefix, nowMs(), std.mem.readInt(u24, &r, .little) });
+    return std.fmt.allocPrint(a, "{c}{x}{x:0>16}", .{ prefix, nowMs(), std.mem.readInt(u64, &r, .little) });
 }
 
 pub fn nowMs() i64 {

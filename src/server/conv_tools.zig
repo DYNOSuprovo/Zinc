@@ -80,11 +80,6 @@ const Tap = struct {
         }
     }
 
-    fn extend(dst: *[]const u8, a: std.mem.Allocator, s: []const u8) !void {
-        const joined = try std.mem.concat(a, u8, &.{ dst.*, s });
-        dst.* = joined;
-    }
-
     fn f(ctx: *anyopaque, ev: tools.loop.Event) anyerror!void {
         const p: *Tap = @ptrCast(@alignCast(ctx));
         const t = p.t;
@@ -102,13 +97,13 @@ const Tap = struct {
             },
             .reasoning => |x| {
                 try ensureRound(t, p.round);
-                try extend(&t.reasoning_parts.items[p.round], t.a, x);
+                try ct.extend(t, &t.reasoning_parts.items[p.round], x);
                 try t.reasoning.appendSlice(t.a, x);
                 t.sink.delta(t.a, "reasoning_content", x);
             },
             .content => |x| {
                 try ensureRound(t, p.round);
-                try extend(&t.content_parts.items[p.round], t.a, x);
+                try ct.extend(t, &t.content_parts.items[p.round], x);
                 try t.content.appendSlice(t.a, x);
                 t.sink.delta(t.a, "content", x);
             },
@@ -256,13 +251,15 @@ pub fn stepTurns(a: std.mem.Allocator, o: std.json.ObjectMap) usize {
     if (!any) return 0;
     const parts = partsOf(a, o, "content_parts") catch return 1;
     if (parts.len == 0) return 1;
-    var seen: std.ArrayList(usize) = .empty;
-    defer seen.deinit(a);
+    const seen = a.alloc(bool, parts.len) catch return 1;
+    defer a.free(seen);
+    @memset(seen, false);
     for (st.array.items) |s| if (s == .object) {
-        const k = roundOf(s, parts.len - 1);
-        if (std.mem.indexOfScalar(usize, seen.items, k) == null) seen.append(a, k) catch return 1;
+        seen[roundOf(s, parts.len - 1)] = true;
     };
-    return seen.items.len;
+    var n: usize = 0;
+    for (seen) |b| n += @intFromBool(b);
+    return n;
 }
 
 /// The stored reply as the messages before the next prompt: one assistant turn per round
@@ -281,10 +278,13 @@ pub fn writeReply(j: *std.json.Stringify, a: std.mem.Allocator, m: Value) !void 
     }
     const rparts = try partsOf(a, o, "reasoning_parts");
     const last = parts.len - 1;
+    // one pass over the steps, not one per round (a crafted import has many of both)
+    const rounds = try a.alloc(std.ArrayList(Value), parts.len);
+    @memset(rounds, .empty);
+    for (steps.items) |s| try rounds[roundOf(s, last)].append(a, s);
     var k: usize = 0;
     while (k <= last) : (k += 1) {
-        var mine: std.ArrayList(Value) = .empty;
-        for (steps.items) |s| if (roundOf(s, last) == k) try mine.append(a, s);
+        const mine = rounds[k];
         if (mine.items.len == 0) continue;
         // (steps on the last round: the loop ended there; its text is the final message's)
         if (k == last) {

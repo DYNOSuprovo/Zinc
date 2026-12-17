@@ -45,7 +45,11 @@ pub fn handle(a: std.mem.Allocator, store: *cs.Store, method: []const u8, target
         return null;
     }
     if (eq(u8, path, prefix ++ "/import") and eq(u8, method, "POST")) {
-        const ids = cio.import(a, store, body) catch |e| return try fail(a, "400 Bad Request", if (e == error.InvalidImport) "not a conversation export (ours or the llama.cpp UI's)" else @errorName(e));
+        const ids = cio.import(a, store, body) catch |e| return try switch (e) {
+            error.InvalidImport => fail(a, "400 Bad Request", "not a conversation export (ours or the llama.cpp UI's)"),
+            error.TooManyConversations => fail(a, "400 Bad Request", "too many conversations in one import (the most is 1000)"),
+            else => fail(a, "500 Internal Server Error", @errorName(e)),
+        };
         return try json(a, "200 OK", .{ .id = ids[0], .ids = ids });
     }
     const s = split(path) orelse return null;

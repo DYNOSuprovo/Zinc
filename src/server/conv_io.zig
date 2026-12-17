@@ -27,13 +27,18 @@ pub fn exportMd(a: std.mem.Allocator, c: *const cs.Conv) ![]u8 {
     return out.toOwnedSlice();
 }
 
+pub const max_import = 1000;
+
 /// Each conversation in `body` becomes a new one in `store` (fresh ids); returns the ids.
 pub fn import(a: std.mem.Allocator, store: *cs.Store, body: []const u8) ![]const []const u8 {
     var convs: std.ArrayList(cs.Conv) = .empty;
     defer for (convs.items) |*c| c.deinit();
     try parse(a, store.io, body, &convs);
     if (convs.items.len == 0) return error.InvalidImport;
+    if (convs.items.len > max_import) return error.TooManyConversations; // each one rewrites the index
     var ids: std.ArrayList([]const u8) = .empty;
+    // all or none: a failure part-way removes what this import wrote
+    errdefer for (ids.items) |id| store.delete(a, id) catch {};
     for (convs.items) |*c| {
         try store.rewrite(c);
         try ids.append(a, try a.dupe(u8, c.id));
@@ -80,13 +85,18 @@ fn one(gpa: std.mem.Allocator, io: std.Io, v: Value, out: *std.ArrayList(cs.Conv
     }
     var c = try newConv(gpa, io, str(o, "title") orelse "");
     errdefer c.deinit();
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    defer used.deinit(gpa);
     for (msgs.array.items) |m| {
         if (m != .object or str(m.object, "role") == null) continue;
         var copy = try cloneValue(c.a(), m);
         // stored token ids go in verbatim (control tokens too): never from a file
         for ([_][]const u8{ "ids", "ids_after", "ids_span" }) |k| _ = copy.object.orderedRemove(k);
         try copy.object.put(c.a(), "tainted", .{ .bool = true }); // a file is untrusted text: tools ask
-        if (str(copy.object, "id") == null) try copy.object.put(c.a(), "id", .{ .string = try cs.newId(c.a(), io, 'm') });
+        // replay replaces by id: an empty or repeated one would drop messages on reload
+        const given = str(copy.object, "id") orelse "";
+        if (given.len == 0 or used.contains(given)) try copy.object.put(c.a(), "id", .{ .string = try cs.newId(c.a(), io, 'm') });
+        try used.put(gpa, str(copy.object, "id").?, {});
         try c.msgs.append(c.a(), copy);
     }
     try out.append(gpa, c);
@@ -102,10 +112,9 @@ fn upstream(gpa: std.mem.Allocator, io: std.Io, conv: std.json.ObjectMap, msgs: 
     var chain: std.ArrayList(Value) = .empty;
     var node = str(conv, "currNode");
     while (node) |id| {
-        const m = by_id.get(id) orelse break;
-        try chain.append(a, m);
-        node = str(m.object, "parent");
-        if (chain.items.len > msgs.len) break; // a cycle
+        const m = by_id.fetchRemove(id) orelse break; // each message once: a cycle ends here
+        try chain.append(a, m.value);
+        node = str(m.value.object, "parent");
     }
     if (chain.items.len == 0) {
         for (msgs) |m| if (m == .object) try chain.append(a, m);
@@ -213,4 +222,33 @@ test "export and import: our JSON round trip, Markdown, upstream JSON and JSONL"
     var h = try s.load(gpa, forged2[0]);
     defer h.deinit();
     for ([_][]const Value{ h.msgs.items, e.msgs.items, f.msgs.items }) |ms| try std.testing.expect(@import("conv_tools.zig").taintedHistory(ms));
+}
+
+test "import: repeated or empty message ids are minted again, a parent cycle ends, a huge file is refused" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: cs.Store = .{ .io = std.testing.io, .dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/conv", .{tmp.sub_path}) };
+    const dup =
+        \\{"messages":[{"id":"m1","role":"user","content":"a"},{"id":"m1","role":"assistant","content":"b"},{"id":"","role":"user","content":"c"}]}
+    ;
+    const ids = try import(a, &s, dup);
+    var c = try s.load(gpa, ids[0]);
+    defer c.deinit();
+    try std.testing.expectEqual(@as(usize, 3), c.msgs.items.len); // none replaced on replay
+    const cyc =
+        \\{"conv":{"name":"C","currNode":"a"},"messages":[{"id":"a","type":"text","role":"user","content":"x","parent":"a"}]}
+    ;
+    const cid = try import(a, &s, cyc);
+    var d = try s.load(gpa, cid[0]);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 1), d.msgs.items.len);
+    var big: std.ArrayList(u8) = .empty;
+    try big.append(a, '[');
+    for (0..max_import + 1) |i| try big.appendSlice(a, if (i == 0) "{\"messages\":[]}" else ",{\"messages\":[]}");
+    try big.append(a, ']');
+    try std.testing.expectError(error.TooManyConversations, import(a, &s, big.items));
 }
