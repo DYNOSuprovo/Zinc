@@ -554,6 +554,14 @@ pub const Session = struct {
         saved_dev: @FieldType(model_zig.State, "dev") = null,
     };
 
+    /// Forget the images that start at or after `start` (the ones reuse() added).
+    fn dropNewImages(self: *Session, start: usize) void {
+        var n: usize = 0;
+        for (self.st.spans.items) |sp| n += @intFromBool(sp.start < start);
+        self.st.truncateSpans(n);
+        self.img_hashes.shrinkRetainingCapacity(@min(n, self.img_hashes.items.len));
+    }
+
     /// Fix `prompt` (history + header): reuse it, room for it, stash its end state.
     /// Returns `part` (where it parts from another conversation, for marks).
     pub fn beginStream(self: *Session, prompt: []const u32) !usize {
@@ -563,9 +571,14 @@ pub const Session = struct {
         const saved_dev = self.st.dev;
         self.st.dev = null; // streamed prefill runs on the host state, as in streamPlain
         errdefer self.st.dev = saved_dev;
-        errdefer self.forget(); // a refusal must not leave this prompt's image spans in the state
         const part = if (self.prefixes != null) self.near(prompt) else 0;
-        const r = try self.reuse(prompt);
+        const r = self.reuse(prompt) catch |e| {
+            self.forget();
+            return e;
+        };
+        // a refusal keeps the reused conversation (a shorter retry reuses it) but not the
+        // image spans reuse() just added for this prompt
+        errdefer self.dropNewImages(r.start);
         _ = try self.room(prompt.len, 0);
         var stash = try Snapshot.init(self.gpa, &self.st);
         errdefer stash.deinit();

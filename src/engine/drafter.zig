@@ -647,7 +647,7 @@ test "drafter: a step is the same with the pool and without (h above d: We reads
     defer one.deinit();
     var many = try Drafter.initF32(gpa, dims, tw.norms, tw.wh, tw.we, tw.w1, tw.w2, tw.wo, null, &subset, tgt.model.embed, tgt.model.lm_head);
     defer many.deinit();
-    const pool = try engine.Pool.create(gpa, testing.io, 3);
+    const pool = try engine.Pool.create(gpa, testing.io, 0);
     defer pool.destroy();
     many.pool = pool;
     var prng = std.Random.DefaultPrng.init(7);

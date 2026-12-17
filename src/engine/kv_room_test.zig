@@ -482,3 +482,34 @@ test "kv room: a refused beginStream leaves no image spans behind" {
     try testing.expectEqual(@as(usize, 0), s.st.spans.items.len);
     try testing.expectEqual(@as(usize, 0), s.img_hashes.items.len);
 }
+
+test "kv room: a refused beginStream keeps the conversation, so a shorter retry still reuses it" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const f = Fake.set(std.math.maxInt(usize));
+    defer f.restore();
+    const emb = try gpa.alloc(f32, 2 * t.model.cfg.hidden_size);
+    defer gpa.free(emb);
+    @memset(emb, 0.25);
+    var s = try model_zig.Session.init(gpa, &t.model, null);
+    defer s.deinit();
+    gpa.free(try s.generate(gpa, &.{ 3, 4, 5, 6, 7, 8, 9, 10 }, 2, null, .{}));
+    const h0 = s.history.items.len;
+    const longer = try std.mem.concat(gpa, u32, &.{ s.history.items, &.{ 11, 22, 7, 7, 33 } });
+    defer gpa.free(longer);
+    s.images = &.{.{ .start = h0 + 2, .h = 1, .w = 2, .emb = emb, .hash = 1 }};
+    fake = 1;
+    try testing.expectError(error.ContextTooLargeForMemory, s.beginStream(longer));
+    try testing.expectEqual(@as(usize, 0), s.st.spans.items.len);
+    try testing.expectEqual(@as(usize, 0), s.img_hashes.items.len);
+    try testing.expectEqual(h0, s.history.items.len); // the conversation is still there
+    s.images = &.{};
+    fake = null;
+    const retry = try std.mem.concat(gpa, u32, &.{ s.history.items, &.{5} });
+    defer gpa.free(retry);
+    _ = try s.beginStream(retry);
+    try testing.expectEqual(h0, s.reused_tokens);
+    s.rollbackStream();
+}

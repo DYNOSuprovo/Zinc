@@ -156,9 +156,11 @@ test "warm: populate faults the pages in and reports done" {
 var cancel_flag: std.atomic.Value(bool) = .init(false);
 var chunks_seen: usize = 0;
 
+var cancel_at: usize = 2;
+
 fn cancelAfterTwo() void {
     chunks_seen += 1;
-    if (chunks_seen == 2) cancel_flag.store(true, .release);
+    if (chunks_seen == cancel_at) cancel_flag.store(true, .release);
 }
 
 test "warm: a set cancel flag ends swapIn at the next chunk" {
@@ -180,14 +182,25 @@ test "warm: a set cancel flag ends swapIn at the next chunk" {
         warm.chunk = kc;
         warm.threads = kt;
         warm.after_chunk = null;
-        warm.cancel = null;
+        warm.cancel.store(null, .release);
     }
     warm.chunk = 64 << 10;
     warm.threads = 1;
     chunks_seen = 0;
     cancel_flag.store(false, .release);
-    warm.cancel = &cancel_flag;
+    warm.cancel.store(&cancel_flag, .release);
     warm.after_chunk = cancelAfterTwo;
     try testing.expect(!warm.swapIn(map));
     try testing.expectEqual(@as(usize, 2), chunks_seen);
+    // a cancel that lands on the last chunk still leaves a whole copy: reported done
+    cancel_at = std.math.maxInt(usize);
+    chunks_seen = 0;
+    cancel_flag.store(false, .release);
+    try testing.expect(warm.swapIn(map));
+    cancel_at = chunks_seen;
+    chunks_seen = 0;
+    cancel_flag.store(false, .release);
+    try testing.expect(warm.swapIn(map));
+    try testing.expect(cancel_flag.load(.acquire));
+    cancel_at = 2;
 }
