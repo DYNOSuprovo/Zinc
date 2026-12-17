@@ -110,7 +110,12 @@ pub fn runNoted(io: std.Io, argv: []const []const u8) bool {
 }
 
 fn selfExe(buf: []u8) []const u8 {
-    return os.selfExe(buf) orelse "zn";
+    return stripDeleted(os.selfExe(buf) orelse "zn");
+}
+
+/// Linux reads "<path> (deleted)" for a binary replaced while it runs: the new one is at <path>.
+fn stripDeleted(p: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, p, " (deleted)")) p[0 .. p.len - " (deleted)".len] else p;
 }
 
 /// The published variants as `zir.pull` variants, for `choose`.
@@ -306,6 +311,8 @@ pub fn start(body: []const u8, serving: bool) Reply {
 
 /// POST /zinc/setup/finish: reply, then become `zn serve --ctx N` on the same port.
 pub fn finish(body: []const u8, serving: bool) Reply {
+    // no execve and no sh here: the restart would end the wizard
+    if (@import("builtin").os.tag == .windows) return .{ .status = "501 Not Implemented", .body = "{\"error\":{\"message\":\"restart is not available on Windows: start zn serve\"}}" };
     if (serving or config == null) return .{ .status = "409 Conflict", .body = "{\"error\":{\"message\":\"this server is not in setup mode\"}}" };
     take();
     const busy = running;
@@ -359,6 +366,11 @@ fn restart(o: Options) void {
     while (fd < 1024) : (fd += 1) _ = libc.close(fd);
     _ = libc.execve(exe_buf[0..exe.len :0], &argv, libc.environ);
     std.process.exit(1);
+}
+
+test "a replaced binary's path loses the (deleted) suffix" {
+    try std.testing.expectEqualStrings("/usr/bin/zn", stripDeleted("/usr/bin/zn (deleted)"));
+    try std.testing.expectEqualStrings("/usr/bin/zn", stripDeleted("/usr/bin/zn"));
 }
 
 test "progress: last line and last percentage" {

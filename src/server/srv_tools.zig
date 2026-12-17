@@ -23,6 +23,8 @@ pub const Opt = struct {
     fetch: Entry = .{},
     /// A server tool zn does not run (a 400).
     refused: bool = false,
+    /// Responses: web_search opens pages too, so fetch_url counts against search's max_uses.
+    fetch_shares_search: bool = false,
 
     pub fn any(o: Opt) bool {
         return o.search.on or o.fetch.on or o.refused;
@@ -84,11 +86,15 @@ pub fn parse(a: std.mem.Allocator, api: chat.Api, root: Obj) !Opt {
         const src = if (api == .responses) (if (t.object.get("filters")) |f| (if (f == .object) f.object else Obj.empty) else Obj.empty) else t.object;
         var e: Entry = .{ .on = true, .domains = .{ .allowed = try list(a, src.get("allowed_domains")), .blocked = try list(a, src.get("blocked_domains")) } };
         if (e.domains.allowed.len > 0 and e.domains.blocked.len > 0) return error.BadDomains;
-        if (t.object.get("max_uses")) |m| if (m == .integer and m.integer >= 0) {
+        if (t.object.get("max_uses")) |m| if (m != .null) {
+            if (m != .integer or m.integer < 0) return error.BadMaxUses; // a dropped cap would mean unlimited
             e.max_uses = @intCast(m.integer);
         };
         if (kind == .search) o.search = e else o.fetch = e;
-        if (api == .responses) o.fetch = e; // web_search opens pages too
+        if (api == .responses and kind == .search) {
+            o.fetch = e; // web_search opens pages too
+            o.fetch_shares_search = true;
+        }
     }
     return o;
 }
@@ -110,10 +116,11 @@ pub fn registry(a: std.mem.Allocator, from: *const tools.tool.Registry, opt: *Op
     inline for (.{ .{ "web_search", &opt.search }, .{ "fetch_url", &opt.fetch } }) |p| if (p[1].on) {
         if (from.find(p[0])) |inner| {
             const w = try a.create(Wrap);
-            w.* = .{ .inner = inner, .entry = p[1] };
+            w.* = .{ .inner = inner, .entry = if (comptime std.mem.eql(u8, p[0], "fetch_url")) (if (opt.fetch_shares_search) &opt.search else p[1]) else p[1] };
             var t = inner.*;
             t.ctx = w;
             t.call = call;
+            t.serial = true; // the use counter is not atomic: parallel calls would overshoot max_uses
             try reg.add(t);
         }
     };
@@ -159,4 +166,24 @@ test "server-tool entries: kinds, limits, domains, refusals" {
     // never dropped (chat.zig supplies its built-in schema when none is sent)
     const mo = try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\"}]}");
     try std.testing.expect(!mo.any() and !mo.refused);
+    // a cap that is not a non-negative integer is a 400, not unlimited
+    for ([_][]const u8{ "8.0", "\"8\"", "true", "-1" }) |bad|
+        try std.testing.expectError(error.BadMaxUses, P.of(a, .anthropic, try std.fmt.allocPrint(a, "{{\"tools\":[{{\"type\":\"web_search_20250305\",\"max_uses\":{s}}}]}}", .{bad})));
+    // Responses: search and fetch share one count
+    var rs = try P.of(a, .responses, "{\"tools\":[{\"type\":\"web_search\",\"max_uses\":1}]}");
+    const Fake = struct {
+        fn run(_: *const tools.tool.Tool, _: *tools.tool.Ctx, _: Obj) anyerror!tools.tool.Result {
+            return .{ .text = "x", .summary = "x" };
+        }
+    };
+    var from: tools.tool.Registry = .{ .gpa = a };
+    inline for (.{ "web_search", "fetch_url" }) |n| try from.add(.{ .name = n, .description = "d", .schema = "{}", .call = Fake.run });
+    const reg = try registry(a, &from, &rs);
+    var ctx: tools.tool.Ctx = undefined;
+    const w = reg.find("web_search").?;
+    const f2 = reg.find("fetch_url").?;
+    try std.testing.expect(w.serial and f2.serial);
+    try std.testing.expect((try w.call(w, &ctx, .empty)).ok);
+    ctx.arena = a;
+    try std.testing.expect(!(try f2.call(f2, &ctx, .empty)).ok);
 }
