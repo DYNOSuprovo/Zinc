@@ -91,7 +91,9 @@ pub fn parse(a: std.mem.Allocator, page: []const u8, max: usize) ![]Hit {
         var snippet: []const u8 = "";
         var date: []const u8 = "";
         if (std.mem.indexOfPos(u8, page[0..next], end, "class=\"result__snippet\"")) |s| {
-            date = dateIn(page[end..s]);
+            // after the displayed-URL anchor: a dashed date in a URL is not the page's date
+            const between = page[end..s];
+            date = dateIn(between[if (std.mem.lastIndexOf(u8, between, "</a>")) |k| k + 4 else 0..]);
             // no '>' or "</a>" (a cut or hostile page): no snippet, not a reversed slice
             if (std.mem.indexOfScalarPos(u8, page, s, '>')) |sg| if (std.mem.indexOfPos(u8, page, sg, "</a>")) |se| {
                 snippet = try plain(a, page[sg + 1 .. se]);
@@ -165,6 +167,8 @@ test "results from a captured page" {
         try std.testing.expectEqual(@as(usize, 1), h.len);
         try std.testing.expectEqualStrings("", h[0].snippet);
     }
+    const dated = "<a class=\"result__a\" href=\"http://x\">t</a><a class=\"result__url\" href=\"//d/l/?uddg=http%3A%2F%2Fx%2F2025-03-14-post\">x/2025-03-14-post</a><span>2026-01-02T00:00</span><a class=\"result__snippet\">s</a>";
+    try std.testing.expectEqualStrings("2026-01-02", (try parse(a, dated, 10))[0].date); // tools1 #14
     const many = try parse(a, @embedFile("testdata/web/ddg_llm.html"), 30);
     try std.testing.expectEqual(@as(usize, 12), many.len);
     try std.testing.expectEqualStrings("2026-12-03", many[1].date);

@@ -319,6 +319,7 @@ fn sizeScore(sz: []const u8) i64 {
         }
         const x = std.mem.indexOfScalar(u8, w, 'x') orelse continue;
         const dim = std.fmt.parseInt(i64, w[0..x], 10) catch continue;
+        if (dim < 1 or dim > 4096) continue; // a negative size would win; a huge one overflows
         const s: i64 = if (dim <= 64) dim else 200 + dim;
         best = @min(best, s);
     }
@@ -386,6 +387,9 @@ test "icon link: forms, resolution, same-site only, junk schemes refused" {
     try std.testing.expect(iconLink(a, "<link rel=\"icon\" href=\"https://user@example.com/i.png\">", page) == null);
     try std.testing.expectEqualStrings("https://www.example.com/a/i.png", (iconLink(a, "<link rel=\"icon\" href=\"../a/i.png\">", page)).?);
     try std.testing.expectEqualStrings("https://www.example.com/favicon.ico", (originFavicon(a, page)).?);
+    // tools1 #19: junk sizes never win or overflow
+    const junk = "<link rel=\"icon\" sizes=\"-5x5\" href=\"/neg.png\"><link rel=\"icon\" sizes=\"9223372036854775807x10\" href=\"/huge.png\"><link rel=\"icon\" sizes=\"16x16\" href=\"/ok.png\">";
+    try std.testing.expectEqualStrings("https://www.example.com/ok.png", (iconLink(a, junk, page)).?);
 }
 
 test "sniffing refuses text pretending to be an image" {

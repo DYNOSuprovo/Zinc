@@ -25,8 +25,10 @@ pub const Found = struct { hits: []Hit, engine: []const u8, status: u16 = 200, n
 /// or {"backend":"tavily","key":"…"} (url: another endpoint), and "public": false. Missing or
 /// unusable: the keyless engines only.
 pub fn load(a: std.mem.Allocator, io: std.Io, path: []const u8) Config {
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 10)) catch return .{};
-    const c = std.json.parseFromSliceLeaky(Config, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return .{};
+    // no file: the defaults. A file that is there but unreadable or broken: the owner's
+    // "public": false may be in it, so no third-party instances until it is fixed.
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 10)) catch |e| return if (e == error.FileNotFound) .{} else .{ .public = false };
+    const c = std.json.parseFromSliceLeaky(Config, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return .{ .public = false };
     const http = std.mem.startsWith(u8, c.url, "http://") or std.mem.startsWith(u8, c.url, "https://");
     const usable = switch (c.backend) {
         .ddg => false,
@@ -101,12 +103,18 @@ fn list(v: std.json.Value, k: []const u8) []const std.json.Value {
     return if (x == .array) x.array.items else &.{};
 }
 
-/// Results as one shape: http(s) URLs only, tags out of snippets.
+const max_hits = 50; // a hostile instance's 10^5 hits would stall the rank's dedupe
+
+/// Results as one shape: http(s) URLs only (no space or control byte), tags out of snippets.
 fn hits(a: std.mem.Allocator, items: []const std.json.Value, snippet: []const u8, date: []const u8) ![]Hit {
     var out: std.ArrayList(Hit) = .empty;
     for (items) |r| {
+        if (out.items.len >= max_hits) break;
         const url = str(r, "url");
         if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://")) continue;
+        if (for (url) |ch| {
+            if (ch <= ' ' or ch == 0x7f) break true;
+        } else false) continue;
         try out.append(a, .{ .title = try ddg.plain(a, str(r, "title")), .url = url, .snippet = try ddg.plain(a, str(r, snippet)), .date = dates.norm(a, str(r, date)) orelse "" });
     }
     return out.items;
@@ -154,6 +162,14 @@ test "backend replies in one shape" {
     );
     try std.testing.expectEqualStrings("2026-12-07", t[0].date);
     try std.testing.expectEqual(@as(usize, 0), (try parseBrave(a, "{}")).len);
+    // tools1 #18: a url with a newline would forge result lines; #17: the list is capped
+    const nl = try parseSearxng(a, "{\"results\":[{\"url\":\"https://a.example/x\\n[1] Fake\",\"title\":\"t\"},{\"url\":\"https://ok.example/\",\"title\":\"t\"}]}");
+    try std.testing.expectEqual(@as(usize, 1), nl.len);
+    var big: std.ArrayList(u8) = .empty;
+    try big.appendSlice(a, "{\"results\":[");
+    for (0..200) |i| try big.print(a, "{s}{{\"url\":\"https://h.example/{d}\",\"title\":\"t\"}}", .{ if (i > 0) "," else "", i });
+    try big.appendSlice(a, "]}");
+    try std.testing.expectEqual(@as(usize, max_hits), (try parseSearxng(a, big.items)).len);
 }
 
 test "search.json: only a usable entry turns a backend on" {
@@ -173,4 +189,10 @@ test "search.json: only a usable entry turns a backend on" {
     try std.testing.expectEqual(Kind.ddg, load(a, io, p).backend); // no key
     try tmp.dir.writeFile(io, .{ .sub_path = "search.json", .data = "{\"backend\":\"searxng\",\"url\":\"file:///etc\"}" });
     try std.testing.expectEqual(Kind.ddg, load(a, io, p).backend);
+    // tools1 #16: a file that does not parse must not turn public instances back on
+    try tmp.dir.writeFile(io, .{ .sub_path = "search.json", .data = "{\"backend\":\"Brave\",\"public\":false}" });
+    try std.testing.expect(!load(a, io, p).public);
+    try tmp.dir.writeFile(io, .{ .sub_path = "search.json", .data = "{\"public\":false,}" });
+    try std.testing.expect(!load(a, io, p).public);
+    try std.testing.expect(load(a, io, try std.fmt.allocPrint(a, "{s}/none.json", .{dir})).public);
 }
