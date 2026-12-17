@@ -101,8 +101,14 @@ const win = @import("builtin").os.tag == .windows;
 
 /// The data dir, made if missing, owner-only (0700; Windows: %LOCALAPPDATA% is the user's).
 pub fn privateDir(a: std.mem.Allocator, io: std.Io, d: []const u8) void {
+    // an existing directory keeps its mode (the user may have set it); only a new one is made 0700
+    const existed = if (std.Io.Dir.cwd().openDir(io, d, .{})) |x| blk: {
+        x.close(io);
+        break :blk true;
+    } else |_| false;
     std.Io.Dir.cwd().createDirPath(io, d) catch return;
     if (comptime !win) {
+        if (existed) return;
         const z = a.dupeSentinel(u8, d, 0) catch return;
         _ = std.c.chmod(z, 0o700);
     }
@@ -176,7 +182,14 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
                 return .{ .status = "403 Forbidden", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "forbidden", .message = "host and tailscale: changing where zn listens needs the API key, sent from this machine" } }, .{}) };
             if (knobOverride(was, c)) |msg| return .{ .status = "409 Conflict", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "conflict", .message = msg } }, .{}) };
             if (try unusable(a, io, home, c)) |msg| return try bad(a, msg);
-            try wizard.saveDeviceConfig(io, home, c);
+            wizard.saveDeviceConfig(io, home, c) catch |e| switch (e) {
+                error.BadConfig, error.NewerConfig => {
+                    var mb: [1024]u8 = undefined;
+                    const msg = wizard.configProblem(io, home, &mb) orelse "config.json cannot be read, so it is not overwritten";
+                    return .{ .status = "409 Conflict", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "conflict", .message = msg } }, .{}) };
+                },
+                else => return e,
+            };
         } else if (!get) return null;
         return try ok(a, try adminView(a, io, home, c));
     }
@@ -583,4 +596,25 @@ test "settings PUT: a file load() could not read back, or a tools/prompt that is
     for ([_][]const u8{ "{\"prompt\":\"off\"}", "{\"tools\":null}" }) |b|
         try std.testing.expectEqualStrings("400 Bad Request", (try handle(a, std.testing.io, home, "PUT", "/zinc/settings", b, null, who)).?.status);
     try std.testing.expectEqualStrings("200 OK", (try handle(a, std.testing.io, home, "PUT", "/zinc/settings", "{\"theme\":\"dark\"}", null, who)).?.status);
+}
+
+test "admin: a config zn cannot read makes the PUT a 409 naming the file; an existing data dir keeps its mode" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(io, ".zinc");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 99, \"api_key\": \"k\"}" });
+    const r = (try handle(a, io, home, "PUT", "/zinc/admin", "{\"ram\":5}", null, .{ .peer = .loopback, .keyed = true })).?;
+    try std.testing.expectEqualStrings("409 Conflict", r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "config.json") != null and std.mem.indexOf(u8, r.body, "newer zn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFileAlloc(io, ".zinc/config.json", a, .unlimited), "\"api_key\": \"k\"") != null);
+    if (win) return;
+    const d = try std.fmt.allocPrint(a, "{s}/.zinc", .{home});
+    _ = std.c.chmod(try a.dupeSentinel(u8, d, 0), 0o755);
+    privateDir(a, io, d);
+    try std.testing.expectEqual(@as(u32, 0o755), (try tmp.dir.statFile(io, ".zinc", .{})).permissions.toMode() & 0o777);
 }

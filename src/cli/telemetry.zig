@@ -1237,7 +1237,12 @@ pub fn run(io: std.Io, a: std.mem.Allocator, home: []const u8, args: []const []c
         var cfg = wizard.loadDeviceConfig(io, home);
         cfg.telemetry = .on;
         _ = installId(io, a, home) catch {};
-        try wizard.saveDeviceConfig(io, home, cfg);
+        wizard.saveDeviceConfig(io, home, cfg) catch |e| {
+            var mb: [1024]u8 = undefined;
+            try out.print("{s}\n", .{wizard.configProblem(io, home, &mb) orelse @errorName(e)});
+            try out.flush();
+            return 1;
+        };
         try out.print("zn telemetry: on (endpoint {s}; `zn telemetry preview` shows a report)\n", .{endpoint()});
         try out.flush();
         return 0;
@@ -1245,7 +1250,15 @@ pub fn run(io: std.Io, a: std.mem.Allocator, home: []const u8, args: []const []c
     if (std.mem.eql(u8, sub, "off")) {
         var cfg = wizard.loadDeviceConfig(io, home);
         cfg.telemetry = .off;
-        try wizard.saveDeviceConfig(io, home, cfg);
+        // a config we cannot read already means off (nothing reads telemetry from it): say so, fail not
+        wizard.saveDeviceConfig(io, home, cfg) catch |e| switch (e) {
+            error.BadConfig, error.NewerConfig => {
+                try out.print("zn telemetry: off (nothing is collected or sent; config.json is unreadable here, so it was left as it is)\n", .{});
+                try out.flush();
+                return 0;
+            },
+            else => return e,
+        };
         try out.print("zn telemetry: off (nothing is collected or sent)\n", .{});
         try out.flush();
         return 0;
@@ -1323,6 +1336,8 @@ pub fn previewBody(io: std.Io, a: std.mem.Allocator, home: []const u8) ?[]u8 {
 pub fn setupAsk(ask: wizard_setupAsk, out: *std.Io.Writer, home: []const u8, io: std.Io, a: std.mem.Allocator, default_on: bool) !bool {
     _ = &default_on; // the recorded answer wins; never re-asks
     _ = a;
+    var pm: [1024]u8 = undefined;
+    if (wizard.configProblem(io, home, &pm) != null) return false; // the answer could not be kept: do not ask
     const cfg = wizard.loadDeviceConfig(io, home);
     // already answered (either way): keep it, do not ask again
     if (cfg.telemetry_asked) return cfg.telemetry == .on;

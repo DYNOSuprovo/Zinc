@@ -56,6 +56,8 @@ fn run(init: std.process.Init) !u8 {
     const raw_stderr = &unmirrored.w;
 
     const home = zinc.config.homeDir();
+    zinc.config.homeNotice(io, raw_stderr);
+    raw_stderr.flush() catch {};
     // telemetry: remember home + command for the panic handler; start the sender when on
     zinc.telemetry.initFor(io, arena, home, zinc.telemetry.safeCommand(if (args.len > 1) args[1] else "zn"));
     // `zn telemetry ...` (on/off/status/preview; never sends except via the outbox drain)
@@ -118,7 +120,10 @@ fn run(init: std.process.Init) !u8 {
             // setup in the browser: a server in setup mode (src/cli/setup_web.zig)
             if (std.mem.eql(u8, a, "--web")) return zinc.setup_web_cmd.run(io, init.gpa, arena, args[2..], stdout);
         }
-        try zinc.wizard.runWizard(io, arena, list_only, auto, stdout);
+        zinc.wizard.runWizard(io, arena, list_only, auto, stdout) catch |e| {
+            if (e == error.BadConfig) return @backingInt(zinc.config.ExitCode.usage); // already explained
+            return e;
+        };
         return 0;
     }
 

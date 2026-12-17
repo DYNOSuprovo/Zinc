@@ -189,6 +189,27 @@ pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     return parseConfig(raw);
 }
 
+/// Why a save would be refused (the saved config.json cannot be read as ours), as one
+/// message with the path and what to do; null when a save is fine (no file, or ours).
+pub fn configProblem(io: std.Io, home: []const u8, msg: []u8) ?[]const u8 {
+    var pb: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "{s}/{s}/config.json", .{ home, config.dataDirName(io, home) }) catch return null;
+    var buf: [64 << 10]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch |e| return if (e == error.FileNotFound) null else why(msg, path, "cannot be read");
+    if (raw.len == buf.len) return why(msg, path, "is over 64 KiB");
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return why(msg, path, "is not valid JSON");
+    if (v != .object) return why(msg, path, "is not a JSON object");
+    if (v.object.get("version")) |x| if (x == .integer and x.integer > schema_version) return why(msg, path, "was written by a newer zn");
+    return null;
+}
+
+fn why(msg: []u8, path: []const u8, what: []const u8) ?[]const u8 {
+    return std.fmt.bufPrint(msg, "zn: {s} {s}, so zn will not overwrite it (your settings and API key may be in it). Fix it or move it aside, then run again; nothing was changed.", .{ path, what }) catch null;
+}
+
 pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ home, config.dataDirName(io, home) });
@@ -282,6 +303,13 @@ pub fn badSetupArg(cmd: []const u8, args: []const []const u8, out: *std.Io.Write
 /// multi-GPU pool (e.g. GTX 1080 + 1070), or CPU-only mode.
 /// `auto` (--yes): every default, downloads and the experts build included.
 pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bool, out: *std.Io.Writer) !void {
+    // before any question: the answers could not be saved over a config we cannot read
+    var mb: [1024]u8 = undefined;
+    if (!list_only) if (configProblem(io, config.homeDir(), &mb)) |m| {
+        try out.print("{s}\n", .{m});
+        try out.flush();
+        return error.BadConfig;
+    };
     const gpus = try pool.discoverAll(alloc);
     defer alloc.free(gpus);
     const ram_gib = preflight.probeTotalRamGib(io);
@@ -429,6 +457,24 @@ test {
     _ = setup;
     _ = @import("setup_steps.zig");
     _ = @import("load.zig");
+}
+
+test "configProblem names the path and is null for a good or missing config" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hb: [512]u8 = undefined;
+    const home = hb[0..try tmp.dir.realPath(io, &hb)];
+    var mb: [1024]u8 = undefined;
+    try std.testing.expect(configProblem(io, home, &mb) == null);
+    try tmp.dir.createDirPath(io, ".zinc");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 2}" });
+    try std.testing.expect(configProblem(io, home, &mb) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 99}" });
+    const m = configProblem(io, home, &mb).?;
+    try std.testing.expect(std.mem.indexOf(u8, m, ".zinc/config.json") != null and std.mem.indexOf(u8, m, "newer zn") != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{,}" });
+    try std.testing.expect(configProblem(io, home, &mb) != null);
 }
 
 test "save: a config we cannot read or from a newer zinc is refused, not replaced" {
