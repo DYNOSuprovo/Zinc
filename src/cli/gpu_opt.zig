@@ -279,6 +279,33 @@ test "item 3: gpu_fallback text is printed when the GPU is unavailable" {
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), @import("../server/friendly_err.zig").gpu_fallback) != null);
 }
 
+/// Tests: every global plan.startup sets with a GPU, put back after a test that ran it.
+/// (idx_fp8 is Vulkan's: left set, the later attention and replay tests ran with FP8 index keys.)
+const PlanSaved = struct {
+    const ad = @import("../engine/attn_dev.zig");
+    const pa = @import("../engine/pf_attn.zig").PfAttn;
+    cur: @TypeOf(engine.placement.current),
+    mtp: @TypeOf(engine.placement.mtp_pending),
+    max_cap: usize,
+    min_room: usize,
+    grant: usize,
+    long_keys: usize,
+    long_on: bool,
+    idx_fp8: bool,
+    gather: ?u64,
+
+    fn take() PlanSaved {
+        return .{ .cur = engine.placement.current, .mtp = engine.placement.mtp_pending, .max_cap = ad.max_cap, .min_room = ad.min_room, .grant = ad.plan_grant, .long_keys = ad.long_keys, .long_on = ad.long_on, .idx_fp8 = ad.idx_fp8, .gather = pa.gather_vram };
+    }
+
+    fn put(s: PlanSaved) void {
+        engine.placement.current = s.cur;
+        engine.placement.mtp_pending = s.mtp;
+        ad.max_cap, ad.min_room, ad.plan_grant, ad.long_keys, ad.long_on, ad.idx_fp8 = .{ s.max_cap, s.min_room, s.grant, s.long_keys, s.long_on, s.idx_fp8 };
+        pa.gather_vram = s.gather;
+    }
+};
+
 fn failNextTransfer() void {
     // enough for a group upload (counted, retried one by one) and the solo retry after it
     hal.fail_ops = 64;
@@ -296,11 +323,10 @@ test "gpu auto: a failed weight upload falls back to the CPU; on mode stays fata
     const gpa = std.testing.allocator;
     const gpu_probe = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
     gpu_probe.deinit();
-    const attn_dev = @import("../engine/attn_dev.zig");
-    const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
+    const saved_plan = PlanSaved.take();
     const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.mix };
     defer {
-        engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
+        saved_plan.put();
         engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.mix = saved_prec;
         hal.resetForTest();
         test_before_upload = null;
@@ -383,11 +409,10 @@ test "gpu auto: a default 4-bit trunk that fails to upload is retried as int8, n
     const gpa = std.testing.allocator;
     const gpu_probe = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
     gpu_probe.deinit();
-    const attn_dev = @import("../engine/attn_dev.zig");
-    const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
+    const saved_plan = PlanSaved.take();
     const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any, engine.gpu_prec.mix };
     defer {
-        engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
+        saved_plan.put();
         engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any, engine.gpu_prec.mix = saved_prec;
         hal.resetForTest();
         test_before_upload = null;
