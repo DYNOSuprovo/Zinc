@@ -3826,7 +3826,7 @@ test "Host and Origin must name localhost exactly, once" {
         "Host: LocalHost:8080\r\n",
         "Host: 127.0.0.1\r\n",
         "Host: 127.0.0.1:65535\r\n",
-        "Host: [::1]:1\r\nOrigin: http://localhost:8080\r\n",
+        "Host: [::1]:1\r\nOrigin: http://localhost:1\r\n",
         "Host: [::1]\r\nOrigin: https://127.0.0.1\r\n",
     };
     const bad = [_][]const u8{
@@ -3845,6 +3845,7 @@ test "Host and Origin must name localhost exactly, once" {
         "Host: localhost\r\nOrigin: http://localhost/x\r\n",
         "Host: localhost\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n",
         "Host: localhost\r\nOrigin: null\r\n",
+        "Host: 127.0.0.1:8080\r\nOrigin: http://localhost:3000\r\n", // another local page
     };
     for (ok ++ bad, 0..) |hdrs, i| {
         const req = try std.mem.concat(alloc, u8, &.{ "GET /health HTTP/1.1\r\n", hdrs, "\r\n" });
