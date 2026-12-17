@@ -280,6 +280,35 @@ test "train head: tuning lowers held-out KL and keeps or raises acceptance of th
     try testing.expect(after[1] > before[1]);
 }
 
+test "train head: a failed write keeps the previous head and leaves no temp file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var t: Tiny = undefined;
+    try t.init(gpa, 3);
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const src = try std.fmt.allocPrint(a, "{s}/mtp.safetensors", .{dir});
+    const dst = try std.fmt.allocPrint(a, "{s}/tuned.safetensors", .{dir});
+    // a valid file with none of the head's tensors: the write fails after the copy
+    const hdr = "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var raw: [8 + hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = &raw });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tuned.safetensors", .data = "OLD HEAD" });
+    var net = try head.Net.init(gpa, &t.mtp, 2, 1);
+    defer net.deinit();
+    try testing.expectError(error.MissingTensor, @import("write.zig").write(io, gpa, &net, src, dst));
+    var rb: [16]u8 = undefined;
+    try testing.expectEqualStrings("OLD HEAD", try tmp.dir.readFile(io, "tuned.safetensors", &rb));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "tuned.safetensors.tmp", .{}));
+}
+
 test {
     _ = gemm;
     _ = @import("loss.zig");

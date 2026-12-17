@@ -22,6 +22,10 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, src: []co
     var idx = try st.openIndex(io, gpa, src);
     defer idx.deinit();
     const cwd = std.Io.Dir.cwd();
+    // build beside dst and rename on success: a failed or killed write keeps the old head
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{dst});
+    defer gpa.free(tmp);
+    errdefer cwd.deleteFile(io, tmp) catch {};
     {
         const in = try cwd.openFile(io, src, .{});
         defer in.close(io);
@@ -30,7 +34,7 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, src: []co
             const s = try in.stat(io);
             if (d.inode == s.inode and d.size == s.size) return error.SameFile;
         } else |_| {}
-        const out = try cwd.createFile(io, dst, .{ .truncate = true });
+        const out = try cwd.createFile(io, tmp, .{ .truncate = true });
         defer out.close(io);
         const buf = try gpa.alloc(u8, 8 << 20);
         defer gpa.free(buf);
@@ -42,7 +46,7 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, src: []co
             at += n;
         }
     }
-    const f = try cwd.openFile(io, dst, .{ .mode = .read_write });
+    const f = try cwd.openFile(io, tmp, .{ .mode = .read_write });
     defer f.close(io);
     const H = net.cfg.hidden_size;
     try put(io, f, &idx, gpa, "mtp.fc_embedding.weight", @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, net.fc_e.w.data)))[0 .. H * H]);
@@ -53,7 +57,11 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, src: []co
         for (raw, w) |*r, x| r.* = x - 1; // stored as weight - 1
         try put(io, f, &idx, gpa, name, raw);
     }
-    if (net.rank == 0) return;
+    if (net.rank != 0) try putLora(io, gpa, net, f, &idx);
+    try cwd.rename(tmp, cwd, dst, io);
+}
+
+fn putLora(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, f: std.Io.File, idx: *const st.SafetensorsIndex) !void {
     for (net.lins(), head.lora_names) |l, name| {
         const R = l.w.rows;
         const C = l.w.cols;
@@ -68,6 +76,6 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, src: []co
             }
         }
         var nb: [96]u8 = undefined;
-        try put(io, f, &idx, gpa, try std.fmt.bufPrint(&nb, "mtp.layers.0.{s}.weight", .{name}), m);
+        try put(io, f, idx, gpa, try std.fmt.bufPrint(&nb, "mtp.layers.0.{s}.weight", .{name}), m);
     }
 }
