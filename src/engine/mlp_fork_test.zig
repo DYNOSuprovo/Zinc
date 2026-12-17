@@ -79,6 +79,7 @@ fn run(a: std.mem.Allocator, fork: bool, graphs: bool) !Run {
 }
 
 test "the MoE fork gives the same logits, streams and tokens (graphs and direct)" {
+    if (hal.api != .cuda or hal.hip) return error.SkipZigTest; // the fork is CUDA's (devstep)
     const a = testing.allocator;
     for ([_]bool{ true, false }) |graphs| {
         const off = try run(a, false, graphs);

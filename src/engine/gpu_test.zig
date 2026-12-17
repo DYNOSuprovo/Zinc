@@ -2856,6 +2856,7 @@ fn forkChain(gpu: *Gpu, a: hal.DevPtr, b: hal.DevPtr, x: hal.DevPtr, n: u32, for
 }
 
 test "fork: a side chain joins the base bit for bit, then replays" {
+    if (hal.api != .cuda or hal.hip) return error.SkipZigTest; // counts CUDA graph replays
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     if (!hal.Backend.graphsAvailable()) return error.SkipZigTest;
