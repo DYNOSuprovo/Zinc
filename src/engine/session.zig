@@ -768,7 +768,7 @@ pub const Session = struct {
         const prompt_start = self.usageNow();
         // exact retry: nothing to feed, the head over the restored state samples
         var logits: []const f32 = if (r.hit) self.model.headLogits(&self.st, self.output) else (self.prefillMarked(prompt, start, part, sink) catch |e| {
-            if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
+            if (e == error.ClientDisconnected or e == error.SocketWriteFailed or e == error.RequestCancelled) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
                 // (agents retry long requests) resumes instead of starting over
                 if (self.history.appendSlice(self.gpa, prompt[start..][0 .. self.st.pos - pos0])) {
@@ -2506,6 +2506,32 @@ test "a prefill cut off by a departed client resumes on the retry" {
     // the head took the kept chunk before the hook failed, so the retry extended it
     try testing.expectEqual(@as(usize, 0), mtp.drafter.base);
     try expectStepwiseHead(gpa, &model, &mtp, s.history.items, got[got.len - 1]);
+}
+
+test "a prefill cut off by an explicit cancel resumes on the retry" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88, 99, 100 };
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.st.prefill_chunk = 3;
+    const Cancel = struct {
+        fn f(_: *anyopaque) anyerror!void {
+            return error.RequestCancelled;
+        }
+    };
+    var dummy: u8 = 0;
+    s.st.chunk_hook = .{ .ctx = &dummy, .f = Cancel.f };
+    try testing.expectError(error.RequestCancelled, s.generate(gpa, &prompt, 4, null, .{}));
+    try testing.expectEqual(@as(usize, 3), s.history.items.len);
+    s.st.chunk_hook = null;
+    const got = try s.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, 3), s.reused_tokens);
 }
 
 test "a cut-off prefill with an image still ahead resumes on the retry" {
