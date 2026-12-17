@@ -94,9 +94,10 @@ pub const OwnedBp2 = struct {
     }
 
     pub fn deinit(self: *OwnedBp2) void {
-        self.allocator.free(self.planes);
-        self.allocator.free(self.scales);
+        // reverse of init order, so an arena or fixed-buffer allocator can reclaim it
         if (self.zeros) |z| self.allocator.free(z);
+        self.allocator.free(self.scales);
+        self.allocator.free(self.planes);
         self.* = undefined;
     }
 };
@@ -191,4 +192,12 @@ test "BP2 bit-exact parity vs C23 oracle (ternary + 4-level, tail rows)" {
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(y_ref), std.mem.sliceAsBytes(y_asm));
         }
     }
+}
+
+test "OwnedBp2 frees in reverse order, so a bump allocator reclaims it" {
+    var buf: [1 << 16]u8 align(64) = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var m = try OwnedBp2.init(fba.allocator(), 128, 128, true, true);
+    m.deinit();
+    try std.testing.expectEqual(@as(usize, 0), fba.end_index);
 }
