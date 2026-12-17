@@ -68,7 +68,7 @@ pub fn state(io: std.Io, home: []const u8) State {
 fn offMarker(io: std.Io, home: []const u8) bool {
     var b: [640]u8 = undefined;
     const p = markerPath(io, home, &b) orelse return false;
-    _ = std.Io.Dir.cwd().statFile(io, p, .{}) catch return false;
+    _ = std.Io.Dir.cwd().statFile(io, p, .{}) catch |e| return e != error.FileNotFound; // unsure: off
     return true;
 }
 
