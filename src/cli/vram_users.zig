@@ -72,7 +72,7 @@ fn procName(io: std.Io, a: std.mem.Allocator, pid: u32) []const u8 {
             // argv[0]'s base name is the readable name on macOS
             const z = std.mem.indexOfScalar(u8, cmd, 0) orelse cmd.len;
             const base = std.fs.path.basename(cmd[0..z]);
-            return a.dupe(u8, base) catch "";
+            return plainCopy(a, base);
         }
         return "";
     }
@@ -82,13 +82,26 @@ fn procName(io: std.Io, a: std.mem.Allocator, pid: u32) []const u8 {
     var lines = std.mem.splitScalar(u8, st, '\n');
     while (lines.next()) |l| {
         if (!std.mem.startsWith(u8, l, "Name:")) continue;
-        return a.dupe(u8, std.mem.trim(u8, l[5..], " \t")) catch "";
+        return plainCopy(a, std.mem.trim(u8, l[5..], " \t"));
     }
     // /proc/<pid>/comm fallback (shorter status read may miss)
     var cb: [64]u8 = undefined;
     const cpath = std.fmt.bufPrint(&cb, "/proc/{d}/comm", .{pid}) catch return "";
     const cm = fsinfo.readAll(io, a, cpath, 4096) orelse return "";
-    return a.dupe(u8, std.mem.trim(u8, cm, " \n")) catch "";
+    return plainCopy(a, std.mem.trim(u8, cm, " \n"));
+}
+
+/// A copy of another user's process name with control bytes shown as '?': it reaches the terminal.
+fn plainCopy(a: std.mem.Allocator, s: []const u8) []const u8 {
+    const c = a.dupe(u8, s) catch return "";
+    @import("../engine/diag.zig").plain(c);
+    return c;
+}
+
+test "a process name with an escape is printable" {
+    const n = plainCopy(std.testing.allocator, "evil\x1b]0;x\x07\r");
+    defer std.testing.allocator.free(n);
+    try std.testing.expect(std.mem.indexOfAny(u8, n, "\x1b\x07\r") == null);
 }
 
 /// Below this MiB another process is not worth naming (desktop compositors etc. always hold some).

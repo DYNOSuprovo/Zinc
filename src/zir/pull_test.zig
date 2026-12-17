@@ -595,6 +595,8 @@ test "zir CLI: keygen, sign, verify against the built-in keys, publish dry run" 
     // signed, but not by a key this build trusts (its list is empty): refused, even allowed
     try testing.expect(try zcli.run(io, gpa, &.{ "verify", dir }, w) != 0);
     try testing.expect(try zcli.run(io, gpa, &.{ "verify", "--allow-unsigned", dir }, w) != 0);
+    // a refused signature drops the stamp (mount trusts the stamp alone); publish wants one: re-hash, no signature check
+    _ = try @import("verify.zig").verify(io, gpa, dir, null);
     sink.clearRetainingCapacity();
     try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "publish", "--repo", "o/n", "--variant", "q8", dir }, w));
     const t = sink.written();

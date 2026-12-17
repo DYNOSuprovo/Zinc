@@ -35,6 +35,10 @@ pub const Ask = struct {
             if (libc.read(self.fd, @ptrCast(&ch), 1) != 1 or ch == '\n') break;
             buf[n] = ch;
             n += 1;
+        } else {
+            // longer than the buffer: drop the rest of the line, or it answers the next question
+            var ch: u8 = 0;
+            while (libc.read(self.fd, @ptrCast(&ch), 1) == 1 and ch != '\n') {}
         }
         return std.mem.trim(u8, buf[0..n], " \t\r");
     }
@@ -448,6 +452,19 @@ test "browser or terminal, then Claude Code: answers from a pipe" {
     try claudeStep(arena.allocator(), ask, &log.writer);
     const t = log.written();
     try std.testing.expect(std.mem.indexOf(u8, t, "zn claude -p \"say hi\"") != null);
+}
+
+test "an over-long answer does not answer the next question" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), libc.pipe(&fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.write(fds[1], "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\nn\n", 37);
+    _ = libc.close(fds[1]);
+    const ask: Ask = .{ .fd = fds[0] };
+    var b: [16]u8 = undefined;
+    _ = ask.line(&b);
+    try std.testing.expectEqualStrings("n", ask.line(&b));
 }
 
 test "setup with no terminal and no model: no downloads, not ready" {

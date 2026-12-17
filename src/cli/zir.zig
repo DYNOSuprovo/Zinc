@@ -52,6 +52,7 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
         const v = args[i];
         if (std.mem.eql(u8, a, "--model")) o.model_dir = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--out")) o.out_dir = v else if (std.mem.eql(u8, a, "--mtp")) o.mtp = v else if (std.mem.eql(u8, a, "--mtp-vocab")) o.mtp_vocab = v else if (std.mem.eql(u8, a, "--hot-text")) o.hot_text = v else if (std.mem.eql(u8, a, "--repo")) o.upstream_repo = v else if (std.mem.eql(u8, a, "--revision")) o.revision = v else if (std.mem.eql(u8, a, "--ple-codec")) {
             o.ple_rows = if (std.mem.eql(u8, v, "bf16")) null else std.meta.stringToEnum(zir.rowq.Codec, v) orelse return bad(out);
+            if (o.ple_rows == null) o.ple_q8 = false; // bf16 means bf16, not the q8r64 an earlier --ple-q8 asked for
         } else if (std.mem.eql(u8, a, "--ple-hot")) {
             const n = std.fmt.parseInt(usize, v, 10) catch return bad(out);
             o.ple_hot = if (n == 0) null else n;
@@ -87,6 +88,8 @@ fn verify(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *st
         if (std.mem.eql(u8, a, "--allow-missing-optional")) o.allow_missing = true else if (std.mem.eql(u8, a, "--allow-unsigned")) allow_unsigned = true else if (dir == null and !std.mem.startsWith(u8, a, "--")) dir = a else return badFlag(out, a);
     }
     const d = dir orelse return bad(out);
+    // a failed signature must not leave an earlier stamp: mount loads on the stamp alone
+    zir.stamp.remove(io, d) catch |e| return fail(out, "verify", e);
     const signer = checkSig(io, gpa, d, allow_unsigned) catch |e| return fail(out, "verify", e);
     const r = zir.verify.verifyWith(io, gpa, d, o, out) catch |e| return fail(out, "verify", e);
     for (r.absent[0..r.n_absent]) |c| try out.print("  {s}: not installed (off)\n", .{c});
@@ -183,4 +186,18 @@ fn bad(out: *std.Io.Writer) !u8 {
 
 fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
     return @import("cli_io.zig").badFlag(out, "zir", flag, usage);
+}
+
+test "a failed verify removes the earlier stamp" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "verified.stamp", .data = "x" });
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectEqual(@as(u8, @backingInt(ExitCode.pack_invalid)), try verify(io, std.testing.allocator, &.{dir}, &out.writer));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "verified.stamp", .{}));
 }
