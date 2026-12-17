@@ -25,6 +25,7 @@ pub fn workspaceDir(a: std.mem.Allocator, io: std.Io, base: []const u8, conversa
     const p = try std.fs.path.join(a, &.{ base, "workspaces", conversation });
     errdefer a.free(p);
     try std.Io.Dir.cwd().createDirPath(io, p);
+    std.Io.Dir.cwd().setTimestampsNow(io, p, .{ .follow_symlinks = false }) catch {}; // in use: always looks recent to the sweep
     return p;
 }
 
