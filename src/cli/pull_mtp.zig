@@ -76,9 +76,14 @@ extern "c" fn system(cmd: [*:0]const u8) c_int;
 /// first: they go into a shell command.
 fn curl(a: std.mem.Allocator, file: []const u8, range: ?[2]u64, dest: []const u8) !void {
     if (!shellSafe(file) or std.mem.indexOfScalar(u8, dest, '\'') != null) return error.UnsafeName;
-    const r = if (range) |g| try std.fmt.allocPrint(a, "-r {d}-{d}", .{ g[0], g[0] + g[1] - 1 }) else "";
-    const cmd = try std.fmt.allocPrintSentinel(a, "curl -fsL {s} 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ r, base_repo, file, dest }, 0);
+    const cmd = try curlCmd(a, file, range, dest);
     if (system(cmd.ptr) != 0) return error.DownloadFailed;
+}
+
+/// The curl line; a silent connection ends after the stall bounds instead of hanging pull.
+fn curlCmd(a: std.mem.Allocator, file: []const u8, range: ?[2]u64, dest: []const u8) ![:0]const u8 {
+    const r = if (range) |g| try std.fmt.allocPrint(a, "-r {d}-{d}", .{ g[0], g[0] + g[1] -| 1 }) else "";
+    return std.fmt.allocPrintSentinel(a, "curl -fsL --connect-timeout 30 --speed-limit 1024 --speed-time 120 {s} 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ r, base_repo, file, dest }, 0);
 }
 
 /// A range download must be exactly `want` bytes: a server that ignores the range sends 200
@@ -124,6 +129,7 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
     }
     var pieces: std.ArrayList(Piece) = .empty;
     const hdr = try plan(a, shards, headers, starts, &pieces);
+    if (pieces.items.len == 0) return error.NoMtpTensors; // do not write a header-only file over dest
     var total: u64 = 0;
     for (pieces.items) |p| total += p.len;
     try out.print("zn pull --mtp: {d} tensors, {d:.2} GB from {d} shards of {s}\n", .{ pieces.items.len, @as(f64, @floatFromInt(total)) / 1e9, shards.len, base_repo });
@@ -141,6 +147,7 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
         for (pieces.items, 1..) |p, i| {
             try out.print("  [{d}/{d}] {s} ({d:.1} MB)\n", .{ i, pieces.items.len, p.name, @as(f64, @floatFromInt(p.len)) / 1e6 });
             try out.flush();
+            if (p.len == 0) continue; // nothing to fetch (a range would be reversed)
             try fetchRange(io, a, p.shard, p.from, p.len, tmp);
             const src = try cwd.openFile(io, tmp, .{});
             defer src.close(io);
@@ -153,6 +160,7 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
             }
         }
         if ((try f.stat(io)).size != data0 + total) return error.ShortDownload;
+        try f.sync(io); // the rename below must not publish a file whose data is still in the cache
     }
     try cwd.rename(asm_path, cwd, dest, io);
     try out.print("zn pull --mtp: wrote {s}\n", .{dest});
@@ -171,6 +179,13 @@ test "range downloads must have the exact length" {
     const h = try tmp.dir.readFileAlloc(io, "r", std.testing.allocator, .limited(9));
     defer std.testing.allocator.free(h);
     try std.testing.expectEqual(@as(usize, 8), h.len);
+}
+
+test "curl line has stall bounds and a zero-length range is not reversed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const c = try curlCmd(arena.allocator(), "f.safetensors", .{ 0, 0 }, "d");
+    try std.testing.expect(std.mem.indexOf(u8, c, "--speed-time 120") != null and std.mem.indexOf(u8, c, "-r 0-0 ") != null);
 }
 
 test "shell-safe names" {
