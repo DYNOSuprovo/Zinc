@@ -101,7 +101,14 @@ pub const Headless = struct {
         refused: ?[]const []const u8 = null,
     };
 
-    fn line(h: *Headless, ev: Ev) !void {
+    fn line(h: *Headless, ev_in: Ev) !void {
+        // binary tool output must stay a JSON string (not an array of numbers)
+        var ar = std.heap.ArenaAllocator.init(h.gpa);
+        defer ar.deinit();
+        var ev = ev_in;
+        inline for (.{ "text", "name", "arguments", "summary", "preview" }) |f| if (@field(ev, f)) |v| {
+            @field(ev, f) = try text_mod.utf8Clean(ar.allocator(), v);
+        };
         const s = try std.json.Stringify.valueAlloc(h.gpa, ev, .{ .emit_null_optional_fields = false });
         defer h.gpa.free(s);
         try h.out.writeAll(s);
@@ -113,13 +120,14 @@ pub const Headless = struct {
     fn zinc(h: *Headless, z: []const u8) !void {
         // tool_start/tool_end already arrive verbatim; approvals are surfaced as errors
         // in headless mode (nobody can answer), which the caller turns into an exit code.
-        if (std.mem.indexOf(u8, z, "\"tool_approval\"") != null) {
+        // the event's own type, the first field: a tool argument that says "tool_approval" is not one
+        if (std.mem.startsWith(u8, z, "{\"type\":\"tool_approval\"")) {
             // unreachable in auto mode with can_ask=false (the loop refuses the call
             // itself); kept so a future askable sink surfaces it instead of hanging
             h.err_msg = "a tool call needs approval; headless mode cannot ask";
             return error.ToolApproval;
         }
-        const kind = if (std.mem.indexOf(u8, z, "\"tool_start\"") != null) "tool_call" else if (std.mem.indexOf(u8, z, "\"context_full\"") != null) "context_full" else "tool_result";
+        const kind = if (std.mem.startsWith(u8, z, "{\"type\":\"tool_start\"")) "tool_call" else if (std.mem.startsWith(u8, z, "{\"type\":\"context_full\"")) "context_full" else "tool_result";
         try h.out.writeAll("{\"type\":\"");
         try h.out.writeAll(kind);
         try h.out.writeAll("\",\"zinc\":");
@@ -287,8 +295,8 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
         }
         const oc: Outcome = if (deadline.expired(io)) .timeout else .error_reply;
         failed_oc = oc;
-        try x.stderr.print("zn chat: {s}{f}\n", .{ @errorName(e), text_mod.safe(if (hl.err_msg.len > 0) hl.err_msg else "") });
-        try x.stderr.flush();
+        x.stderr.print("zn chat: {s}{f}\n", .{ @errorName(e), text_mod.safe(if (hl.err_msg.len > 0) hl.err_msg else "") }) catch {};
+        x.stderr.flush() catch {};
         break :blk loop.Outcome{ .arena = .init(gpa) };
     };
     var o = outcome;
@@ -296,13 +304,15 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
     if (x.o.out_format == .text and !disp_ended) c.disp.end() catch {};
     const timed_out = deadline.expired(io);
     const oc: Outcome = failed_oc orelse if (timed_out) .timeout else if (o.truncated) .truncated else .ok;
-    // the reply joins the conversation (and the store, as a saved chat does)
-    try c.convo.add(.{ .role = .assistant, .content = o.content, .reasoning = o.reasoning });
-    try c.persist();
-    if (hl.refused.items.len > 0) try hl.noteRefused(x.stderr);
+    // the reply joins the conversation (and the store, as a saved chat does); a failed run adds none
+    if (failed_oc == null) {
+        try c.convo.add(.{ .role = .assistant, .content = o.content, .reasoning = o.reasoning });
+        try c.persist();
+    }
+    if (hl.refused.items.len > 0) hl.noteRefused(x.stderr) catch {}; // best effort: the answer below still goes out
     const usage = Usage{ .prompt = agent.last.prompt, .reused = agent.last.reused, .tokens = agent.last.tokens, .prefill_ns = agent.last.prefill_ns, .decode_ns = agent.last.decode_ns, .truncated = oc == .truncated };
     if (x.o.out_format != .text) {
-        try hl.finish(o.content, o.reasoning, usage, oc);
+        try hl.finish(try text_mod.utf8Clean(a, o.content), try text_mod.utf8Clean(a, o.reasoning), usage, oc);
     }
     return if (oc == .ok) 0 else 1;
 }
@@ -518,4 +528,21 @@ test "-p honours the saved tools switch and approval mode" {
     _ = (try api.handle(a, io, home, "PUT", "/zinc/settings", "{\"tools\":{\"mode\":\"manual\",\"enabled\":false}}", null, .{ .peer = .loopback, .keyed = true })).?;
     try std.testing.expect(!useSavedTools(io, home));
     try std.testing.expectEqual(tools_settings.Mode.manual, tools_settings.get().mode);
+}
+
+test "a tool argument that says tool_approval does not end a stream-json run; binary output stays a string" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var h: Headless = .{ .fmt = .stream_json, .out = &out.writer, .gpa = a };
+    defer h.refused.deinit(a);
+    try h.zinc("{\"type\":\"tool_start\",\"id\":\"1\",\"name\":\"x\",\"args\":{\"v\":\"tool_approval\"}}");
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"type\":\"tool_call\"") != null);
+    try std.testing.expectError(error.ToolApproval, h.zinc("{\"type\":\"tool_approval\",\"id\":\"1\"}"));
+    out.clearRetainingCapacity();
+    try h.sink().f(h.sink().ctx, .{ .content = "a\xffb\xe6\x97" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), std.mem.trim(u8, out.written(), "\n"), .{});
+    try std.testing.expectEqualStrings("a\u{fffd}b\u{fffd}\u{fffd}", v.object.get("text").?.string);
 }

@@ -49,6 +49,28 @@ pub fn safe(s: []const u8) Safe {
     return .{ .s = s };
 }
 
+/// `s` as valid UTF-8: invalid bytes become U+FFFD (a JSON string of binary tool output
+/// would else be written as an array of numbers). `s` itself when it is already valid.
+pub fn utf8Clean(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(s)) return s;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = @min(seqLen(s[i]), s.len - i);
+        if (n > 1 and n == seqLen(s[i]) and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+            try out.appendSlice(a, s[i..][0..n]);
+            i += n;
+        } else if (s[i] < 0x80) {
+            try out.append(a, s[i]);
+            i += 1;
+        } else {
+            try out.appendSlice(a, "\u{fffd}");
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
 /// Terminal columns for a codepoint: 0 for combining marks, 2 for wide East Asian and emoji.
 pub fn cpWidth(cp: u21) usize {
     if (cp < 0x20 or cp == 0x7f) return 0;
@@ -148,4 +170,13 @@ test "safe drops terminal controls and keeps UTF-8" {
     out.clearRetainingCapacity();
     try out.writer.print("{f}", .{safe("x\x1b]52;c;QUJD\x07y\r\x7f\xc2\x9b2Jz\x9b\xff\xe6\x97")});
     try std.testing.expectEqualStrings("x]52;c;QUJDy2Jz", out.written());
+}
+
+test "utf8Clean replaces invalid bytes and leaves valid text alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("héllo 日本", try utf8Clean(a, "héllo 日本"));
+    const got = try utf8Clean(a, "a\xffb\xe6\x97");
+    try std.testing.expectEqualStrings("a\u{fffd}b\u{fffd}\u{fffd}", got);
 }

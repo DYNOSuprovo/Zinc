@@ -159,7 +159,10 @@ pub const Agent = struct {
         try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id, .project_instructions = a.project_instructions }, stop_sink.sink());
         // stats from the last generation
         if (o.gens.len > 0) {
-            const g = o.gens[o.gens.len - 1];
+            // the last step that generated: a stop between steps adds an empty one after it
+            var gi = o.gens.len - 1;
+            while (gi > 0 and o.gens[gi].produced == 0) gi -= 1;
+            const g = o.gens[gi];
             a.last = .{ .prompt = g.prompt, .reused = g.reused, .tokens = g.produced, .prefill_ns = g.prompt_ns, .decode_ns = g.work_ns, .truncated = o.truncated };
         }
         return o;

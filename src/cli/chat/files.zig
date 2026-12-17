@@ -17,7 +17,11 @@ pub fn atWord(line: []const u8, cur: usize) ?struct { start: usize, word: []cons
 pub fn gitFiles(io: std.Io, a: std.mem.Allocator, dir: []const u8) ?[]u8 {
     const argv = [_][]const u8{ "git", "-C", dir, "ls-files" };
     const r = std.process.run(a, io, .{ .argv = &argv, .stdout_limit = .limited(16 << 20), .stderr_limit = .limited(1 << 16) }) catch return null;
-    if (!r.term.success() or r.stdout.len == 0) return null;
+    a.free(r.stderr);
+    if (!r.term.success() or r.stdout.len == 0) {
+        a.free(r.stdout);
+        return null;
+    }
     return r.stdout;
 }
 
@@ -95,4 +99,9 @@ test "approval answers parse y/n/always" {
     try std.testing.expectEqual(Answer.deny, parseAnswer("n"));
     try std.testing.expectEqual(Answer.deny, parseAnswer(""));
     try std.testing.expectEqual(Answer.deny, parseAnswer("\r"));
+}
+
+test "gitFiles outside a repository frees what git printed" {
+    // the testing allocator reports a leak of git's stderr or stdout
+    try std.testing.expect(gitFiles(std.testing.io, std.testing.allocator, "/") == null);
 }
