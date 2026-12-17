@@ -181,7 +181,7 @@ fn axpy(g: f32, x: []const f32, y: []f32) void {
 
 /// dx += for fwd given dy; the adapters' gradients.
 pub fn bwd(c: Ctx, d: Dims, at: *const Attn, n: usize, k: *Cache, dy: []const f32, dx: []f32) !void {
-    std.debug.assert(n <= 4096);
+    if (n > 4096) return error.WindowTooLong; // the stack buffer below
     const qd = d.nh * d.hd;
     const kvd = d.nkv * d.hd;
     const half = d.rot / 2;

@@ -77,6 +77,10 @@ pub const Reader = struct {
         const off = @sizeOf(Header) + i * r.buf.len;
         if (try r.file.readPositionalAll(r.io, r.buf, off) != r.buf.len) return error.BadData;
         decode(r.h, r.buf, w);
+        // a flipped bit must not index past the vocabulary or poison the loss
+        for (w.tok1) |t| if (t >= r.h.vocab) return error.BadData;
+        for (w.ids) |t| if (t >= r.h.vocab) return error.BadData;
+        for (w.lq) |x| if (std.math.isNan(x) or x == std.math.inf(f32)) return error.BadData;
     }
 };
 

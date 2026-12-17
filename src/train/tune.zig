@@ -86,6 +86,7 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     @memset(m, 0);
     @memset(v, 0);
     const ev = try data.heldList(ar.allocator(), nw, o.eval_windows);
+    if (ev.len == 0) return error.NoHeldOut; // one window: nothing to pick the best head by
     const order = try ar.allocator().alloc(u32, n_train);
     var j: usize = 0;
     for (0..nw) |i| if (!data.isHeld(nw, i)) {
@@ -100,8 +101,8 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     var best = before;
     var stale: usize = 0;
     if (out) |w| {
-        try w.print("mtp-tune: {d} windows of {d} ({d} held out), {d} values trained; held-out KL {d:.4}, top-1 agreement {d:.2}%\n", .{ nw, rd.h.n, held, net.theta.len, before.loss, 100 * before.agree });
-        try w.flush();
+        w.print("mtp-tune: {d} windows of {d} ({d} held out), {d} values trained; held-out KL {d:.4}, top-1 agreement {d:.2}%\n", .{ nw, rd.h.n, held, net.theta.len, before.loss, 100 * before.agree }) catch {};
+        w.flush() catch {}; // a failed progress line must not end the run
     }
     const b1: f32 = 0.9;
     const b2: f32 = 0.999;
@@ -141,14 +142,14 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
             } else stale += 1;
             if (out) |w| {
                 const nf: f64 = @floatFromInt(@max(tn, 1));
-                try w.print("step {d}/{d}: train KL {d:.4} top-1 {d:.2}% | held-out KL {d:.4} top-1 {d:.2}%{s} | lr {e:.2} |g| {d:.3}\n", .{ s + 1, o.steps, tl / nf, 100 * @as(f64, @floatFromInt(ta)) / nf, e.loss, 100 * e.agree, if (better) " (best)" else "", lr, gn });
-                try w.flush();
+                w.print("step {d}/{d}: train KL {d:.4} top-1 {d:.2}% | held-out KL {d:.4} top-1 {d:.2}%{s} | lr {e:.2} |g| {d:.3}\n", .{ s + 1, o.steps, tl / nf, 100 * @as(f64, @floatFromInt(ta)) / nf, e.loss, 100 * e.agree, if (better) " (best)" else "", lr, gn }) catch {};
+                w.flush() catch {}; // a failed progress line must not end the run
             }
             tl = 0;
             ta = 0;
             tn = 0;
             if (o.patience > 0 and stale >= o.patience) {
-                if (out) |w| try w.print("mtp-tune: no better held-out agreement in {d} evaluations: stopping\n", .{stale});
+                if (out) |w| w.print("mtp-tune: no better held-out agreement in {d} evaluations: stopping\n", .{stale}) catch {};
                 break;
             }
         }

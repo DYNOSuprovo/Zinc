@@ -142,7 +142,7 @@ pub const Net = struct {
         const hc = cf.hc_count;
         const W = H * hc;
         const eps = cf.rms_norm_eps;
-        if (n > cf.idx_budget) return error.WindowTooLong; // past it the indexer selects
+        if (n > cf.idx_budget or n > 4096) return error.WindowTooLong; // past it the indexer selects
         var f: Fwd = undefined;
         f.hid = hid;
         f.e = try c.alloc(n * H);
