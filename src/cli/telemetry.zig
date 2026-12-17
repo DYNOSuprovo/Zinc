@@ -59,8 +59,34 @@ pub fn state(io: std.Io, home: []const u8) State {
     return .{
         .on = wizard.loadDeviceConfig(io, home).telemetry == .on,
         .present = configPresent(io, home),
-        .hard_off = zo != null and std.mem.eql(u8, zo.?, "0"),
+        .hard_off = (zo != null and std.mem.eql(u8, zo.?, "0")) or offMarker(io, home),
     };
+}
+
+/// `zn telemetry off` leaves this file in the data dir: off holds even when config.json
+/// cannot be read or written, or is replaced by one that says "on" (a newer zn's).
+fn offMarker(io: std.Io, home: []const u8) bool {
+    var b: [640]u8 = undefined;
+    const p = markerPath(io, home, &b) orelse return false;
+    _ = std.Io.Dir.cwd().statFile(io, p, .{}) catch return false;
+    return true;
+}
+
+fn markerPath(io: std.Io, home: []const u8, b: []u8) ?[]const u8 {
+    return std.fmt.bufPrint(b, "{s}/{s}/telemetry.off", .{ home, config.dataDirName(io, home) }) catch null;
+}
+
+fn setMarker(io: std.Io, home: []const u8) !void {
+    var b: [640]u8 = undefined;
+    const p = markerPath(io, home, &b) orelse return error.BadPath;
+    if (std.fs.path.dirname(p)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = "off\n", .flags = .{ .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600) } });
+}
+
+fn clearMarker(io: std.Io, home: []const u8) !void {
+    var b: [640]u8 = undefined;
+    const p = markerPath(io, home, &b) orelse return error.BadPath;
+    std.Io.Dir.cwd().deleteFile(io, p) catch |e| if (e != error.FileNotFound) return e;
 }
 
 fn configPresent(io: std.Io, home: []const u8) bool {
@@ -1236,6 +1262,11 @@ pub fn run(io: std.Io, a: std.mem.Allocator, home: []const u8, args: []const []c
         }
         var cfg = wizard.loadDeviceConfig(io, home);
         cfg.telemetry = .on;
+        clearMarker(io, home) catch {
+            try out.print("zn telemetry: could not remove the off marker in the data directory; still off\n", .{});
+            try out.flush();
+            return 1;
+        };
         _ = installId(io, a, home) catch {};
         wizard.saveDeviceConfig(io, home, cfg) catch |e| {
             var mb: [1024]u8 = undefined;
@@ -1250,22 +1281,25 @@ pub fn run(io: std.Io, a: std.mem.Allocator, home: []const u8, args: []const []c
     if (std.mem.eql(u8, sub, "off")) {
         var cfg = wizard.loadDeviceConfig(io, home);
         cfg.telemetry = .off;
-        // a config we cannot read already means off (nothing reads telemetry from it): say so, fail not
+        // the marker always: off must last past a config that cannot be written or is replaced
+        const marked = if (setMarker(io, home)) |_| true else |_| false;
+        var stored = true;
         wizard.saveDeviceConfig(io, home, cfg) catch |e| switch (e) {
-            error.BadConfig, error.NewerConfig => {
-                try out.print("zn telemetry: off (nothing is collected or sent; config.json is unreadable here, so it was left as it is)\n", .{});
-                try out.flush();
-                return 0;
-            },
+            error.BadConfig, error.NewerConfig => stored = false,
             else => return e,
         };
+        if (!marked and !stored) {
+            try out.print("zn telemetry: could not store off anywhere (config.json is unreadable and the marker file cannot be written): telemetry may come back on\n", .{});
+            try out.flush();
+            return 1;
+        }
         try out.print("zn telemetry: off (nothing is collected or sent)\n", .{});
         try out.flush();
         return 0;
     }
     if (std.mem.eql(u8, sub, "status")) {
         const st = state(io, home);
-        const where = if (!st.present) "no config yet (run `zn setup`)" else if (st.hard_off) "hard off (ZINC_TELEMETRY=0)" else "config";
+        const where = if (!st.present) "no config yet (run `zn setup`)" else if (st.hard_off) "hard off (ZINC_TELEMETRY=0, or the telemetry.off file in the data directory; `zn telemetry on` removes it)" else "config";
         try out.print("zn telemetry: {s} ({s})\n", .{ if (st.active()) "on" else "off", where });
         try out.print("  endpoint: {s}\n", .{endpoint()});
         if (endpointRefused()) try out.print("  note: ZINC_TELEMETRY_URL refused (only https, or http to loopback); using the default\n", .{});
@@ -1477,6 +1511,36 @@ test "telemetry: HOME=/ keeps no path components" {
     const out = try scrub(testing.allocator, "open /srv/customer-x/model.q4x failed", "/", "u", "//.zinc");
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "customer-x") == null);
+}
+
+test "telemetry: off leaves a marker that wins over a config saying on; on removes it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hb: [512]u8 = undefined;
+    const home = try telemetryHome(io, testing.allocator, &tmp, &hb, "{\"version\": 99, \"telemetry\": \"on\"}");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expect(!offMarker(io, home));
+    // a newer-version config cannot be saved: off still succeeds, through the marker
+    try testing.expectEqual(@as(u8, 0), try run(io, testing.allocator, home, &.{"off"}, &out.writer));
+    try testing.expect(offMarker(io, home) and state(io, home).hard_off);
+    // the config says on (fixed by hand, or its version understood after an upgrade): still off
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 2, \"telemetry\": \"on\"}" });
+    try testing.expect(state(io, home).on and state(io, home).hard_off);
+    try clearMarker(io, home);
+    try testing.expect(!offMarker(io, home));
+    // both stores impossible (config unreadable, data dir not writable for the marker): non-zero, says so
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{,}" });
+    try tmp.dir.deleteTree(io, ".zinc/telemetry");
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/telemetry.off", .data = "" });
+        try tmp.dir.deleteFile(io, ".zinc/telemetry.off");
+        try tmp.dir.createDirPath(io, ".zinc/telemetry.off"); // a directory where the file would go: the write fails
+        out.clearRetainingCapacity();
+        try testing.expectEqual(@as(u8, 1), try run(io, testing.allocator, home, &.{"off"}, &out.writer));
+        try testing.expect(std.mem.indexOf(u8, out.written(), "may come back on") != null);
+    }
 }
 
 test "telemetry: setup answers" {
