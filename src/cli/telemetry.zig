@@ -98,7 +98,7 @@ pub fn endpointRefused() bool {
 }
 
 pub fn homeOf() []const u8 {
-    return env("HOME") orelse "/tmp";
+    return config.homeDir();
 }
 
 pub fn dataDir(io: std.Io, home: []const u8, buf: []u8) ?[]const u8 {
@@ -400,7 +400,7 @@ pub fn scrubHost(alloc: std.mem.Allocator, text: []const u8, home: []const u8, u
                 }
                 continue;
             }
-            if (home.len > 0 and std.mem.startsWith(u8, text[i..], home)) {
+            if (home.len > 1 and std.mem.startsWith(u8, text[i..], home) and (i + home.len == text.len or text[i + home.len] == '/' or home[home.len - 1] == '/')) {
                 i += home.len;
                 try emit(&out, alloc, home_mark);
                 continue;
@@ -809,8 +809,11 @@ fn isZincSource(path: []const u8) bool {
 /// Build one report and write it to the outbox; returns the path, or null when off/absent.
 /// `a` may be a fixed buffer allocator (the panic path uses stacks, not the heap).
 pub fn capture(io: std.Io, a: std.mem.Allocator, home: []const u8, kind: []const u8, command: []const u8, error_name: []const u8, message: []const u8, stack: []const []const u8) ?[]const u8 {
-    const st = state(io, home);
-    if (!st.active()) return null;
+    if (!state(io, home).active()) return null;
+    return captureNow(io, a, home, kind, command, error_name, message, stack);
+}
+
+fn captureNow(io: std.Io, a: std.mem.Allocator, home: []const u8, kind: []const u8, command: []const u8, error_name: []const u8, message: []const u8, stack: []const []const u8) ?[]const u8 {
     var dirb: [640]u8 = undefined;
     const data = dataDir(io, home, &dirb) orelse return null;
     const raw_log = ringText(a) catch return null;
@@ -1361,6 +1364,9 @@ var panic_home_buf: [512]u8 = undefined;
 var panic_home_len: usize = 0;
 var panic_cmd_buf: [64]u8 = undefined;
 var panic_cmd_len: usize = 0;
+/// The panic path's heap: a full log ring (32 KiB) is held raw, scrubbed and in the body, and a
+/// fixed buffer never reclaims; 80 KiB failed silently with a ring of about 24 KiB.
+const crash_heap = 256 << 10;
 var panic_in_handler: std.atomic.Value(bool) = .init(false);
 
 /// From main, early: remembers home + command name for the panic handler, and starts the
@@ -1387,7 +1393,7 @@ pub fn onCrash(msg: []const u8, addr: ?usize) void {
     if (panic_home_len == 0) return;
     const home = panic_home_buf[0..panic_home_len];
     const command = if (panic_cmd_len > 0) panic_cmd_buf[0..panic_cmd_len] else "zn";
-    var heap_buf: [80 << 10]u8 align(8) = undefined;
+    var heap_buf: [crash_heap]u8 align(8) = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&heap_buf);
     const fa = fba.allocator();
     var threaded: std.Io.Threaded = .init(fa, .{});
@@ -1434,6 +1440,28 @@ test "telemetry: off by default and hard-off env wins" {
     var fb: [512]u8 = undefined;
     try testing.expect(std.mem.startsWith(u8, try wizard.formatConfig(&fb, cfg), "{\n  \"version\": 2"));
     try testing.expect(std.mem.indexOf(u8, try wizard.formatConfig(&fb, cfg), "\"telemetry\": \"on\"") != null);
+}
+
+test "telemetry: a panic report fits a full log ring in the crash heap" {
+    ringReset();
+    defer ringReset();
+    var line: [160]u8 = undefined;
+    @memset(&line, 'x');
+    for (0..keep_lines) |_| ringFeed(line[0..159] ++ "\n");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var hb: [512]u8 = undefined;
+    const io = testing.io;
+    const home = try telemetryHome(io, testing.allocator, &tmp, &hb, "{\"version\": 2, \"telemetry\": \"on\"}");
+    var heap: [crash_heap]u8 align(8) = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&heap);
+    try testing.expect(captureNow(io, fba.allocator(), home, "panic", "serve", "Panic", "m", &.{}) != null);
+}
+
+test "telemetry: HOME=/ keeps no path components" {
+    const out = try scrub(testing.allocator, "open /srv/customer-x/model.q4x failed", "/", "u", "//.zinc");
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "customer-x") == null);
 }
 
 test "telemetry: setup answers" {
