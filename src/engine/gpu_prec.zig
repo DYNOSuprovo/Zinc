@@ -33,6 +33,14 @@ pub fn of(model: *const Model, m: Mat) Prec {
     return .q8;
 }
 
+/// The classes `of` serves in bf16 / per-32 int8: the env's lists, else `default` / the default.
+pub fn exactList(default: []const u8) []const u8 {
+    return env("ZINC_GPU_EXACT", default);
+}
+pub fn fineList() []const u8 {
+    return env("ZINC_GPU_FINE", default_fine);
+}
+
 /// log2 of the fine group: ZINC_GPU_FINE_GROUP=16|32|64, default 32.
 pub fn fineGl() u8 {
     const v = std.mem.span(libc.getenv("ZINC_GPU_FINE_GROUP") orelse return 5);
