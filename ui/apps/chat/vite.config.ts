@@ -51,7 +51,15 @@ export default defineConfig({
 	server: {
 		fs: { allow: [searchForWorkspaceRoot(process.cwd())] },
 		proxy: Object.fromEntries(
-			['/zinc', '/v1', '/props', '/health'].map((p) => [p, { changeOrigin: true, target: zn }])
+			['/zinc', '/v1', '/props', '/health'].map((p) => [
+				p,
+				{
+					changeOrigin: true,
+					// changeOrigin rewrites Host only; the server wants an Origin on its own port, so send none
+					configure: (proxy) => proxy.on('proxyReq', (req) => req.removeHeader('origin')),
+					target: zn
+				}
+			])
 		)
 	}
 });

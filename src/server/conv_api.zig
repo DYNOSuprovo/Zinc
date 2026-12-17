@@ -48,7 +48,10 @@ pub fn handle(a: std.mem.Allocator, store: *cs.Store, method: []const u8, target
         const ids = cio.import(a, store, body) catch |e| return try switch (e) {
             error.InvalidImport => fail(a, "400 Bad Request", "not a conversation export (ours or the llama.cpp UI's)"),
             error.TooManyConversations => fail(a, "400 Bad Request", "too many conversations in one import (the most is 1000)"),
-            else => fail(a, "500 Internal Server Error", @errorName(e)),
+            else => blk: {
+                std.debug.print("zn serve: import: {s}\n", .{@errorName(e)});
+                break :blk fail(a, "500 Internal Server Error", "the import failed (see the server log); nothing was kept");
+            },
         };
         return try json(a, "200 OK", .{ .id = ids[0], .ids = ids });
     }

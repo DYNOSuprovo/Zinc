@@ -87,8 +87,14 @@ pub fn parse(a: std.mem.Allocator, api: chat.Api, root: Obj) !Opt {
         var e: Entry = .{ .on = true, .domains = .{ .allowed = try list(a, src.get("allowed_domains")), .blocked = try list(a, src.get("blocked_domains")) } };
         if (e.domains.allowed.len > 0 and e.domains.blocked.len > 0) return error.BadDomains;
         if (t.object.get("max_uses")) |m| if (m != .null) {
-            if (m != .integer or m.integer < 0) return error.BadMaxUses; // a dropped cap would mean unlimited
-            e.max_uses = @intCast(m.integer);
+            // an integral float (8.0) is 8; anything else would be dropped, meaning unlimited
+            const n: i64 = switch (m) {
+                .integer => |i| i,
+                .float => |f| if (f >= 0 and f < 1e15 and f == @floor(f)) @intFromFloat(f) else return error.BadMaxUses,
+                else => return error.BadMaxUses,
+            };
+            if (n < 0) return error.BadMaxUses;
+            e.max_uses = @intCast(n);
         };
         if (kind == .search) o.search = e else o.fetch = e;
         if (api == .responses and kind == .search) {
@@ -104,8 +110,12 @@ const Wrap = struct { inner: *const tools.tool.Tool, entry: *Entry };
 
 fn call(t: *const tools.tool.Tool, c: *tools.tool.Ctx, args: Obj) anyerror!tools.tool.Result {
     const w: *Wrap = @ptrCast(@alignCast(t.ctx.?));
-    if (w.entry.max_uses) |m| if (w.entry.used >= m) return .{ .ok = false, .text = try std.fmt.allocPrint(c.arena, "error: max_uses_exceeded (at most {d} this turn)", .{m}), .summary = "max_uses_exceeded" };
-    w.entry.used += 1;
+    // atomic: parallel calls (a harness round) must not pass the cap together; a refused one rolls back
+    const prev = @atomicRmw(usize, &w.entry.used, .Add, 1, .monotonic);
+    if (w.entry.max_uses) |m| if (prev >= m) {
+        _ = @atomicRmw(usize, &w.entry.used, .Sub, 1, .monotonic);
+        return .{ .ok = false, .text = try std.fmt.allocPrint(c.arena, "error: max_uses_exceeded (at most {d} this turn)", .{m}), .summary = "max_uses_exceeded" };
+    };
     if (!w.entry.domains.empty()) c.domains = &w.entry.domains;
     return w.inner.call(w.inner, c, args);
 }
@@ -120,7 +130,6 @@ pub fn registry(a: std.mem.Allocator, from: *const tools.tool.Registry, opt: *Op
             var t = inner.*;
             t.ctx = w;
             t.call = call;
-            t.serial = true; // the use counter is not atomic: parallel calls would overshoot max_uses
             try reg.add(t);
         }
     };
@@ -167,8 +176,10 @@ test "server-tool entries: kinds, limits, domains, refusals" {
     const mo = try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"memory_20250818\",\"name\":\"memory\"}]}");
     try std.testing.expect(!mo.any() and !mo.refused);
     // a cap that is not a non-negative integer is a 400, not unlimited
-    for ([_][]const u8{ "8.0", "\"8\"", "true", "-1" }) |bad|
+    for ([_][]const u8{ "8.5", "\"8\"", "true", "-1", "-2.0" }) |bad|
         try std.testing.expectError(error.BadMaxUses, P.of(a, .anthropic, try std.fmt.allocPrint(a, "{{\"tools\":[{{\"type\":\"web_search_20250305\",\"max_uses\":{s}}}]}}", .{bad})));
+    const ok8 = try P.of(a, .anthropic, "{\"tools\":[{\"type\":\"web_search_20250305\",\"max_uses\":8.0}]}");
+    try std.testing.expectEqual(@as(?usize, 8), ok8.search.max_uses);
     // Responses: search and fetch share one count
     var rs = try P.of(a, .responses, "{\"tools\":[{\"type\":\"web_search\",\"max_uses\":1}]}");
     const Fake = struct {
@@ -182,7 +193,7 @@ test "server-tool entries: kinds, limits, domains, refusals" {
     var ctx: tools.tool.Ctx = undefined;
     const w = reg.find("web_search").?;
     const f2 = reg.find("fetch_url").?;
-    try std.testing.expect(w.serial and f2.serial);
+    try std.testing.expect(!w.serial and !f2.serial); // stay parallel: the count is atomic
     try std.testing.expect((try w.call(w, &ctx, .empty)).ok);
     ctx.arena = a;
     try std.testing.expect(!(try f2.call(f2, &ctx, .empty)).ok);

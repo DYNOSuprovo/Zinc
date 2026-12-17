@@ -22,7 +22,8 @@ parallel against this file; change it only together.
 - Keyless peers still get the Host/Origin check (a DNS-rebinding guard): `localhost`,
   `127.0.0.1`, `[::1]`, this machine's Tailscale address, and for Tailscale peers this machine's
   MagicDNS name (`box` or `box.tailnet.ts.net`, asked of tailscaled's LocalAPI once at start;
-  without it, the address only).
+  without it, the address only). A loopback Origin must also carry the Host's port (another
+  local page, e.g. a dev server on :3000, is refused); the dev UI's proxy sends no Origin.
 - Except `PUT /zinc/mcp` (it names commands zn runs) and `POST /zinc/admin/restart`: these need
   the key from every peer, loopback and Tailscale included (owner decision 2026-12-07): 401
   without it; with no key set, 403 `{"error":{"type":"no_api_key",...}}` saying how to set one.

@@ -3377,8 +3377,8 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     if (serveFileDownload(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd, .{ .root = doc }) catch |err| {
         if (api) |route| reportChatFailure(fd, route, err, false, frontFit()) else {
-            var eb: [160]u8 = undefined;
-            sendHttp(fd, "500 Internal Server Error", "application/json", std.fmt.bufPrint(&eb, "{{\"error\":{{\"type\":\"server_error\",\"message\":\"{s}\"}}}}", .{@errorName(err)}) catch "{\"error\":{\"type\":\"server_error\"}}");
+            std.debug.print("zn serve: {s}\n", .{@errorName(err)});
+            sendHttp(fd, "500 Internal Server Error", "application/json", "{\"error\":{\"type\":\"server_error\",\"message\":\"internal error: the request failed (see the server log)\"}}");
         }
         return;
     };

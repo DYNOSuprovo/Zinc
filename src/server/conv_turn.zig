@@ -433,7 +433,7 @@ fn writeUser(j: *std.json.Stringify, a: std.mem.Allocator, m: Value, store: ?*co
             if (info != null) {
                 const st = store.?;
                 const data = try st.read(a, id);
-                if (conv.len > 0) st.writeWorkspaceIfMissing(a, conv, name, data) catch {};
+                if (conv.len > 0) st.writeWorkspaceIfNew(a, conv, id, name, data) catch {};
                 const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(data.len));
                 _ = std.base64.standard.Encoder.encode(b64, data);
                 const url = try std.mem.concat(a, u8, &.{ "data:", mediaType(name), ";base64,", b64 });

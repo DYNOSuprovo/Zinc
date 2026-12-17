@@ -118,10 +118,13 @@ pub const Store = struct {
         try f.writeStreamingAll(s.io, data);
     }
 
-    /// Write `data` only when the workspace file is absent: an edit by the agent survives.
-    pub fn writeWorkspaceIfMissing(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8, data: []const u8) !void {
-        if (s.workspaceSig(a, conv, rel)) |_| return else |_| {}
+    /// Copy upload `id` to the workspace as `rel` when it was never copied under this id or the
+    /// file is gone, and record its signature: an edit by the agent survives a re-render, and a
+    /// re-upload under the same name (new id) replaces the old file.
+    pub fn writeWorkspaceIfNew(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8, rel: []const u8, data: []const u8) !void {
+        if (s.recordedSig(a, conv, id) != null and !std.meta.isError(s.workspaceSig(a, conv, rel))) return;
         try s.writeWorkspace(a, conv, rel, data);
+        s.recordSig(a, conv, id, rel) catch {};
     }
 
     /// Identity of the workspace copy `attachBlock` wrote: size+mtime+ctime+inode,
@@ -219,9 +222,11 @@ pub const Store = struct {
             .archive => {
                 const stem = try cleanName(a, stemOf(f.name));
                 const mark = try s.markPath(a, conv, id);
-                if (cwd().access(s.io, mark, .{})) |_| {
+                // the marker lives outside the workspace: the folder must still be there too
+                const dir_here = if (cwd().access(s.io, try std.fs.path.join(a, &.{ try s.workspacePath(a, conv), stem }), .{})) |_| true else |_| false;
+                if (dir_here and (if (cwd().access(s.io, mark, .{})) |_| true else |_| false)) {
                     return std.fmt.allocPrint(a, "\n\n[Attached archive {s}, in the workspace as {s}/]", .{ f.name, stem });
-                } else |_| {}
+                }
                 const names = try s.unpack(a, conv, stem, f.name, try s.read(a, id));
                 var b: std.ArrayList(u8) = .empty;
                 try b.print(a, "\n\n[Attached archive {s}, unpacked into the workspace as {s}/ ({d} files):", .{ f.name, stem, names.len });
@@ -233,7 +238,7 @@ pub const Store = struct {
                 return b.items;
             },
             .image => {
-                if (std.meta.isError(s.workspaceSig(a, conv, f.name))) try s.writeWorkspace(a, conv, f.name, try s.read(a, id));
+                try s.writeWorkspaceIfNew(a, conv, id, f.name, try s.read(a, id));
                 return std.fmt.allocPrint(a, "\n\n[Attached image {s}, in the workspace]", .{f.name});
             },
             .document, .code => {

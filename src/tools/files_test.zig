@@ -129,4 +129,13 @@ test "attachBlock again keeps the agent's edit, rewrites only a missing copy" {
     const again = try s.attachBlock(a, null, "c1", z.id);
     try testing.expect(std.mem.indexOf(u8, again, "pack/") != null);
     try testing.expectEqualStrings("mine", try s.readWorkspace(a, "c1", "pack/a.txt", 100));
+    // the unpacked folder removed: unpacked again; a same-name image under a new id replaces the file
+    try tmp.dir.deleteTree(testing.io, "workspaces/c1/pack");
+    _ = try s.attachBlock(a, null, "c1", z.id);
+    try testing.expectEqualStrings("hello\n", try s.readWorkspace(a, "c1", "pack/a.txt", 100));
+    const img1 = try s.save(a, "p.png", "one");
+    const img2 = try s.save(a, "p.png", "two");
+    _ = try s.attachBlock(a, null, "c1", img1.id);
+    _ = try s.attachBlock(a, null, "c1", img2.id);
+    try testing.expectEqualStrings("two", try s.readWorkspace(a, "c1", "p.png", 100));
 }
