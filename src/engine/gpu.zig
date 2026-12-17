@@ -557,7 +557,7 @@ pub const Gpu = struct {
 
     fn ktInit(self: *Gpu) void {
         const off = if (libc.getenv("ZINC_TUNE")) |v| ktune.disabled(std.mem.span(v)) else false;
-        self.kt_off = off or hal.metal or B.info() == null or libc.getenv("HOME") == null;
+        self.kt_off = off or hal.metal or B.info() == null or std.mem.eql(u8, @import("../config.zig").homeDir(), "/nonexistent-home"); // no home at all: no cache
         if (@import("builtin").is_test) self.kt_off = true; // (the GPU test opts in explicitly)
         self.kt_deadline = now() + ktune.budget_ms * std.time.ns_per_ms;
         if (self.kt_off) return;

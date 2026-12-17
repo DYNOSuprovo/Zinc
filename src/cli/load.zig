@@ -218,7 +218,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
 /// else ~/.zinc/models/experts.q4x when it exists.
 pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
     if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
-    const home = std.mem.span(libc.getenv("HOME") orelse return null);
+    const home = config.homeDir();
     const p = std.fmt.allocPrint(arena, "{s}/{s}/models/experts.q4x", .{ home, config.dataDirName(io, home) }) catch return null;
     std.Io.Dir.cwd().access(io, p, .{}) catch return null;
     return p;
