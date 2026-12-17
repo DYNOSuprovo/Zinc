@@ -152,3 +152,42 @@ test "warm: populate faults the pages in and reports done" {
     try testing.expectEqual(@as(u64, map.len), warm.done_bytes.load(.acquire));
     try testing.expectEqualSlices(u8, tiny.model, map);
 }
+
+var cancel_flag: std.atomic.Value(bool) = .init(false);
+var chunks_seen: usize = 0;
+
+fn cancelAfterTwo() void {
+    chunks_seen += 1;
+    if (chunks_seen == 2) cancel_flag.store(true, .release);
+}
+
+test "warm: a set cancel flag ends swapIn at the next chunk" {
+    try linuxOnly();
+    const a = testing.allocator;
+    warm.reset(); // (an earlier test's stop())
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try a.alloc(u8, 3 << 20);
+    defer a.free(data);
+    @memset(data, 5);
+    const path = try tmpFile(a, &tmp, "c.bin", data);
+    defer a.free(path);
+    var ck = model_zig.Checkpoint.init(a);
+    defer ck.deinit();
+    const map = try ck.mapFile(testing.io, path);
+    const kc, const kt = .{ warm.chunk, warm.threads };
+    defer {
+        warm.chunk = kc;
+        warm.threads = kt;
+        warm.after_chunk = null;
+        warm.cancel = null;
+    }
+    warm.chunk = 64 << 10;
+    warm.threads = 1;
+    chunks_seen = 0;
+    cancel_flag.store(false, .release);
+    warm.cancel = &cancel_flag;
+    warm.after_chunk = cancelAfterTwo;
+    try testing.expect(!warm.swapIn(map));
+    try testing.expectEqual(@as(usize, 2), chunks_seen);
+}

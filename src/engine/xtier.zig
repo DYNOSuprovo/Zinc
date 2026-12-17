@@ -306,7 +306,7 @@ pub const Tiers = struct {
         var room: ?isize = null; // experts the mapping limit allows, counted once a round
         var swaps: usize = cap_swaps;
         for (order[nh..nc]) |i| {
-            if (moved >= max_move or held >= t.max_hot or os.monoNs() >= until) break;
+            if (moved >= max_move or held >= t.max_hot or os.monoNs() >= until or warm.cancelled()) break;
             const need = t.expert_bytes[i];
             const full = t.resident.load(.acquire) + need > budget;
             if (full and (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst))) return;

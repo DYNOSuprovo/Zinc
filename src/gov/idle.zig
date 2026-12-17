@@ -75,6 +75,7 @@ pub const Idle = struct {
         for (i.caches, 0..) |c, k| c.setWays(if (k < max_caches) i.saved_ways[k] else ways);
         if (xadapt.active) |a| a.restore();
         if (xtier.current != null) {
+            warm.cancel = &i.cancel; // join() ends the copy at its next chunk
             _ = warm.moving.fetchAdd(1, .acq_rel); // the request may start a prefill first
             i.filler = std.Thread.spawn(.{}, refill, .{ i, i.budget }) catch blk: {
                 _ = warm.moving.fetchSub(1, .acq_rel);
@@ -94,6 +95,7 @@ pub const Idle = struct {
 
     pub fn deinit(i: *Idle) void {
         i.join();
+        if (warm.cancel == &i.cancel) warm.cancel = null;
     }
 
     fn refill(i: *Idle, budget: u64) void {

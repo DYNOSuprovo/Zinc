@@ -294,3 +294,23 @@ test "idle: wake restores the ladder's PLE ways and the current VRAM cap, not th
     try t.expectEqual(@as(u64, 2 << 30), a.ceiling.load(.monotonic)); // the new cap
     idle.deinit();
 }
+
+test "governor: the trunk retry waits while the server is paused" {
+    const Idle = @import("idle.zig").Idle;
+    var idle: Idle = .{};
+    defer idle.deinit();
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent", .idle = &idle });
+    defer g.deinit();
+    const S = struct {
+        var calls: u32 = 0;
+        fn run() bool {
+            calls += 1;
+            return true;
+        }
+    };
+    try t.expectEqual(gov.PauseResult.paused, g.pause(50));
+    try t.expect(!g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 0), S.calls);
+    idle.state.store(.active, .release); // resumed
+    try t.expect(g.trunkTick(S.run));
+}

@@ -113,6 +113,7 @@ test "expert tiers: hottest resident, none, all; tokens equal the file-mapped ru
         if (i == 6) {
             idle.wake();
             try testing.expect(warm.pinUnsafe()); // from wake until the refill is done
+            while (warm.moving.load(.acquire) > 0) std.Thread.yield() catch {}; // the refill ends (deinit would cancel it)
             idle.deinit(); // the experts are back
             try testing.expect(!warm.pinUnsafe());
             try testing.expectEqual(total, t.resident.load(.acquire));

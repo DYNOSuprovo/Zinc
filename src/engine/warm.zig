@@ -30,6 +30,13 @@ var t_start: u64 = 0;
 /// Chunk size, and a test hook run after each chunk.
 pub var chunk: usize = 64 << 20;
 pub var after_chunk: ?*const fn () void = null;
+/// Set while a refill runs (gov/idle.zig): a set flag ends swapIn and the tier's rounds
+/// early, so a pause or shutdown never waits out a copy of the whole budget.
+pub var cancel: ?*const std.atomic.Value(bool) = null;
+
+pub fn cancelled() bool {
+    return if (cancel) |c| c.load(.acquire) else false;
+}
 
 /// Warm `bytes` later (start) as `m`. Until then, budgets leave room for it (pending).
 pub fn plan(bytes: []const u8, m: Mode) void {
@@ -152,7 +159,7 @@ pub fn swapIn(bytes: []const u8) bool {
     for (ts[0..@min(threads, ts.len) -| 1]) |*t| t.* = std.Thread.spawn(.{}, Swap.run, .{&s}) catch null;
     s.run();
     for (ts) |t| if (t) |th| th.join();
-    return !s.failed.load(.acquire);
+    return !s.failed.load(.acquire) and !cancelled();
 }
 
 /// Threads swapIn uses (tests: 1, so the chunk hook sees every chunk in order).
@@ -164,7 +171,7 @@ const Swap = struct {
     failed: std.atomic.Value(bool) = .init(false),
 
     fn run(s: *Swap) void {
-        while (!stopping.load(.acquire) and !s.failed.load(.acquire)) {
+        while (!stopping.load(.acquire) and !cancelled() and !s.failed.load(.acquire)) {
             var at = s.cursor.load(.acquire);
             const end = while (at < s.hi) {
                 const e = chunkEnd(at, s.hi);
@@ -239,6 +246,7 @@ fn charge(bytes: []const u8) bool {
 /// Back to idle (tests).
 pub fn reset() void {
     stop();
+    stopping.store(false, .release);
     phase.store(.idle, .release);
     done_bytes.store(0, .release);
     total_bytes = 0;

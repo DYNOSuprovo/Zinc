@@ -240,6 +240,7 @@ pub const Governor = struct {
     /// The trunk retry: only with the gate held (no request running); a request
     /// blocks on the gate rather than stepping onto matrices mid-upload.
     pub fn trunkTick(g: *Governor, r: *const fn () bool) bool {
+        if (g.o.idle) |i| if (i.state.load(.acquire) == .paused) return false; // pause freed that VRAM on purpose
         if (!g.tryGate()) return false;
         defer g.gate.store(0, .release);
         return r();
