@@ -123,7 +123,7 @@ pub const Headliner = struct {
         if (t.len == 0) return;
         if (std.mem.startsWith(u8, t, "```") or std.mem.startsWith(u8, t, "~~~")) {
             // a fence line, not an inline ```x```
-            if (std.mem.indexOfAny(u8, t[3..], "`~") == null) h.fence = !h.fence;
+            if (std.mem.indexOfAny(u8, std.mem.trimStart(u8, t, &.{t[0]}), "`~") == null) h.fence = !h.fence; // ```` too
             return;
         }
         if (h.fence or t.len < 12) return;
@@ -272,4 +272,19 @@ test "feed reports a change once" {
     try std.testing.expect(!h.feed("Okay"));
     try std.testing.expect(h.feed(", so let me check the plan for the story.\n"));
     try std.testing.expect(!h.feed("```\n"));
+}
+
+test "four-backtick and tilde fences toggle fence mode; an inline fence does not" {
+    for ([_][]const u8{ "````", "~~~~", "````zig", "~~~~~" }) |f| {
+        var h: Headliner = .{};
+        _ = h.feed(f);
+        _ = h.feed("\nlet x = 1; let y = 2; let z = 3;\n");
+        _ = h.feed(f);
+        _ = h.feed("\n");
+        try std.testing.expectEqualStrings("", h.current());
+    }
+    var h: Headliner = .{};
+    _ = h.feed("```x```\n");
+    _ = h.feed("I should consider every single one of the many possible ways this ends.\n");
+    try std.testing.expect(h.current().len > 0);
 }
