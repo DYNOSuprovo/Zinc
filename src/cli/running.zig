@@ -107,14 +107,12 @@ pub fn ensureKey(io: std.Io, a: std.mem.Allocator, data: []const u8) !?[]const u
     io.random(&rnd);
     const p = try std.fmt.allocPrint(a, "{s}/serve.env", .{data});
     const old = readFile(io, a, data, "serve.env");
+    if (old.len >= 1 << 16) return error.EnvFileTooBig; // readFile cut it: writing back would drop the rest
     const sep = if (old.len > 0 and old[old.len - 1] != '\n') "\n" else "";
     const text = try std.fmt.allocPrint(a, "{s}{s}ZINC_API_KEY={x}\n", .{ old, sep, rnd });
     std.Io.Dir.cwd().createDirPath(io, data) catch {};
-    const win = @import("builtin").os.tag == .windows;
-    const f = try std.Io.Dir.cwd().createFile(io, p, .{ .permissions = if (win) .default_file else .fromMode(0o600) });
-    defer f.close(io);
-    if (!win) _ = libc.fchmod(f.handle, 0o600); // Windows: %LOCALAPPDATA% is the user's own
-    try f.writeStreamingAll(io, text);
+    // a rename of a complete file: a failed write must not leave the other lines gone
+    try @import("../server/settings_api.zig").writeAtomic(a, io, p, text);
     return p;
 }
 
@@ -155,9 +153,15 @@ pub fn alive(pid: libc.pid_t) bool {
     return isServe(buf[0..@intCast(n)]);
 }
 
-/// A command line (NUL-separated) with `serve` as a whole argument after the program.
+/// A command line (NUL-separated) of `zn serve`: the program is zn (or zinc) and its
+/// first argument is `serve`, so a reused pid of `ollama serve` or `npx serve` is not ours.
 pub fn isServe(cmdline: []const u8) bool {
-    return std.mem.indexOf(u8, cmdline, "\x00serve\x00") != null;
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    const prog = it.next() orelse return false;
+    const sub = it.next() orelse return false;
+    if (it.peek() == null) return false; // `serve` must be a whole NUL-ended argument
+    const base = prog[(std.mem.lastIndexOfScalar(u8, prog, '/') orelse std.math.maxInt(usize)) +% 1 ..];
+    return std.mem.eql(u8, sub, "serve") and (std.mem.eql(u8, base, "zn") or std.mem.eql(u8, base, "zinc"));
 }
 
 pub const PidState = union(enum) { none, stale: libc.pid_t, live: libc.pid_t };
@@ -223,6 +227,9 @@ test "setup stores a key once, kept with the file's other lines" {
 test "only `zn serve` counts as the server (a reused pid is left alone)" {
     try std.testing.expect(isServe("zn\x00serve\x00"));
     try std.testing.expect(isServe("/usr/bin/zn\x00serve\x00--port\x009000\x00"));
+    try std.testing.expect(!isServe("ollama\x00serve\x00"));
+    try std.testing.expect(!isServe("/usr/bin/npx\x00serve\x00"));
+    try std.testing.expect(!isServe("zn\x00chat\x00serve\x00"));
     try std.testing.expect(!isServe("python3\x00server.py\x00"));
     try std.testing.expect(!isServe("node\x00serve-static\x00"));
 }

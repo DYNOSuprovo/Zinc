@@ -162,7 +162,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
     var ui_path: ?[]const u8 = null;
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = config.homeDir();
     var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
     var threads: usize = @import("../sys/os.zig").defaultThreads();
     var ctx: usize = 1 << 20;
@@ -240,9 +240,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const v = args[i];
         if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) {
             ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage);
-            if (ctx > (1 << 24)) return badFlag(err, a, usage);
+            if (ctx == 0 or ctx > (1 << 24)) return badFlag(err, a, usage); // 0: every prompt would be refused
             ctx_given = true;
-        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--vram-keep")) knob_flags.keep = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--expert-cache-max")) knob_flags.cache_max = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-timeout")) gen_timeout_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-idle")) gen_idle_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--embed-model")) embed_model_dir = v else if (std.mem.eql(u8, a, "--rag-dir")) rag_dir = v else return badFlag(err, a, usage);
+        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = @min(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), max_spec) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = std.math.clamp(std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage), 1, 1 << 24) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--vram-keep")) knob_flags.keep = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--expert-cache-max")) knob_flags.cache_max = vram_knobs.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-timeout")) gen_timeout_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gen-idle")) gen_idle_s = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--embed-model")) embed_model_dir = v else if (std.mem.eql(u8, a, "--rag-dir")) rag_dir = v else return badFlag(err, a, usage);
     }
     // the startup log: header, one row a stage, the ready line (--verbose: every line)
     ui.force_ascii = ascii_only or ascii_output;
@@ -271,7 +271,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     vram_knobs.apply(knobs);
     filt.facts.keep = knobs.keep;
     filt.facts.cache_max = knobs.cache_max;
-    if (libc.getenv("ZINC_PLAN_DRY") != null) {
+    if (envOn("ZINC_PLAN_DRY")) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, stdout);
         return 0;
     }
@@ -338,7 +338,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.placement.want.ctx = ctx;
     if (fit) |f| try fitLine(out, ctx, f, ctx_given);
     // after the experts: the row cache's size goes by the RAM they leave
-    load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
+    load.pleSetup(io, arena, &ckpt, &model, out) catch |e| {
+        out.flush() catch {};
+        try err.print("zn serve: PLE setup failed ({s}); see ZINC_PLE_CACHE_MB and ZINC_PLE_CODEC\n", .{@errorName(e)});
+        try err.flush();
+        return @backingInt(config.ExitCode.usage);
+    };
     sp.mark("ple");
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
@@ -363,7 +368,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
     // (ZINC_SPEC_TREE=1 with --mtp: lookup as a second branch beside MTP's, when greedy)
-    if (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null) settings.lookup_depth = lookup_depth;
+    if (mtp_path == null or envOn("ZINC_SPEC_TREE")) settings.lookup_depth = lookup_depth;
     // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);
@@ -447,7 +452,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, free_ram);
     // shared prompt prefixes: a quarter of that, at least an agent's system prompt and tools
     const prefix_budget = @max(budget / 4, slots.perConversation(&model, @min(ctx, 32768)));
-    const serial = libc.getenv("ZINC_SERIAL") != null;
+    const serial = envOn("ZINC_SERIAL");
     var prefixes = PrefixCache.init(gpa, prefix_budget); // ZINC_SERIAL's (the scheduler has one)
     defer prefixes.deinit();
     settings.turn = tok.special_to_id.get("<|im_start|>");
@@ -602,20 +607,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     const open = sessions.unsaved();
     if (open > 0) {
-        try out.print("zn serve: saving {d} conversation(s)\n", .{open});
-        try out.flush();
+        out.print("zn serve: saving {d} conversation(s)\n", .{open}) catch {}; // a dead stdout must not skip the saves
+        out.flush() catch {};
         const left = sessions.saveAll();
-        if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
+        if (left > 0) out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left}) catch {};
     }
     // the warmed system prompt to disk, after the conversations (saving one that extends it
     // would supersede the file): a restart reads it back instead of prefilling. The
     // scheduler was stopped above, so its saver's queue is drained and closed: this
     // spill runs synchronously (or the serial cache's helper is never started).
     if (sched) |s| s.cache.spillPinned() else prefixes.spillPinned();
-    _ = libc.unlink(pid_file); // ours: only reached after a successful bind
+    unlinkIfOurs(io, pid_file); // only reached after a successful bind
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
-        try out.writeAll("zn serve: restarting\n");
-        try out.flush();
+        out.writeAll("zn serve: restarting\n") catch {};
+        out.flush() catch {};
         warm_pool.stopScopes(); // scopes must not survive the exec into the new image
         reexec();
         try out.writeAll("zn serve: restart failed (exec)\n");
@@ -623,11 +628,58 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // a reply still holds the model, or the watchdog is near: skip the frees (the OS takes
     // it all back)
     if (!clean or shutdown.overdue()) {
-        try out.writeAll(if (clean) "zn serve: out of time; exiting without cleanup\n" else "zn serve: a request did not stop in time; exiting without cleanup\n");
-        try out.flush();
+        out.writeAll(if (clean) "zn serve: out of time; exiting without cleanup\n" else "zn serve: a request did not stop in time; exiting without cleanup\n") catch {};
+        out.flush() catch {};
         shutdown.exit(0);
     }
     return 0;
+}
+
+/// A switch variable: set, not empty and not "0" (`ZINC_SERIAL=0` is off).
+fn envOn(name: [*:0]const u8) bool {
+    return onValue(if (libc.getenv(name)) |v| std.mem.span(v) else null);
+}
+
+fn onValue(v: ?[]const u8) bool {
+    const x = v orelse return false;
+    return x.len > 0 and !std.mem.eql(u8, x, "0");
+}
+
+/// --spec is capped here: the batched scheduler sizes its logits by depth + 1.
+const max_spec: usize = 16;
+
+test "switch variables: =0 and empty are off; --ctx 0 is refused" {
+    try std.testing.expect(!onValue(null) and !onValue("0") and !onValue(""));
+    try std.testing.expect(onValue("1"));
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, ar.allocator(), &.{ "--ctx", "0" }, &out.writer, &out.writer));
+}
+
+/// Remove the pid file when it still names this process: another server on the same
+/// data dir (another port) rewrites it, and its file is not ours to delete.
+fn unlinkIfOurs(io: std.Io, path: [:0]const u8) void {
+    var buf: [32]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return;
+    const pid = std.fmt.parseInt(libc.pid_t, std.mem.trim(u8, raw, " \n"), 10) catch return;
+    if (pid == libc.getpid()) _ = libc.unlink(path);
+}
+
+test "a pid file naming another server is left alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "p", .data = "2147483000\n" });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&pb, ".zig-cache/tmp/{s}/p", .{tmp.sub_path}, 0);
+    unlinkIfOurs(io, path);
+    try tmp.dir.access(io, "p", .{});
+    var mine: [32]u8 = undefined;
+    try tmp.dir.writeFile(io, .{ .sub_path = "p", .data = try std.fmt.bufPrint(&mine, "{d}\n", .{libc.getpid()}) });
+    unlinkIfOurs(io, path);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "p", .{}));
 }
 
 /// POST /zinc/admin/restart: the graceful stop a signal starts (turns end at their next
