@@ -402,6 +402,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
         }
     }
+    // an early error return must not leave the worker allocating from an arena about to be freed
+    errdefer if (env.tenv.prefetch) |p| p.join();
     var tee: Tee = .{ .a = a, .out = out, .watch = if (watch) |*w| w else null };
     const sink = tee.sink();
     var steps: std.ArrayList(Step) = .empty;
@@ -613,7 +615,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 try segs0.append(a, .{ .text = "<|im_end|>\n", .special = true });
                 for (builtin.items) |p| {
                     try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
-                    try segs0.append(a, .{ .text = Cut.limit.text(), .special = false });
+                    try segs0.append(a, .{ .text = "Not run: this reply also held a call the client must answer first. Call it again if you still need it.", .special = false });
                     try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
                     _ = p;
                 }
@@ -651,6 +653,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         var doomed = false;
         for (builtin.items, 0..) |p, ci| {
             if (serial and cut == null and sink.isStopped()) cut = .stop; // this call and the rest are not run
+            if (serial and cut == null and sink.answer_now != null and sink.answer_now.?.load(.acquire)) {
+                cut = .answer_now; // pressed while an earlier call ran: the rest are cancelled, the answer follows
+                finishing = true;
+            }
             if (repeat.items[ci]) {
                 // a repeat of an earlier call in this cut reply: not run and no card, but a
                 // tool turn, so the ids answer every call they hold
@@ -859,6 +865,9 @@ const Streamer = struct {
                     continue;
                 }
             }
+            s.take();
+            const at_before = s.at;
+            s.lock.unlock();
             s.drain() catch |e| {
                 s.take();
                 if (s.err == null) s.err = e;
@@ -867,10 +876,10 @@ const Streamer = struct {
             };
             if (done) return;
             s.take();
-            const more = s.bytes.items.len > s.at;
+            const moved = s.at != at_before; // the last piece is never committed: waiting bytes alone are not progress
             const done2 = s.done;
             s.lock.unlock();
-            if (!more and !done2) approvals.sleepMs(1);
+            if (!moved and !done2) approvals.sleepMs(1);
         }
     }
 
@@ -1181,6 +1190,7 @@ pub const Called = struct { step: Step, text: []const u8 };
 /// tool pointer, and what came back.
 const Exec = struct {
     arena: std.heap.ArenaAllocator,
+    freed: bool = false,
     t: *const tool.Tool,
     res: tool.Result = .{ .ok = false, .text = "" },
     errname: ?[]const u8 = null,
@@ -1194,6 +1204,13 @@ const Exec = struct {
     prog: Prog = undefined,
     // the call's own numbering snapshot: read-only turn searches, local table filled by the call
     ctx: tool.Ctx = undefined,
+
+    /// Free the arena once (the round's exits all go through here, a failed send included).
+    fn release(e: *Exec) void {
+        if (e.freed) return;
+        e.freed = true;
+        e.arena.deinit();
+    }
 
     fn run(e: *Exec) void {
         const t0 = nowMs();
@@ -1286,6 +1303,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     // Phase 1 (this thread): ids, args, approvals one by one, tool_start each.
     const exs = try a.alloc(Exec, calls.len);
     for (exs) |*e| e.* = .{ .arena = .init(o.arena.child_allocator), .t = undefined }; // defined before any path reads it
+    defer for (exs) |*e| e.release(); // an early return (a dropped client) must not leak the arenas
     const skip = try a.alloc(?Called, calls.len);
     @memset(skip, null);
     const approved = try a.alloc(bool, calls.len);
@@ -1360,7 +1378,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
             // a stop: what has not run yet is cancelled (its tool_start went out: same id)
             for (exs[i..], skip[i..], approved[i..], calls[i..]) |*e, *sk, ap, p| if (sk.* == null and ap) {
                 sk.* = try cancelledStep(o, sink, e.id, p.name, p.arguments, .stop);
-                e.arena.deinit();
+                e.release();
             };
             break;
         }
@@ -1391,7 +1409,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     }
     // Phase 3 (this thread, call order): merge into the turn, report each end, free arenas.
     const out = try a.alloc(Called, calls.len);
-    for (calls, exs, skip, out, approved, 0..) |p, *e, sk, *c, ap, ii| {
+    for (calls, exs, skip, out, approved, 0..) |p, *e, sk, *c, _, ii| {
         _ = p;
         _ = ii;
         if (sk) |s| {
@@ -1407,7 +1425,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
             const step: Step = .{ .id = e.id, .name = e.t.name, .args = e.args, .ok = true, .summary = "Same search again", .ms = e.ms, .preview = try tool.clip(a, out2.items, 300), .text = out2.items, .description = tool.str(e.obj, "description") orelse "" };
             try sendEnd(a, sink, step);
             c.* = .{ .step = step, .text = out2.items };
-            if (ap) e.arena.deinit();
+            e.release();
             continue;
         }
         var raw = e.res;
@@ -1433,7 +1451,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
         if (e.t.untrusted) o.tainted = true;
         try sendEnd(a, sink, step);
         c.* = .{ .step = step, .text = text };
-        e.arena.deinit();
+        e.release();
     }
     return out;
 }
@@ -1584,7 +1602,7 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
         s.finish(text, env.tenv.max_result);
         if (s.isBad()) {
             env.prefill.?.rollback(env.prefill.?.ctx);
-            if (stream) |sc| sc.pending.* = null; // next call re-bases on history
+            if (stream) |sc| freeStreamers(sc.pending); // joins and frees the chain; the next call re-bases on history
         }
     }
     step.ok = res.ok;
