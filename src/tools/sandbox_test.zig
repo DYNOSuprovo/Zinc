@@ -172,6 +172,25 @@ test "sandbox_files: a cut walk leaks no directory fds" {
     try t.expectEqual(before_fds, try fdCount());
 }
 
+test "sandbox_files: a chmod 000 file still counts toward the quota and never shows in a report (tools1 #10)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest; // root opens anything
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "big", .data = "0123456789" });
+    try tmp.dir.setFilePermissions(t.io, "big", .fromMode(0), .{});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    var cut = false;
+    const snap = try sf.snapshotCut(sarena.allocator(), t.io, root, &cut);
+    try t.expectEqual(@as(u64, 10), sf.usage(snap, cut));
+    const files = try sf.changed(t.allocator, t.io, root, .empty, 1 << 20);
+    defer sf.freeFiles(t.allocator, files);
+    try t.expectEqual(@as(usize, 0), files.len);
+}
+
 test "sandbox: hello in python and bash" {
     var w: Ws = undefined;
     try w.init();

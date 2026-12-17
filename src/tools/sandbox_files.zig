@@ -11,7 +11,8 @@ pub const File = struct {
     bytes: []u8,
 };
 
-const Sig = struct { size: u64, mtime: i96, ctime: i96, inode: u64 };
+/// `hidden`: the host may not open it (the guest chmod 000'd it): it counts toward the quota, never in a report.
+const Sig = struct { size: u64, mtime: i96, ctime: i96, inode: u64, hidden: bool = false };
 pub const Snapshot = std.StringHashMapUnmanaged(Sig);
 
 pub const max_files = 256;
@@ -27,11 +28,16 @@ pub fn workspaceDir(a: std.mem.Allocator, io: std.Io, base: []const u8, conversa
     return p;
 }
 
-/// A regular file opened without following symlinks (or blocking on FIFOs), or null.
-fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) ?std.Io.File {
+/// A regular file opened without following symlinks (or blocking on FIFOs), or null;
+/// `denied` is set when it exists but may not be read (its size is then unknown to us).
+fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8, denied: *bool) ?std.Io.File {
     if (@import("builtin").os.tag == .windows) return null; // no openat; the sandbox is off there
     const fd = libc.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
-    if (fd < 0) return null;
+    if (fd < 0) {
+        const en = std.c._errno().*;
+        denied.* = en == @backingInt(std.c.E.ACCES) or en == @backingInt(std.c.E.PERM);
+        return null;
+    }
     const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     const st = f.stat(io) catch {
         f.close(io);
@@ -59,7 +65,8 @@ pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
     return snapshotCut(ar, io, root, &cut);
 }
 
-/// snapshot; `cut` is set when the walk stopped at `max_walk`.
+/// snapshot; `cut` is set when the walk stopped at `max_walk`. (Files inside a dir the guest made
+/// unreadable stay unseen: counting them would kill any run that chmods a dir.)
 pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bool) !Snapshot {
     var s: Snapshot = .empty;
     var d = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
@@ -83,7 +90,14 @@ pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bo
             continue;
         }
         if (e.kind != .file and e.kind != .unknown) continue;
-        const f = openRegular(io, e.dir, e.basename) orelse continue;
+        var denied = false;
+        const f = openRegular(io, e.dir, e.basename, &denied) orelse {
+            if (!denied) continue;
+            // stat needs no read permission: a chmod 000 file still fills the disk
+            const st = e.dir.statFile(io, e.basename, .{ .follow_symlinks = false }) catch continue;
+            if (st.kind == .file) try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .inode = @bitCast(st.inode), .hidden = true });
+            continue;
+        };
         defer f.close(io);
         const st = f.stat(io) catch continue;
         try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .inode = @bitCast(st.inode) });
@@ -112,7 +126,7 @@ pub fn changed(a: std.mem.Allocator, io: std.Io, root: []const u8, before: Snaps
     var left = budget;
     var it = after.iterator();
     while (it.next()) |kv| {
-        if (out.items.len >= max_files) break;
+        if (out.items.len >= max_files or kv.value_ptr.hidden) continue;
         if (before.get(kv.key_ptr.*)) |b| if (std.meta.eql(b, kv.value_ptr.*)) continue;
         const name = try a.dupe(u8, kv.key_ptr.*);
         errdefer a.free(name);
