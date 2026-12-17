@@ -270,3 +270,29 @@ test "forced bytes: the next byte is unique in keys, punctuation and closing tag
     }
     try testing.expectEqualStrings("\"name\": \"get\"}", forced.items);
 }
+
+test "schema: a union that refers to itself compiles to any value, never recurses" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectSchema(a,
+        \\{"$defs":{"u":{"anyOf":[{"$ref":"#/$defs/u"},{"type":"string"}]}},"$ref":"#/$defs/u"}
+    , &.{ "\"x\"", "1", "{}" }, &.{"{"});
+    try expectSchema(a,
+        \\{"$defs":{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"string"}]}},"anyOf":[{"$ref":"#/$defs/A"},{"type":"integer"}]}
+    , &.{ "\"x\"", "7" }, &.{"{"});
+    try expectSchema(a,
+        \\{"$defs":{"A":{"anyOf":[{"$ref":"#/$defs/B"},{"type":"string"}]},"B":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"integer"}]}},"$ref":"#/$defs/A"}
+    , &.{ "\"x\"", "7" }, &.{"{"});
+}
+
+test "schema: 30 levels of shared $ref unions compile at once, not in 2^30 steps" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sb: std.ArrayList(u8) = .empty;
+    try sb.appendSlice(a, "{\"$defs\":{\"d0\":{\"type\":\"string\"}");
+    for (1..31) |j| try sb.print(a, ",\"d{d}\":{{\"anyOf\":[{{\"$ref\":\"#/$defs/d{d}\"}},{{\"$ref\":\"#/$defs/d{d}\"}},{{\"$ref\":\"#/$defs/zz\"}}]}}", .{ j, j - 1, j - 1 });
+    try sb.appendSlice(a, "},\"anyOf\":[{\"$ref\":\"#/$defs/d30\"},{\"type\":\"integer\"}]}");
+    try expectSchema(a, sb.items, &.{ "\"x\"", "5" }, &.{});
+}

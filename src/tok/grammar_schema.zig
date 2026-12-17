@@ -212,6 +212,8 @@ const Compiler = struct {
         try c.refs.put(c.a, r, id);
         const real = try c.node(target orelse return id);
         c.g.nodes.items[id] = c.g.nodes.items[real];
+        // a union that lists itself consumes no byte on the way round: any value
+        if (c.g.nodes.items[id].kind == .union_ and unionReaches(c.g, id, id)) c.g.nodes.items[id] = .{ .kind = .any };
         return id;
     }
 };
@@ -227,8 +229,33 @@ fn admitsExtraKeys(o: std.json.ObjectMap) bool {
     return ap != .bool;
 }
 
+/// Visited nodes of one walk (Id is u16): a shared or cyclic union is walked once.
+const Seen = [std.math.maxInt(Id) / 8 + 1]u8;
+
+fn mark(seen: *Seen, id: Id) bool {
+    const bit = @as(u8, 1) << @intCast(id & 7);
+    if (seen[id >> 3] & bit != 0) return false;
+    seen[id >> 3] |= bit;
+    return true;
+}
+
+/// True when `to` is reachable from union `from` through union kids alone.
+fn unionReaches(g: *const Grammar, from: Id, to: Id) bool {
+    var seen: Seen = @splat(0);
+    return reaches(g, from, to, &seen);
+}
+
+fn reaches(g: *const Grammar, at: Id, to: Id, seen: *Seen) bool {
+    if (!mark(seen, at)) return false;
+    const n = g.nodes.items[at];
+    if (n.kind != .union_) return false;
+    for (g.kids.items[n.a..n.b]) |kid| if (kid == to or reaches(g, kid, to, seen)) return true;
+    return false;
+}
+
 /// First byte(s) a node kind can start with, for union ambiguity.
-fn firstBytes(g: *const Grammar, id: Id, out: *[256]bool) void {
+fn firstBytes(g: *const Grammar, id: Id, out: *[256]bool, seen: *Seen) void {
+    if (!mark(seen, id)) return;
     const n = g.nodes.items[id];
     switch (n.kind) {
         .any => for ("{\"[-0123456789tfn") |b| {
@@ -246,7 +273,7 @@ fn firstBytes(g: *const Grammar, id: Id, out: *[256]bool) void {
                 out[l[0]] = true;
             };
         },
-        .union_ => for (g.kids.items[n.a..n.b]) |kid| firstBytes(g, kid, out),
+        .union_ => for (g.kids.items[n.a..n.b]) |kid| firstBytes(g, kid, out, seen),
         .raw => {},
     }
 }
@@ -257,7 +284,8 @@ fn ambiguousUnion(g: *const Grammar, ids: []const Id) bool {
     var seen: [256]bool = @splat(false);
     for (ids) |id| {
         var mine: [256]bool = @splat(false);
-        firstBytes(g, id, &mine);
+        var visited: Seen = @splat(0);
+        firstBytes(g, id, &mine, &visited);
         for (0..256) |b| if (mine[b]) {
             if (seen[b]) return true;
             seen[b] = true;
