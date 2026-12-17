@@ -349,6 +349,13 @@ test "zn chat saves to the conversation store; /history and resume continue one"
     defer d.deinit();
     d.store = &store;
     try @import("saved.zig").resumeFrom(&d, id);
+    // the instructions load after a --resume: they join the stored system prompt, never replace it
+    d.instructions = .{ .labels = &.{}, .text = "Project rules." };
+    try d.setSystemText(d.system_user);
+    try std.testing.expectEqualStrings("be brief\n\nProject rules.", d.convo.system);
+    d.instructions = .{ .labels = &.{}, .text = "" };
+    try d.setSystemText(d.system_user);
+    try std.testing.expectEqualStrings("be brief", d.convo.system);
     const after = try d.convo.toJson(gpa);
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
@@ -369,6 +376,13 @@ test "zn chat saves to the conversation store; /history and resume continue one"
     defer e.deinit();
     try std.testing.expectEqual(@as(usize, 3), e.msgs.items.len); // the system prompt too
     try std.testing.expectEqual(@as(usize, 2), (try store.list(arena, "")).len);
+    // undoing the last exchange of a conversation drops it from the store too
+    try std.testing.expect(try d.line("/undo"));
+    var f = try store.load(gpa, d.conv_id.?);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 1), f.msgs.items.len); // the system prompt only
+    // --resume of an id that is not there is an error, not a fresh chat
+    try std.testing.expectError(error.NoConversation, @import("saved.zig").resumeFrom(&d, "no-such-id"));
 }
 
 test "continue after a cut inside the thinking has the cap's remainder, not a fresh one" {

@@ -115,7 +115,7 @@ pub const Chat = struct {
         c.system_user = duped;
         const u = std.mem.trim(u8, c.system_user, " \t\r\n");
         const p = std.mem.trim(u8, c.instructions.text, " \t\r\n");
-        const joined = if (u.len == 0) p else if (p.len == 0) u else try std.mem.concat(c.gpa, u8, &.{ u, "\n\n", p });
+        const joined = if (u.len == 0) p else if (p.len == 0 or std.mem.indexOf(u8, u, p) != null) u else try std.mem.concat(c.gpa, u8, &.{ u, "\n\n", p });
         defer if (joined.ptr != u.ptr and joined.ptr != p.ptr) c.gpa.free(joined);
         try c.convo.setSystem(joined);
     }

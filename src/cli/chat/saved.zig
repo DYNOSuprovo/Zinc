@@ -33,7 +33,7 @@ fn hashOf(role: []const u8, content: []const u8, reasoning: []const u8) u64 {
 /// (tools, stats, attachments) stays.
 pub fn persist(c: *Chat) !void {
     const store = c.store orelse return;
-    if (c.convo.msgs.items.len == 0) return;
+    if (c.convo.msgs.items.len == 0 and c.conv_id == null) return; // an undo to nothing still drops the stored messages
     var arena = std.heap.ArenaAllocator.init(c.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -48,14 +48,21 @@ pub fn persist(c: *Chat) !void {
         }
     }
     while (c.saved.items.len > c.convo.msgs.items.len) {
-        const x = c.saved.pop().?;
-        defer c.gpa.free(x.id);
-        try store.dropMsg(a, id, x.id);
+        const x = c.saved.items[c.saved.items.len - 1];
+        try store.dropMsg(a, id, x.id); // forget it only once the store has
+        _ = c.saved.pop();
+        c.gpa.free(x.id);
     }
     for (c.convo.msgs.items, 0..) |m, i| {
         const h = hashOf(@tagName(m.role), m.content, m.reasoning);
         if (i < c.saved.items.len and c.saved.items[i].hash == h) continue;
-        const mid = if (i < c.saved.items.len) c.saved.items[i].id else try cs.newId(c.gpa, c.io, 'm');
+        const is_new = i >= c.saved.items.len;
+        const mid = if (!is_new) c.saved.items[i].id else try cs.newId(c.gpa, c.io, 'm');
+        // a new id is kept before the write: a failed write retries under it, not under a second one
+        if (is_new) c.saved.append(c.gpa, .{ .id = mid, .hash = ~h }) catch |e| {
+            c.gpa.free(mid);
+            return e;
+        };
         var v = try cs.message(a, mid, @tagName(m.role), m.content);
         if (m.reasoning.len > 0) try v.object.put(a, "reasoning", .{ .string = m.reasoning });
         if (m.role == .user) { // the effort, as the server's turns record it
@@ -73,7 +80,7 @@ pub fn persist(c: *Chat) !void {
             try v.object.put(a, "attachments", .{ .array = list });
         }
         try store.putMsg(a, id, v);
-        if (i < c.saved.items.len) c.saved.items[i].hash = h else try c.saved.append(c.gpa, .{ .id = mid, .hash = h });
+        c.saved.items[i].hash = h;
     }
 }
 
@@ -91,17 +98,23 @@ fn firstWords(cv: convo_zig.Convo) []const u8 {
     return "";
 }
 
+/// The message, then the error a --resume turns into a usage exit (never a fresh chat).
+fn notFound(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
+    try c.fail(fmt, args);
+    return error.NoConversation;
+}
+
 /// Continue a stored conversation: `id`, or the latest when empty.
 pub fn resumeFrom(c: *Chat, id: []const u8) !void {
-    const store = c.store orelse return c.fail("no conversation store", .{});
+    const store = c.store orelse return notFound(c, "no conversation store", .{});
     var arena = std.heap.ArenaAllocator.init(c.gpa);
     defer arena.deinit();
     const want = if (id.len > 0) id else blk: {
         const all = try store.list(arena.allocator(), "");
-        if (all.len == 0) return c.fail("no saved conversations yet", .{});
+        if (all.len == 0) return notFound(c, "no saved conversations yet", .{});
         break :blk all[0].id;
     };
-    var conv = store.load(c.gpa, want) catch return c.fail("no conversation {s}", .{want});
+    var conv = store.load(c.gpa, want) catch return notFound(c, "no conversation {s}", .{want});
     defer conv.deinit();
     try c.convo.clear();
     try c.convo.setSystem("");
@@ -113,6 +126,13 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
         const mid = cs.str(o, "id") orelse "";
         if (std.mem.eql(u8, role, "system")) {
             try c.convo.setSystem(content);
+            // no --system: the stored prompt is the user's part, so the instructions loaded
+            // after a --resume join it instead of replacing it (and the store keeps it)
+            if (c.system_user.len == 0) {
+                const d = try c.gpa.dupe(u8, content);
+                c.gpa.free(c.system_user);
+                c.system_user = d;
+            }
             if (c.saved_system) |x| c.gpa.free(x.id);
             c.saved_system = .{ .id = try c.gpa.dupe(u8, mid), .hash = hashOf("system", content, "") };
             continue;
@@ -137,6 +157,11 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
     try c.note("resumed \"{s}\": {d} messages", .{ if (conv.title.len > 0) conv.title else conv.id, c.convo.msgs.items.len });
 }
 
+/// /history in a running chat: a missing conversation was already said; the chat goes on.
+fn inSession(r: anytype) !void {
+    r catch |e| if (e != error.NoConversation) return e;
+}
+
 /// `/history`: the latest 20; `/history N` or `/history <id>` resumes one.
 pub fn history(c: *Chat, arg: []const u8) !void {
     const store = c.store orelse return c.fail("no conversation store", .{});
@@ -144,9 +169,9 @@ pub fn history(c: *Chat, arg: []const u8) !void {
     defer arena.deinit();
     const all = try store.list(arena.allocator(), "");
     if (arg.len > 0) {
-        const n = std.fmt.parseInt(usize, arg, 10) catch return resumeFrom(c, arg);
+        const n = std.fmt.parseInt(usize, arg, 10) catch return inSession(resumeFrom(c, arg));
         if (n == 0 or n > all.len) return c.fail("pick 1 to {d}", .{all.len});
-        return resumeFrom(c, all[n - 1].id);
+        return inSession(resumeFrom(c, all[n - 1].id));
     }
     if (all.len == 0) return c.note("no saved conversations yet", .{});
     const now = cs.nowMs();

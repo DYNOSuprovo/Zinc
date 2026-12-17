@@ -486,7 +486,10 @@ const Ctx = struct {
             _ = try c.run(cmd);
         };
         c.quiet = false;
-        if (x.o.resume_id) |id| try @import("chat/saved.zig").resumeFrom(c, id);
+        if (x.o.resume_id) |id| @import("chat/saved.zig").resumeFrom(c, id) catch |e| {
+            if (e == error.NoConversation) return @backingInt(config.ExitCode.usage); // not a fresh chat under another name
+            return e;
+        };
         return null;
     }
 

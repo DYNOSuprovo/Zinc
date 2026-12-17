@@ -556,7 +556,7 @@ test "the approval question is filtered too" {
     _ = try d.sink().approve.?(d.sink().ctx, "run_code", "{\"cmd\":\"ls\\u001b]52;c;QQ==\\u0007\"}", "c");
     try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 7) == null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "ls]52") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "ls ]52") != null);
 }
 
 test "the collapsed thought's gist drops control bytes" {
