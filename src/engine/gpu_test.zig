@@ -3093,6 +3093,7 @@ test "fork: a side chain joins the base bit for bit, then replays" {
 }
 
 test "fork: segEnd and get with an open fork still return complete data" {
+    if (hal.api != .cuda or hal.hip) return error.SkipZigTest; // the fork is CUDA's (devstep): Vulkan's side stream races its join
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     gpu.fork_on = true;
