@@ -65,10 +65,13 @@ fn dataPath(a: std.mem.Allocator, io: std.Io, home: []const u8, name: []const u8
     return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ home, config.dataDirName(io, home), name });
 }
 
+/// load() and the mcp view read at most this: a PUT may not write more, or the next load reverts it.
+const max_file = 1 << 20;
+
 /// The saved UI settings (defaults for what is missing or bad). Strings live in `a`.
 pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8) Settings {
     const p = dataPath(a, io, home, "settings.json") catch return .{};
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch return .{};
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(max_file)) catch return .{};
     const s = std.json.parseFromSliceLeaky(Settings, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return .{};
     return if (valid(s)) s else .{};
 }
@@ -84,7 +87,10 @@ pub fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []cons
     if (std.fs.path.dirname(p)) |d| privateDir(a, io, d);
     // one temp name per write: two PUTs at once must not share (and tear) a file
     const tmp = try std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ p, @import("responses.zig").newId() });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true, .permissions = if (win) .default_file else .fromMode(0o600) } });
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true, .permissions = if (win) .default_file else .fromMode(0o600) } }) catch |e| {
+        if (e != error.PathAlreadyExists) std.Io.Dir.cwd().deleteFile(io, tmp) catch {}; // a partial file holds secrets
+        return e;
+    };
     std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), p, io) catch |e| {
         std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
         return e;
@@ -126,11 +132,11 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             if (o.get("instructions")) |x| s.instructions = if (x == .string) x.string else return try bad(a, "instructions: a string");
             if (o.get("theme")) |x| s.theme = if (x == .string) x.string else return try bad(a, "theme: a string");
             if (o.get("thinking")) |x| s.thinking = if (x == .string) x.string else return try bad(a, "thinking: auto, off, low, medium, high or xhigh");
-            if (o.get("tools")) |t| if (t == .object) {
+            if (o.get("tools")) |t| if (t != .object) return try bad(a, "tools: an object") else {
                 if (t.object.get("enabled")) |x| s.tools.enabled = if (x == .bool) x.bool else return try bad(a, "tools.enabled: a boolean");
                 if (t.object.get("mode")) |x| s.tools.mode = if (x == .string) x.string else return try bad(a, "tools.mode: auto or manual");
             };
-            if (o.get("prompt")) |p| if (p == .object) {
+            if (o.get("prompt")) |p| if (p != .object) return try bad(a, "prompt: an object") else {
                 inline for (.{ "enabled", "api" }) |k| if (p.object.get(k)) |x| {
                     @field(s.prompt, k) = if (x == .bool) x.bool else return try bad(a, "prompt." ++ k ++ ": a boolean");
                 };
@@ -139,7 +145,9 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
                 };
             };
             if (!valid(s)) return try bad(a, "thinking: auto|off|low|medium|high|xhigh; tools.mode: auto|manual; prompt.personality: neutral|friendly|technical|professional|custom; prompt.verbosity: concise|balanced|detailed");
-            try writeAtomic(a, io, try dataPath(a, io, home, "settings.json"), try std.json.Stringify.valueAlloc(a, s, .{ .whitespace = .indent_2 }));
+            const out = try std.json.Stringify.valueAlloc(a, s, .{ .whitespace = .indent_2 });
+            if (out.len > max_file) return try bad(a, "settings: too large (the saved file may not pass 1 MiB)");
+            try writeAtomic(a, io, try dataPath(a, io, home, "settings.json"), out);
             setTools(s);
         } else if (!get) return null;
         return try ok(a, s);
@@ -180,7 +188,7 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
     if (std.mem.eql(u8, path, "/zinc/mcp")) {
         const p = try dataPath(a, io, home, "mcp.json");
         const empty: Value = .{ .object = .empty };
-        const old: Value = if (std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20))) |raw|
+        const old: Value = if (std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(max_file))) |raw|
             std.json.parseFromSliceLeaky(Value, a, raw, .{}) catch empty
         else |_|
             empty;
@@ -189,7 +197,9 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
             if (checkMcp(v)) |msg| return try bad(a, msg);
             if (try mcp_secrets.restore(a, v, old)) |msg| return try bad(a, msg);
-            try writeAtomic(a, io, p, try std.json.Stringify.valueAlloc(a, v, .{ .whitespace = .indent_2 }));
+            const out = try std.json.Stringify.valueAlloc(a, v, .{ .whitespace = .indent_2 });
+            if (out.len > max_file) return try bad(a, "servers: too large (the saved file may not pass 1 MiB)");
+            try writeAtomic(a, io, p, out);
         } else if (!get) return null;
         if (v != .object or v.object.get("servers") == null) return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
         return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try mcp_secrets.view(a, v, who.keyed), .{}) };
@@ -254,7 +264,7 @@ fn unusable(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedC
     if (c.mtp == .on) std.Io.Dir.cwd().access(io, try dataPath(a, io, home, "models/mtp.safetensors"), .{}) catch return "mtp: on needs the MTP head (zn pull --mtp)";
     // the address must be this machine's: bind it on any free port
     const sock = @import("../sys/os.zig").tcpSocket();
-    if (sock < 0) return null;
+    if (sock < 0) return "host: cannot check it now (no free socket)";
     defer _ = libc.close(sock);
     var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast(c.host) };
     if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return "host: not an address of this machine";
@@ -555,4 +565,20 @@ test "settings, config and MCP files are 0600 in a 0700 data dir" {
     }
     const d = try std.Io.Dir.cwd().statFile(io, std.fs.path.dirname(try dataPath(a, io, home, "x")).?, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), d.permissions.toMode() & 0o777);
+}
+
+test "settings PUT: a file load() could not read back, or a tools/prompt that is not an object, is a 400" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const who: access.Caller = .{ .peer = .loopback, .keyed = true };
+    const big = try std.fmt.allocPrint(a, "{{\"instructions\":\"{s}\"}}", .{try a.alloc(u8, max_file + 10)});
+    @memset(big[17 .. big.len - 2], 'x');
+    try std.testing.expectEqualStrings("400 Bad Request", (try handle(a, std.testing.io, home, "PUT", "/zinc/settings", big, null, who)).?.status);
+    for ([_][]const u8{ "{\"prompt\":\"off\"}", "{\"tools\":null}" }) |b|
+        try std.testing.expectEqualStrings("400 Bad Request", (try handle(a, std.testing.io, home, "PUT", "/zinc/settings", b, null, who)).?.status);
+    try std.testing.expectEqualStrings("200 OK", (try handle(a, std.testing.io, home, "PUT", "/zinc/settings", "{\"theme\":\"dark\"}", null, who)).?.status);
 }
