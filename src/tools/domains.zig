@@ -34,10 +34,10 @@ fn host(entry: []const u8) []const u8 {
     return entry[0 .. std.mem.indexOfScalar(u8, entry, '/') orelse entry.len];
 }
 
-/// A valid entry: no scheme, no wildcard in the domain, ASCII.
+/// A valid entry: no scheme, no wildcard, port, userinfo, query or bracket in the domain, ASCII.
 pub fn valid(entry: []const u8) bool {
     const h = host(entry);
-    if (h.len == 0 or std.mem.indexOf(u8, entry, "://") != null or std.mem.indexOfScalar(u8, h, '*') != null) return false;
+    if (h.len == 0 or std.mem.indexOf(u8, entry, "://") != null or std.mem.indexOfAny(u8, h, "*:@?#[]\\") != null) return false;
     for (entry) |ch| if (ch <= ' ' or ch >= 0x7f) return false;
     return true;
 }
@@ -45,9 +45,10 @@ pub fn valid(entry: []const u8) bool {
 fn matches(entry: []const u8, url: []const u8, fetch: bool) bool {
     const u = std.Uri.parse(url) catch return false;
     var hb: [256]u8 = undefined;
-    const h = (u.host orelse return false).toRaw(&hb) catch return false;
+    const h = std.mem.trimEnd(u8, (u.host orelse return false).toRaw(&hb) catch return false, "."); // "bad.com." is bad.com
     const eh = host(entry);
-    const host_ok = std.ascii.eqlIgnoreCase(h, eh) or (h.len > eh.len and h[h.len - eh.len - 1] == '.' and std.ascii.eqlIgnoreCase(h[h.len - eh.len ..], eh));
+    const ec = std.mem.trimEnd(u8, eh, ".");
+    const host_ok = std.ascii.eqlIgnoreCase(h, ec) or (h.len > ec.len and h[h.len - ec.len - 1] == '.' and std.ascii.eqlIgnoreCase(h[h.len - ec.len ..], ec));
     if (!host_ok) return false;
     if (eh.len == entry.len) return true;
     if (fetch) return false;
@@ -77,6 +78,9 @@ test "domains: subdomains, paths, wildcards, fetch on the domain alone" {
     try std.testing.expect(!d.allows("https://blog.org/posts/a/2025/x", true));
     const b: Domains = .{ .blocked = &.{"bad.com"} };
     try std.testing.expect(!b.allows("http://www.bad.com/", true) and b.allows("http://good.com/", true));
+    // tools1 #4 #15: a rooted host is the same host; an entry that could never match is refused
+    try std.testing.expect(!b.allows("https://bad.com./page", true) and !b.allows("https://www.bad.com./", false));
+    try std.testing.expect(!valid("bad.com:443") and !valid("u@bad.com") and !valid("bad.com?x") and valid("a.org/x?y"));
     try std.testing.expect(valid("example.com/*/articles") and !valid("*.example.com") and !valid("https://a.com"));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
