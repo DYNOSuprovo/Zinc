@@ -59,7 +59,7 @@ var warned_cut = std.atomic.Value(bool).init(false);
 /// Give every directory under `parent/name` u+rwx (never following a symlink): the guest may
 /// have made one mode 000, which deleteTree cannot enter.
 fn unlock(io: std.Io, parent: std.Io.Dir, name: []const u8, depth: usize) void {
-    if (depth > 64) return;
+    if (@import("builtin").os.tag == .windows or depth > 64) return; // Windows: no mode bits to clear
     parent.setFilePermissions(io, name, .fromMode(0o700), .{ .follow_symlinks = false }) catch return;
     var d = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return;
     defer d.close(io);
