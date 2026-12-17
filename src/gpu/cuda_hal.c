@@ -543,11 +543,15 @@ void zinc_cuda_host_ring_free(ZincHostRing *ring) {
     }
 }
 
+static int load_err = 0;
+int zinc_cuda_load_err(void) { return load_err; }
+
 ZincModule zinc_cuda_load_ptx(const char *ptx_src) {
     bind();
     void *mod = nullptr;
     if (!G.ready || !G.cuModuleLoadData || !ptx_src) return nullptr;
-    return G.cuModuleLoadData(&mod, ptx_src) == 0 ? mod : nullptr;
+    load_err = (int)G.cuModuleLoadData(&mod, ptx_src);
+    return load_err == 0 ? mod : nullptr;
 }
 
 static struct { void *fn; uint32_t cap; } smem_caps[32];

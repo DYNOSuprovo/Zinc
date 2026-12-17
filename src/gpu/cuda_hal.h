@@ -73,6 +73,7 @@ void zinc_cuda_host_ring_free(ZincHostRing *ring);
 
 /* Load PTX directly via CUDA Driver API (works without nvcc). */
 ZincModule zinc_cuda_load_ptx(const char *ptx_src);
+int         zinc_cuda_load_err(void); /* CUresult of the last load (222: PTX newer than the driver) */
 void        zinc_cuda_unload_module(ZincModule mod);
 ZincFunc   zinc_cuda_get_func(ZincModule mod, const char *name);
 bool        zinc_cuda_launch(ZincFunc fn,

@@ -8,6 +8,7 @@ const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
 const spec = @import("mv_spec.zig");
 const ktune = @import("ktune.zig");
+const pin = @import("../gpu/ptx_pin.zig");
 
 /// The kernels: PTX, or MSL on Apple GPUs (the same names and parameters).
 const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else @embedFile("../gpu/matvec.ptx");
@@ -374,7 +375,7 @@ pub const Gpu = struct {
     }
 
     /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
-    /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
+    /// sm_75 PTX's CUDA 10.2) the sm_61 ones; `src` says which.
     fn loadMod(gpa: std.mem.Allocator, src: *[:0]const u8, owned: *bool, mma_ok: *bool) ?hal.Module {
         if (hal.metal or hal.vulkan()) return B.loadPtx(ptx) catch null; // MSL or SPIR-V: one set
         if (comptime !hal.metal) {
@@ -407,7 +408,7 @@ pub const Gpu = struct {
                 mma_ok.* = true;
                 return m;
             } else |_| {}
-            std.debug.print("zn: the driver rejected the sm_75 kernels; using the sm_61 ones\n", .{});
+            std.debug.print("zn: the driver rejected the sm_75 kernels (CUDA error {d}); using the slower sm_61 ones. Update the NVIDIA driver to CUDA {s} or newer for full speed\n", .{ hal.loadErr(), pin.main_cuda });
         }
         if (readPtxOverride(gpa, "matvec_sm61.ptx")) |ov| {
             if (B.loadPtx(ov)) |m| {
@@ -448,7 +449,10 @@ pub const Gpu = struct {
             } else |_| {}
             self.gpa.free(ov);
         }
-        return B.loadPtx(ptx80) catch null;
+        return B.loadPtx(ptx80) catch {
+            std.debug.print("zn: the driver rejected the sm_80 kernels (CUDA error {d}); using the base ones. Update the NVIDIA driver to CUDA {s} or newer for full speed\n", .{ hal.loadErr(), pin.pins[1].cuda });
+            return null;
+        };
     }
 
     /// Kernel `name` of ptx80, or null without it.
@@ -481,7 +485,10 @@ pub const Gpu = struct {
                 return m;
             } else |_| self.gpa.free(ov);
         }
-        return B.loadPtx(ptx120) catch null;
+        return B.loadPtx(ptx120) catch {
+            std.debug.print("zn: the driver rejected the sm_120 kernels (CUDA error {d}); using the sm_80 ones. Update the NVIDIA driver to CUDA {s} or newer for full speed\n", .{ hal.loadErr(), pin.pins[2].cuda });
+            return null;
+        };
     }
 
     /// Kernel `name` of ptx120, or null without it.

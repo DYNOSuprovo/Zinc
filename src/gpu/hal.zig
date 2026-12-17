@@ -162,6 +162,7 @@ extern "c" fn zinc_cuda_host_map(p: *const anyopaque, bytes: usize, owned: *bool
 extern "c" fn zinc_cuda_host_ring_alloc(bytes: usize, out: *HostRing) bool;
 extern "c" fn zinc_cuda_host_ring_free(ring: *HostRing) void;
 extern "c" fn zinc_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
+extern "c" fn zinc_cuda_load_err() c_int;
 extern "c" fn zinc_cuda_unload_module(mod: Module) void;
 extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
@@ -469,6 +470,11 @@ pub const ledger = struct {
 
 /// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
+/// CUresult of the last CUDA loadPtx (0 elsewhere or after a success); 222 = PTX newer than the driver.
+pub fn loadErr() c_int {
+    return if (metal or hip or vulkan()) 0 else zinc_cuda_load_err();
+}
+
 pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;
 const Vk = @import("vulkan.zig").Backend;
 /// A driver that never answers a new context gets a stderr line (init_watch.zig).
