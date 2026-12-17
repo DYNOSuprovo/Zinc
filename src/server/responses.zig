@@ -240,6 +240,7 @@ pub fn Emitter(comptime Sink: type) type {
             // live path: a dropped second call also ends generation (see http.zig wrappers)
             switch (ev.kind) {
                 .thinking => {
+                    if (self.open != .reasoning and std.mem.trim(u8, ev.data, " \t\r\n").len == 0) return; // no empty reasoning item
                     try self.start(.reasoning);
                     try self.delta(ev.data);
                 },
@@ -377,4 +378,12 @@ test "a reply with thinking, text and a tool call becomes three output items" {
     try std.testing.expectEqualStrings("exec_command", items[2].object.get("name").?.string);
     try std.testing.expectEqualStrings("{\"cmd\": \"ls\"}", items[2].object.get("arguments").?.string);
     try std.testing.expectEqual(@as(i64, 15), v.value.object.get("usage").?.object.get("total_tokens").?.integer);
+}
+
+test "whitespace-only thinking makes no reasoning item" {
+    const a = std.testing.allocator;
+    const out = try format(a, ctl.marked(" \n</think>Hi."), true, null, &.{}, .{});
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"reasoning\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hi.") != null);
 }

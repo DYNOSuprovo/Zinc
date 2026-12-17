@@ -116,7 +116,7 @@ const days = [_][]const u8{ "Thursday", "Friday", "Saturday", "Sunday", "Monday"
 
 /// "Tuesday 2026-12-08 14:03 EST (UTC-05:00, America/New_York)"; date_only: "Tuesday 2026-12-08".
 fn when(w: *std.Io.Writer, ms: i64, z: Zone, date_only: bool) !void {
-    const s: u64 = @intCast(@max(0, @divFloor(ms, 1000) + z.offset_s));
+    const s: u64 = @intCast(std.math.clamp(@divFloor(ms, 1000) + z.offset_s, 0, 253402300799)); // year 9999: std's year counter is u16
     const es: std.time.epoch.EpochSeconds = .{ .secs = s };
     const day = es.getEpochDay();
     const yd = day.calculateYearDay();

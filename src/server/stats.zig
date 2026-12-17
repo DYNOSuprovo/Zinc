@@ -153,12 +153,12 @@ fn share(now: Cpu, before: Cpu) ?f32 {
 pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
     var buf: [64 * 1024]u8 = undefined;
     var cpus: [max_cores + 1]Cpu = undefined;
-    const n = if (os.darwin) macCpu(&cpus) else parseCpu(readFile("/proc/stat", &buf), &cpus);
     var per_core: [max_cores]f32 = undefined;
     var overall: ?f32 = null;
     var cores: usize = 0;
 
-    take();
+    take(); // before the read: a later snapshot is never compared with an older baseline
+    const n = if (os.darwin) macCpu(&cpus) else parseCpu(readFile("/proc/stat", &buf), &cpus);
     const timing = last;
     const round = last_round;
     if (n == prev_n and n > 1) {

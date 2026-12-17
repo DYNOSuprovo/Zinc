@@ -34,10 +34,22 @@ fn builtins(a: std.mem.Allocator, cfg: http.ServerConfig) ![]const []const u8 {
 /// When a conversation started: its first user message's time, else its creation.
 pub fn startedMs(msgs: []const Value, created: i64) i64 {
     for (msgs) |m| if (std.mem.eql(u8, cs.str(m.object, "role") orelse "", "user")) {
-        if (m.object.get("time")) |t| if (t == .integer) return t.integer;
+        // (a file's value past year 9999 would overflow the date; ignore it)
+        if (m.object.get("time")) |t| if (t == .integer and t.integer > 0 and t.integer <= 253402300799999) return t.integer;
         break;
     };
     return created;
+}
+
+test "a huge stored start time falls back to the creation time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = try cs.message(a, "u", "user", "hi");
+    try m.object.put(a, "time", .{ .integer = std.math.maxInt(i64) });
+    try std.testing.expectEqual(@as(i64, 77), startedMs(&.{m}, 77));
+    try m.object.put(a, "time", .{ .integer = 1_700_000_000_000 });
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_000), startedMs(&.{m}, 77));
 }
 
 /// The saved settings (defaults without a home).
