@@ -108,8 +108,8 @@ fn watch(ms: u64) void {
 }
 
 fn say(ms: u64) void {
-    if (said.swap(true, .acq_rel)) return;
-    saying.store(true, .release);
+    saying.store(true, .release); // before `said`: end() must not join a watcher that is about to write
+    if (said.swap(true, .acq_rel)) return saying.store(false, .release);
     var buf: [512]u8 = undefined;
     const s: u32 = @intCast(@max(1, ms / 1000));
     const line = message(&buf, @atomicLoad(What, &label, .acquire), s);

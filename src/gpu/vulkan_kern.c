@@ -20,6 +20,7 @@ void *zinc_vk_load(const Entry *e, size_t n) {
     if (!dev) return NULL;
     Module *m = malloc(sizeof *m);
     m->e = e, m->n = n, m->made = calloc(n ? n : 1, sizeof *m->made);
+    if (!m->made) return free(m), NULL;
     return m;
 }
 void zinc_vk_unload_module(void *m) { if (m) free(((Module *)m)->made); free(m); }
