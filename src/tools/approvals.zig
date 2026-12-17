@@ -100,10 +100,7 @@ pub fn waitOn(p: *Pending, id: []const u8, timeout_ms: u64, c: Checks) !Decision
         take();
         const d = p.decision;
         lock.unlock();
-        if (d != .pending) {
-            if (d == .always) try allowAlways(p.conversation, p.name);
-            return d;
-        }
+        if (d != .pending) return d; // remembering `always` is the caller's: not for a gated call
         if (waited >= timeout_ms) return .deny;
         if (waited % 250 == 0) if (c.tick) |t| try t(c.ctx);
         sleepMs(50);
@@ -147,6 +144,8 @@ test "a waiting call gets its decision; always is remembered" {
     while (!decide(id, "c1", .always)) sleepMs(5);
     t.join();
     try std.testing.expectEqual(Decision.always, got);
+    try std.testing.expect(!alwaysAllowed("c1", "web_search")); // waiting alone remembers nothing
+    try allowAlways("c1", "web_search");
     try std.testing.expect(alwaysAllowed("c1", "web_search"));
     try std.testing.expect(!alwaysAllowed("c2", "web_search") and !alwaysAllowed("", "web_search")); // not global
     try std.testing.expect(!decide(id, null, .allow)); // gone once decided
