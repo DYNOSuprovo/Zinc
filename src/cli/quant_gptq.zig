@@ -213,6 +213,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     o.dev = dev;
     const t0 = std.Io.Timestamp.now(io, .awake);
     if (probe) |li| {
+        if (o.rot_seed != null and !(engine.rot.ok(model.cfg.hidden_size) and engine.rot.ok(model.cfg.moe_inter))) {
+            try out.writeAll("zn quant: --rotate needs hidden and expert sizes that are powers of two\n");
+            return fail(out);
+        }
         try out.print("zn quant: probe layer {d} over {d} tokens\n", .{ li, n });
         try out.flush();
         if (methods.items.len > 0)
@@ -231,6 +235,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .bpx => |l| blk: {
             if (!l.ok()) {
                 try out.writeAll("zn quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
+                return fail(out);
+            }
+            if (!gl.tableFits(target)) {
+                try out.writeAll("zn quant: a per-expert --alloc plan fits only models with layers x experts <= 2048 (its kind table is limited to 4 KiB)\n");
                 return fail(out);
             }
             if (o.rot_seed != null and !(engine.rot.ok(l.hidden) and engine.rot.ok(l.inter))) {

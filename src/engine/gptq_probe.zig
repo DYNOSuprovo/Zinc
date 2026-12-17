@@ -55,6 +55,7 @@ pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, id
     const H = c.hidden_size;
     const I = c.moe_inter;
     const E = c.num_experts;
+    if (o.rot_seed != null and !(rot.ok(H) and rot.ok(I))) return error.RotateNeedsPowerOfTwo; // fwht overruns other sizes
     std.debug.assert(down_bits.len <= max_dn);
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();

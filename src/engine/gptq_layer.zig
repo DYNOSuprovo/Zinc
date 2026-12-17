@@ -891,6 +891,7 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 /// not grow with the token count; each finished layer is checkpointed under stream_dir
 /// and a rerun resumes after the last one. A `layers` chunk runs the in-memory walk.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    if (!tableFits(target)) return error.KindTableTooLarge;
     const streamed = o.stream_dir != null and o.layers == null and o.write and o.errors == null and !whole(o) and !o.gptaq;
     if (streamed and target == .bpx and target.bpx.plan.trellis(m.cfg.numLayers(), m.cfg.num_experts)) return error.TcqNeedsCollector;
     if (streamed) return fillStreamed(gpa, pool, m, st, ids, o, target, sink, log);
@@ -959,6 +960,14 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
 }
 
 pub const header_max = @max(@sizeOf(bpx.Header) + 4096, @sizeOf(xfile.Header));
+
+/// A per-expert plan's kind table fits header()'s buffer (layers x experts <= 2048).
+pub fn tableFits(target: Target) bool {
+    return switch (target) {
+        .bpx => |l| l.kindTableBytes() <= header_max - @sizeOf(bpx.Header),
+        .xfile => true,
+    };
+}
 
 /// Bytes naming this run's file for the .progress record: the header plus, for a
 /// per-expert plan, its (padded) kind table (item 3: the record must hash the

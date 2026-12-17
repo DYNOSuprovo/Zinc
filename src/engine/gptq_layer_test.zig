@@ -829,3 +829,39 @@ test "resume equals an uninterrupted streamed run (checkpointed layers walked, c
     _ = try gl.fill(a, null, model, &st, ids, o, .{ .bpx = l }, &sr, null);
     try testing.expectEqualSlices(u8, full, resumed);
 }
+
+test "a per-expert plan whose kind table outgrows the header buffer is refused, not written past it" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var w = try wideModel(al);
+    defer w.model.deinit();
+    defer w.ck.deinit();
+    var lay = bpx.Layout.forModel(&w.model);
+    lay.layers = 64;
+    lay.experts = 64; // 2 * 4096 table bytes
+    lay.plan.gu_e = try al.alloc(bpx.Kind, 1);
+    try testing.expect(!gl.tableFits(.{ .bpx = lay }));
+    var st = try mz.State.init(a, &w.model);
+    defer st.deinit();
+    var sink: xwrite.MemSink = .{ .bytes = &.{} };
+    try testing.expectError(error.KindTableTooLarge, gl.fill(a, null, &w.model, &st, &.{}, .{}, .{ .bpx = lay }, &sink, null));
+}
+
+test "the probes refuse --rotate on sizes that are not powers of two (hidden 48 here)" {
+    const a = testing.allocator;
+    var ck = mz.Checkpoint.init(a);
+    defer ck.deinit();
+    try ck.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(a, &ck, mz.testdata.config);
+    defer model.deinit();
+    var st = try mz.State.init(a, &model);
+    defer st.deinit();
+    var sink: std.Io.Writer.Allocating = .init(a);
+    defer sink.deinit();
+    const o: gl.Options = .{ .rot_seed = 1 };
+    try testing.expect(!@import("rot.zig").ok(model.cfg.hidden_size) or !@import("rot.zig").ok(model.cfg.moe_inter));
+    try testing.expectError(error.RotateNeedsPowerOfTwo, @import("gptq_probe.zig").run(a, null, &model, &st, &.{}, 0, o, false, 1, &.{}, &sink.writer));
+    try testing.expectError(error.RotateNeedsPowerOfTwo, @import("xtune_probe.zig").run(a, null, &model, &st, &.{}, 0, o, &.{}, 1, &sink.writer));
+}
