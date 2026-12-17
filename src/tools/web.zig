@@ -63,7 +63,8 @@ pub fn get(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !P
 pub fn getFlag(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, abandoned: ?*std.atomic.Value(bool)) !Page {
     var done: std.atomic.Value(bool) = .init(false);
     var head_at: std.atomic.Value(i64) = .init(-1);
-    var fut = io.concurrent(worker, .{ arena, io, url, o, &done, &head_at }) catch return fetch(arena, io, url, o, null);
+    // no thread: the inline fetch has no timeout, no first-byte cut and no abandon flag, so say no
+    var fut = io.concurrent(worker, .{ arena, io, url, o, &done, &head_at }) catch return error.ConcurrencyUnavailable;
     // the clock, not a count of 5 ms sleeps: Windows sleeps in ~15.6 ms ticks (3x every deadline)
     const t0 = nowMs();
     var waited: u64 = 0;
@@ -160,7 +161,11 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options, head
 
 /// A redirect's Location against the URL it came from.
 fn join(arena: std.mem.Allocator, base: []const u8, uri: std.Uri, loc: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, loc, "http://") or std.mem.startsWith(u8, loc, "https://")) return arena.dupe(u8, loc);
+    if (std.ascii.startsWithIgnoreCase(loc, "http://") or std.ascii.startsWithIgnoreCase(loc, "https://")) return arena.dupe(u8, loc);
+    if (loc.len > 0 and (loc[0] == '?' or loc[0] == '#')) { // the same page, another query or fragment
+        const end = std.mem.indexOfAny(u8, base, if (loc[0] == '?') "?#" else "#") orelse base.len;
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ base[0..end], loc });
+    }
     if (std.mem.startsWith(u8, loc, "//")) return std.fmt.allocPrint(arena, "{s}:{s}", .{ uri.scheme, loc });
     const after = (std.mem.indexOf(u8, base, "://") orelse return error.BadUrl) + 3;
     const root_end = std.mem.indexOfScalarPos(u8, base, after, '/') orelse base.len;
@@ -249,6 +254,9 @@ test "redirect locations resolve against the page" {
     try std.testing.expectEqualStrings("https://ex.com/a/d", try join(a, base, u, "d"));
     try std.testing.expectEqualStrings("https://o.org/", try join(a, base, u, "//o.org/"));
     try std.testing.expectEqualStrings("http://z/", try join(a, base, u, "http://z/"));
+    try std.testing.expectEqualStrings("https://ex.com/a/b.html?page=2", try join(a, base, u, "?page=2")); // tools2 #39
+    try std.testing.expectEqualStrings("https://ex.com/a/b.html?x=1#f", try join(a, base, u, "#f"));
+    try std.testing.expectEqualStrings("HTTP://other/", try join(a, base, u, "HTTP://other/"));
     try std.testing.expectEqualStrings("https://ex.com/d", try join(a, "https://ex.com", try std.Uri.parse("https://ex.com"), "d"));
 }
 

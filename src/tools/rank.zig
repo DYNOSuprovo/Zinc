@@ -28,7 +28,9 @@ pub fn junk(url: []const u8, title: []const u8) bool {
     var prev: []const u8 = "";
     while (segs.next()) |seg| {
         var sb: [32]u8 = undefined;
-        if (seg.len > sb.len) {
+        if (seg.len > sb.len) { // too long to be a word we know, but "Category:Long_name" still shows its prefix
+            const head = std.ascii.lowerString(&sb, seg[0..sb.len]);
+            for ([_][]const u8{ "category:", "special:", "portal:", "tag:" }) |w| if (std.mem.startsWith(u8, head, w)) return true;
             prev = "";
             continue;
         }
@@ -141,6 +143,7 @@ test "listing, tag, login and search pages are junk; articles are not" {
     for ([_][]const u8{ "https://arxiv.org/abs/2612.01234", "https://x.com/2026/12/llm-research-roundup/", "https://x.com/", "https://x.com/blog/listing-rules-explained" }) |u|
         try std.testing.expect(!junk(u, "A title"));
     try std.testing.expect(junk("https://x.com/a", "Sign in - X"));
+    try std.testing.expect(junk("https://en.wikipedia.org/wiki/Category:Articles_with_short_description", "")); // tools2 #28
 }
 
 test "rerank: junk and duplicates out, two a site, the relevant and dated first" {
