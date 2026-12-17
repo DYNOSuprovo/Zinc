@@ -363,13 +363,14 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         // when the multi-row call below will run); otherwise up front, as before
         var sd: ?xcache.Side = null;
         var ss: SharedSide(@TypeOf(c), @TypeOf(mo)) = .{ .d = d, .bf = &bf, .c = c, .mo = mo, .n = n, .scale = true };
-        const lap = host == null and !devstep.serial_shared and xcache.rowsBatched() and n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null) and k <= xcache.max_hits and !(xcache.groupedOn() and n > 1);
+        const grp = k <= xcache.max_hits and xcache.groupedOn() and xc.?.groupedFor(n, b.cap, mo.bp.?.rot != null);
+        const lap = host == null and !devstep.serial_shared and xcache.rowsBatched() and n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null) and k <= xcache.max_hits and !grp;
         if (lap) {
             if (b.rx == null and gpu.mode == .direct) _ = b.scratch(H) catch {};
         }
         const will_batch = lap and b.rx != null and n <= b.rx.?.b_cap;
         if (host == null and !devstep.serial_shared and !will_batch) try shared(d, &bf, c, mo, n, true);
-        if (xcache.groupedOn() and n > 1) {
+        if (grp) {
             // one routing launch, the experts once per part for all rows (round_x.end)
             const rx = try b.scratch(H);
             const mh = xcache.max_hits;

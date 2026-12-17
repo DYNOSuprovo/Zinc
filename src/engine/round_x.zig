@@ -142,7 +142,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     x.setLayer(bp);
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
-        if (xcache.groupedOn() and n > 1) {
+        if (k <= xcache.max_hits and x.groupedFor(n, if (rx.gu != 0) rx.cap else 0, bp.rot != null)) {
             // one routing launch (grid = n), then the experts once per layer for all
             // rows; sumRows sums each row's hits in routing order, as runRouted does
             try quant(d, rx, bp, H, n);
@@ -247,7 +247,7 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     try d.gpu.put(rx.tw, @ptrCast(rx.host[0 .. 2 * rx.cap * (1 + mh) + n * mh]));
     const pool = if (resident) x.res[li] else x.pool;
     var batched = false;
-    if (xcache.groupedOn() and n > 1 and @hasDecl(@TypeOf(xr), "quantAll")) {
+    if (@hasDecl(@TypeOf(xr), "quantAll") and k <= xcache.max_hits and x.groupedFor(n, if (rx.gu != 0) rx.cap else 0, bp.rot != null)) {
         // the experts once per layer for all rows (xr.quantAll put every row's int8 x
         // in rx's slices); sumRows below sums them in routing order, as the CPU does
         try xr.quantAll(n);

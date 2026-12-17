@@ -149,6 +149,7 @@ pub const XCache = struct {
     fills_waited: bool = false, // the main stream has waited on fdone since the last flush (tests read it)
     fill_pool: ?*@import("pool.zig").Pool = null, // worker pool for parallel fill staging
     k: [7]hal.Func,
+    kg_bad: bool = false, // a grouped kernel is missing: groupedFor says no
     kg: [5]hal.Func = .{ null, null, null, null, null }, // grouped kernels, fetched on first grouped use (CUDA only)
     kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
     kb: [6]hal.Func = .{ null, null, null, null, null, null }, // k_xe_group_rows, k_xe_mv_grp, k_xe_act_rows, k_xe_sum_routed_rows, k_xe_rot_x_rows, k_xe_act_rot_rows
@@ -800,6 +801,18 @@ pub const XCache = struct {
         var cols: u32 = @intCast(n * x.hidden);
         var p = [_]?*anyopaque{ &px, &pq, &ps, &cols };
         try x.gpu.launch(x.k[4], .{ @intCast((n * x.hidden / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    /// Whether n rows (table capacity cap) take the grouped path: ZINC_XE_GROUP, the batched
+    /// path's own guards (canBatchRows, ZINC_ROUTE_ROWS), and the k_xe_g_* kernels present
+    /// (probed once; a missing one means the batched path).
+    pub fn groupedFor(x: *XCache, n: usize, cap: usize, rotated: bool) bool {
+        if (!groupedOn() or n < 2 or n > cap or !rowsBatched() or !x.canBatchRows(rotated) or x.kg_bad) return false;
+        x.ensureGrouped() catch {
+            x.kg_bad = true;
+            return false;
+        };
+        return true;
     }
 
     fn ensureGrouped(x: *XCache) !void {
