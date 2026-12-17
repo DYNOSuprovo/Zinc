@@ -6,6 +6,10 @@ const std = @import("std");
 const bpe = @import("bpe.zig");
 
 pub const max_span = 128;
+/// Longest period of a consecutive loop the guard catches beyond the span (3 copies kept).
+pub const max_period = 2048;
+/// Tokens of one unclosed tool call the guard skips before it watches again.
+pub const max_skipped = 4096;
 
 /// Note appended when a reply is stopped for looping (harness-only).
 pub const loop_note = "\n\n[Stopped: the reply was repeating itself.]";
@@ -30,6 +34,12 @@ pub const Guard = struct {
     /// Not watched: from `skip.open` through `skip.close`.
     skip: ?Skip = null,
     inside: bool = false,
+    skipped: usize = 0,
+    /// Recent tokens (3 * max_period at least) and where each n-gram last ended, for loops
+    /// whose period is too long for the span: `base` is the absolute index of hist[0].
+    hist: std.ArrayList(u32) = .empty,
+    base: u64 = 0,
+    last: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, n: usize) !Guard {
         var g: Guard = .{ .n = if (n == 0) 16 else n };
@@ -40,6 +50,8 @@ pub const Guard = struct {
     pub fn deinit(g: *Guard, alloc: std.mem.Allocator) void {
         g.span.deinit(alloc);
         g.grams.deinit(alloc);
+        g.hist.deinit(alloc);
+        g.last.deinit(alloc);
     }
 
     /// Feed one generated token; true when a span of n tokens has now repeated 3+ times.
@@ -47,9 +59,45 @@ pub const Guard = struct {
         if (g.skip) |s| {
             if (g.inside or id == s.open) {
                 g.inside = id != s.close;
+                // a body that never closes is not skipped for ever: past the cap, watch again
+                g.skipped = if (g.inside) g.skipped + 1 else 0;
+                if (g.skipped > max_skipped) {
+                    g.inside = false;
+                    g.skipped = 0;
+                    g.span.clearRetainingCapacity();
+                }
                 return false;
             }
         }
+        if (try g.feedSpan(alloc, id)) return true;
+        return g.longLoop(alloc, id);
+    }
+
+    /// Three consecutive copies of a block longer than the span can see: the last n tokens
+    /// were last seen P back (P > what the span covers), and the last 3P tokens are one
+    /// block three times. Compared token by token, so a hash collision cannot stop a reply.
+    fn longLoop(g: *Guard, alloc: std.mem.Allocator, id: u32) !bool {
+        if (g.hist.items.len >= 4 * 3 * max_period) {
+            const cut = 3 * max_period;
+            std.mem.copyForwards(u32, g.hist.items, g.hist.items[cut..]);
+            g.hist.shrinkRetainingCapacity(g.hist.items.len - cut);
+            g.base += cut;
+        }
+        try g.hist.append(alloc, id);
+        const h = g.hist.items;
+        if (h.len < g.n) return false;
+        const end = g.base + h.len;
+        const gop = try g.last.getOrPut(alloc, hash(h[h.len - g.n ..]));
+        const prev = if (gop.found_existing) gop.value_ptr.* else 0;
+        gop.value_ptr.* = end;
+        if (!gop.found_existing) return false;
+        const p: usize = @intCast(end - prev);
+        if (p <= (max_span - g.n) / 2 or p > max_period or h.len < 3 * p) return false;
+        for (0..2 * p) |j| if (h[h.len - 1 - j] != h[h.len - 1 - j - p]) return false;
+        return true;
+    }
+
+    fn feedSpan(g: *Guard, alloc: std.mem.Allocator, id: u32) !bool {
         if (g.span.items.len >= max_span) g.span.replaceRangeAssumeCapacity(0, 1, &.{});
         try g.span.append(alloc, id);
         if (g.span.items.len < g.n) return false;
@@ -172,5 +220,59 @@ test "a tool call's body is not watched; the text after it is" {
     for (0..6) |_| for (obj) |t| {
         hit = hit or try plain.feed(a, t);
     };
+    try std.testing.expect(hit);
+}
+
+fn feedAll(a: std.mem.Allocator, g: *Guard, ids: []const u32) !?usize {
+    for (ids, 0..) |t, i| if (try g.feed(a, t)) return i;
+    return null;
+}
+
+test "a loop with a period past the span trips the guard on its third copy" {
+    const a = std.testing.allocator;
+    var g = try Guard.init(a, 16);
+    defer g.deinit(a);
+    var block: [90]u32 = undefined;
+    for (&block, 0..) |*b, i| b.* = @intCast(1000 + i * 7 % 83 + i / 3);
+    var seq: std.ArrayList(u32) = .empty;
+    defer seq.deinit(a);
+    for (0..3) |_| try seq.appendSlice(a, &block);
+    const at = (try feedAll(a, &g, seq.items)).?;
+    try std.testing.expect(at >= 2 * 90 and at < 3 * 90 + 16);
+}
+
+test "real-looking code, a table and a list do not trip the long-loop check" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(5);
+    const r = rng.random();
+    var g = try Guard.init(a, 16);
+    defer g.deinit(a);
+    var seq: std.ArrayList(u32) = .empty;
+    defer seq.deinit(a);
+    // 300 table rows sharing 8 tokens of markup, a list of 200 items that share a 6-token
+    // prefix, and 40 functions of one shape (12 shared tokens) with new bodies
+    for (0..300) |_| {
+        try seq.appendSlice(a, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+        for (0..12) |_| try seq.append(a, r.uintLessThan(u32, 5000) + 200);
+    }
+    for (0..200) |_| {
+        try seq.appendSlice(a, &.{ 50, 51, 52, 53, 54, 55 });
+        for (0..8) |_| try seq.append(a, r.uintLessThan(u32, 5000) + 200);
+    }
+    for (0..40) |_| {
+        try seq.appendSlice(a, &.{ 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71 });
+        for (0..60) |_| try seq.append(a, r.uintLessThan(u32, 5000) + 200);
+    }
+    try std.testing.expectEqual(@as(?usize, null), try feedAll(a, &g, seq.items));
+}
+
+test "an unclosed tool call is skipped only so long" {
+    const a = std.testing.allocator;
+    var g = try Guard.init(a, 4);
+    defer g.deinit(a);
+    g.skip = .{ .open = 900, .close = 901 };
+    var hit = false;
+    _ = try g.feed(a, 900);
+    for (0..max_skipped + 40) |i| hit = (try g.feed(a, @intCast(1 + i % 4))) or hit;
     try std.testing.expect(hit);
 }
