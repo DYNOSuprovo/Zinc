@@ -101,14 +101,15 @@ pub fn checkSetFull(arena: std.mem.Allocator, name: []const u8, path: []const u8
 }
 
 /// Judge every set and the pool of all of them. `results` is consumed (sorted in place).
-pub fn build(arena: std.mem.Allocator, gpa: std.mem.Allocator, names: []const []const u8, paths: []const []const u8, results: []kld.Result, th: *const Thresholds) !Report {
+pub fn build(arena: std.mem.Allocator, gpa: std.mem.Allocator, names: []const []const u8, paths: []const []const u8, results: []kld.Result, th: *const Thresholds, long: bool) !Report {
     var all: kld.Result = .{};
     defer all.deinit(gpa);
+    const none: []const kld.Summary = &.{}; // per-position buckets are judged only for --long
     const sets = try arena.alloc(Set, results.len);
     var v: Verdict = .pass;
     for (results, names, paths, sets) |*r, n, p, *s| {
         try all.merge(gpa, r);
-        s.* = try checkSetFull(arena, n, p, kindOf(n), r.summary(), &r.bucketSummaries(), r.refPpl(), th);
+        s.* = try checkSetFull(arena, n, p, kindOf(n), r.summary(), if (long) &r.bucketSummaries() else none, r.refPpl(), th);
         v = @fromBackingInt(@intCast(@max(@backingInt(v), @backingInt(s.verdict))));
     }
     var missing: std.ArrayList([]const u8) = .empty;
@@ -117,7 +118,7 @@ pub fn build(arena: std.mem.Allocator, gpa: std.mem.Allocator, names: []const []
             if (std.mem.eql(u8, n, want)) break;
         } else try missing.append(arena, want);
     }
-    const overall = try checkSetFull(arena, "overall", "", .general, all.summary(), &all.bucketSummaries(), 0, th);
+    const overall = try checkSetFull(arena, "overall", "", .general, all.summary(), if (long) &all.bucketSummaries() else none, 0, th);
     v = @fromBackingInt(@intCast(@max(@backingInt(v), @backingInt(overall.verdict))));
     if (missing.items.len > 0 or results.len == 0) v = .fail;
     return .{ .sets = sets, .overall = overall, .missing = missing.items, .verdict = v };

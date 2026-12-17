@@ -34,6 +34,19 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
 /// head as sources mixed each round (spec_mix.zig).
 /// Greedy completion from the original safetensors weights or a ZIR package.
 /// With --user, --think caps the thinking (think_level.zig; default auto) within --max-tokens.
+/// ZINC_PLAN_DRY: set and not "0"/"" turns the dry run on.
+fn planDry(v: ?[*:0]const u8) bool {
+    const t = std.mem.span(v orelse return false);
+    return t.len > 0 and !std.mem.eql(u8, t, "0");
+}
+
+test "ZINC_PLAN_DRY=0 is off" {
+    try std.testing.expect(!planDry(null));
+    try std.testing.expect(!planDry("0"));
+    try std.testing.expect(!planDry(""));
+    try std.testing.expect(planDry("1"));
+}
+
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     return runWith(io, gpa, args, out, null);
 }
@@ -131,7 +144,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
     engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
-    if (libc.getenv("ZINC_PLAN_DRY") != null) {
+    if (planDry(libc.getenv("ZINC_PLAN_DRY"))) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
@@ -235,14 +248,22 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         // Filter before JSON parsing so malformed UTF-8 in CLI input is safe.
         try pyjson.string(arena, &body, if (ascii_only) try ascii.filter(arena, text) else text);
         try body.appendSlice(arena, "}]}");
-        const p = try chat.encode(arena, .openai, body.items, .{ .stable_effort = true });
+        const p = chat.encode(arena, .openai, body.items, .{ .stable_effort = true }) catch |e| {
+            if (e == error.InvalidRequest) try out.writeAll("zn gen: --user must be valid UTF-8 (or pass --ascii-only)\n") else try out.print("zn gen: cannot build the prompt ({s})\n", .{@errorName(e)});
+            try out.flush();
+            return 1;
+        };
         prompt = try p.text(arena);
         if (p.effort != .off) if (think_level.budget(think, text)) |cap| {
             budget = try think_budget.init(arena, &tok, cap, std.math.maxInt(usize));
         };
         break :blk try tok.encodeSegments(arena, p.segments);
     } else if (ascii_only) try tok.encodeAscii(arena, prompt) else try tok.encode(arena, prompt);
-    if (ids.len == 0) return 1;
+    if (ids.len == 0) {
+        try out.writeAll("zn gen: empty prompt\n");
+        try out.flush();
+        return 1;
+    }
     const im_end = tok.special_to_id.get("<|im_end|>");
 
     try out.print("{d} layers, {d} prompt tokens", .{ model.cfg.numLayers(), ids.len });
@@ -290,6 +311,11 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const produced = session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken) catch |e| {
         if (e == error.ContextTooLargeForMemory) {
             try out.print("zn gen: {s}\n", .{@import("../server/friendly_err.zig").kvRefusedText(session.last_fit, .harness, &engine.kv_room.refusal_buf)});
+            return 1;
+        }
+        if (e == error.ContextTooLong) {
+            try out.print("zn gen: the prompt ({d} tokens) does not fit --ctx {d}: raise --ctx or shorten it\n", .{ ids.len, session.max_context });
+            try out.flush();
             return 1;
         }
         return e;
