@@ -21,6 +21,8 @@ const replies = [_]fake.Reply{
     .{ .path = "/sx-ok/search", .ctype = "application/json", .body = hits_json },
     .{ .path = "/sx-429/search", .status = "429 Too Many Requests", .body = "Too Many Requests" },
     .{ .path = "/sx-empty/search", .ctype = "application/json", .body = empty_json },
+    .{ .path = "/sx-anomaly/search", .ctype = "application/json", .body = "{\"results\":[{\"url\":\"https://a.example/anomaly.js\",\"title\":\"challenge-form docs\",\"content\":\"text\"}]}" },
+    .{ .path = "/sx-junk/search", .ctype = "application/json", .body = "<!doctype html><p>oops" },
     .{ .path = "/own/search", .ctype = "application/json", .body = hits_json },
     .{ .path = "/w/", .ctype = "application/json", .body = wiki_json },
 };
@@ -286,4 +288,37 @@ test "race: a cancelled loser is not marked failed" {
     try testing.expect(got != null);
     try testing.expect(!tasks[0].failed); // cancelled loser: never failed
     try testing.expect(tasks[0].note_buf == null or std.mem.indexOf(u8, tasks[0].note_buf.?, "Canceled") == null);
+}
+
+test "chain: a JSON hit list that mentions anomaly.js is not a bot page; an unreadable one is one engine failing (tools1 #11 #12 #13 #2)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f: Fx = .{};
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    f.dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    try f.s.start();
+    defer f.s.stop();
+    const o = try f.opts(a, "/ddg/?q=");
+    const ok: engines.Config = .{ .cache = try f.cache(a, &.{.{ .url = try f.url(a, "/sx-anomaly") }}, pub_sx.now()) };
+    const r = try chain.search(a, testing.io, ok, o, "zig", null);
+    try testing.expectEqualStrings("https://a.example/anomaly.js", r.hits[0].url);
+    // one racer, unparseable 200: Wikipedia still answers
+    const junk: engines.Config = .{ .cache = try f.cache(a, &.{.{ .url = try f.url(a, "/sx-junk") }}, pub_sx.now()) };
+    const r2 = try chain.search(a, testing.io, junk, o, "zig", null);
+    try testing.expectEqualStrings("Wikipedia", r2.engine);
+    try testing.expect(has(r2.note, "unreadable reply"));
+    // two racers (both instances), one unparseable, one fine
+    const both: engines.Config = .{ .cache = try f.cache(a, &.{ .{ .url = try f.url(a, "/sx-junk") }, .{ .url = try f.url(a, "/sx-ok") } }, pub_sx.now()) };
+    const r3 = try chain.search(a, testing.io, both, o, "zig", null);
+    try testing.expectEqual(@as(u16, 200), r3.status);
+    try testing.expect(r3.hits.len > 0);
+    // Wikipedia answering with junk is a failed search, not an empty success
+    var o4 = o;
+    o4.wiki_url = try f.url(a, "/sx-junk/search?q=");
+    const r4 = try chain.search(a, testing.io, .{}, o4, "other", null);
+    try testing.expectEqual(@as(u16, 503), r4.status);
+    try testing.expect(has(r4.note, "Wikipedia: unreadable reply"));
 }

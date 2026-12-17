@@ -63,7 +63,9 @@ const Run = struct {
             return null;
         };
         if (sink) |t| t.sent = true;
-        const refused = ddg.refused(page.status, page.body) or page.status == 403 or page.status == 503 or bot(page.body);
+        // the page-text tests are for DuckDuckGo's HTML: a JSON hit list may hold "anomaly.js"
+        const markup = if (sink) |t| (t.kind == .ddg or t.kind == .lite) else false;
+        const refused = ddg.refused(page.status, if (markup) page.body else "") or page.status == 403 or page.status == 503 or (markup and bot(page.body));
         if (page.status != 200 or refused) {
             if (sink) |t| t.failed = true;
             if (refused) {
@@ -185,7 +187,7 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
     if (racers.len == 1) {
         const tk = racers[0];
         if (r.fetchWithKey(tk.what, tk.key, tk.url, tk.o, tk)) |p| {
-            if (try hitsOf(a, tk.kind, p.body)) |h| {
+            if (try hitsFrom(r, tk, p.body)) |h| {
                 if (h.len > 0) return try done(r, h, tk.engine_name orelse tk.what);
                 if (tk.note_buf) |nb| r.note("{s}", .{nb});
                 r.note("{s}: no hits", .{tk.what});
@@ -212,8 +214,8 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
         threads[k] = std.Thread.spawn(.{}, askTask, .{ r, tk, k, &q }) catch null;
         if (threads[k] == null) askTask(r, tk, k, &q);
     }
-    defer for (racers) |tk| tk.abandoned.store(true, .release);
     defer for (threads) |t| if (t) |th| th.join();
+    defer for (racers) |tk| tk.abandoned.store(true, .release); // runs first: losers are told before they are joined
     var winner: ?*Task = null;
     var winner_hits: []Hit = &.{};
     var winner_idx: usize = racers.len;
@@ -225,7 +227,7 @@ fn race(r: *Run, tasks_in: []Task) !?Found {
         answered_idx[k] = true;
         const tk = racers[k];
         const page = tk.page orelse continue;
-        const h = (try hitsOf(a, tk.kind, page.body)) orelse continue;
+        const h = (try hitsFrom(r, tk, page.body)) orelse continue;
         if (h.len == 0) {
             if (tk.note_buf == null) tk.note_buf = try std.fmt.allocPrint(a, "{s}: no hits", .{tk.what});
             continue;
@@ -287,6 +289,16 @@ fn pacerNow() i64 {
 
 const TaskKind = enum { ddg, lite, wiki, sx };
 
+/// `hitsOf`, but a reply that does not parse is this engine failing, not the whole search.
+fn hitsFrom(r: *Run, tk: *Task, body: []const u8) !?[]Hit {
+    return hitsOf(r.a, tk.kind, body) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        tk.failed = true;
+        tk.noteE(r.a, "{s}: unreadable reply ({s})", .{ tk.what, @errorName(e) });
+        return null;
+    };
+}
+
 fn hitsOf(a: std.mem.Allocator, kind: TaskKind, body: []const u8) !?[]Hit {
     return switch (kind) {
         .ddg => try ddg.parse(a, body, 30),
@@ -318,8 +330,9 @@ pub fn search(a: std.mem.Allocator, io: std.Io, cfg: engines.Config, o: web.Opti
     if (cfg.public and cfg.cache.len > 0) if (try public(&r, cfg.cache, query, recency)) |f| return f;
     var wo = o;
     wo.accept = "application/json";
-    if (r.ask("Wikipedia", try ddg.searchUrl(a, o.wiki_url, query, null), wo, gap.wiki)) |p|
-        return done(&r, parseWiki(a, p.body) catch &.{}, "Wikipedia");
+    if (r.ask("Wikipedia", try ddg.searchUrl(a, o.wiki_url, query, null), wo, gap.wiki)) |p| {
+        if (parseWiki(a, p.body)) |hs| return done(&r, hs, "Wikipedia") else |_| r.note("Wikipedia: unreadable reply", .{});
+    }
     // Wikipedia resting/too far: also allow a raced last try when nothing answered and
     // the pacer would have waited; the serial ask above already noted it, so only the
     // 503 remains.
