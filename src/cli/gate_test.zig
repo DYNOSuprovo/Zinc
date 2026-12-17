@@ -206,6 +206,19 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     try testing.expectEqual(@as(i64, 1 << 30), o.get("trunk_cpu_bytes").?.integer);
 }
 
+test "gate: a packed trunk says which classes are q4 / q6 and the quantizer version" {
+    const C = engine.gpu_prec.Class;
+    const bit = struct {
+        fn f(c: C) u32 {
+            return @as(u32, 1) << @intCast(@backingInt(c));
+        }
+    }.f;
+    const t = gate.packedText("int8", .{ bit(.ple), bit(.attn) | bit(.lm_head) });
+    try testing.expect(std.mem.indexOf(u8, t, "q4 [ple]") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "q6 [lm_head,attn]") != null);
+    try testing.expect(std.mem.endsWith(u8, t, "quantizer v2"));
+}
+
 test "gate --prefill sets st.trunk through the helper run calls (GPU tier)" {
     const gpa = testing.allocator;
     const Gpu = engine.Gpu;

@@ -110,7 +110,7 @@ pub fn tag() u64 {
 
 /// Bump when the q4g/q6g quantizers change: saved states made from rows of the old rounding differ.
 /// 1: max/7 and max/31 rounding (before the scale search); 2: the scale search (q4_quant.zig).
-const quant_version: u8 = 2;
+pub const quant_version: u8 = 2;
 
 pub const n_classes = std.enums.values(Class).len;
 pub const class_names = "lm_head, mixer, hyper_down, hyper_up, hyper_inj, gdn_ab, gdn_qkv, gdn_z, gdn_out, attn, shared, ple";

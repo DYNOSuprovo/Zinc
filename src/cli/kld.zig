@@ -782,7 +782,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (saving) {
         const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(&model, gpu);
         try out.print("zn kld: reference: trunk {s}, experts {s}, PLE rows bf16, KV bf16\n", .{ w, o.experts orelse "bf16" });
-        if (std.mem.eql(u8, w, "int8")) {
+        if (std.mem.startsWith(u8, w, "int8")) {
             try out.print("zn kld: an int8 trunk is not a reference (free the GPU or use --gpu off)\n", .{});
             return fail(out);
         }

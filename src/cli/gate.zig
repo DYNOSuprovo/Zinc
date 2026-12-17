@@ -82,8 +82,13 @@ pub fn gpuWeights(model: *const engine.Model, gpu: ?*engine.Gpu) []const u8 {
     var saw_q8 = false;
     var other_q8 = false;
     var hg_bf16 = false;
+    var packed_cls: [2]u32 = .{ 0, 0 }; // classes with a q4 / q6 matrix on the GPU
     for (list.items) |m| {
         const q8 = g.residentQ8(m) orelse continue;
+        if (engine.gpu_prec.classOf(model, m)) |cl| {
+            if (g.residentQ4(m)) packed_cls[0] |= @as(u32, 1) << @intCast(@backingInt(cl));
+            if (g.residentQ6(m)) packed_cls[1] |= @as(u32, 1) << @intCast(@backingInt(cl));
+        }
         const c = engine.gpu_prec.classOf(model, m);
         const hg = if (c) |cl| engine.gpu_prec.inList("hyper,gdn", cl) else false;
         if (q8) {
@@ -94,8 +99,30 @@ pub fn gpuWeights(model: *const engine.Model, gpu: ?*engine.Gpu) []const u8 {
         }
     }
     if (!saw_q8) return "bf16";
-    if (other_q8 and hg_bf16) return "tiered";
-    return "int8";
+    const base: []const u8 = if (other_q8 and hg_bf16) "tiered" else "int8";
+    if (packed_cls[0] | packed_cls[1] == 0) return base;
+    return packedText(base, packed_cls);
+}
+
+var packed_buf: [320]u8 = undefined;
+
+/// "int8, q4 [ple], q6 [attn,lm_head], quantizer v2": what a recorded KL measured when the
+/// trunk is packed (a class is named when any of its matrices is).
+pub fn packedText(base: []const u8, cls: [2]u32) []const u8 {
+    var w: std.Io.Writer = .fixed(&packed_buf);
+    w.print("{s}", .{base}) catch return base;
+    for (cls, [_][]const u8{ "q4", "q6" }) |bits, name| {
+        if (bits == 0) continue;
+        w.print(", {s} [", .{name}) catch break;
+        var first = true;
+        for (std.enums.values(engine.gpu_prec.Class)) |c| if (bits >> @intCast(@backingInt(c)) & 1 != 0) {
+            w.print("{s}{s}", .{ if (first) "" else ",", @tagName(c) }) catch break;
+            first = false;
+        };
+        w.writeAll("]") catch break;
+    }
+    w.print(", quantizer v{d}", .{engine.gpu_prec.quant_version}) catch {};
+    return w.buffered();
 }
 
 /// --prefill N > 0 scores after the GPU prefill path, as serving does: st.trunk is set
