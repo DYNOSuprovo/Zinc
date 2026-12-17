@@ -164,13 +164,23 @@ fn macAll(a: std.mem.Allocator, self: u32) []Proc {
     return all.items;
 }
 
-/// A name that looks like it carries a secret: never saved to history.
+/// A name with a secret word between its underscores (ZINC_API_KEY, HF_TOKEN): never saved to
+/// history. Whole words only, so tuning names like ZINC_GPU_PASSES or ZINC_VRAM_KEEP stay.
 pub fn secretName(name: []const u8) bool {
-    const words = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CRED", "COOKIE", "BEARER" };
-    var up: [128]u8 = undefined;
-    if (name.len > up.len) return true;
-    const u = std.ascii.upperString(&up, name);
-    for (words) |w| if (std.mem.indexOf(u8, u, w) != null) return true;
+    const words = [_][]const u8{ "KEY", "KEYS", "APIKEY", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASS", "PASSWD", "PASSWORD", "AUTH", "CRED", "CREDS", "CREDENTIAL", "CREDENTIALS", "COOKIE", "COOKIES", "BEARER" };
+    var it = std.mem.splitScalar(u8, name, '_');
+    while (it.next()) |w| for (words) |x| if (std.ascii.eqlIgnoreCase(w, x)) return true;
+    return false;
+}
+
+/// A value with credentials in a URL (scheme://user:pass@host).
+pub fn urlCredentials(v: []const u8) bool {
+    var rest = v;
+    while (std.mem.indexOf(u8, rest, "://")) |i| {
+        rest = rest[i + 3 ..];
+        const end = std.mem.indexOfAny(u8, rest, "/?# ,;") orelse rest.len;
+        if (std.mem.indexOfScalar(u8, rest[0..end], '@') != null) return true;
+    }
     return false;
 }
 
@@ -181,7 +191,8 @@ pub fn zincEnv(a: std.mem.Allocator) []const []const u8 {
     while (libc.environ[i]) |e| : (i += 1) {
         const s = std.mem.span(e);
         const name = s[0 .. std.mem.indexOfScalar(u8, s, '=') orelse s.len];
-        if (std.mem.startsWith(u8, s, "ZINC_") and !secretName(name)) l.append(a, s) catch break;
+        const value = if (name.len < s.len) s[name.len + 1 ..] else "";
+        if (std.mem.startsWith(u8, s, "ZINC_") and !secretName(name) and !urlCredentials(value)) l.append(a, s) catch break;
     }
     std.mem.sort([]const u8, l.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
@@ -195,6 +206,9 @@ test "secret-looking env names are not saved" {
     try std.testing.expect(secretName("ZINC_API_KEY"));
     try std.testing.expect(secretName("ZINC_hf_token"));
     try std.testing.expect(!secretName("ZINC_MLP_FORK"));
+    try std.testing.expect(!secretName("ZINC_GPU_PASSES") and !secretName("ZINC_VRAM_KEEP") and !secretName("ZINC_KEEPALIVE"));
+    try std.testing.expect(urlCredentials("https://u:p@host/x") and urlCredentials("a=1,http://tok@h"));
+    try std.testing.expect(!urlCredentials("https://host/a@b") and !urlCredentials("8080"));
 }
 
 test "fields from proc text" {
