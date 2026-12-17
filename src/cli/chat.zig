@@ -159,6 +159,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
         }
         if (std.mem.eql(u8, a, "--timeout")) {
             o.timeout_s = std.fmt.parseFloat(f64, v) catch return null;
+            if (!std.math.isFinite(o.timeout_s) or o.timeout_s < 0) return null; // would mean no deadline
             continue;
         }
         const strs = .{
@@ -195,6 +196,18 @@ pub fn route(o: Opts, in_tty: bool, server_running: bool) Route {
     if (o.via_dash_p) return if (server_running and !o.local) .headless_remote else .headless_local;
     if (o.prompt != null or !in_tty) return .one_shot_remote_or_local;
     return .interactive;
+}
+
+test "remote -p: ignored flags are named; a bad --timeout is a usage error" {
+    var o: Opts = .{ .threads = 1 };
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("", remoteIgnored(o, &buf));
+    o.max_turns = 3;
+    o.allowed_tools = "x";
+    o.seed = "1";
+    try std.testing.expectEqualStrings("--allowed-tools, --max-turns, --seed", remoteIgnored(o, &buf));
+    for ([_][]const u8{ "-5", "nan", "inf" }) |bad| try std.testing.expect(parseArgs(std.testing.io, "/nonexistent", &.{ "--timeout", bad }) == null);
+    try std.testing.expectEqual(@as(f64, 2.5), parseArgs(std.testing.io, "/nonexistent", &.{ "--timeout", "2.5" }).?.timeout_s);
 }
 
 test "audit2: -p uses a running server as a harness turn, else loads locally" {
@@ -524,6 +537,18 @@ fn remote(x: Ctx, t: running.Target) !u8 {
     return x.drive(&c);
 }
 
+/// The -p flags a running server cannot honour for a remote turn (named, not dropped silently).
+fn remoteIgnored(o: Opts, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    const names = .{ .{ "allowed_tools", "--allowed-tools" }, .{ "max_turns", "--max-turns" }, .{ "image", "--image" }, .{ "resume_id", "--resume" }, .{ "temp", "--temp" }, .{ "top_p", "--top-p" }, .{ "top_k", "--top-k" }, .{ "presence", "--presence" }, .{ "frequency", "--frequency" }, .{ "repetition", "--repetition" }, .{ "seed", "--seed" }, .{ "max", "--max-tokens" } };
+    inline for (names) |n| {
+        const v = @field(o, n[0]);
+        const set = if (@TypeOf(v) == usize) v != 0 else v != null;
+        if (set) w.print("{s}{s}", .{ if (w.end == 0) "" else ", ", n[1] }) catch {};
+    }
+    return w.buffered();
+}
+
 /// `zn chat -p` against a running server: one harness turn (the conversations
 /// API classifies as harness in server/turn_mode.zig, so the server adds its
 /// prompt, tools and guard exactly as for a local -p) in the chosen
@@ -563,6 +588,9 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
         try x.stderr.flush();
         return @backingInt(config.ExitCode.usage);
     }
+    var ign_buf: [160]u8 = undefined;
+    const ign = remoteIgnored(x.o, &ign_buf);
+    if (ign.len > 0) try x.stderr.print("zn chat: the running server ignores {s} for -p; add --local to run them in this process\n", .{ign});
     // a fresh conversation just for this task (stored server-side, as chat does)
     const created = hc.fetch(a, "POST", t.port, "/zinc/conversations", t.key, "{}", 10) catch |e| {
         try x.stderr.print("zn chat: the server refused a new conversation: {s}\n", .{@errorName(e)});
@@ -628,19 +656,30 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
         if (deadline.expired(io)) {
             const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens };
             if (hl.refused.items.len > 0) try hl.noteRefused(x.stderr);
-            if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, .timeout);
+            if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, .timeout) else try printAnswer(x.stdout, acc.text.items);
             try x.stderr.writeAll("zn chat: timeout\n");
             return 1;
         }
-        try x.stderr.print("zn chat: {s}\n", .{@errorName(e)});
+        try x.stderr.print("zn chat: {s}\n", .{if (acc.err_msg.len > 0) acc.err_msg else @errorName(e)});
+        // json / stream-json callers still get their final object
+        if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, .{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens }, .error_reply) else try printAnswer(x.stdout, acc.text.items);
         return 1;
     };
     defer acc.deinit();
     const oc: headless_zig.Outcome = if (deadline.expired(io)) .timeout else if (acc.truncated) .truncated else if (acc.failed) .error_reply else .ok;
     const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens, .prefill_ns = acc.prefill_ns, .decode_ns = acc.decode_ns, .truncated = oc == .truncated };
     if (hl.refused.items.len > 0) try hl.noteRefused(x.stderr);
-    if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, oc);
+    if (acc.err_msg.len > 0) try x.stderr.print("zn chat: {s}\n", .{acc.err_msg});
+    if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, oc) else try printAnswer(x.stdout, acc.text.items);
     return if (oc == .ok) 0 else 1;
+}
+
+/// --output-format text: the answer on stdout (the sink only streams for stream-json).
+fn printAnswer(out: *std.Io.Writer, text: []const u8) !void {
+    if (text.len == 0) return;
+    try out.writeAll(text);
+    if (text[text.len - 1] != '\n') try out.writeAll("\n");
+    try out.flush();
 }
 
 /// Reading a conversations turn's SSE reply for remoteHeadless: deltas to the
@@ -800,6 +839,23 @@ const RemoteAcc = struct {
         r.decode_ns = @intFromFloat(@max(0, dms * 1e6));
     }
 };
+
+test "remote -p: text format prints the streamed answer on stdout" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var hl: headless_zig.Headless = .{ .fmt = .text, .out = &w, .gpa = std.testing.allocator };
+    defer hl.refused.deinit(std.testing.allocator);
+    var acc: RemoteAcc = .{ .hl = &hl, .deadline = .{}, .io = std.testing.io };
+    acc.a = acc.arena_state.allocator();
+    defer acc.deinit();
+    _ = try acc.event("data: {\"choices\":[{\"delta\":{\"content\":\"4\"}}]}");
+    try std.testing.expectEqualStrings("", w.buffered()); // the sink alone prints nothing in text format
+    try printAnswer(&w, acc.text.items);
+    try std.testing.expectEqualStrings("4\n", w.buffered());
+    _ = try acc.event("data: {\"error\":{\"message\":\"boom\"}}");
+    try std.testing.expect(acc.failed);
+    try std.testing.expectEqualStrings("boom", acc.err_msg);
+}
 
 test "remote -p: a tool_approval is denied at once, not left to the server's timeout" {
     const Rec = struct {
