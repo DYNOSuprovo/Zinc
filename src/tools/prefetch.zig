@@ -229,7 +229,8 @@ pub const Prefetch = struct {
                 k += 1;
             }
             hs = hs[0..k];
-            out = .{ .hits = hs, .engine = try a.dupe(u8, p.engine), .status = p.status, .note = try a.dupe(u8, p.note) };
+            // every hit refused by the domain rules: a miss, so the caller really searches
+            if (k > 0 or p.hits.len == 0) out = .{ .hits = hs, .engine = try a.dupe(u8, p.engine), .status = p.status, .note = try a.dupe(u8, p.note) };
         }
         p.started = false;
         p.query_len = 0;
@@ -301,4 +302,21 @@ test "prefetch stress: repeated fire/take/join frees the arena once" {
         _ = try p.take(ar.allocator(), std.testing.io, "zig release notes", if (i % 3 == 0) 0 else 3000, .{});
         p.join();
     }
+}
+
+test "take: hits the domain rules all refuse are a miss, not an empty success (tools2 #27)" {
+    const Fake = struct {
+        fn search(a: std.mem.Allocator, _: std.Io, _: engines.Config, _: web.Options, _: []const u8, _: ?engines.Recency) anyerror!engines.Found {
+            const hs = try a.alloc(ddg.Hit, 1);
+            hs[0] = .{ .title = "T", .url = "https://example.org/a", .snippet = "s" };
+            return .{ .hits = hs, .engine = "fake", .status = 200 };
+        }
+    };
+    var p: Prefetch = .{ .gpa = std.testing.allocator, .search_fn = Fake.search };
+    defer p.join();
+    try std.testing.expect(p.fire(std.testing.io, .{}, .{}, "zig release notes"));
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const allowed: []const []const u8 = &.{"other.com"};
+    try std.testing.expect((try p.take(ar.allocator(), std.testing.io, "zig release notes", 3000, .{ .allowed = allowed })) == null);
 }

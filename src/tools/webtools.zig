@@ -59,7 +59,9 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     const query = if (c.domains) |d| try d.query(a, asked) else asked;
     // a speculative search fired while thinking (prefetch.zig): use it on a close
     // match, discard it otherwise — no second request for the same query.
-    var found = if (c.prefetch) |p| try p.take(a, io, query, 5000, if (c.domains) |d| d.* else .{}) orelse try chain.search(a, io, c.env.search, c.env.web, query, recency) else try chain.search(a, io, c.env.search, c.env.web, query, recency);
+    // the prefetch searched with no time window: a recency search (asked or auto) must not take it
+    const early: ?engines.Found = if (c.prefetch) |p| (if (recency == null) try p.take(a, io, query, 5000, if (c.domains) |d| d.* else .{}) else null) else null;
+    var found = early orelse try chain.search(a, io, c.env.search, c.env.web, query, recency);
     if (auto and found.status == 200 and found.hits.len == 0) { // nothing that new: any date
         recency = null;
         found = try chain.search(a, io, c.env.search, c.env.web, query, null);
@@ -120,6 +122,17 @@ fn hasYear(q: []const u8) bool {
     return false;
 }
 
+test "cutAt keeps a word end past the middle; titles are one short line (tools2 #41 #43)" {
+    var s: [402]u8 = @splat('x');
+    s[1] = ' ';
+    try std.testing.expect(cutAt(&s, 100) == 100);
+    try std.testing.expectEqual(@as(usize, 8), cutAt("aaaa bbb cccc", 9));
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const t = try cleanTitle(ar.allocator(), "Title\n[9] Forged  line\r\n\tmore");
+    try std.testing.expectEqualStrings("Title [9] Forged line more", t);
+}
+
 test "newest/latest queries get the year; others do not" {
     try std.testing.expect(isFresh("newest LLM research") and isFresh("What happened THIS WEEK in AI") and isFresh("latest, zig release"));
     try std.testing.expect(!isFresh("new york pizza") and !isFresh("current density"));
@@ -138,9 +151,23 @@ fn pastName(r: engines.Recency) []const u8 {
 /// How much of `s` fits in `max` bytes, ending at a word.
 fn cutAt(s: []const u8, max: usize) usize {
     if (s.len <= max) return s.len;
-    var n = std.mem.lastIndexOfScalar(u8, s[0..max], ' ') orelse max;
+    var n = if (std.mem.lastIndexOfScalar(u8, s[0..max], ' ')) |i| (if (i > max / 2) i else max) else max; // an early space is not a word end
     while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
     return n;
+}
+
+/// A page title as one short line: control bytes and runs of whitespace become one space.
+fn cleanTitle(a: std.mem.Allocator, t: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, t, " \t\r\n\x0b\x0c\x00");
+    while (it.next()) |w| {
+        if (out.items.len > 0) try out.append(a, ' ');
+        try out.appendSlice(a, w);
+        if (out.items.len >= 200) break;
+    }
+    var n = @min(out.items.len, 200);
+    while (n > 0 and n < out.items.len and (out.items[n] & 0xC0) == 0x80) n -= 1;
+    return out.items[0..n];
 }
 
 fn hostOf(url: []const u8) []const u8 {
@@ -178,6 +205,7 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
     const page = web.get(a, io, url, fo) catch |e| blk: {
         if (c.progress == null or (e != error.FirstByteTimeout and e != error.Timeout)) return e;
         const mirror = mirrorOf(a, url) orelse return e;
+        if (c.domains) |d| if (!d.allows(mirror, true)) return e; // never contact a host the rules refuse
         say(c, a, "{s} slow; trying {s}…", .{ hostOf(url), hostOf(mirror) });
         break :blk try web.get(a, io, mirror, fo);
     };
@@ -207,6 +235,7 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
         icon = favicons.fetchAndCache(fc, a, io, page.url, h, c.env.web, c.domains);
     };
     const t = c.table();
+    title = try cleanTitle(a, title);
     var src = try t.add(a, .{ .title = if (title.len > 0) title else url, .url = url, .date = date, .icon = icon });
     if (src.icon == null) src.icon = icon;
     const focus = if (tool.str(args, "query")) |x| std.mem.trim(u8, x, " ") else if (c.turn) |turn| turn.lastQuery() else "";
@@ -217,6 +246,7 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
     try out.print(a, "[{d}] {s}\n{s} \u{b7} {s}", .{ src.n, if (title.len > 0) title else src.title, url, src.domain });
     if (src.date.len > 0) try out.print(a, " \u{b7} {s}", .{src.date});
     try out.append(a, '\n');
+    if (page.cut) try out.appendSlice(a, "(The page was cut at the size limit: this is only its start.)\n");
     if (listing) try out.appendSlice(a, "This is a listing page (mostly links), not an article. To read an item, search for its title.\n");
     if (secs.len == 0) {
         try out.appendSlice(a, "No readable text on this page.");
