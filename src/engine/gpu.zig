@@ -2838,42 +2838,17 @@ pub fn quantRowQ8G(w: []const f32, out: []u8, gs: usize) void {
     }
 }
 
-/// Q4G row layout: symmetric 4-bit codes in -7..7 stored biased by +8 (u = c + 8 in 1..15).
+/// Q4G row layout: 4-bit codes in -8..7 stored biased by +8 (u = c + 8 in 1..15).
 /// Eight codes pack into 4 bytes (low nibbles = c0..c3, high nibbles = c4..c7) for zero-shuffle
 /// SWAR sign-extension on GPU. Followed by cols/gs f16 scales and zero padding to 16 bytes.
 pub fn q4gRowBytes(cols: usize, gs: usize) usize {
     return std.mem.alignForward(usize, cols / 2 + 2 * (cols / gs), 16);
 }
 
-/// quantRowQ6G for 4-bit symmetric weights (-7..7, scale = max |w| / 7, q4gRowBytes layout).
+/// quantRowQ6G for 4-bit weights: codes -8..7, a signed f16 scale per group searched for least
+/// squared error (q4_quant.zig), q4gRowBytes layout.
 pub fn quantRowQ4G(w: []const f32, out: []u8, gs: usize) void {
-    const cols = w.len;
-    std.debug.assert(cols % gs == 0 and gs % 8 == 0);
-    const rb = q4gRowBytes(cols, gs);
-    std.debug.assert(out.len >= rb);
-    const scales_at = cols / 2;
-    var g: usize = 0;
-    while (g * gs < cols) : (g += 1) {
-        const ws = w[g * gs ..][0..gs];
-        var amax: f32 = 0;
-        for (ws) |v| amax = @max(amax, @abs(v));
-        const sc: f16 = @floatCast(amax / 7.0);
-        const scf: f32 = sc;
-        const inv: f32 = if (scf > 0) 1.0 / scf else 0;
-        var j: usize = 0;
-        while (j < gs) : (j += 8) {
-            const off = (g * gs + j) / 2;
-            for (0..4) |k| {
-                const q0: i32 = @intFromFloat(std.math.clamp(@round(ws[j + k] * inv), -7.0, 7.0));
-                const q1: i32 = @intFromFloat(std.math.clamp(@round(ws[j + k + 4] * inv), -7.0, 7.0));
-                const n0: u8 = @intCast(q0 + 8);
-                const n1: u8 = @intCast(q1 + 8);
-                out[off + k] = n0 | (n1 << 4);
-            }
-        }
-        std.mem.writeInt(u16, out[scales_at + 2 * g ..][0..2], @bitCast(sc), .little);
-    }
-    @memset(out[scales_at + 2 * (cols / gs) .. rb], 0);
+    @import("q4_quant.zig").quantRow(w, out, gs, q4gRowBytes(w.len, gs));
 }
 
 /// Q6G row layout (CPU reference; not used by upload or the kernels yet).
