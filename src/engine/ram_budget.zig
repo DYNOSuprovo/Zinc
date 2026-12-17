@@ -133,8 +133,13 @@ pub var current: ?Budget = null;
 pub var auto: bool = false;
 var auto_sampled: ?u64 = null; // free RAM at the first effective() (--ram auto, sampled once)
 
-/// Free RAM (the same source placement/load use), or 0 if unknown.
+/// Free RAM (the same source placement/load use), at most our cgroup's headroom (any
+/// ancestor's limit counts), or 0 if unknown.
 pub fn freeRam() u64 {
+    return @import("kv_room.zig").capped(hostFree(), "");
+}
+
+fn hostFree() u64 {
     if (@import("../sys/os.zig").macMem()) |m| return m.avail;
     var buf: [8192]u8 = undefined;
     const text = std.Io.Dir.cwd().readFile(std.Io.Threaded.global_single_threaded.io(), "/proc/meminfo", &buf) catch return 0;

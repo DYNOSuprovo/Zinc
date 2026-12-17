@@ -104,3 +104,21 @@ test "cgroup: headroom is memory.max - memory.current, none under max" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.stat", .data = "anon 600\nfile 2300\nactive_file 1500\ninactive_file 500\nfile_mapped 2000\nshmem 100\nunevictable 200\n" });
     try t.expectEqual(@as(?u64, 2100), g.headroom()); // 3000 - (2900 - (1500 + 500))
 }
+
+test "cgroup: headroom takes the tightest limit up the tree" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try fake(&tmp, .{ 0, 0, 0, 0, 0 });
+    var rb: [128]u8 = undefined;
+    const root = try rootOf(&rb, &tmp);
+    const g = cgroup.Cg.self(root).?;
+    const slice = "sys/fs/cgroup/user.slice";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sys/fs/cgroup" ++ leaf ++ "/memory.max", .data = "max\n" });
+    try t.expectEqual(@as(?u64, null), g.headroom()); // no limit anywhere
+    try tmp.dir.writeFile(t.io, .{ .sub_path = slice ++ "/memory.max", .data = "5000\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = slice ++ "/memory.current", .data = "1200\n" });
+    try t.expectEqual(@as(?u64, 3800), g.headroom()); // the leaf says max, the slice binds
+    try t.expectEqual(@as(u64, 3800), @import("../engine/kv_room.zig").capped(30 << 30, root));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sys/fs/cgroup" ++ leaf ++ "/memory.max", .data = "2000\n" });
+    try t.expectEqual(@as(?u64, 2000), g.headroom()); // a tighter leaf wins
+}

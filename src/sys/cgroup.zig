@@ -52,15 +52,29 @@ pub const Cg = struct {
         return g.floorOf(g.path());
     }
 
-    /// Bytes we may still charge: memory.max less memory.current's part the kernel cannot
-    /// drop (null: no limit known). Evictable page cache (the file LRUs: not mlocked
+    /// Bytes we may still charge: the least, over our cgroup and every ancestor (the kernel
+    /// enforces each level's memory.max), of memory.max less memory.current's part the kernel
+    /// cannot drop (null: no limit known). Evictable page cache (the file LRUs: not mlocked
     /// experts, not tmpfs) is counted free, as MemAvailable counts it: mapped experts keep
     /// memory.current near the limit, reclaimed only there.
     pub fn headroom(g: *const Cg) ?u64 {
-        const max = g.num(g.path(), "memory.max") orelse return null;
+        var least: ?u64 = null;
+        var p = g.path();
+        while (true) {
+            if (g.headroomAt(p)) |h| least = @min(least orelse h, h);
+            const cut = std.mem.lastIndexOfScalar(u8, p, '/') orelse break;
+            if (p.len <= 1) break;
+            p = p[0..cut];
+            if (p.len == 0) p = "/";
+        }
+        return least;
+    }
+
+    fn headroomAt(g: *const Cg, p: []const u8) ?u64 {
+        const max = g.num(p, "memory.max") orelse return null;
         if (max == std.math.maxInt(u64)) return null;
-        const cache = (g.stat("active_file ") orelse 0) + (g.stat("inactive_file ") orelse 0);
-        return max -| ((g.num(g.path(), "memory.current") orelse 0) -| cache);
+        const cache = (g.stat(p, "active_file ") orelse 0) + (g.stat(p, "inactive_file ") orelse 0);
+        return max -| ((g.num(p, "memory.current") orelse 0) -| cache);
     }
 
     /// A number file ("max": the most there is).
@@ -108,13 +122,13 @@ pub const Cg = struct {
 
     /// File pages charged to us (memory.stat "file").
     pub fn fileCharge(g: *const Cg) ?u64 {
-        return g.stat("file ");
+        return g.stat(g.path(), "file ");
     }
 
     /// A memory.stat line's value; `key` ends in its space.
-    fn stat(g: *const Cg, key: []const u8) ?u64 {
+    fn stat(g: *const Cg, p: []const u8, key: []const u8) ?u64 {
         var b: [8192]u8 = undefined;
-        const t = g.read(g.path(), "memory.stat", &b) orelse return null;
+        const t = g.read(p, "memory.stat", &b) orelse return null;
         var lines = std.mem.splitScalar(u8, t, '\n');
         while (lines.next()) |l| if (std.mem.startsWith(u8, l, key)) return std.fmt.parseInt(u64, l[key.len..], 10) catch null;
         return null;
