@@ -93,10 +93,10 @@ fn has(d: []const u8, s: []const u8) bool {
 }
 
 fn decode(a: std.mem.Allocator, dict: []const u8, raw: []const u8, budget: *usize, strict: bool) !?[]const u8 {
-    const raw2 = std.mem.trimEnd(u8, raw, "\r\n");
-    if (!has(dict, "/Filter")) return raw2;
+    if (!has(dict, "/Filter")) return std.mem.trimEnd(u8, raw, "\r\n");
     if (!has(dict, "/FlateDecode") or has(dict, "/DecodeParms")) return null; // predictors: images, xref streams
-    const out = zipr.inflate(a, raw2, .zlib, @min(max_stream, budget.*)) catch |e| {
+    const out = zipr.inflate(a, raw, .zlib, @min(max_stream, budget.*)) catch |e| { // untrimmed: the Adler-32 may end in \n or \r
+        if (e == error.TooLarge) budget.* -|= @min(max_stream, budget.*); // bombs are charged too
         if (strict and e == error.TooLarge) return error.TooLarge;
         return null;
     };
@@ -114,6 +114,7 @@ fn objStream(dict: []const u8, s: []const u8, objs: *std.AutoHashMapUnmanaged(u3
         const num = std.fmt.parseInt(u32, tok.next() orelse break, 10) catch break;
         const off = std.fmt.parseInt(usize, tok.next() orelse break, 10) catch break;
         if (off > s.len - first) break; // first + off below cannot overflow
+        if (nums.items.len > 0 and off < nums.items[nums.items.len - 1][1]) break; // offsets only grow: slices stay disjoint
         try nums.append(a, .{ num, off });
     }
     for (nums.items, 0..) |x, k| {
@@ -299,10 +300,14 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8, file_work: *usize) !CMap {
             const lo = code(try hexVal(a, hexes.items[0]));
             const hi = code(try hexVal(a, hexes.items[1]));
             var dst = try hexVal(a, hexes.items[2]);
+            if (dst.len > 64) { // no real map has such a value; each entry would copy it
+                hexes.clearRetainingCapacity();
+                continue;
+            }
             var k: u32 = 0;
             while (@as(u64, lo) + k <= hi and k < 65536 and work < cap) : ({
                 k += 1;
-                work += 1;
+                work += 1 + dst.len / 2;
             }) {
                 try m.map.put(a, lo + k, try utf16(a, dst));
                 if (dst.len > 0) dst = try a.dupe(u8, dst);
@@ -327,7 +332,10 @@ fn space(a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
 fn show(a: std.mem.Allocator, b: []const u8, m: ?*CMap, out: *std.ArrayList(u8)) !void {
     if (m) |c| {
         var i: usize = 0;
-        while (i + c.width <= b.len) : (i += c.width) if (c.map.get(code(b[i..][0..c.width]))) |u| try out.appendSlice(a, u);
+        while (i + c.width <= b.len) : (i += c.width) if (c.map.get(code(b[i..][0..c.width]))) |u| {
+            if (out.items.len > max_total) return error.TooLarge; // one string must not outgrow the file's budget
+            try out.appendSlice(a, u);
+        };
         return;
     }
     for (b) |x| { // PDFDocEncoding, as Latin-1
@@ -483,6 +491,40 @@ test "text from a Flate page with a ToUnicode CMap and an object stream" {
     try std.testing.expect(std.mem.indexOf(u8, t, "Second line (é)") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "Mapped: AB") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "Page two").? > std.mem.indexOf(u8, t, "Hello PDF world").?);
+}
+
+test "decode: a zlib stream whose Adler-32 ends in a newline still inflates (tools2 #9)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: [8]u8 = "payload0".*;
+    var sum: u32 = 0;
+    for (0..256) |i| { // a payload whose checksum low byte is '\n'
+        body[7] = @intCast(i);
+        sum = std.hash.Adler32.hash(&body);
+        if (sum & 0xff == '\n') break;
+    }
+    var z: std.ArrayList(u8) = .empty;
+    try z.appendSlice(a, &.{ 0x78, 0x01, 0x01, 8, 0, 0xF7, 0xFF });
+    try z.appendSlice(a, &body);
+    try z.appendSlice(a, &.{ @intCast(sum >> 24), @intCast((sum >> 16) & 0xff), @intCast((sum >> 8) & 0xff), @intCast(sum & 0xff) });
+    var budget: usize = 1 << 20;
+    const out = (try decode(a, "<< /Filter /FlateDecode >>", z.items, &budget, true)).?;
+    try std.testing.expectEqualSlices(u8, &body, out);
+}
+
+test "hostile PDFs: object stream offsets that go back, and a CMap range with a long value (tools2 #10 #11)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var objs: std.AutoHashMapUnmanaged(u32, Obj) = .empty;
+    const hdr = "1 0 2 100 3 0 4 100 5 0 ";
+    const s = try std.mem.concat(a, u8, &.{ hdr, try rep(a, "x", 200) });
+    try objStream("<< /N 5 /First 24 >>", s, &objs, a);
+    try std.testing.expect(objs.count() <= 2); // stops at the first offset that goes back
+    var w: usize = 0;
+    const m = try parseCMap(a, try std.mem.concat(a, u8, &.{ "beginbfrange\n<0000> <ffff> <", try rep(a, "0041", 40), ">\nendbfrange" }), &w);
+    try std.testing.expectEqual(@as(usize, 0), m.map.count());
 }
 
 test "hostile PDFs: cut and mutated copies never crash" {
