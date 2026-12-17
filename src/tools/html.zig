@@ -61,7 +61,7 @@ pub fn text(a: std.mem.Allocator, page: []const u8) ![]const u8 {
         if (!closing and isIn(name, &skip) and tag[tag.len -| 1] != '/') {
             var cb: [24]u8 = undefined;
             const c = std.fmt.bufPrint(&cb, "</{s}", .{name}) catch continue;
-            const end = indexOfIgnoreCase(body, i, c) orelse body.len;
+            const end = indexOfIgnoreCase(body, i, c) orelse continue; // never closed: keep what follows
             i = @min((std.mem.indexOfScalarPos(u8, body, end, '>') orelse body.len) + 1, body.len);
             continue;
         }
@@ -118,6 +118,12 @@ const named = std.StaticStringMap([]const u8).initComptime(.{
     .{ "raquo", "\u{bb}" },
 });
 
+fn entityName(e: []const u8) bool {
+    if (e.len == 0) return false;
+    for (e, 0..) |c, k| if (!(std.ascii.isAlphanumeric(c) or (k == 0 and c == '#'))) return false;
+    return true;
+}
+
 /// `s` with &name; and &#N; decoded, appended to `out`.
 pub fn entities(a: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) !void {
     var i: usize = 0;
@@ -129,6 +135,11 @@ pub fn entities(a: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) !v
             continue;
         };
         const e = s[amp + 1 .. semi];
+        if (!entityName(e)) { // "R&D &amp;": this '&' is just text; the real entity is still ahead
+            try out.append(a, '&');
+            i = amp + 1;
+            continue;
+        }
         i = semi + 1;
         if (e.len > 1 and e[0] == '#') {
             const cp = (if (e[1] == 'x' or e[1] == 'X') std.fmt.parseInt(u21, e[2..], 16) else std.fmt.parseInt(u21, e[1..], 10)) catch 0xfffd;
@@ -138,6 +149,17 @@ pub fn entities(a: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) !v
         } else if (named.get(e)) |r| try out.appendSlice(a, r) else try out.appendSlice(a, s[amp..i]);
     }
     try out.appendSlice(a, s[i..]);
+}
+
+test "an unclosed skip element keeps what follows; a bare & does not swallow the next entity (tools2 #2 #16)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try text(a, "<head><title>t</title><body><p>after the head</p>");
+    try std.testing.expect(std.mem.indexOf(u8, t, "after the head") != null);
+    var out: std.ArrayList(u8) = .empty;
+    try entities(a, "R&D &amp; Sales", &out);
+    try std.testing.expectEqualStrings("R&D & Sales", out.items);
 }
 
 test "readable text from a page" {
