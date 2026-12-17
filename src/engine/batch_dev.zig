@@ -165,7 +165,13 @@ pub const BatchDev = struct {
                     return s.b.alloc(n);
                 }
             };
-            b.rx = try round_x.Scratch.make(A{ .b = b }, b.d, b.gpa, H, b.cap);
+            const n0 = b.owned.items.len;
+            b.rx = round_x.Scratch.make(A{ .b = b }, b.d, b.gpa, H, b.cap) catch |e| {
+                // the buffers a failed make got stay pinned until the next regrow: free them now
+                for (b.owned.items[n0..]) |p| b.d.gpu.freeDev(p);
+                b.owned.shrinkRetainingCapacity(n0);
+                return e;
+            };
         }
         return &b.rx.?;
     }
@@ -333,8 +339,8 @@ pub const BatchDev = struct {
                 try b.d.gpu.get(ls.gdn.?.hist, x.hist);
             },
             .resident => {
+                b.resident = null; // (before the pull: a failed one must not leave quiesce a resident stream it cannot find)
                 try b.d.pull(st);
-                b.resident = null;
             },
         }
         s.where = .host;
@@ -356,7 +362,10 @@ pub const BatchDev = struct {
     /// moves to its slot (or the host).
     pub fn quiesce(b: *BatchDev) !void {
         const st = b.resident orelse return;
-        const s = b.find(st).?;
+        const s = b.find(st) orelse {
+            b.resident = null; // (detached without a clean pull: nothing to move)
+            return;
+        };
         try b.d.plePull(st); // (the rounds below read the host rings)
         if (s.gdn.len == 0) {
             try b.d.pull(st);
@@ -538,7 +547,8 @@ pub const BatchDev = struct {
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         const nv = c.num_v_heads;
-        const sc = try batch.Scratch.init(b.gpa, m, n);
+        var sc = try batch.Scratch.init(b.gpa, m, n);
+        errdefer sc.deinit(); // (only adopted below, after the last failure point)
         var proj: Ptr = 0;
         var logits: Ptr = 0;
         var xrow: Ptr = 0;

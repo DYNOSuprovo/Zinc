@@ -513,3 +513,29 @@ test "vram pressure: an injected GPU fault retires the device path and the host 
     for (&want, &got) |w, g| try testing.expectEqualSlices(u32, &w, &g);
     try testing.expect(gpu.failed);
 }
+
+test "a refused grow leaks nothing and leaves the buffers usable (host Scratch, round_x buffers)" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer m.deinit();
+    _ = try offload.upload(gpu, &m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, &m);
+    defer dev.deinit();
+    var bd = BatchDev.init(gpa, dev, &m);
+    bd.margin = 0;
+    defer bd.deinit();
+    try bd.ensure(&m, 2);
+    // the next grow is refused part way: the new host Scratch goes back (testing.allocator)
+    {
+        defer hal.refuse_above = null;
+        hal.refuse_above = 4 * m.cfg.vocab_size; // the logits row of 4 is past it, a smaller buffer is not
+        try testing.expectError(error.GpuOom, bd.ensure(&m, 4));
+    }
+    try bd.ensure(&m, 4);
+}
