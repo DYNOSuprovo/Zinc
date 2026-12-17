@@ -27,8 +27,22 @@ pub const Spec = struct {
     }
 };
 
-/// Copy the per-token weights to VRAM. Null means everything runs on the CPU.
+/// Test seam: pack the 4-bit trunk even where there is no descriptor (the tiny model), as a default.
+pub var test_q4 = false;
+
+/// Copy the per-token weights to VRAM. Null means everything runs on the CPU. When the 4-bit
+/// trunk was only the default (not asked for) and its upload fails in auto mode, once more
+/// with the int8 trunk (a new GPU context and a plan for int8 sizes) before the CPU run.
 pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out: *std.Io.Writer) !?*engine.Gpu {
+    const src = tc.source; // setupOnce clears it
+    return setupOnce(gpa, model, spec, out, true) catch |e| if (e == error.Q4Retry) {
+        tc.source = src;
+        try out.writeAll("zn: the 4-bit trunk did not upload; retrying with the int8 trunk\n");
+        return setupOnce(gpa, model, spec, out, false);
+    } else return e;
+}
+
+fn setupOnce(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out: *std.Io.Writer, q4_ok: bool) !?*engine.Gpu {
     defer tc.source = null; // a pointer to the caller's checkpoint: used once
     pending = .{};
     pending_gpu = null;
@@ -51,11 +65,11 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     errdefer if (gpu_live) gpu.deinit();
     engine.startup.mark("cuda");
     // the 4-bit trunk (default on CUDA) / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
-    engine.gpu_prec.trunk_q4 = engine.Gpu.trunkQ4Usable();
+    engine.gpu_prec.trunk_q4 = q4_ok and (engine.Gpu.trunkQ4Usable() or test_q4);
     engine.gpu_prec.trunk_q6 = !engine.gpu_prec.trunk_q4 and engine.Gpu.trunkQ6Usable();
     if (engine.gpu_prec.trunk_q4 or engine.gpu_prec.trunk_q6) {
         gpu.spec.model = engine.descr.match(&model.cfg);
-        if (gpu.spec.model == null) {
+        if (gpu.spec.model == null and !test_q4) {
             if (engine.gpu_prec.trunk_q6 or engine.Gpu.trunkQ4Asked()) std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
             engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
@@ -77,6 +91,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     if (test_before_upload) |hook| hook();
     const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6, .q4 = engine.gpu_prec.trunk_q4 }) catch |e| {
         closeCache(gpu, out);
+        const retry_int8 = spec.mode == .auto and engine.gpu_prec.trunk_q4 and !engine.Gpu.trunkQ4Asked();
         if (spec.mode == .auto) {
             // auto asked for the GPU only opportunistically: turn the failed upload into the
             // CPU run, undoing what setup set for the GPU (the errdefer below stays for .on)
@@ -86,6 +101,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
             gpu.deinit();
             gpu_live = false;
             hal.resetForTest();
+            if (retry_int8) return error.Q4Retry;
             try out.print("zn: copying weights to the GPU failed ({s}); running on the CPU (--gpu N makes this fatal)\n", .{@errorName(e)});
             try out.flush();
             _ = try plan.startup(model, null, out);
@@ -340,4 +356,46 @@ test "offload group: a failed group upload is counted" {
     hal.fail_ops = 1;
     const s = try engine.offload.upload(gpu, &model, .{ .reserve = 0 });
     try std.testing.expect(s.group_failed > 0);
+}
+
+test "gpu auto: a default 4-bit trunk that fails to upload is retried as int8, not dropped to the CPU" {
+    const gpa = std.testing.allocator;
+    const gpu_probe = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    gpu_probe.deinit();
+    const attn_dev = @import("../engine/attn_dev.zig");
+    const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
+    const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any };
+    defer {
+        engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
+        engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any = saved_prec;
+        hal.resetForTest();
+        test_before_upload = null;
+        test_q4 = false;
+        hook_calls = 0;
+    }
+    const tiny = @import("../engine/testdata.zig");
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try engine.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    engine.gpu_prec.q6_test_any = true;
+    test_q4 = true;
+    hook_calls = 0;
+    test_before_upload = failFirstTransfer;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const got = try setup(gpa, &model, .{}, &aw.writer);
+    defer if (got) |g| g.deinit();
+    try std.testing.expect(got != null);
+    try std.testing.expectEqual(@as(usize, 2), hook_calls);
+    try std.testing.expect(!engine.gpu_prec.trunk_q4);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "retrying with the int8 trunk") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "running on the CPU") == null);
+}
+
+var hook_calls: usize = 0;
+fn failFirstTransfer() void {
+    hook_calls += 1;
+    if (hook_calls == 1) failNextTransfer();
 }
