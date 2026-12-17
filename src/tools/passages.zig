@@ -56,7 +56,12 @@ fn cut(s: []const u8, max: usize) usize {
     if (std.mem.lastIndexOfScalar(u8, w, ' ')) |i| if (i > max / 2) return i + 1;
     var n = max;
     while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
-    return n;
+    return if (n == 0) max else n; // a run of continuation bytes (not UTF-8): cut anyway, never 0
+}
+
+test "cut always makes progress, even on bytes that are not UTF-8 (tools2 #7 #8)" {
+    const junk: [2000]u8 = @splat(0x80);
+    try std.testing.expectEqual(@as(usize, 1500), cut(&junk, 1500));
 }
 
 pub const Pick = struct {
