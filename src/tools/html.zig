@@ -40,6 +40,7 @@ pub fn text(a: std.mem.Allocator, page: []const u8) ![]const u8 {
         try out.appendSlice(a, "\n\n");
     };
     var i: usize = 0;
+    var no_close: [skip.len]bool = @splat(false); // a name with no closing tag after here has none after a later one either
     while (i < body.len) {
         const lt = std.mem.indexOfScalarPos(u8, body, i, '<') orelse body.len;
         try entities(a, body[i..lt], &out);
@@ -61,7 +62,14 @@ pub fn text(a: std.mem.Allocator, page: []const u8) ![]const u8 {
         if (!closing and isIn(name, &skip) and tag[tag.len -| 1] != '/') {
             var cb: [24]u8 = undefined;
             const c = std.fmt.bufPrint(&cb, "</{s}", .{name}) catch continue;
-            const end = indexOfIgnoreCase(body, i, c) orelse continue; // never closed: keep what follows
+            const k = for (skip, 0..) |x, k| {
+                if (std.mem.eql(u8, x, name)) break k;
+            } else unreachable;
+            if (no_close[k]) continue;
+            const end = indexOfIgnoreCase(body, i, c) orelse { // never closed: keep what follows
+                no_close[k] = true;
+                continue;
+            };
             i = @min((std.mem.indexOfScalarPos(u8, body, end, '>') orelse body.len) + 1, body.len);
             continue;
         }
@@ -160,6 +168,17 @@ test "an unclosed skip element keeps what follows; a bare & does not swallow the
     var out: std.ArrayList(u8) = .empty;
     try entities(a, "R&D &amp; Sales", &out);
     try std.testing.expectEqualStrings("R&D & Sales", out.items);
+}
+
+test "many unclosed skip elements do not rescan the page each time (review 4)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var big: std.ArrayList(u8) = .empty;
+    for (0..150_000) |_| try big.appendSlice(a, "<style>x");
+    try big.appendSlice(a, "<p>end</p>");
+    const t = try text(a, big.items);
+    try std.testing.expect(std.mem.indexOf(u8, t, "end") != null);
 }
 
 test "readable text from a page" {
