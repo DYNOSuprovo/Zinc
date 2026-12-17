@@ -380,7 +380,7 @@ test "zn chat on a small-context server: the tool prompt does not fit, it chats 
     try t.expect(try c.line("/think off"));
     try t.expect(try c.line("/temp 0"));
     try t.expect(try c.line("hello there"));
-    try t.expect(std.mem.indexOf(u8, out.written(), "chatting without tools") != null); // fell back, and said so
+    try t.expect(r.ctx_warned); // fell back, and said so (stderr)
     try t.expect(r.tools); // for that turn only: the next one tries them again
     try t.expect(r.last.tokens > 0 and r.last.prompt > 0);
     try t.expect(std.mem.indexOf(u8, out.written(), "error") == null);
