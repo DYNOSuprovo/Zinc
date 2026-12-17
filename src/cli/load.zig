@@ -297,12 +297,12 @@ test "a correction head for other experts is ignored, not a load failure" {
     var w: std.Io.Writer = .fixed(&ob);
     try std.testing.expect(try parseHead(&buf, 4, "some other experts file", "x.qch", &w) == null);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "ignoring it") != null);
-    // a damaged file (wrong size) stays a load error
-    try std.testing.expectError(error.BadQch, parseHead(buf[0 .. buf.len - 4], 4, "some other experts file", "x.qch", &w));
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "damaged") != null);
     const own: H = .{ .hidden = 4, .rank = 1, .act = 0, .experts_fp = engine.qch_mod.filePrint("these") };
     @memcpy(buf[0..@sizeOf(H)], std.mem.asBytes(&own));
     try std.testing.expect(try parseHead(&buf, 4, "these", "x.qch", &w) != null);
+    // a damaged file (right experts, wrong size) stays a load error
+    try std.testing.expectError(error.BadQch, parseHead(buf[0 .. buf.len - 4], 4, "these", "x.qch", &w));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "damaged") != null);
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or
