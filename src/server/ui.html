@@ -55,10 +55,15 @@ const $ = id => document.getElementById(id);
 const settings = ['system', 'effort', 'max_tokens', 'temperature', 'top_p', 'top_k', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'];
 let messages = [], controller = null;
 
+// storage can be blocked (site data off): the page must still work without it
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
 for (const id of settings) {
-  const saved = localStorage.getItem('zinc.' + id) ?? localStorage.getItem('q4z.' + id);
+  const saved = store.get('zinc.' + id) ?? store.get('q4z.' + id);
   if (saved !== null) $(id).value = saved;
-  $(id).addEventListener('change', () => localStorage.setItem('zinc.' + id, $(id).value));
+  $(id).addEventListener('change', () => store.set('zinc.' + id, $(id).value));
 }
 
 async function refresh() {
@@ -92,6 +97,7 @@ async function send(text) {
   const answer = document.createElement('div');
   const reply = { role: 'assistant', content: '', reasoning_content: '' };
   const calls = [];
+  let failed = false, finish = null;
   const body = {
     model: $('model').value, stream: true, messages: [],
     max_tokens: +$('max_tokens').value, temperature: +$('temperature').value,
@@ -117,7 +123,11 @@ async function send(text) {
       while ((cut = buf.indexOf('\n\n')) >= 0) {
         const line = buf.slice(0, cut); buf = buf.slice(cut + 2);
         if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-        const delta = JSON.parse(line.slice(6)).choices[0].delta || {};
+        const j = JSON.parse(line.slice(6));
+        if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+        const choice = j.choices?.[0];
+        if (choice?.finish_reason) finish = choice.finish_reason;
+        const delta = choice?.delta || {};
         if (delta.reasoning_content) {
           if (!think.isConnected) el.append(think);
           reply.reasoning_content += delta.reasoning_content; thinkBody.textContent = reply.reasoning_content;
@@ -136,11 +146,14 @@ async function send(text) {
       }
     }
   } catch (e) {
-    if (e.name !== 'AbortError') { const d = document.createElement('div'); d.className = 'err'; d.textContent = e.message; el.append(d); }
+    if (e.name !== 'AbortError') { failed = true; const d = document.createElement('div'); d.className = 'err'; d.textContent = e.message; el.append(d); }
   }
+  if (finish === 'length') { const d = document.createElement('div'); d.className = 'err'; d.textContent = 'cut off at Max tokens: raise it to let the reply finish'; el.append(d); }
   // sent back verbatim next turn, so the server can reuse the conversation it already processed
   if (calls.length) reply.tool_calls = calls;
-  messages.push(reply);
+  // a failed turn, or a Stop before anything came, leaves no turn in the history (it would be resent)
+  if (failed || !(reply.content || reply.reasoning_content || calls.length)) messages.pop();
+  else messages.push(reply);
   controller = null;
   $('send').textContent = 'Send';
   refresh();
@@ -155,7 +168,7 @@ $('form').addEventListener('submit', e => {
   send(text);
 });
 $('input').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('form').requestSubmit(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $('form').requestSubmit(); }
 });
 $('clear').addEventListener('click', () => { if (!controller) { messages = []; $('log').replaceChildren(); } });
 </script>
