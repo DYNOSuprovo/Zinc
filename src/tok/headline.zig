@@ -17,10 +17,11 @@ pub fn clean(out: []u8, s: []const u8) []const u8 {
         const cp: u21 = if (len > 1 and i + len <= s.len) (std.unicode.utf8Decode(s[i..][0..len]) catch 0xfffd) else if (s[i] < 0x80) s[i] else 0xfffd;
         const step = if (cp == 0xfffd) 1 else len;
         defer i += step;
-        const space = cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0xa0 or cp == 0x2028;
+        const space = cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0xa0 or cp == 0x2028 or cp == 0x2029;
         const junk = cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp < 0xa0) or cp == 0xfffd or cp == '`' or cp == '*' or
             cp == '#' or cp == '|' or cp == '~' or (cp >= 0x2500 and cp <= 0x259f) or (cp >= 0x2800 and cp <= 0x28ff) or
-            (cp >= 0x200b and cp <= 0x200f) or cp == 0xfeff;
+            (cp >= 0x200b and cp <= 0x200f) or cp == 0xfeff or
+            (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069) or cp == 0x061c; // bidi controls
         if (junk and !space) continue;
         if (space) {
             if (n == 0 or out[n - 1] == ' ') continue;
@@ -41,8 +42,13 @@ pub fn clean(out: []u8, s: []const u8) []const u8 {
 fn texty(s: []const u8) usize {
     var good: usize = 0;
     var all: usize = 0;
-    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
-    while (it.nextCodepoint()) |cp| {
+    var i: usize = 0;
+    while (i < s.len) {
+        // a line cut mid-character: the stray bytes are one non-good codepoint each
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const dec: ?u21 = if (len > 1 and i + len <= s.len) std.unicode.utf8Decode(s[i..][0..len]) catch null else null;
+        const cp: u21 = dec orelse if (s[i] < 0x80) s[i] else 0xfffd;
+        i += if (dec != null) len else 1;
         all += 1;
         const art = (cp >= 0x2500 and cp <= 0x259f) or (cp >= 0x2800 and cp <= 0x28ff);
         if (!art and (cp >= 0x80 or std.ascii.isAlphanumeric(@intCast(cp)) or cp == ' ' or cp == '\'' or cp == ',' or cp == '.')) good += 1;
@@ -116,7 +122,8 @@ pub const Headliner = struct {
         const t = std.mem.trim(u8, h.line[0..h.n], " \t\r");
         if (t.len == 0) return;
         if (std.mem.startsWith(u8, t, "```") or std.mem.startsWith(u8, t, "~~~")) {
-            h.fence = !h.fence;
+            // a fence line, not an inline ```x```
+            if (std.mem.indexOfAny(u8, t[3..], "`~") == null) h.fence = !h.fence;
             return;
         }
         if (h.fence or t.len < 12) return;

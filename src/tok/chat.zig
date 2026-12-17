@@ -92,7 +92,7 @@ fn toolJson(a: std.mem.Allocator, api: Api, tool: Value) ![]const u8 {
         try out.appendSlice(a, ", \"description\": ");
         try pyjson.dumps(a, &out, t.get("description") orelse Value{ .string = "" });
         try out.appendSlice(a, ", \"parameters\": ");
-        if (t.get("input_schema")) |s| try pyjson.dumps(a, &out, s) else if (builtinSchema(t)) |s| try out.appendSlice(a, s) else try out.appendSlice(a, "{}");
+        if (t.get("input_schema")) |s| if (s != .null) try pyjson.dumps(a, &out, s) else try out.appendSlice(a, builtinSchema(t) orelse "{}") else if (builtinSchema(t)) |s| try out.appendSlice(a, s) else try out.appendSlice(a, "{}");
         try out.appendSlice(a, "}}");
     } else if (t.get("function")) |f| {
         const is_function = if (t.get("type")) |ty| ty == .string and std.mem.eql(u8, ty.string, "function") else false;
@@ -158,7 +158,8 @@ fn assistant(b: *Builder, m: Msg) !void {
 pub fn requestTools(arena: std.mem.Allocator, api: Api, root: std.json.ObjectMap) ![]const Value {
     if (api == .responses) return resp.tools(arena, root);
     const tv = root.get("tools") orelse return &.{};
-    return if (tv == .array) tv.array.items else &.{};
+    if (tv == .null) return &.{};
+    return if (tv == .array) tv.array.items else error.InvalidRequest;
 }
 
 fn thinkingOption(root: std.json.ObjectMap, kwargs: std.json.ObjectMap, key: []const u8) !std.json.Value {

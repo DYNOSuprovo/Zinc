@@ -135,7 +135,7 @@ pub fn start(gpa: std.mem.Allocator, tok: *const bpe.Tokenizer, shared: ?*const 
     const r = root orelse return null;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const sp = (spec(arena.allocator(), api, r, tools) catch return error.InvalidResponseFormat) orelse {
+    const sp = (spec(arena.allocator(), api, r, tools) catch |e| return if (e == error.OutOfMemory) e else error.InvalidResponseFormat) orelse {
         arena.deinit();
         return null;
     };

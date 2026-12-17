@@ -316,9 +316,17 @@ pub const Tokenizer = struct {
     pub fn encodeStable(self: *const Tokenizer, alloc: std.mem.Allocator, from: usize, text: []const u8) !struct { ids: []u32, end: usize } {
         var end = from;
         var i = from;
+        // a multi-byte character cut at the end is not a piece boundary yet
+        var cut: usize = 0;
+        for (1..@min(4, text.len + 1)) |k| {
+            const len = std.unicode.utf8ByteSequenceLength(text[text.len - k]) catch continue;
+            if (len > k) cut = k;
+            break;
+        }
+        const limit = text.len - cut;
         while (i + 1 < text.len) {
             const e = pretok.pieceEnd(text, i);
-            if (e <= i or e >= text.len) break; // the last piece may grow with more text
+            if (e <= i or e >= limit) break; // the last piece may grow with more text
             end = e;
             i = e;
         }

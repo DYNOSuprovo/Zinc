@@ -66,11 +66,10 @@ pub fn adaptive(msg: []const u8) usize {
     var words: usize = 0;
     var it = std.mem.tokenizeAny(u8, t, " \t\r\n");
     while (it.next()) |_| words += 1;
-    var lower: [768]u8 = undefined;
-    const head = std.ascii.lowerString(&lower, t[0..@min(t.len, lower.len)]);
+    const head = t[0..@min(t.len, 16 << 10)];
     const fence = std.mem.indexOf(u8, head, "```") != null;
     const creative = [_][]const u8{ "story", "poem", "haiku", "joke", "lyrics", "song ", "limerick", "fairy tale", "roleplay", "role-play" };
-    if (!fence) for (creative) |c| if (std.mem.indexOf(u8, head, c) != null) return low * 2;
+    if (!fence) for (creative) |c| if (std.ascii.findIgnoreCase(head, c) != null) return low * 2;
     const hard = [_][]const u8{
         "prove",     "proof",       "debug",      "step by step", "algorithm", "optimi",    "derive", "complexity", "why does", "bug",
         "rust",      "python",      "javascript", "typescript",   "c++",       "golang",    "java ",  "zig ",       "code",     "function",
@@ -78,7 +77,7 @@ pub fn adaptive(msg: []const u8) usize {
         "calculate", "probability", "theorem",    "matrix",       "refactor",  "unit test",
     };
     if (fence) return if (words > 60) high else high / 2;
-    for (hard) |h| if (std.mem.indexOf(u8, head, h) != null) return if (words > 60) high else high / 2;
+    for (hard) |h| if (std.ascii.findIgnoreCase(head, h) != null) return if (words > 60) high else high / 2;
     if (words <= 6) return low;
     if (words <= 12) return low * 2;
     if (words <= 60) return medium;
@@ -90,12 +89,12 @@ pub fn adaptive(msg: []const u8) usize {
 /// thinking off (enable_thinking false, thinking disabled), else auto.
 pub fn fromRequest(root: Obj) Level {
     const kw = obj(root, "chat_template_kwargs");
-    if (int(root, "thinking_budget") orelse if (kw) |k| int(k, "thinking_budget") else null) |n| return if (n <= 0) .off else .{ .tokens = @intCast(n) };
+    if (int(root, "thinking_budget") orelse if (kw) |k| int(k, "thinking_budget") else null) |n| return if (n <= 0) .off else .{ .tokens = @min(@as(usize, @intCast(n)), 1 << 20) };
     if (flag(root, "enable_thinking") == false or (if (kw) |k| flag(k, "enable_thinking") == false else false)) return .off;
     if (obj(root, "thinking")) |th| {
         const kind = str(th, "type") orelse "";
         if (std.mem.eql(u8, kind, "disabled")) return .off;
-        if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else .{ .tokens = @intCast(n) };
+        if (std.mem.eql(u8, kind, "enabled")) if (int(th, "budget_tokens")) |n| return if (n <= 0) .off else .{ .tokens = @min(@as(usize, @intCast(n)), 1 << 20) };
         // adaptive: not an answer by itself; output_config.effort below may still speak
     }
     const effort = str(root, "reasoning_effort") orelse (if (kw) |k| str(k, "reasoning_effort") else null) orelse
@@ -146,7 +145,7 @@ pub fn lastUserAlloc(a: std.mem.Allocator, root: Obj) ![]u8 {
 /// ("[Attached file …]") and fetched pasted-page parts ("[Fetched …]") are
 /// dropped. For prefetch queries (prefetch.zig): never send file/page text out.
 pub fn typedUser(a: std.mem.Allocator, root: Obj) ![]const u8 {
-    if (root.get("input")) |in| if (in == .string) return stripAdded(in.string);
+    if (root.get("input")) |in| if (in == .string) return stripReminders(a, stripAdded(in.string));
     const list = root.get("messages") orelse root.get("input") orelse return "";
     if (list != .array) return "";
     var i = list.array.items.len;

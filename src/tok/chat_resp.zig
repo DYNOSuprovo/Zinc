@@ -60,7 +60,7 @@ fn reasoningText(a: std.mem.Allocator, o: Obj) Error![]const u8 {
 fn args(a: std.mem.Allocator, s: ?[]const u8) Error!?Obj {
     const t = std.mem.trim(u8, s orelse return null, " \t\r\n");
     if (t.len == 0) return null;
-    const parsed = std.json.parseFromSliceLeaky(Value, a, t, .{ .parse_numbers = false }) catch return Error.InvalidToolArguments;
+    const parsed = std.json.parseFromSliceLeaky(Value, a, t, .{ .parse_numbers = false }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else Error.InvalidToolArguments;
     return if (parsed == .object) parsed.object else Error.InvalidToolArguments;
 }
 
@@ -80,6 +80,9 @@ pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         if (s.len > 0) try out.append(a, .{ .role = .system, .parts = try texts(a, .{ .string = s }) });
     }
     const input = input0;
+    // calls of the open assistant message, grown in place (not re-copied per item)
+    var pend: std.ArrayList(Call) = .empty;
+    var pend_at: usize = std.math.maxInt(usize);
     switch (input) {
         .string => try out.append(a, .{ .role = .user, .parts = try texts(a, input) }),
         .array => |items| for (items.items) |iv| {
@@ -110,7 +113,13 @@ pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
                     try o.put(a, "input", .{ .string = str(it, "input") orelse "" });
                     break :blk o;
                 } else try args(a, str(it, "arguments"));
-                msg.calls = try std.mem.concat(a, Call, &.{ msg.calls, &.{.{ .id = str(it, "call_id"), .name = name, .args = call_args }} });
+                if (pend_at != out.items.len - 1) {
+                    pend = .empty;
+                    try pend.appendSlice(a, msg.calls);
+                    pend_at = out.items.len - 1;
+                }
+                try pend.append(a, .{ .id = str(it, "call_id"), .name = name, .args = call_args });
+                msg.calls = pend.items;
             } else if (std.mem.eql(u8, kind, "function_call_output") or std.mem.eql(u8, kind, "custom_tool_call_output")) {
                 const o = it.get("output") orelse Value{ .null = {} };
                 const parts = if (o == .array) try texts(a, o) else switch (o) {

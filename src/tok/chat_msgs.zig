@@ -201,7 +201,7 @@ fn arguments(a: std.mem.Allocator, v: ?Value) Error!?Obj {
         .object => |o| return o,
         .string => |s| {
             if (std.mem.trim(u8, s, " \t\r\n").len == 0) return null;
-            const parsed = std.json.parseFromSliceLeaky(Value, a, s, .{ .parse_numbers = false }) catch return Error.InvalidToolArguments;
+            const parsed = std.json.parseFromSliceLeaky(Value, a, s, .{ .parse_numbers = false }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else Error.InvalidToolArguments;
             return if (parsed == .object) parsed.object else Error.InvalidToolArguments;
         },
         else => return Error.InvalidToolArguments,
@@ -223,7 +223,8 @@ pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Err
         const role: Role = if (std.mem.eql(u8, role_s, "developer")) .system else std.meta.stringToEnum(Role, role_s) orelse return Error.UnsupportedRole;
         var msg: Msg = .{ .role = role, .parts = try textParts(a, m.get("content")) };
         if (role == .assistant) {
-            msg.reasoning = try reasoningPart(a, m.get("reasoning_content") orelse m.get("reasoning") orelse .null);
+            const rc = m.get("reasoning_content"); // an explicit null is as good as absent
+            msg.reasoning = try reasoningPart(a, if (rc != null and rc.? != .null) rc.? else m.get("reasoning") orelse .null);
             var calls: std.ArrayList(Call) = .empty;
             for (array(m, "tool_calls")) |cv| {
                 if (cv != .object) return Error.InvalidRequest;
