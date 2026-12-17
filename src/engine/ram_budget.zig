@@ -20,7 +20,7 @@ pub const auto_lite_budget: u64 = 12 * GiB;
 
 /// Automatic lite for `total` GiB of RAM: the budget, or null on a machine with room.
 pub fn autoLite(total: u64) ?u64 {
-    if (std.c.getenv("ZINC_NO_LITE") != null) return null;
+    if (std.c.getenv("ZINC_NO_LITE")) |v| if (v[0] != 0 and !std.mem.eql(u8, std.mem.span(v), "0")) return null; // 0 or empty: not set
     // below 4 GiB the budget is 0 (refused downstream), never an underflowed huge number
     return if (total > 0 and total < auto_lite_ram) @min(auto_lite_budget, total -| 4 * GiB) else null;
 }
@@ -77,7 +77,7 @@ pub fn split(z: placement.Sizes, n: u64, ctx: usize, p: Params) error{TooSmall}!
     const kv = std.math.clamp(n / 16, kv_min, @max(kv_min, conv(z, ctx)));
     const sess0 = n / 32;
     const fixed = fixedOf(z, p);
-    const room = n - fixed - ple - kv;
+    const room = n -| fixed -| ple -| kv; // (n/16 can pass ple_min by more than a tiny experts file)
     const experts = @min(z.experts_file, room -| sess0);
     const sessions = room - experts;
     return .{ .total = n, .fixed = fixed, .experts = experts, .experts_file = z.experts_file, .hot_per_layer = if (z.experts_file == 0) 0 else @intCast(@as(u128, experts) * z.experts / z.experts_file), .ple = ple, .kv = kv, .sessions = sessions };
@@ -92,6 +92,14 @@ pub fn parse(s: []const u8) ?u64 {
     return @intFromFloat(f * GiB);
 }
 
+test "split: a tiny experts file just above the minimum does not underflow" {
+    const z: placement.Sizes = .{ .trunk = .{ 0, 0, 0 }, .mirror_tok = 0, .mtp_dense = 0, .mtp_tok = 0, .slot = 0, .layers = 1, .experts = 1, .experts_file = 32 * MiB, .conv_tok = 1024, .conv_fixed = 0 };
+    const p: Params = .{};
+    const n = minimum(z, p);
+    const b = try split(z, n, 8192, p);
+    try t.expect(b.sessions <= n and b.experts <= b.experts_file);
+}
+
 test "auto lite: small RAM takes the budget, big RAM and ZINC_NO_LITE do not" {
     try t.expectEqual(@as(?u64, auto_lite_budget), autoLite(16 * GiB));
     try t.expectEqual(@as(?u64, null), autoLite(24 * GiB));
@@ -100,8 +108,17 @@ test "auto lite: small RAM takes the budget, big RAM and ZINC_NO_LITE do not" {
     try t.expectEqual(@as(?u64, 0), autoLite(2 * GiB));
     try t.expectEqual(@as(?u64, 0), autoLite(1));
     try t.expectEqual(@as(?u64, 1 * GiB), autoLite(5 * GiB));
-    const saved = std.c.getenv("ZINC_NO_LITE");
-    _ = saved;
+    const pc = @import("../sys/pc.zig");
+    const un = struct {
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = un.unsetenv("ZINC_NO_LITE");
+    _ = pc.setenv("ZINC_NO_LITE", "1", 1);
+    try t.expectEqual(@as(?u64, null), autoLite(16 * GiB));
+    _ = pc.setenv("ZINC_NO_LITE", "0", 1);
+    try t.expectEqual(@as(?u64, auto_lite_budget), autoLite(16 * GiB));
+    _ = pc.setenv("ZINC_NO_LITE", "", 1);
+    try t.expectEqual(@as(?u64, auto_lite_budget), autoLite(16 * GiB));
 }
 
 fn gib(b: u64) f64 {
