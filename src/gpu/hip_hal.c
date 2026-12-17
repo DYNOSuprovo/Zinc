@@ -264,8 +264,10 @@ static double wait_limit_s(void) { // ZINC_GPU_TIMEOUT_S, as cuda_hal.c (default
     static double limit = -1;
     if (limit < 0) {
         const char *v = getenv("ZINC_GPU_TIMEOUT_S");
-        limit = v ? atof(v) : 30.0;
-        if (limit <= 0) limit = 1e18;
+        char *end = 0;
+        limit = v ? strtod(v, &end) : 30.0;
+        if (v && (end == v || *end || limit != limit)) limit = 30.0; // empty, junk or nan: the default
+        else if (limit <= 0) limit = 1e18; // an explicit 0: no limit
     }
     return limit;
 }

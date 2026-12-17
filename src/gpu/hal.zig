@@ -512,6 +512,7 @@ fn choose(ordinal: c_int) void {
         api = .vulkan;
     } else if (hip_on or std.mem.eql(u8, want, "cuda") or watch.run(.cuda, zinc_cuda_init, .{@max(ordinal, 0)})) {
         api = .cuda; // (ZINC_HIP=1: the Cuda struct's calls go to hip_hal.c)
+        hip = hip_on; // (now: the device count below asks hip_hal.c, not libcuda)
     } else api = .vulkan;
 }
 
@@ -548,6 +549,7 @@ const Dispatch = struct {
         const t = @import("builtin").is_test;
         if (t and !kit.gpuAllowed()) return false;
         if (!chosen) choose(ordinal);
+        if (api == .cuda and hip and ordinal == auto_ordinal) return Cuda.init(0); // (hip_hal.c has no auto-pick)
         if (api == .cuda and ordinal == auto_ordinal) {
             const n = Cuda.deviceCount();
             if (n > 0) {
@@ -835,9 +837,10 @@ const Cuda = struct {
     }
     pub fn candidatesInto(buf: []Cand) []Cand {
         var k: usize = 0;
-        for (buf, 0..) |*cand, i| {
+        for (0..buf.len) |i| {
             var d: DevInfo = undefined;
             if (!zinc_cuda_dev_info_at(@intCast(i), &d)) continue;
+            const cand = &buf[k]; // (k <= i: a card that did not answer leaves no hole)
             cand.* = .{ .ordinal = @intCast(i), .vram_total = d.vram_total, .vram_free = d.vram_free, .cc = ccOf(&d), .usable = cudaUsable(&d) };
             @memcpy(&cand.name, &d.name);
             k += 1;

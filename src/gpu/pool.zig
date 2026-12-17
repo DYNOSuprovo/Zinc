@@ -108,10 +108,10 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
     errdefer list.deinit(alloc);
 
     // 1. NVIDIA CUDA devices: enumerate without a context per card (hal).
-    if (!hal.metal and !hal.vulkan()) {
+    if (!hal.metal) {
         var buf: [16]hal.Cand = undefined;
-        const cs = hal.Backend.candidates(&buf);
-        for (cs) |c| {
+        const cs = hal.Backend.candidates(&buf); // (this is what picks the backend)
+        for (if (hal.vulkan()) cs[0..0] else cs) |c| { // (Vulkan cards are not CUDA cards)
             var name: [128]u8 = @splat(0);
             @memcpy(&name, &c.name);
             try list.append(alloc, .{

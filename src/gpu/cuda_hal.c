@@ -252,7 +252,8 @@ bool zinc_cuda_dev_info_at(int ordinal, ZincDevInfo *out) {
     if (!G.ready && !zinc_cuda_init(0)) return false;
     if (ordinal >= G.dev_count) return false;
     memset(out, 0, sizeof(*out));
-    CUdevice dev = G.devs[ordinal];
+    CUdevice dev; // (G.devs[] is set only for ordinals init has opened)
+    if (!G.cuDeviceGet || G.cuDeviceGet(&dev, ordinal) != 0) return false;
     if (G.cuDeviceGetName) G.cuDeviceGetName(out->name, (int)sizeof(out->name), dev);
     if (G.cuDeviceGetAttribute) {
         G.cuDeviceGetAttribute(&out->warp_size, 10, dev);
@@ -270,7 +271,10 @@ bool zinc_cuda_dev_info_at(int ordinal, ZincDevInfo *out) {
         mine = true;
     }
     if (G.cuCtxSetCurrent && G.cuCtxSetCurrent(ctx) == 0) tl_ctx = ctx;
-    zinc_cuda_mem_info(&out->vram_free, &out->vram_total);
+    if (G.cuMemGetInfo) { // not zinc_cuda_mem_info: its bind() would switch back to the cached card
+        size_t f = 0, t = 0;
+        if (G.cuMemGetInfo(&f, &t) == 0) out->vram_free = f, out->vram_total = t;
+    }
     if (mine && G.cuCtxDestroy) G.cuCtxDestroy(ctx);
     if (G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctxs[cur]) == 0) tl_ctx = G.ctxs[cur];
     return true;
@@ -356,8 +360,10 @@ static double wait_limit_s(void) {
     static double limit = -1;
     if (limit < 0) {
         const char *v = getenv("ZINC_GPU_TIMEOUT_S");
-        limit = v ? atof(v) : 30.0;
-        if (limit <= 0) limit = 1e18;
+        char *end = 0;
+        limit = v ? strtod(v, &end) : 30.0;
+        if (v && (end == v || *end || limit != limit)) limit = 30.0; // empty, junk or nan: the default
+        else if (limit <= 0) limit = 1e18; // an explicit 0: no limit
     }
     return limit;
 }
