@@ -115,6 +115,7 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
         if (p.tables.len != 0 and p.tables[0].codec == codec) continue; // already (an extract)
         ple.setRecode(p, codec) catch |e| {
             try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
+            if (e == error.HasTables) continue; // coded tables stay as they are
             return e;
         };
         try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
@@ -174,6 +175,17 @@ fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m:
     };
 }
 
+/// Bytes of row cache for each of `layers` PLE layers sharing `mb` MiB.
+fn perLayerCache(mb: usize, layers: usize) usize {
+    return (mb << 20) / @max(1, layers);
+}
+
+test "the PLE row-cache budget is shared by the layers, not given to each" {
+    try std.testing.expectEqual(@as(usize, 16 << 20), perLayerCache(512, 32));
+    try std.testing.expectEqual(@as(usize, 512 << 20), perLayerCache(512, 1));
+    try std.testing.expectEqual(@as(usize, 512 << 20), perLayerCache(512, 0));
+}
+
 /// ZINC_PLE_CACHE_MB (default 512, at most 1/8 of available RAM; 0: off) of n-gram rows
 /// kept in RAM, and decode's read-ahead threads.
 fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
@@ -190,7 +202,10 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
         if (avail != 0) mb = @min(mb, avail / 8 >> 20);
     }
     if (mb == 0) return;
-    for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
+    var n_ple: usize = 0;
+    for (m.layers) |*l| n_ple += @intFromBool(l.ple != null);
+    const per = perLayerCache(mb, n_ple); // the budget is for all PLE layers together
+    for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, per);
     for (m.layers) |*l| if (l.ple) |*p| if (p.direct) |d| {
         const pr = @import("../sys/dio.zig").probe(d.f, d.f.size, 256, 16) catch break;
         try out.print("zn: PLE rows read directly{s} (4 KiB random reads {d:.0} MB/s, p99 {d:.0} us; ZINC_PLE_IO=mmap maps them)\n", .{ if (!d.f.direct) " (buffered: no O_DIRECT here)" else if (d.f.leaky) " (this filesystem caches direct reads, e.g. compressed btrfs: pages dropped after each read)" else "", pr.mb_s, pr.p99_us });
@@ -256,11 +271,31 @@ fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const 
         try out.print("zn: cannot open '{s}' ({s})\n", .{ qp, @errorName(e) });
         return e;
     };
-    m.qch = engine.qch_mod.parse(@alignCast(b), m.cfg.hidden_size, engine.qch_mod.filePrint(xbytes)) catch |e| {
-        try out.print("zn: '{s}' is not a correction head for these experts ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
-        return e;
-    };
+    m.qch = try parseHead(@alignCast(b), m.cfg.hidden_size, xbytes, qp, out) orelse return;
     try out.print("zn: correction head from {s}: rank {d}{s}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "", if (engine.qch_mod.enabled()) "" else " (ZINC_QCH=0: off)" });
+}
+
+/// The head in `b` for these experts, or null (with a note) when it belongs to others: a stale
+/// head (experts re-quantized since) must not stop the load.
+fn parseHead(b: []align(4) const u8, hidden: usize, xbytes: []const u8, qp: []const u8, out: *std.Io.Writer) !?engine.qch_mod.Qch {
+    return engine.qch_mod.parse(b, hidden, engine.qch_mod.filePrint(xbytes)) catch |e| {
+        try out.print("zn: '{s}' is not a correction head for these experts ({s}); ignoring it (remove it to silence this)\n", .{ qp, @errorName(e) });
+        return null;
+    };
+}
+
+test "a correction head for other experts is ignored, not a load failure" {
+    const H = engine.qch_mod.Header;
+    const hdr: H = .{ .hidden = 4, .rank = 1, .act = 0, .experts_fp = 12345 };
+    var buf: [@sizeOf(H) + 2 * 4 * 4]u8 align(4) = @splat(0);
+    @memcpy(buf[0..@sizeOf(H)], std.mem.asBytes(&hdr));
+    var ob: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&ob);
+    try std.testing.expect(try parseHead(&buf, 4, "some other experts file", "x.qch", &w) == null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "ignoring it") != null);
+    const own: H = .{ .hidden = 4, .rank = 1, .act = 0, .experts_fp = engine.qch_mod.filePrint("these") };
+    @memcpy(buf[0..@sizeOf(H)], std.mem.asBytes(&own));
+    try std.testing.expect(try parseHead(&buf, 4, "these", "x.qch", &w) != null);
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or
