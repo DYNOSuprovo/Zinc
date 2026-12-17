@@ -270,11 +270,11 @@ pub fn run(a: std.mem.Allocator, link: Link, n: usize, tail: usize) !Result {
             try b.append(a, .{ .role = "user", .content = summary });
             for (all[tail_from..]) |m| try b.append(a, .{ .role = (m.object.get("role").?).string, .content = (m.object.get("content").?).string });
             try b.append(a, .{ .role = "user", .content = q });
+            // a failed ask in either arm drops the probe from both: the arms stay paired
             const got_b = link.ask(link.ctx, a, b.items) catch {
                 res.rate(p.kind)[0].errors += 1;
                 continue;
             };
-            try grade(&res, 0, p, got_b, s.truth, a);
             // A: everything, tool results written into the assistant text
             var full: std.ArrayList(Msg) = .empty;
             for (all) |m| {
@@ -288,6 +288,7 @@ pub fn run(a: std.mem.Allocator, link: Link, n: usize, tail: usize) !Result {
                 res.rate(p.kind)[1].errors += 1;
                 continue;
             };
+            try grade(&res, 0, p, got_b, s.truth, a);
             try grade(&res, 1, p, got_a, s.truth, a);
         }
     }
