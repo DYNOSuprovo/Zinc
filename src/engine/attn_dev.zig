@@ -928,10 +928,10 @@ pub const AttnDev = struct {
                 a.rring = r;
                 a.host_stages = @as([*]u32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. n * sw];
             } else |_| a.host_stages = try a.gpa.alloc(u32, n * sw);
-            a.rcap = n;
             for (a.layers) |*l| if (l.*) |*x| {
                 if (x.tail0 == 0) x.tail0 = try a.gpu.allocFor(.mirror, a.m.D);
             };
+            a.rcap = n; // (after the tails: a failed one must regrow next round, not leave tail0 = 0)
         } else if (a.batch_k[0] != null and a.r_q != 0 and n * ng > a.r_scores_cap) {
             try a.gpu.segEnd();
             if (a.r_scores != 0) B.free(a.r_scores);

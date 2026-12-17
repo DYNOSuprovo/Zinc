@@ -1710,6 +1710,10 @@ fn residentLayers(gpu: *Gpu, model: *const Model) usize {
 /// Whether every per-token weight is in VRAM (the device step needs all of them).
 pub fn allResident(gpu: *const Gpu, model: *const Model) bool {
     if (gpu.find(model.lm_head) == null) return false;
+    // (the MTP head's mixer comes after the trunk in offload.collect: the upload can stop short of it)
+    const mx = &model.mixer;
+    if (gpu.find(mx.down) == null or gpu.find(mx.up) == null) return false;
+    if (mx.inject) |m| if (gpu.find(m) == null) return false;
     for (model.layers) |*l| {
         if (gpu.find(l.moe.router) == null or gpu.find(l.moe.sh_down) == null or gpu.find(l.attn_hc.down) == null) return false;
         if (l.gdn) |g| if (gpu.find(g.qkv) == null or gpu.find(g.out) == null) return false;

@@ -82,9 +82,13 @@ pub const Side = struct {
 pub var side: ?*Side = null; // set around one multi-row experts call by its caller
 
 pub fn envOpts() xslots.Opts {
-    var o: xslots.Opts = .{};
+    // STRATA is the base preset: the settings below still apply on top of it
+    const strata = libc.getenv("ZINC_XCACHE_STRATA");
+    var o: xslots.Opts = if (strata) |v| xslots.Opts.strata(@min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16)) else .{}; // (rowbuf: fills x a slot, pinned)
     if (libc.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
-    if (o.policy == .lru2) o.fills = 2 else o.empty_fills = 32;
+    if (strata == null) {
+        if (o.policy == .lru2) o.fills = 2 else o.empty_fills = 32;
+    }
     if (libc.getenv("ZINC_XCACHE_FILLS")) |v| {
         o.fills = @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills);
         o.empty_fills = o.fills;
@@ -95,7 +99,6 @@ pub fn envOpts() xslots.Opts {
         if (h > 0) o.half = h;
     }
     if (libc.getenv("ZINC_XCACHE_WEIGHTED")) |v| o.weighted = v[0] != '0';
-    if (libc.getenv("ZINC_XCACHE_STRATA")) |v| o = xslots.Opts.strata(@min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16)); // (rowbuf: fills x a slot, pinned)
     if (libc.getenv("ZINC_XCACHE_REBAL")) |v|
         o.rebal = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0
     else
@@ -215,7 +218,7 @@ pub const XCache = struct {
         std.debug.assert((slot_stride orelse slot_bytes) % 16 == 0); // k_xe_mv's 16-byte loads
         const nres = @min(o.res_layers, layers);
         const quota: usize = if (nres == layers) 0 else @intCast(@min(experts, budget / slot_bytes / (layers - nres)));
-        if (quota == 0 and budget != 0) return null;
+        if (quota == 0 and budget != 0 and nres < layers) return null; // (all layers resident: no slots wanted, the residency is the cache)
         const q = try gpa.alloc(usize, layers);
         defer gpa.free(q);
         for (q, 0..) |*v, l| v.* = if (l < nres) 0 else quota;
@@ -549,20 +552,32 @@ pub const XCache = struct {
         // may still be read by the step's last kernels (and rowbuf reused, below, is
         // covered by prepFills' syncEvent on sent). The tail event is recorded here, so
         // this wait drains nothing already queued behind it: uploads only.
-        if (x.fstream == null) {
-            x.fstream = hal.Backend.createStream() orelse return error.NoGpu;
-            x.fdone = hal.Backend.createEvent();
-            x.fmain = hal.Backend.createEvent();
+        if (x.fstream == null) { // (all three or none: a half-made set would fail every later flush)
+            const st = hal.Backend.createStream() orelse return error.NoGpu;
+            const done = hal.Backend.createEvent();
+            const main = hal.Backend.createEvent();
+            if (done == null or main == null) {
+                if (done) |e| hal.Backend.destroyEvent(e);
+                if (main) |e| hal.Backend.destroyEvent(e);
+                hal.Backend.destroyStream(st);
+                return error.NoGpu;
+            }
+            x.fstream = st;
+            x.fdone = done;
+            x.fmain = main;
         }
-        if (x.fdone == null or x.fmain == null) return error.NoGpu;
         try x.gpu.segEnd(); // fmain must name the step's last launches, not sit inside a live segment
         try hal.Backend.recordEvent(x.fmain, x.gpu.stream);
         try hal.Backend.waitEvent(x.fstream, x.fmain);
         if (x.sent == null) x.sent = hal.Backend.createEvent();
+        if (x.sent == null) return error.NoGpu; // (no sent: prepFills could not wait for the uploads reading rowbuf)
         // sent now names the copy stream: prepFills syncs it before rowbuf is rewritten.
-        defer hal.Backend.recordEvent(x.sent, x.fstream) catch {};
-        defer hal.Backend.recordEvent(x.fdone, x.fstream) catch {};
+        errdefer hal.Backend.recordEvent(x.sent, x.fstream) catch {};
+        errdefer hal.Backend.recordEvent(x.fdone, x.fstream) catch {};
         for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + x.phys[p.slot] * x.stride, x.buf(i), x.fstream);
+        // (recorded before land: slots must not become hits with no event naming their uploads)
+        try hal.Backend.recordEvent(x.sent, x.fstream);
+        try hal.Backend.recordEvent(x.fdone, x.fstream);
         x.s.land();
         x.fills_waited = false;
     }
@@ -1126,4 +1141,18 @@ test "no cache when a token can pick more experts than the hit lists hold" {
     // returns before touching the GPU
     const gpu: *Gpu = undefined;
     try std.testing.expect(try XCache.init(std.testing.allocator, gpu, 2, 64, 128, 128, 1 << 30, max_hits + 1, .{}) == null);
+}
+
+test "ZINC_XCACHE_STRATA is a preset: the other settings still apply on top" {
+    const setenv = @import("../sys/pc.zig").setenv;
+    const ue = struct {
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = ue.unsetenv("ZINC_XCACHE_STRATA");
+    defer _ = ue.unsetenv("ZINC_XCACHE_FILLS");
+    _ = setenv("ZINC_XCACHE_STRATA", "16", 1);
+    _ = setenv("ZINC_XCACHE_FILLS", "5", 1);
+    const o = envOpts();
+    try std.testing.expectEqual(@as(usize, 5), o.fills);
+    try std.testing.expectEqual(xslots.Opts.strata(16).every, o.every);
 }
