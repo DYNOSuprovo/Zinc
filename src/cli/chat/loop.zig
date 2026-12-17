@@ -79,16 +79,9 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
 fn readApproval(ctx: *anyopaque, out: ?*std.Io.Writer) anyerror![]const u8 {
     const p: *term.Poller = @ptrCast(@alignCast(ctx));
     var buf: [64]u8 = undefined;
-    // typeahead queued during the reply is the user's words already: take a line from it
-    if (p.typeahead.items.len > 0) {
-        if (std.mem.indexOfAny(u8, p.typeahead.items, "\r\n")) |at| {
-            const line = p.typeahead.items[0..at];
-            const take = @min(line.len, buf.len - 1);
-            @memcpy(buf[0..take], line[0..take]);
-            p.typeahead.replaceRangeAssumeCapacity(0, at + 1, &.{});
-            return buf[0..take];
-        }
-    }
+    // what was typed before this prompt appeared (queued, or still unread) is not an
+    // answer to it: it goes to the typeahead, for the composer
+    if (term.Poller.check(p)) return ""; // Ctrl+C typed ahead: deny
     return term.readApprovalLine(p.fd, out, &buf);
 }
 
@@ -238,4 +231,30 @@ fn cooked(c: *Chat, hist: *History) !void {
         try hist.add(msg.items);
         if (!try c.line(msg.items) or shutdown.requested()) return;
     }
+}
+
+test "typed-ahead text does not answer an approval prompt and is kept for the composer" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // no AF_UNIX socketpair
+    const libc = std.c;
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
+    defer _ = libc.close(fds[1]);
+    var p: term.Poller = .{ .fd = fds[0], .gpa = std.testing.allocator };
+    defer p.typeahead.deinit(std.testing.allocator);
+    defer p.line.deinit(std.testing.allocator);
+    try p.typeahead.appendSlice(std.testing.allocator, "yes please\ny\n"); // queued during the reply
+    _ = libc.write(fds[1], "always\n", 7); // typed after the last poll, before the prompt
+    const T = struct {
+        fn answer(fd: libc.fd_t) void {
+            const ts: libc.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+            _ = libc.nanosleep(&ts, null);
+            _ = libc.write(fd, "n\n", 2);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, T.answer, .{fds[1]});
+    defer th.join();
+    const got = try readApproval(&p, null);
+    try std.testing.expectEqualStrings("n", got);
+    try std.testing.expectEqualStrings("yes please\ny\nalways\n", p.typeahead.items);
 }
