@@ -121,9 +121,9 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         try std.Io.Dir.cwd().createDirPath(io, dir);
         // what is installed now: text and time, to know whether a running server is on old bits
         const old = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 16)) catch null;
-        const unit_ns: ?i96 = if (std.Io.Dir.cwd().statFile(io, path, .{})) |st| st.mtime.nanoseconds else |_| null;
-        const exe_ns: ?i96 = if (std.Io.Dir.cwd().statFile(io, o.exe, .{})) |st| st.mtime.nanoseconds else |_| null;
-        const changed = needsRestart(old, buf.written(), unit_ns, exe_ns);
+        const running = systemctl(io, a, &.{ "is-active", "--quiet", unit_name });
+        // the process itself says whether it runs the installed binary (a package or `cp -p` keeps old mtimes)
+        const changed = needsRestart(old, buf.written(), running and !runsInstalled(io, a, o.exe));
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.written() });
         try out.print("zn service: wrote {s}\n", .{path});
         try out.flush();
@@ -131,7 +131,6 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         // restart, not `enable --now`: that leaves an already running server on the old unit and config;
         // but not when nothing changed (a restart drops the loaded model and open conversations)
         if (start) {
-            const running = systemctl(io, a, &.{ "is-active", "--quiet", unit_name });
             const ok = systemctl(io, a, &.{ "enable", unit_name }) and (if (running and !changed) true else systemctl(io, a, &.{ "restart", unit_name }));
             if (!ok) try out.writeAll("zn service: could not start it; see systemctl --user status zn\n") else if (running and changed) try out.writeAll("zn service: restarted the running server (new unit or binary)\n") else if (running) try out.writeAll("zn service: unit and binary unchanged; the running server was left alone\n");
         }
@@ -153,18 +152,47 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     return 0;
 }
 
-/// The installed unit differs from the new one, is missing, or the binary is newer than it.
-fn needsRestart(old: ?[]const u8, new: []const u8, unit_ns: ?i96, exe_ns: ?i96) bool {
+/// The installed unit differs from the new one or is missing, or the running server is not
+/// the installed binary (`stale`).
+fn needsRestart(old: ?[]const u8, new: []const u8, stale: bool) bool {
     const o = old orelse return true;
-    if (!std.mem.eql(u8, o, new)) return true;
-    return if (unit_ns) |u| (if (exe_ns) |e| e > u else false) else true;
+    return stale or !std.mem.eql(u8, o, new);
 }
 
-test "restart only when the unit or the binary changed" {
-    try std.testing.expect(needsRestart(null, "a", null, null));
-    try std.testing.expect(needsRestart("a", "b", 5, 1));
-    try std.testing.expect(needsRestart("a", "a", 5, 9)); // binary rebuilt after the unit was written
-    try std.testing.expect(!needsRestart("a", "a", 5, 1));
+/// The service's main process runs the binary now at `exe`: same inode, not "(deleted)".
+/// Unknown (no pid, no /proc access) is false, so the caller restarts.
+fn runsInstalled(io: std.Io, a: std.mem.Allocator, exe: []const u8) bool {
+    const r = std.process.run(a, io, .{ .argv = &.{ "systemctl", "--user", "show", "-p", "MainPID", "--value", unit_name }, .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } } }) catch return false;
+    const pid = std.fmt.parseInt(u32, std.mem.trim(u8, r.stdout, " \n"), 10) catch return false;
+    return pid > 0 and sameBinary(io, pid, exe);
+}
+
+fn sameBinary(io: std.Io, pid: u32, exe: []const u8) bool {
+    var pb: [64]u8 = undefined;
+    const link = std.fmt.bufPrintSentinel(&pb, "/proc/{d}/exe", .{pid}, 0) catch return false;
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const n = libc.readlink(link, &tb, tb.len);
+    if (n <= 0 or std.mem.endsWith(u8, tb[0..@intCast(n)], " (deleted)")) return false;
+    const run_st = std.Io.Dir.cwd().statFile(io, link, .{}) catch return false;
+    const now_st = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return false;
+    return run_st.inode == now_st.inode;
+}
+
+test "restart only when the unit changed or the running binary is not the installed one" {
+    try std.testing.expect(needsRestart(null, "a", false));
+    try std.testing.expect(needsRestart("a", "b", false));
+    try std.testing.expect(needsRestart("a", "a", true));
+    try std.testing.expect(!needsRestart("a", "a", false));
+}
+
+test "sameBinary: this process against its own file and against another" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tb: [std.fs.max_path_bytes]u8 = undefined;
+    const n = libc.readlink("/proc/self/exe", &tb, tb.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expect(sameBinary(std.testing.io, @intCast(libc.getpid()), tb[0..@intCast(n)]));
+    try std.testing.expect(!sameBinary(std.testing.io, @intCast(libc.getpid()), "/bin/sh"));
+    try std.testing.expect(!sameBinary(std.testing.io, 2147483000, "/bin/sh"));
 }
 
 /// User services stop at logout and start at login unless lingering is on.
