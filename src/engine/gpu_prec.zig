@@ -91,7 +91,7 @@ pub var trunk_q4 = false;
 pub fn tag() u64 {
     var h = std.hash.Wyhash.init(0x7a1c);
     h.update(&.{ @intFromBool(trunk_q4), @intFromBool(trunk_q6), @intFromBool(trunkQ4HypOn()), fineGl() });
-    for ([_][*:0]const u8{ "ZINC_GPU_EXACT", "ZINC_GPU_FINE", "ZINC_GPU_ACT8" }) |n| {
+    for ([_][*:0]const u8{ "ZINC_GPU_WEIGHTS", "ZINC_GPU_EXACT", "ZINC_GPU_FINE", "ZINC_GPU_ACT8" }) |n| {
         h.update(std.mem.span(libc.getenv(n) orelse "\x00unset"));
         h.update("\x00");
     }
