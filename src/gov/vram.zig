@@ -44,7 +44,7 @@ pub const Ctl = struct {
         const q = @max(1, k.quantum);
         if (in.free < k.headroom or in.held > in.ceiling) {
             c.calm_since = in.now_ms;
-            const need0 = if (in.free < k.headroom) k.headroom - in.free + k.margin else 0;
+            const need0 = if (in.free < k.headroom) @min(k.headroom - in.free +| k.margin, in.held) else 0; // (past held it frees all anyway)
             const need = std.mem.alignForward(u64, need0, q);
             const b = @min(in.held -| need, in.ceiling);
             if (b >= in.held) return null; // nothing of ours to give
@@ -115,6 +115,12 @@ test "pressure shrinks at once by the deficit plus margin" {
     // nothing held: nothing to give
     var d = Ctl.init(.{}, 0);
     try t.expectEqual(@as(?u64, null), d.step(.{ .now_ms = 1, .free = 0, .held = 0 }));
+}
+
+test "an absurd margin takes everything held, without wrapping" {
+    var c = Ctl.init(.{ .margin = std.math.maxInt(u64) - 5 }, 0);
+    const b = c.step(.{ .now_ms = 250, .free = 300 * MiB, .held = 2048 * MiB }).?;
+    try t.expectEqual(@as(u64, 0), b);
 }
 
 test "growth waits for calm_ms, then fills to the grow watermark in quantum steps" {

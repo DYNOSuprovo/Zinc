@@ -52,9 +52,10 @@ pub fn priorDefault() bool {
     return if (std.c.getenv("ZINC_SPEC_PRIOR")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
 }
 
-/// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
+/// gen and serve adapt the depth unless ZINC_SPEC_FIXED is set and not 0 (always max_draft, and the gate).
 pub fn adaptDefault() bool {
-    return libc.getenv("ZINC_SPEC_FIXED") == null;
+    const v = libc.getenv("ZINC_SPEC_FIXED") orelse return true;
+    return std.mem.eql(u8, std.mem.span(v), "0") or v[0] == 0; // 0 or empty: not set
 }
 
 /// Two-branch rounds at this temperature (ZINC_TREE_GREEDY=1: only greedy ones, as before).
@@ -819,4 +820,18 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
     try std.testing.expectEqualSlices(u32, full[0..got], cut[0..got]);
     try std.testing.expect(got > 0);
     try std.testing.expectEqual(heads[1].state.pos, heads[0].state.pos);
+}
+
+test "ZINC_SPEC_FIXED=0 or empty leaves the depth adaptive" {
+    const pc = @import("../sys/pc.zig");
+    const un = struct {
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = un.unsetenv("ZINC_SPEC_FIXED");
+    _ = pc.setenv("ZINC_SPEC_FIXED", "1", 1);
+    try std.testing.expect(!adaptDefault());
+    _ = pc.setenv("ZINC_SPEC_FIXED", "0", 1);
+    try std.testing.expect(adaptDefault());
+    _ = pc.setenv("ZINC_SPEC_FIXED", "", 1);
+    try std.testing.expect(adaptDefault());
 }
