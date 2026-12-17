@@ -275,12 +275,16 @@ fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const 
     try out.print("zn: correction head from {s}: rank {d}{s}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "", if (engine.qch_mod.enabled()) "" else " (ZINC_QCH=0: off)" });
 }
 
-/// The head in `b` for these experts, or null (with a note) when it belongs to others: a stale
-/// head (experts re-quantized since) must not stop the load.
+/// The head in `b` for these experts. Null (with a note) when it was made for other experts
+/// (stale after a re-quantize) or when ZINC_QCH=0 asks to run without it; a damaged file is an error.
 fn parseHead(b: []align(4) const u8, hidden: usize, xbytes: []const u8, qp: []const u8, out: *std.Io.Writer) !?engine.qch_mod.Qch {
     return engine.qch_mod.parse(b, hidden, engine.qch_mod.filePrint(xbytes)) catch |e| {
-        try out.print("zn: '{s}' is not a correction head for these experts ({s}); ignoring it (remove it to silence this)\n", .{ qp, @errorName(e) });
-        return null;
+        if (e == error.QchOtherExperts or !engine.qch_mod.enabled()) {
+            try out.print("zn: '{s}' is not a correction head for these experts ({s}); ignoring it (remove it to silence this)\n", .{ qp, @errorName(e) });
+            return null;
+        }
+        try out.print("zn: '{s}' is damaged ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
+        return e;
     };
 }
 
@@ -293,6 +297,9 @@ test "a correction head for other experts is ignored, not a load failure" {
     var w: std.Io.Writer = .fixed(&ob);
     try std.testing.expect(try parseHead(&buf, 4, "some other experts file", "x.qch", &w) == null);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "ignoring it") != null);
+    // a damaged file (wrong size) stays a load error
+    try std.testing.expectError(error.BadQch, parseHead(buf[0 .. buf.len - 4], 4, "some other experts file", "x.qch", &w));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "damaged") != null);
     const own: H = .{ .hidden = 4, .rank = 1, .act = 0, .experts_fp = engine.qch_mod.filePrint("these") };
     @memcpy(buf[0..@sizeOf(H)], std.mem.asBytes(&own));
     try std.testing.expect(try parseHead(&buf, 4, "these", "x.qch", &w) != null);
