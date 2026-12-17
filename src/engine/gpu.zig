@@ -569,7 +569,12 @@ pub const Gpu = struct {
         const h = self.ktHeader() catch return;
         // h.gpu/cc/driver are owned by kt_file from here on (freed in deinit)
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const p = self.ktunePath(&buf) catch return;
+        const p = self.ktunePath(&buf) catch {
+            self.gpa.free(h.gpu);
+            self.gpa.free(h.cc);
+            self.gpa.free(h.driver);
+            return;
+        };
         const io = std.Io.Threaded.global_single_threaded.io();
         const text = std.Io.Dir.cwd().readFileAlloc(io, p, self.gpa, .limited(16 << 20)) catch {
             self.kt_file = .{ .version = 1, .gpu = h.gpu, .cc = h.cc, .driver = h.driver, .zn = h.zn, .entries = &.{} };
@@ -909,6 +914,7 @@ pub const Gpu = struct {
         self.kt_off = false;
         self.kt_deadline = now() + ktune.budget_ms * std.time.ns_per_ms * 4; // an explicit tune runs its shapes, bounded
         if (!self.kt_loaded) self.ktLoad();
+        if (!self.kt_loaded) return error.NoHome; // (no cache file to tune into: HOME unset)
         self.kt_done.clearRetainingCapacity();
         self.spec.model = d;
         const counts_before = self.kt_file.entries.len;
@@ -2188,7 +2194,7 @@ pub const Gpu = struct {
             return self.launch(k[@as(usize, 1) + @intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
         }
         // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
-        if (w.q8 and !w.fact and w.gl == 6 and self.act8 and m.cols % 64 == 0 and (dec_rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
+        if (w.q8 and !w.fact and w.gl == 6 and self.act8 and !hal.metal and m.cols % 64 == 0 and (dec_rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) { // (Metal: no mm_q8q8; mm_q8 below)
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             try self.quantRows(x, m.cols, n, keep);
             // its 16-byte reads: w a cuMemAlloc base + whole q8RowBytes rows, bq a base
@@ -3286,4 +3292,35 @@ test "graph records read a u32 as 4 bytes and hash pointers in full" {
     try std.testing.expect(a[0] != sig(ps, 0x2_0000_1000, &n)[0]);
     n[1] = 0;
     try std.testing.expectEqual(a[0], sig(ps, 0x1_0000_1000, &n)[0]);
+}
+
+test "every kernel gpu.zig asks for by name is in the Metal library, or listed as not ported" {
+    const metal = @import("../gpu/metal.zig").source;
+    // not in MSL yet (docs/32 §3): each is behind a !hal.metal / hasTc / CUDA-only gate
+    const unported = [_][]const u8{
+        "k_hc_up_mix4",     "k_hc_up_mix4_q6",  "k_mv_silu_q4_512_r2", "k_mv_silu_q6_512_r2", "k_mv_silu_q8_512_r2", "k_q4_unpack",
+        "k_q6_unpack",      "k_rows_scatter",   "mm_hc_up_mix",        "mm_hc_up_mix_tc",     "mm_q4q8_tc",          "mm_q4q8_tc64",
+        "mm_q6q8_tc",       "mm_q6q8_tc64",     "mm_q8q8",             "mm_q8q8_tc",          "mm_q8q8_tc64",        "mv_block_q4q8_r2",
+        "mv_block_q6q8_r2", "mv_block_q8q8_r2", "mv_warp_q4q8_r2",     "mv_warp_q6q8_r2",     "mv_warp_q8q8_r2",
+    };
+    const src = @embedFile("gpu.zig");
+    const pre = "self.func(\"";
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, src, i, pre)) |at| {
+        const a = at + pre.len;
+        const e = std.mem.indexOfScalarPos(u8, src, a, '"') orelse break;
+        i = e;
+        const name = src[a..e];
+        if (name.len > 60 or std.mem.indexOfScalar(u8, name, '\\') != null) continue;
+        var key: [96]u8 = undefined;
+        const k = std.fmt.bufPrint(&key, "kernel void {s}(", .{name}) catch continue;
+        if (std.mem.indexOf(u8, metal, k) != null) continue;
+        const listed = for (unported) |u| {
+            if (std.mem.eql(u8, u, name)) break true;
+        } else false;
+        if (!listed) {
+            std.debug.print("gpu.zig asks for {s}, which the Metal library does not define\n", .{name});
+            return error.NotInMetal;
+        }
+    }
 }

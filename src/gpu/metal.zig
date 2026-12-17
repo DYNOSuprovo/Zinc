@@ -76,6 +76,7 @@ pub const Backend = struct {
     pub fn memInfo() ?struct { free: u64, total: u64 } {
         var f: u64 = 0;
         var t: u64 = 0;
+        if (hal.ctxDead()) return null; // (as hal's: a dead context is not a healthy card)
         if (!zinc_mtl_mem_info(&f, &t)) return null;
         return if (hal.fake_free) |x| .{ .free = x, .total = t } else .{ .free = f, .total = t };
     }
@@ -96,7 +97,10 @@ pub const Backend = struct {
     pub fn allocFor(a: @import("../mem/mem.zig").Vram, bytes: usize) !DevPtr {
         if (hal.ctxDead()) return error.GpuDead;
         if (hal.refuse_above) |r| if (bytes > r) return error.GpuOom;
-        const p = zinc_mtl_buf_alloc(bytes);
+        var p = zinc_mtl_buf_alloc(bytes);
+        if (p == 0) if (hal.oom_hook) |h| if (h(bytes)) { // (as CUDA and Vulkan: the cache may give room back; one retry)
+            p = zinc_mtl_buf_alloc(bytes);
+        };
         if (p == 0) return error.GpuOom;
         hal.ledger.note(p, a, bytes);
         return p;
