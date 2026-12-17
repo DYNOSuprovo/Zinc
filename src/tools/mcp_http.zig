@@ -40,36 +40,53 @@ const Dog = struct {
     }
 };
 
-const Probe = union(enum) { conn: anyerror!void, tick: anyerror!void };
-
-fn connectOnce(io: std.Io, host: std.Io.net.HostName, port: u16) anyerror!void {
-    var s = try host.connect(io, port, .{ .mode = .stream }); // (std has no connect timeout yet: reach() cancels it)
-    s.close(io);
-}
-
 fn tick(io: std.Io, ms: i64) anyerror!void {
     try io.sleep(.fromMilliseconds(ms), .awake);
 }
 
-/// DNS and connect have no deadline in std.http: try them first, bounded by `deadline`.
-/// (A server that is up then answers the real connect at once.)
-fn reach(h: *Http, deadline: i64) !void {
+const Opened = union(enum) { req: std.http.Client.RequestError!std.http.Client.Request, tick: anyerror!void };
+
+fn openOnce(c: *std.http.Client, method: std.http.Method, uri: std.Uri, o: std.http.Client.RequestOptions) std.http.Client.RequestError!std.http.Client.Request {
+    return c.request(method, uri, o);
+}
+
+/// `client.request` (DNS, connect, TLS handshake: std gives none of them a deadline) raced
+/// against a timer; the loser is cancelled and a request that still finished is closed.
+fn open(h: *Http, method: std.http.Method, o: std.http.Client.RequestOptions, deadline: i64) !std.http.Client.Request {
     const uri = try std.Uri.parse(h.url);
-    var hb: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try std.Io.net.HostName.fromUri(uri, &hb);
-    const tls = std.ascii.eqlIgnoreCase(uri.scheme, "https");
-    const port = uri.port orelse @as(u16, if (tls) 443 else 80);
     const left = deadline - rpc.now(h.io);
     if (left <= 0) return error.Timeout;
-    var buf: [2]Probe = undefined;
-    var sel = std.Io.Select(Probe).init(h.io, &buf);
-    sel.async(.conn, connectOnce, .{ h.io, host, port });
-    sel.async(.tick, tick, .{ h.io, left });
-    defer sel.cancelDiscard();
-    switch (try sel.await()) {
-        .conn => |r| try r,
-        .tick => return error.Timeout,
+    var buf: [2]Opened = undefined;
+    var sel = std.Io.Select(Opened).init(h.io, &buf);
+    try sel.concurrent(.req, openOnce, .{ &h.client, method, uri, o });
+    sel.concurrent(.tick, tick, .{ h.io, left }) catch |e| {
+        drain(&sel);
+        return e;
+    };
+    const first = sel.await() catch |e| {
+        drain(&sel);
+        return e;
+    };
+    switch (first) {
+        .req => |r| {
+            drain(&sel);
+            return r;
+        },
+        .tick => {
+            drain(&sel);
+            return error.Timeout;
+        },
     }
+}
+
+fn drain(sel: *std.Io.Select(Opened)) void {
+    while (sel.cancel()) |o| switch (o) {
+        .req => |r| if (r) |q| {
+            var req = q;
+            req.deinit();
+        } else |_| {},
+        .tick => {},
+    };
 }
 
 pub fn request(h: *Http, msg: []const u8, id: u64, deadline: i64) ![]u8 {
@@ -82,19 +99,18 @@ pub fn notify(h: *Http, msg: []const u8, deadline: i64) !void {
 
 /// One request; with `want`, the matching response (owned) from a JSON or SSE body.
 fn post(h: *Http, method: std.http.Method, msg: []const u8, want: ?u64, deadline: i64) !?[]u8 {
-    try h.reach(deadline);
     var hdrs: std.ArrayList(std.http.Header) = .empty;
     defer hdrs.deinit(h.a);
     try hdrs.append(h.a, .{ .name = "Accept", .value = "application/json, text/event-stream" });
     if (h.session) |s| try hdrs.append(h.a, .{ .name = "Mcp-Session-Id", .value = s });
     if (h.version) |v| try hdrs.append(h.a, .{ .name = "MCP-Protocol-Version", .value = v });
     for (h.headers) |kv| try hdrs.append(h.a, .{ .name = kv.name, .value = kv.value });
-    var req = try h.client.request(method, try std.Uri.parse(h.url), .{
+    var req = try h.open(method, .{
         .keep_alive = false,
         .redirect_behavior = .unhandled,
         .headers = .{ .accept_encoding = .omit, .content_type = .{ .override = "application/json" } },
         .extra_headers = hdrs.items,
-    });
+    }, deadline);
     defer req.deinit();
     var dog: Dog = .{ .fd = @import("../sys/pc.zig").fdOf(req.connection.?.stream_reader.stream.socket.handle), .deadline = deadline, .io = h.io };
     const th = try std.Thread.spawn(.{}, Dog.run, .{&dog});
@@ -116,10 +132,11 @@ fn exchange(h: *Http, req: *std.http.Client.Request, msg: []const u8, want: ?u64
     if (st < 200 or st > 299) return error.HttpStatus;
     var it = resp.head.iterateHeaders();
     while (it.next()) |hd| if (std.ascii.eqlIgnoreCase(hd.name, "mcp-session-id")) {
+        const n = try h.a.dupe(u8, hd.value);
         if (h.session) |s| h.a.free(s);
-        h.session = try h.a.dupe(u8, hd.value);
+        h.session = n;
     };
-    const sse = if (resp.head.content_type) |ct| std.mem.startsWith(u8, ct, "text/event-stream") else false;
+    const sse = if (resp.head.content_type) |ct| std.ascii.startsWithIgnoreCase(ct, "text/event-stream") else false;
     if (st == 202 or st == 204 or want == null) return null;
     var tbuf: [16384]u8 = undefined;
     const r = resp.reader(&tbuf);

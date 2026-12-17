@@ -2,6 +2,8 @@
 const std = @import("std");
 const mcp = @import("mcp.zig");
 const FakeHttp = @import("mcp_fake_http.zig");
+const Http = @import("mcp_http.zig");
+const rpc = @import("mcp_rpc.zig");
 const t = std.testing;
 const a = t.allocator;
 
@@ -169,4 +171,24 @@ test "mcp http: session, SSE with pagination, server ping, expiry re-init, timeo
     c.stop();
     stopped = true;
     try t.expect(srv.deleted);
+}
+
+test "mcp http: a server that takes the connection and never answers the TLS hello times out (tools1 #8)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const libc = @import("../sys/pc.zig").c;
+    // listening, never accepting: the kernel completes the handshake, nothing ever answers
+    const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(fd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try t.expectEqual(@as(c_int, 0), libc.bind(fd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)));
+    _ = libc.listen(fd, 4);
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(fd, @ptrCast(&addr), &len);
+    const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/mcp", .{std.mem.bigToNative(u16, addr.port)});
+    defer a.free(url);
+    var h = try Http.init(a, t.io, url, &.{});
+    defer h.client.deinit();
+    const t0 = std.Io.Clock.awake.now(t.io).nanoseconds;
+    try t.expectError(error.Timeout, h.request("{}", 1, rpc.now(t.io) + 400));
+    try t.expect(std.Io.Clock.awake.now(t.io).nanoseconds - t0 < 5 * std.time.ns_per_s);
 }
