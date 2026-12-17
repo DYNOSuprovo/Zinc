@@ -99,6 +99,7 @@ pub const Cites = struct {
     pub fn repeated(c: *const Cites, query: []const u8) ?[]const usize {
         var b: [512]u8 = undefined;
         const q = norm(&b, query);
+        if (q.len == 0) return null;
         for (c.searches.items) |s| if (std.mem.eql(u8, s.query, q)) return s.ns;
         return null;
     }
@@ -148,16 +149,18 @@ fn renumber(a: std.mem.Allocator, s: []const u8, from: []const usize, to: []cons
 }
 
 /// Lower case, single spaces, punctuation dropped: a near-duplicate query
-/// ("Newest LLM research!" vs "newest llm research") is the same search.
+/// ("Newest LLM research!" vs "newest llm research") is the same search. Non-ASCII bytes,
+/// '+' and '#' are word characters ("C++" is not "C#"). Empty when nothing is left or the
+/// query overflows `buf`: no key, so never a repeat.
 fn norm(buf: []u8, s: []const u8) []const u8 {
     var n: usize = 0;
     for (s) |ch| {
-        if (std.ascii.isAlphanumeric(ch)) {
-            if (n + 1 > buf.len) break;
+        if (std.ascii.isAlphanumeric(ch) or ch >= 0x80 or ch == '+' or ch == '#') {
+            if (n + 1 > buf.len) return "";
             buf[n] = std.ascii.toLower(ch);
             n += 1;
         } else if (n > 0 and buf[n - 1] != ' ') {
-            if (n + 1 > buf.len) break;
+            if (n + 1 > buf.len) return "";
             buf[n] = ' ';
             n += 1;
         }
@@ -321,4 +324,23 @@ test "icon: kept across calls, absent from JSON when none" {
     try std.testing.expect(std.mem.indexOf(u8, js, "icon") == null);
     const js2 = try std.json.Stringify.valueAlloc(a, m.sources, .{});
     try std.testing.expect(std.mem.indexOf(u8, js2, "\"icon\":\"/zinc/favicon/a.org\"") != null);
+}
+
+test "repeated: distinct queries that share only ASCII letters are not repeats (tools1 #3)" {
+    var c: Cites = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try c.searched(a, "C++ 23 compiler", &.{1});
+    try std.testing.expect(c.repeated("C# 23 compiler") == null);
+    try std.testing.expect(c.repeated("c++ 23  Compiler!") != null);
+    try c.searched(a, "Zig 0.17 リリース", &.{2});
+    try std.testing.expect(c.repeated("Zig 0.17 ニュース") == null);
+    try c.searched(a, "リリース", &.{3});
+    try std.testing.expect(c.repeated("ニュース") == null);
+    var long: [601]u8 = @splat('x');
+    long[600] = 'a';
+    try c.searched(a, &long, &.{4});
+    long[600] = 'b';
+    try std.testing.expect(c.repeated(&long) == null);
 }

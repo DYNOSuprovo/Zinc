@@ -1318,7 +1318,7 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
                 var b: [512]u8 = undefined;
                 const nq = tool.normQuery(&b, q);
                 e.search_norm = try a.dupe(u8, nq);
-                for (exs[0..i], skip[0..i], 0..) |prev, pskip, k| if (pskip == null and prev.dup_of == null) if (prev.search_norm) |pn| if (std.mem.eql(u8, pn, e.search_norm.?)) {
+                for (exs[0..i], skip[0..i], 0..) |prev, pskip, k| if (nq.len > 0 and pskip == null and prev.dup_of == null) if (prev.search_norm) |pn| if (std.mem.eql(u8, pn, e.search_norm.?)) {
                     e.dup_of = k;
                     break;
                 };
