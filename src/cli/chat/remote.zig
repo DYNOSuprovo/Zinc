@@ -36,6 +36,8 @@ pub const Remote = struct {
     conv_id: []const u8 = "",
     /// Resumed stored conversation id: sent as zinc_conversation instead of the nonce.
     resumed_conv_id: ?[]const u8 = null,
+    /// the "context too small for the tool prompt" note was shown (once per process)
+    ctx_warned: bool = false,
 
     /// conv_id's own copy of a resumed id: the Chat frees its conv_id on /clear or /history.
     resumed_buf: [80]u8 = undefined,
@@ -135,8 +137,11 @@ pub const Remote = struct {
     pub fn reply(r: *Remote, convo: *const Convo, sink: turn.Sink) !turn.Reply {
         return r.replyOnce(convo, sink) catch |e| {
             if (e != error.Server or !r.tools or std.mem.indexOf(u8, r.err_msg, "context limit") == null) return e;
+            // only this turn goes without tools: the next one tries them again
             r.tools = false;
-            std.debug.print("zn: this server's context ({d} tokens) cannot hold Zinc's tool prompt: chatting without tools (start the server with a larger --ctx, 16384 or more, to use them)\n", .{r.n_ctx});
+            defer r.tools = true;
+            if (!r.ctx_warned) std.debug.print("zn: this server's context ({d} tokens) cannot hold Zinc's tool prompt: chatting without tools (start the server with a larger --ctx, 16384 or more, to use them)\n", .{r.n_ctx});
+            r.ctx_warned = true;
             return r.replyOnce(convo, sink);
         };
     }
@@ -170,12 +175,12 @@ pub const Remote = struct {
         defer arena_state.deinit();
         const a = arena_state.allocator();
         const payload = try std.fmt.allocPrint(a, "{{\"conversation\":\"{s}\",\"id\":\"{s}\",\"decision\":\"{s}\"}}", .{ conv, id, decision });
-        const fd = hc.connect(r.port, 10) orelse return error.Server;
+        const fd = hc.connect(r.port, 10) orelse return r.fail("the server stopped answering", .{});
         defer _ = libc.close(fd);
         try hc.send(a, fd, "POST", r.port, "/zinc/tools/approve", r.key, payload);
         var buf: [512]u8 = undefined;
         const n = libc.read(fd, &buf, buf.len);
-        if (n < 12 or hc.status(buf[0..@intCast(n)]) != 200) return error.Server;
+        if (n < 12 or hc.status(buf[0..@intCast(n)]) != 200) return r.fail("the server refused the tool decision", .{});
     }
 };
 
@@ -216,8 +221,8 @@ const Stream = struct {
                 if (done) return;
             }
         }
-        if (s.status != 200) return s.r.fail("{s}", .{errorText(s.a, pending.items) orelse "the server refused the request"});
         if (!s.head) return s.r.fail("the server closed the connection", .{});
+        if (s.status != 200) return s.r.fail("{s}", .{errorText(s.a, pending.items) orelse "the server refused the request"});
         return s.r.fail("the stream ended before [DONE]: the server dropped the reply", .{});
     }
 
@@ -445,4 +450,85 @@ test "remote conversation ids are distinct and never the fallback" {
     try std.testing.expectEqual(@as(usize, 27), x.len);
     try std.testing.expect(!std.mem.eql(u8, x, y));
     try std.testing.expect(!std.mem.eql(u8, x, "chatremote-0") and !std.mem.eql(u8, y, "chatremote-0"));
+}
+
+test "a context-limit refusal drops the tools for that turn only" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const lfd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+    defer _ = libc.close(lfd);
+    var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try std.testing.expectEqual(@as(c_int, 0), libc.bind(lfd, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)));
+    var len: libc.socklen_t = @sizeOf(libc.sockaddr.in);
+    _ = libc.getsockname(lfd, @ptrCast(&addr), &len);
+    try std.testing.expectEqual(@as(c_int, 0), libc.listen(lfd, 4));
+    const Srv = struct {
+        seen: [3]bool = .{ false, false, false },
+        fn run(s: *@This(), fd: libc.fd_t) void {
+            const err = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"context limit exceeded\"}}";
+            const ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+            for (0..3) |i| {
+                const c = libc.accept(fd, null, null);
+                if (c < 0) return;
+                var buf: [16384]u8 = undefined;
+                var got: usize = 0;
+                while (true) {
+                    var pfd = [1]libc.pollfd{.{ .fd = c, .events = libc.POLL.IN, .revents = 0 }};
+                    if (libc.poll(&pfd, 1, 200) <= 0) break;
+                    const n = libc.read(c, buf[got..].ptr, buf.len - got);
+                    if (n <= 0) break;
+                    got += @intCast(n);
+                }
+                s.seen[i] = std.mem.indexOf(u8, buf[0..got], "zinc_tools") != null;
+                const resp = if (i == 0) err else ok;
+                _ = libc.write(c, resp.ptr, resp.len);
+                _ = libc.close(c);
+            }
+        }
+    };
+    var srv: Srv = .{};
+    const th = try std.Thread.spawn(.{}, Srv.run, .{ &srv, lfd });
+    defer th.join();
+    const T = struct {
+        fn no(_: *anyopaque) bool {
+            return false;
+        }
+        fn put(_: *anyopaque, _: []const u8) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    var c = Convo.init(gpa);
+    defer c.deinit();
+    try c.add(.{ .role = .user, .content = "hi" });
+    var r: Remote = .{ .gpa = gpa, .port = std.mem.bigToNative(u16, addr.port), .ctx_warned = true };
+    const sink: turn.Sink = .{ .ctx = &dummy, .thinking = T.put, .text = T.put, .stop = T.no };
+    const r1 = try r.reply(&c, sink);
+    gpa.free(r1.text);
+    gpa.free(r1.reasoning);
+    try std.testing.expect(r.tools); // back on for the next turn
+    const r2 = try r.reply(&c, sink);
+    gpa.free(r2.text);
+    gpa.free(r2.reasoning);
+    try std.testing.expect(srv.seen[0] and !srv.seen[1] and srv.seen[2]);
+}
+
+test "a stream that closes before any response says closed, not refused" {
+    const gpa = std.testing.allocator;
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[0]);
+    _ = libc.close(fds[1]);
+    const T = struct {
+        fn no(_: *anyopaque) bool {
+            return false;
+        }
+        fn put(_: *anyopaque, _: []const u8) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    var r: Remote = .{ .gpa = gpa, .port = 1 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var s: Stream = .{ .r = &r, .sink = .{ .ctx = &dummy, .thinking = T.put, .text = T.put, .stop = T.no }, .a = arena.allocator() };
+    defer s.out.deinit(gpa);
+    try std.testing.expectError(error.Server, s.run(fds[0]));
+    try std.testing.expect(std.mem.indexOf(u8, r.err_msg, "closed the connection") != null);
 }

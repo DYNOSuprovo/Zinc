@@ -143,6 +143,11 @@ pub const Chat = struct {
         if (c.saved_system) |x| c.gpa.free(x.id);
         c.saved_system = null;
         c.cut = false;
+        // the next reply names a new server conversation (workspace, approvals)
+        if (c.eng == .remote) {
+            c.eng.remote.conv_id = "";
+            c.eng.remote.resumed_conv_id = null;
+        }
     }
 
     fn save(c: *Chat) !void {
