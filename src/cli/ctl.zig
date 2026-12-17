@@ -81,6 +81,11 @@ pub fn powerError(e: anyerror) []const u8 {
 pub fn power(a: std.mem.Allocator, t: running.Target, pause: bool, out: *std.Io.Writer) !u8 {
     const path = if (pause) "/zinc/pause" else "/zinc/resume";
     defer out.flush() catch {};
+    // the key goes only to a Zinc server: another listener on the port must not get it
+    if (running.probe(a, t.port) == null) {
+        try out.print(powerError(error.ConnectionRefused) ++ "\n", .{t.port});
+        return 1;
+    }
     const r = hc.fetch(a, "POST", t.port, path, t.key, "", 120) catch |e| {
         if (e == error.ConnectionRefused) {
             try out.print(powerError(error.ConnectionRefused) ++ "\n", .{t.port});

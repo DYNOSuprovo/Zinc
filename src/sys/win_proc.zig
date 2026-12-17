@@ -39,7 +39,12 @@ pub fn writeLogHeader(io: std.Io, f: *std.Io.File, argv: []const []const u8) voi
     var buf: [4096]u8 = undefined;
     var w = f.writerStreaming(io, &buf);
     w.interface.print("zn-serve: starting", .{}) catch return;
-    for (argv) |a| w.interface.print(" {s}", .{a}) catch return;
+    var hide = false; // the value after --api-key stays out of the log
+    for (argv) |a| {
+        const shown = if (hide) "***" else if (std.mem.startsWith(u8, a, "--api-key=")) "--api-key=***" else a;
+        hide = !hide and std.mem.eql(u8, a, "--api-key");
+        w.interface.print(" {s}", .{shown}) catch return;
+    }
     w.interface.writeByte('\n') catch return;
     w.interface.flush() catch {};
 }

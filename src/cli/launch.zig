@@ -183,8 +183,10 @@ fn spawnDetached(io: std.Io, a: std.mem.Allocator, argv: []const []const u8, log
     // back, hiding every failure (the original empty-log bug). APPEND: under
     // `systemd-run --scope` the grandchild writes through a fresh file
     // description at offset 0, which would overwrite earlier lines.
-    const log = std.c.open(logp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+    // 0600: the argv below may carry an --api-key
+    const log = std.c.open(logp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true }, @as(std.c.mode_t, 0o600));
     if (log < 0) std.c._exit(127);
+    _ = libc.fchmod(log, 0o600); // a log left by an older run keeps its old mode otherwise
     _ = std.c.dup2(log, 1);
     _ = std.c.dup2(log, 2);
     const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
@@ -200,7 +202,19 @@ fn spawnDetached(io: std.Io, a: std.mem.Allocator, argv: []const []const u8, log
     // zn serve rejects as an unknown flag (the second launcher bug)
     zargs[argv.len] = null;
     _ = dprintf(2, "zn-serve: starting %s", zargs[0].?);
-    for (zargs[0..argv.len]) |z| _ = dprintf(2, " [%s]", z.?);
+    var hide = false; // the value after --api-key stays out of the log
+    for (zargs[0..argv.len]) |z| {
+        const arg = std.mem.span(z.?);
+        if (hide) {
+            _ = dprintf(2, " [***]");
+            hide = false;
+        } else if (std.mem.startsWith(u8, arg, "--api-key=")) {
+            _ = dprintf(2, " [--api-key=***]");
+        } else {
+            _ = dprintf(2, " [%s]", z.?);
+            hide = std.mem.eql(u8, arg, "--api-key");
+        }
+    }
     _ = dprintf(2, "\n");
     _ = execvp(zargs[0].?, @ptrCast(zargs.ptr));
     _ = dprintf(2, "zn-serve: execvp %s failed: %s\n", zargs[0].?, strerror(std.c._errno().*));
@@ -338,15 +352,15 @@ pub fn ensureServerOpts(io: std.Io, a: std.mem.Allocator, home: []const u8, port
             }
             if (elapsed_s >= o.timeout_s) {
                 _ = pollChild(detached); // reap state is final now either way
-                try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (still running; killing it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, o.timeout_s, log_path, logTail(io, a, log_path, 2048), port });
-                try out.flush();
-                switch (detached) {
+                switch (detached) { // kill first: a failing write below must not leave it loading
                     // comptime: a Debug Windows build keeps the call, and its CRT has no kill
                     .pid => |p| if (!win) {
                         _ = kill(p, 15);
                     },
                     .child => |c| c.kill(io),
                 }
+                try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (killed it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, o.timeout_s, log_path, logTail(io, a, log_path, 2048), port });
+                try out.flush();
                 return false;
             }
             if (elapsed_s >= next_report) {
@@ -421,7 +435,12 @@ pub fn persistPiConfig(io: std.Io, home: []const u8, port: u16, out: *std.Io.Wri
     try gp.value_ptr.object.put(a, "zinc", try std.json.parseFromSliceLeaky(std.json.Value, a, zinc, .{}));
     const content = try std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_2 });
     const tmp = try std.fmt.allocPrint(a, "{s}.zinc-tmp", .{file_path});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = content });
+    { // 0600: the file holds the user's other providers' keys; a plain writeFile makes it 0644
+        const f = try std.Io.Dir.cwd().createFile(io, tmp, .{ .permissions = if (win) .default_file else .fromMode(0o600) });
+        defer f.close(io);
+        if (!win) _ = libc.fchmod(f.handle, 0o600);
+        try f.writeStreamingAll(io, content);
+    }
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file_path, io);
     try out.print("zn: wrote permanent pi provider config -> {s}\n", .{file_path});
     try out.flush();
