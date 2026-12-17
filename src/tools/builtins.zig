@@ -150,7 +150,8 @@ fn searchFiles(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
             rag.indexDirSubBudget(a, store.io, ws, "", attached_names.items, rag_opts, &budget, &list) catch {};
         } else |_| {}
     }
-    const embed_model = c.env.embed_model orelse if (c.env.embed_lazy) |l| l.get() else null;
+    // no clock, no deadline: then plain BM25
+    const embed_model = if (c.env.io == null) null else c.env.embed_model orelse if (c.env.embed_lazy) |l| l.get() else null;
     const res = try rag.searchCtl(a, list.items, q, 5, embed_model, .{ .io = c.env.io });
     if (res.hits.len == 0) return .{
         .text = if (budget.truncated) "No passages match (corpus truncated at size budget)." else "No passages match.",
