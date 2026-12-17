@@ -83,7 +83,7 @@ pub fn chunkLines(a: std.mem.Allocator, path: []const u8, text: []const u8, size
         if (std.mem.trim(u8, slice, " \t\r\n").len > 0) {
             const trimmed_tail = std.mem.trimEnd(u8, slice, "\n");
             const span_nl = std.mem.count(u8, trimmed_tail, "\n");
-            const lead = slice.len - std.mem.trimStart(u8, slice, "\n").len;
+            const lead = std.mem.count(u8, slice[0 .. slice.len - std.mem.trimStart(u8, slice, " \t\r\n").len], "\n");
             try out.append(a, .{
                 .path = path,
                 .start_line = line + lead,
@@ -127,8 +127,9 @@ pub fn indexZipBudget(a: std.mem.Allocator, io: ?std.Io, zip_bytes: []const u8, 
         const sa = scratch.allocator();
 
         const raw = z.read(sa, e, room) catch |re| {
-            // an over-limit entry did `room` bytes of work; a corrupt one only its packed size
-            budget.bytes_seen +|= if (re == error.TooLarge) room else @min(room, @max(e.csize, 1));
+            // an over-limit entry did `room` bytes of work; a corrupt one is charged its packed size, but
+            // never next to nothing: many entries can point at one small stream that inflates far
+            budget.bytes_seen +|= if (re == error.TooLarge) room else @min(room, @max(e.csize, room / 64, 1));
             budget.truncated = true;
             continue;
         };
@@ -866,6 +867,9 @@ test "chunkLines never splits a UTF-8 character and cites the first real line" {
     try chunkLines(a, "l.txt", "\n\n\nfoo\nbar\n", 128, &out3);
     try std.testing.expectEqual(@as(usize, 4), out3.items[0].start_line);
     try std.testing.expectEqual(@as(usize, 5), out3.items[0].end_line);
+    var out4: std.ArrayList(Chunk) = .empty;
+    try chunkLines(a, "w.txt", "\r\n  \r\nfoo\r\n", 128, &out4);
+    try std.testing.expectEqual(@as(usize, 3), out4.items[0].start_line);
 }
 
 test "unreadable zip entries do not hide the files after them" {
