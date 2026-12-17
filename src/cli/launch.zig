@@ -272,7 +272,7 @@ fn startLock(io: std.Io, a: std.mem.Allocator, home: []const u8) c_int {
     const path = a.dupeSentinel(u8, raw, 0) catch return -1;
     defer a.free(path);
     defer a.free(raw);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return -1;
     // flock(fd, LOCK_EX): blocks until the other launcher is done starting
     if (flock(fd, 2) != 0) {

@@ -2724,7 +2724,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
 }
 
 fn writePid(path: [:0]const u8) void {
-    const f = libc.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o644));
+    const f = libc.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o600));
     if (f < 0) return;
     defer _ = libc.close(f);
     var b: [24]u8 = undefined;
