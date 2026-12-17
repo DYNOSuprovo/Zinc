@@ -88,7 +88,7 @@ pub const Store = struct {
         defer self.gpa.free(p);
         // names carry the variant and codec: a file that fails to load is damaged
         const n = (conv_file.load(self.io, self.gpa, p, st, prompt, self.variant) catch |err| {
-            if (err != error.OutOfMemory) std.Io.Dir.cwd().deleteFile(self.io, p) catch {};
+            if (err == error.BadState) std.Io.Dir.cwd().deleteFile(self.io, p) catch {}; // not a transient read or stat error
             return null;
         }) orelse return null;
         touch(self.io, p);
@@ -144,7 +144,10 @@ pub const Store = struct {
             cwd.deleteFile(self.io, tmp) catch {};
             return err;
         };
-        try cwd.rename(tmp, cwd, final, self.io);
+        cwd.rename(tmp, cwd, final, self.io) catch |err| {
+            cwd.deleteFile(self.io, tmp) catch {};
+            return err;
+        };
         _ = self.saves.fetchAdd(1, .monotonic);
         if (on_save) |f| f(size, @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).nanoseconds - t0)));
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();

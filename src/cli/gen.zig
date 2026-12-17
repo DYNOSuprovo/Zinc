@@ -556,7 +556,7 @@ fn lowRank(h: *engine.Mtp) !void {
     var n: [3]usize = .{ 0, h.lr_k, h.lr_shards };
     for (&n) |*x| x.* = std.fmt.parseInt(usize, it.next() orelse break, 10) catch return error.InvalidLowRank;
     if (n[0] == 0) return;
-    h.lr_k = @min(n[1], engine.lowrank_head.max_k);
+    h.lr_k = @max(1, @min(n[1], engine.lowrank_head.max_k)); // (k = 0 indexes vals[n - 1])
     h.lr_shards = @max(1, @min(n[2], engine.lowrank_head.max_shards));
     h.lr_check = std.c.getenv("ZINC_MTP_LOWRANK_CHECK") != null;
     const t0 = engine.Gpu.now();

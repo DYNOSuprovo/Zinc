@@ -106,7 +106,7 @@ pub fn write(s: *Sink, snap: *const Snapshot, tokens: []const u32, variant: u64)
 
 /// Write `snap` to a new file at `path`; returns its size.
 pub fn save(io: std.Io, a: std.mem.Allocator, path: []const u8, snap: *const Snapshot, tokens: []const u32, variant: u64) !u64 {
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) }); // prompts and KV: the owner only
     defer f.close(io);
     const buf = try a.alloc(u8, io_buf);
     defer a.free(buf);

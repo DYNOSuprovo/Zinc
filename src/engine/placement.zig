@@ -128,8 +128,8 @@ pub const Want = struct {
         if (o.keep == null) o.keep = envMiB("ZINC_VRAM_KEEP_MB");
         if (o.xcache_max == null) o.xcache_max = envMiB("ZINC_XCACHE_MAX_MB");
         if (env("ZINC_GPU_WEIGHTS")) |v| o.trunk = if (std.mem.eql(u8, v, "bf16")) .bf16 else if (std.mem.eql(u8, v, "q8")) .q8 else .auto;
-        if (env("ZINC_XCACHE_MB")) |v| o.xcache_mb = std.fmt.parseInt(u64, v, 10) catch 0;
-        if (env("ZINC_XRES_LAYERS")) |v| o.xres_layers = std.fmt.parseInt(usize, v, 10) catch 0;
+        if (env("ZINC_XCACHE_MB")) |v| o.xcache_mb = std.fmt.parseInt(u64, v, 10) catch o.xcache_mb;
+        if (env("ZINC_XRES_LAYERS")) |v| o.xres_layers = std.fmt.parseInt(usize, v, 10) catch o.xres_layers;
         if (env("ZINC_EXPERTS_RAM")) |v| o.experts_ram = !std.mem.eql(u8, v, "0");
         if (env("ZINC_GPU_ATTN")) |v| o.gpu_attn = !std.mem.eql(u8, v, "0");
         if (env("ZINC_LONG_RESERVE")) |v| o.long_reserve = !std.mem.eql(u8, v, "0");

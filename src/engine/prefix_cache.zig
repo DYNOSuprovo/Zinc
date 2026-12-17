@@ -218,6 +218,7 @@ pub const Cache = struct {
         c.clock += 1;
         if (c.by_key.get(.{ .hash = h, .len = tokens.len })) |e| if (std.mem.eql(u32, e.tokens, tokens)) {
             e.used = c.clock;
+            if (kind == .marked and e.kind == .periodic) e.kind = .marked; // a turn end outranks the cadence put that came first
             return;
         };
         // weighed before the fork: a refused one costs no copy of the recurrent state
@@ -236,10 +237,10 @@ pub const Cache = struct {
         e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len, .kind = kind };
         std.debug.assert(e.bytes == bytes);
         try c.pages.ensureUnusedCapacity(c.gpa, @intCast(pageCount(&e.snap)));
+        try c.addLen(tokens.len); // before anything is published: an entry match cannot reach is not kept
         try c.by_key.put(c.gpa, .{ .hash = h, .len = tokens.len }, e);
         errdefer _ = c.by_key.remove(.{ .hash = h, .len = tokens.len });
         try c.entries.append(c.gpa, e);
-        c.addLen(tokens.len) catch {};
         c.puts += 1;
         c.account(e, 1);
         if (kind == .pinned) _ = c.pin(tokens);
@@ -562,6 +563,47 @@ test "prefix cache: a periodic entry over a quarter of the budget is refused bef
     c.gpa = gpa;
     try c.putKind(&st, &toks, .marked);
     try testing.expectEqual(bytesOf(&ref), c.held);
+}
+
+test "prefix cache: a marked put of tokens a periodic put made first marks the entry" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer m.deinit();
+    var toks: [16]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    var st = try State.init(gpa, &m);
+    defer st.deinit();
+    _ = try m.prefill(&st, &toks, false, null);
+    var c = Cache.init(gpa, 1 << 30);
+    defer c.deinit();
+    c.min_len = 8;
+    try c.putKind(&st, &toks, .periodic);
+    try testing.expectEqual(Kind.periodic, c.find(&toks).?.kind);
+    try c.putKind(&st, &toks, .marked);
+    try testing.expectEqual(Kind.marked, c.find(&toks).?.kind);
+    // an allocation failure in the length index leaves nothing half published
+    var d = Cache.init(gpa, 1 << 30);
+    defer d.deinit();
+    d.min_len = 8;
+    var fa = std.testing.FailingAllocator.init(gpa, .{});
+    d.gpa = fa.allocator();
+    fa.fail_index = fa.alloc_index + 0;
+    var k: usize = 0;
+    while (k < 40) : (k += 1) {
+        var f2 = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+        d.gpa = f2.allocator();
+        d.putKind(&st, &toks, .marked) catch {
+            try testing.expectEqual(@as(usize, 0), d.entries.items.len);
+            try testing.expectEqual(@as(usize, 0), d.by_key.count());
+            continue;
+        };
+        break;
+    }
+    try testing.expect(k < 40 and d.entries.items.len == 1 and d.lens.items.len == 1);
+    d.gpa = gpa;
 }
 
 test "prefix cache: turn marks end the first and the leading system turns" {

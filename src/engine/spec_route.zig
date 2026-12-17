@@ -92,6 +92,7 @@ pub const Table = struct {
         errdefer gpa.free(key);
         const ex = try gpa.alloc(u16, n * L * k);
         @memset(key, empty);
+        @memset(ex, none); // (a pair key can equal `empty`: get() then reads this)
         return .{ .L = L, .k = k, .mask = n - 1, .key = key, .ex = ex };
     }
 
@@ -203,4 +204,12 @@ test "Log rows into a Table; recall and CPU distinct" {
     var r: Recall = .{};
     r.score(u.get(9), w.row(0), 2);
     try tt.expectEqual(r.all, r.hit);
+}
+
+test "a pair key equal to the empty marker reads as unseen, not heap garbage" {
+    const gpa = std.testing.allocator;
+    var t = try Table.init(gpa, 2, 2, 4);
+    defer t.deinit(gpa);
+    const ex = t.get(Table.empty) orelse return; // (null: nothing learned, equally fine)
+    for (ex) |v| try std.testing.expectEqual(none, v);
 }

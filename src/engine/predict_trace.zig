@@ -38,7 +38,7 @@ pub const max_k = 64;
 var enabled_v: ?bool = null;
 pub fn enabled() bool {
     if (enabled_v) |v| return v;
-    const v = std.c.getenv("ZINC_TRACE_DUMP") != null and !route_trace.on();
+    const v = (if (std.c.getenv("ZINC_TRACE_DUMP")) |d| d[0] != 0 else false) and !route_trace.on(); // empty: off
     enabled_v = v;
     return v;
 }

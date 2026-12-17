@@ -366,6 +366,7 @@ pub const Model = struct {
     }
 
     pub fn stepWithOutput(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
+        if (token >= self.cfg.vocab_size) return Error.TokenOutOfRange; // the device step reads the embedding row unchecked
         if (st.dev) |d| {
             if (st.trace == null) {
                 const start = st.decodeNow();
@@ -394,6 +395,7 @@ pub const Model = struct {
     pub fn stepArgmax(self: *const Model, st: *State, token: u32) !?u32 {
         if (st.trace != null) return null;
         const d = st.dev orelse return null;
+        if (token >= self.cfg.vocab_size) return Error.TokenOutOfRange;
         const start = st.decodeNow();
         const profile = st.decode_profile;
         st.decode_profile = null;

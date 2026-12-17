@@ -83,7 +83,7 @@ pub fn write(io: std.Io, a: std.mem.Allocator, dir: []const u8, snap: *const Sna
     errdefer cwd.deleteFile(io, tmp) catch {};
     var o: Out = undefined;
     {
-        const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+        const f = try cwd.createFile(io, tmp, .{ .truncate = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) }); // prompts and KV: the owner only
         defer f.close(io);
         o = .{ .f = f, .io = io };
         const h: Header = .{ .variant = variant, .n_tokens = tokens.len, .pos = snap.pos, .layers = snap.layers.len };

@@ -36,6 +36,7 @@ pub const Walk = struct {
     pub fn initCap(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize, mem_cap: usize, spill_dir: ?[]const u8) !Walk {
         if (window == 0 or per == 0) return error.InvalidWindow; // layer() would never advance
         const c = &m.cfg;
+        for (ids) |tok| if (tok >= c.vocab_size) return error.TokenOutOfRange; // (Mat.row only asserts)
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -222,6 +223,9 @@ test "a kept spill file is deleted on deinit and on a failed init" {
     }.f;
     var ids: [40]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % model.cfg.vocab_size);
+    var oob = ids;
+    oob[7] = @intCast(model.cfg.vocab_size);
+    try std.testing.expectError(error.TokenOutOfRange, Walk.initCap(gpa, &model, &st, &oob, 16, 8, 8, dir));
     var w = try Walk.initCap(gpa, &model, &st, &ids, 16, 8, 8, dir);
     try std.testing.expect(!gone(spill));
     w.deinit();

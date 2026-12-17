@@ -185,7 +185,8 @@ pub const Probe = struct {
             var at: usize = 0;
             while (at + 2 <= data.len) : (at += 2) {
                 const bits: u32 = std.mem.readInt(u16, data[at..][0..2], .little);
-                amax = @max(amax, @abs(@as(f32, @bitCast(bits << 16))));
+                const mag = @abs(@as(f32, @bitCast(bits << 16)));
+                if (std.math.isFinite(mag)) amax = @max(amax, mag); // an inf would make the scale inf
             }
             p.scales[i] = amax / (6 * 448.0);
         }

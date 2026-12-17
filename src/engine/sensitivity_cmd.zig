@@ -79,6 +79,7 @@ const Journal = struct {
         try std.json.Stringify.value(j.progress, .{ .whitespace = .indent_2 }, &writer.interface);
         try writer.interface.writeByte('\n');
         try writer.interface.flush();
+        try file.file.sync(j.io); // the rename must not reach disk before the bytes
         try file.replace(j.io);
     }
 

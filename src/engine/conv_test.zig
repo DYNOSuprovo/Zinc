@@ -298,3 +298,19 @@ test "conv: a state saved under one trunk precision is refused under another" {
     s4.min_tokens = 1;
     try testing.expect(s4.match(&all, .bf16) == null);
 }
+
+test "conv: a saved file is readable by its owner only" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.store();
+    const all = tokens(30, 0);
+    testing.allocator.free(try saveAndRef(&t, &s, .bf16, &all, 20));
+    var d = try std.Io.Dir.cwd().openDir(testing.io, t.dir, .{ .iterate = true });
+    defer d.close(testing.io);
+    var it = d.iterate();
+    const e = (try it.next(testing.io)).?;
+    const mode = (try d.statFile(testing.io, e.name, .{})).permissions.toMode();
+    try testing.expectEqual(@as(u32, 0), @as(u32, @intCast(mode)) & 0o077);
+}
