@@ -94,9 +94,10 @@ pub const Client = struct {
         return c;
     }
 
-    /// A stdio server that exited or closed its pipe.
+    /// A stdio server that exited or closed its pipe, or an HTTP one whose session re-init
+    /// failed (version is only null then: start() needs initialize): the manager restarts it.
     pub fn dead(c: *const Client) bool {
-        return c.t == .stdio and c.t.stdio.dead;
+        return (c.t == .stdio and c.t.stdio.dead) or (c.t == .http and c.t.http.version == null);
     }
 
     /// The server's message from the last JSON-RPC error.
@@ -214,11 +215,13 @@ pub const Client = struct {
                 };
                 try out.append(c.a, def);
             }
-            if (cursor) |s| c.a.free(s);
-            cursor = null;
             const next = r.result.object.get("nextCursor") orelse break;
             if (next != .string) break;
-            cursor = try c.a.dupe(u8, next.string);
+            // a cursor that does not move would page the same tools a thousand times
+            if (cursor) |s| if (std.mem.eql(u8, s, next.string)) return error.BadResponse;
+            const nc = try c.a.dupe(u8, next.string);
+            if (cursor) |s| c.a.free(s);
+            cursor = nc;
         }
         return out.toOwnedSlice(c.a);
     }

@@ -208,3 +208,12 @@ test "mcp manager: a second server of the same name is refused; tool_search leav
     defer a.free(hits);
     try t.expect(hits.len >= 1 and std.mem.eql(u8, hits[0].name, "mcp__fs__read"));
 }
+
+test "mcp stdio: a server that ignores SIGTERM is killed after the grace, not waited for forever (tools2 #6)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Stdio = @import("mcp_stdio.zig");
+    var s = try Stdio.spawn(a, t.io, "/bin/sh", &.{ "-c", "trap '' TERM; while :; do sleep 1; done" }, &.{});
+    const t0 = std.Io.Clock.awake.now(t.io).nanoseconds;
+    s.deinit();
+    try t.expect(std.Io.Clock.awake.now(t.io).nanoseconds - t0 < 10 * std.time.ns_per_s);
+}

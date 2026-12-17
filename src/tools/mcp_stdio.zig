@@ -106,7 +106,12 @@ fn readLine(s: *Stdio, deadline: i64) ![]u8 {
             s.dead = true;
             return error.ServerDied;
         }
-        if (s.buf.items.len + @as(usize, @intCast(n)) > max_line) return error.MessageTooLarge;
+        if (s.buf.items.len + @as(usize, @intCast(n)) > max_line) {
+            // bytes of the stream are gone: no later line can be trusted, so the client is dead (restarted)
+            s.dead = true;
+            s.buf.clearAndFree(s.a);
+            return error.MessageTooLarge;
+        }
         try s.buf.appendSlice(s.a, chunk[0..@intCast(n)]);
     }
 }
@@ -144,7 +149,11 @@ pub fn deinit(s: *Stdio) void {
     }
     if (win) {
         if (wp.waitExit(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
-    } else if (exitsWithin(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
+    } else if (exitsWithin(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else {
+        // SIGKILL, not child.kill's SIGTERM: a server that ignores it would make the wait never return
+        _ = std.c.kill(s.child.id.?, .KILL);
+        _ = s.child.wait(s.io) catch {};
+    }
     s.buf.deinit(s.a);
 }
 
