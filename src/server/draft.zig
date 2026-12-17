@@ -163,14 +163,16 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     for (conv.msgs.items) |x| first = first and !std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user");
     const now = cs.nowMs();
     if (first) { // the send takes this time (takeStart), so both render the same start
+        var start: i64 = 0;
         lock();
-        const e = entry(id, now);
-        if (e) |x| {
+        if (entry(id, now)) |x| {
             if (x.start_ms == 0 or now - x.stamp > start_ttl_ms) x.start_ms = now;
             x.stamp = now;
-            try m.object.put(a, "time", .{ .integer = x.start_ms });
+            start = x.start_ms;
         }
         unlock();
+        // (outside the spinlock: an allocation failure there would leave it held)
+        if (start != 0) try m.object.put(a, "time", .{ .integer = start });
     }
     try conv.msgs.append(a, m);
     const tools_on = s.tools and cfg.tools != null and @import("../tools/tools.zig").settings.get().enabled;
@@ -203,10 +205,10 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     unlock();
     defer {
         lock();
-        if (find(id)) |e| {
+        if (find(id)) |e| if (e.t == &t) { // a newer draft's registration stays
             e.t = null;
             e.stamp = cs.nowMs();
-        }
+        };
         unlock();
     }
     sched.queue.submit(sched.queue.ctx, &t);
