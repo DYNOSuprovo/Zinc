@@ -83,6 +83,10 @@ pub fn classifyTensor(name: []const u8, profile: PackProfile) TensorClass {
     return .high_prec_fp16;
 }
 
+fn floatDtype(d: safetensors.Dtype) bool {
+    return d == .bf16 or d == .f16 or d == .f32;
+}
+
 fn decodeToF32(alloc: std.mem.Allocator, raw: []const u8, dtype: safetensors.Dtype, n: usize) ![]f32 {
     const out = try alloc.alloc(f32, n);
     errdefer alloc.free(out);
@@ -228,7 +232,7 @@ pub fn packSingleShard(
         // Skip unused 27-layer multimodal vision encoder (`model.visual.*`)
         if (isVisionTensor(e.name)) continue;
         // only float tensors decode; anything else would pack as silent zeros
-        if (e.dtype != .bf16 and e.dtype != .f16 and e.dtype != .f32) return error.UnsupportedDtype;
+        if (!floatDtype(e.dtype)) return error.UnsupportedDtype;
 
         const payload_start: usize = @intCast(idx.payload_offset + e.data_start);
         const payload_end: usize = @intCast(idx.payload_offset + e.data_end);
@@ -338,6 +342,12 @@ pub fn packShards(
     // the pack is renamed over out_qpk_path: never let that be an input shard
     if (std.mem.endsWith(u8, out_qpk_path, ".safetensors")) return error.OutputIsShard;
     for (shard_paths) |sp| if (std.mem.eql(u8, sp, out_qpk_path)) return error.OutputIsShard;
+    // every header first: nothing is packed, and no shard deleted, before a bad tensor is found
+    for (shard_paths) |sp| {
+        var idx = try safetensors.openIndex(io, alloc, sp);
+        defer idx.deinit();
+        for (idx.entries) |e| if (!isVisionTensor(e.name) and !floatDtype(e.dtype)) return error.UnsupportedDtype;
+    }
     var sw = try qpk.StreamWriter.init(alloc, out_qpk_path);
     defer sw.deinit();
 
@@ -508,4 +518,26 @@ test "pack: a non-float tensor is refused, not packed as zeros" {
     @memcpy(buf[8..][0..hdr.len], hdr);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = s1, .data = &buf });
     try std.testing.expectError(error.UnsupportedDtype, packShards(io, alloc, &.{s1}, out, planBudget(32.0), false));
+}
+
+test "pack: an unsupported tensor in the last shard is found before any shard is packed or deleted" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    var b3: [128]u8 = undefined;
+    const s1 = try std.fmt.bufPrint(&b1, ".zig-cache/tmp/{s}/a.safetensors", .{tmp.sub_path});
+    const s2 = try std.fmt.bufPrint(&b2, ".zig-cache/tmp/{s}/b.safetensors", .{tmp.sub_path});
+    const out = try std.fmt.bufPrint(&b3, ".zig-cache/tmp/{s}/o.qpk", .{tmp.sub_path});
+    try writeSyntheticShard(io, alloc, s1, &.{"model.layers.0.self_attn.q_proj.weight"}, 16, 128);
+    const hdr = "{\"w\":{\"dtype\":\"I32\",\"shape\":[1,128],\"data_offsets\":[0,512]}}";
+    var buf: [8 + hdr.len + 512]u8 = @splat(7);
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8..][0..hdr.len], hdr);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = s2, .data = &buf });
+    try std.testing.expectError(error.UnsupportedDtype, packShards(io, alloc, &.{ s1, s2 }, out, planBudget(32.0), true));
+    _ = try std.Io.Dir.cwd().statFile(io, s1, .{}); // still there
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, out, .{}));
 }
