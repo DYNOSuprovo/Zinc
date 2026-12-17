@@ -80,6 +80,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.threads = @max(1, num(v) orelse return bad(out));
         } else if (std.mem.eql(u8, a, "--lr")) {
             o.f.lr = std.fmt.parseFloat(f32, v) catch return bad(out);
+            if (!std.math.isFinite(o.f.lr) or o.f.lr <= 0) return bad(out); // else an identity head, written with exit 0
         } else if (std.mem.eql(u8, a, "--vocab")) {
             o.vocab = v;
         } else if (std.mem.eql(u8, a, "--act")) {
@@ -98,7 +99,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer ckpt.deinit();
     defer model.deinit();
     const fp = engine.xfile.fingerprint(&model);
-    const xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
+    const xbytes = (load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out)) orelse {
+        try out.print("zn qch-train: --experts needs the experts file the head corrects, not 'none'\n", .{});
+        return fail(out);
+    };
     const H = model.cfg.hidden_size;
     const V = model.cfg.vocab_size;
     var st = try engine.State.init(gpa, &model);
@@ -129,6 +133,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             return fail(out);
         }
         const wins = try arena.alloc([]const u8, wfiles.len);
+        var k0: u32 = 0;
         for (wfiles, 0..) |f, wi| {
             const b = try mapRefFile(io, &ckpt, f);
             const h = topkmod.header(b) orelse {
@@ -137,6 +142,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             };
             if (h.vocab != V or h.fingerprint != fp or h.k < o.k) {
                 try out.print("zn qch-train: '{s}' does not fit this model or --k {d}\n", .{ f, o.k });
+                return fail(out);
+            }
+            // validation joins records by one stride: every window must store the same k
+            if (wi == 0) k0 = h.k else if (h.k != k0) {
+                try out.print("zn qch-train: '{s}' stores top-{d} but the first window top-{d}; use one --k when collecting\n", .{ f, h.k, k0 });
                 return fail(out);
             }
             wins[wi] = b;
@@ -181,7 +191,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
                 const head = std.mem.bytesAsSlice(f32, rec[0..8]);
                 const tids = std.mem.bytesAsSlice(u32, rec[8..][0 .. 4 * @as(usize, h.k)]);
                 const tvals = std.mem.bytesAsSlice(f32, rec[8 + 4 * @as(usize, h.k) ..][0 .. 4 * @as(usize, h.k)]);
-                for (s.ids[s.n * o.k ..][0..o.k], tids[0..o.k]) |*d, t| d.* = t;
+                for (s.ids[s.n * o.k ..][0..o.k], tids[0..o.k]) |*d, t| {
+                    if (t >= V) {
+                        try out.print("zn qch-train: '{s}' holds a token id past the vocabulary (corrupt)\n", .{f});
+                        return fail(out);
+                    }
+                    d.* = t;
+                }
                 for (s.lq[s.n * o.k ..][0..o.k], tvals[0..o.k]) |*d, val| d.* = val - head[0];
                 s.n += 1;
             }
@@ -282,7 +298,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const before = try scoreE(gpa, pool, null, model.lm_head, evs.items, out);
     const after = try scoreE(gpa, pool, &net, model.lm_head, evs.items, out);
     try out.print("zn qch-train: {s} ({d} positions): KL {d:.5} -> {d:.5}, top-1 {d:.2}% -> {d:.2}%, perplexity {d:.3} -> {d:.3} (BF16 {d:.3})\n", .{ if (o.testref != null) "test" else "validation", before.n, before.m.kl, after.m.kl, 100 * before.m.top1, 100 * after.m.top1, before.m.ppl, after.m.ppl, before.m.ppl_teacher });
-    const bytes = try qrt.encode(arena, H, o.rank, o.act, qrt.filePrint(xbytes.?), net.a(), net.b());
+    const bytes = try qrt.encode(arena, H, o.rank, o.act, qrt.filePrint(xbytes), net.a(), net.b());
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = bytes });
     try out.print("zn qch-train: wrote '{s}' ({d} KiB)\n", .{ dst, bytes.len / 1024 });
     try out.flush();
@@ -519,6 +535,24 @@ test "qch-train: trains from a top-k reference directory, writes a head load att
     defer m2.deinit();
     _ = try load.experts(io, &ck2, &m2, try p(a, dir, "x.q4zb"), &log.writer);
     try std.testing.expect(m2.qch != null and m2.qch.?.r == 4);
+    // windows of different k, or one with an id past the vocabulary: refused, not a panic
+    try tmp.dir.createDirPath(io, "mixk");
+    try tmp.dir.createDirPath(io, "badid");
+    var w0: std.Io.Writer.Allocating = .init(a);
+    var w1: std.Io.Writer.Allocating = .init(a);
+    const mids = try a.alloc(u32, 2600);
+    for (mids) |*x| x.* = prng.random().uintLessThan(u32, 320);
+    try topkmod.saveWindow(&m, &st, mids, fp, 32, "train", 0, 32, &w0.writer);
+    try topkmod.saveWindow(&m, &st, mids[0..300], fp, 40, "train", 1, 32, &w1.writer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixk/train-000.topk", .data = w0.written() });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixk/train-001.topk", .data = w1.written() });
+    const badb = try a.dupe(u8, w0.written());
+    std.mem.writeInt(u32, badb[@sizeOf(topkmod.Header) + 2600 * 4 + 8 ..][0..4], 0xFFFF_FFFF, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "badid/train-000.topk", .data = badb });
+    for ([_][]const u8{ "mixk", "badid" }) |sub| {
+        const bargs = [_][]const u8{ "--model", dir, "--experts", try p(a, dir, "x.q4zb"), "--teacher", try p(a, dir, sub), "--rank", "4", "--epochs", "1", "--threads", "2", "--gpu", "off", "--k", "32" };
+        try std.testing.expectEqual(@as(u8, 4), try run(io, gpa, a, &bargs, &log.writer));
+    }
 }
 
 test "review: collectWindows runs each window from a fresh state (no context leak)" {
@@ -632,4 +666,11 @@ test "qch-train: trains from a reference, writes <experts>.qch, which load then 
     _ = try load.experts(io, &ck2, &m2, try p(a, dir, "x.q4zb"), &log.writer);
     load.qch_off = false;
     try std.testing.expect(m2.qch == null);
+    // --lr that would write an identity head: usage error; --experts none: a message, not a panic
+    for ([_][]const u8{ "nan", "0", "-1" }) |lr| {
+        const largs = [_][]const u8{ "--model", dir, "--experts", try p(a, dir, "x.q4zb"), "--teacher", try p(a, dir, "t.ref"), "--rank", "4", "--lr", lr };
+        try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, a, &largs, &log.writer));
+    }
+    const nargs = [_][]const u8{ "--model", dir, "--experts", "none", "--teacher", try p(a, dir, "t.ref"), "--rank", "4", "--threads", "2", "--gpu", "off" };
+    try std.testing.expectEqual(@as(u8, 4), try run(io, gpa, a, &nargs, &log.writer));
 }
