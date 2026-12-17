@@ -159,7 +159,7 @@ fn num(comptime T: type, s: []const u8, lo: T, hi: T) ?T {
         .float => std.fmt.parseFloat(T, s) catch return null,
         else => std.fmt.parseInt(T, s, 10) catch return null,
     };
-    if (v < lo or v > hi) return null;
+    if (!(v >= lo and v <= hi)) return null; // false for NaN too
     return v;
 }
 
@@ -232,4 +232,10 @@ test "Tab completes commands and their arguments" {
     try std.testing.expect((try complete("/", &buf, &list, a)) == null);
     try std.testing.expect((try complete("/s", &buf, &list, a)) == null);
     try std.testing.expectEqual(@as(usize, 4), list.items.len); // system seed save stats
+}
+
+test "NaN is not a valid sampling value" {
+    try std.testing.expect(parse("/temp nan").? == .bad);
+    try std.testing.expect(parse("/temp inf").? == .bad);
+    try std.testing.expectEqual(@as(f32, 0.7), parse("/temp 0.7").?.temp);
 }

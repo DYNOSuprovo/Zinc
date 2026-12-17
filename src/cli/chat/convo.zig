@@ -126,7 +126,11 @@ pub const Convo = struct {
                 try j.beginObject();
                 try j.objectField("url");
                 try j.beginWriteRaw();
-                try w.print("\"data:{s};base64,{s}\"", .{ m.mime, img }); // base64 needs no escaping
+                try w.writeAll("\"data:");
+                for (m.mime) |ch| try w.writeByte(if (std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '+' or ch == '.' or ch == '-') ch else '_');
+                try w.writeAll(";base64,");
+                for (img) |ch| if (std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '/' or ch == '=') try w.writeByte(ch); // a loaded file's text must not break out of the JSON string
+                try w.writeByte('"');
                 j.endWriteRaw();
                 try j.endObject();
                 try j.endObject();
@@ -251,4 +255,19 @@ test "save and load round trip, and the body chat.encode reads" {
     try std.testing.expectEqual(@as(usize, 0), d.msgs.items.len);
     try std.testing.expectEqualStrings("Be \"brief\".", d.system);
     try std.testing.expectError(error.InvalidConversation, d.load("[1]"));
+}
+
+test "a loaded image's mime and payload cannot break out of the JSON string" {
+    const gpa = std.testing.allocator;
+    var c = Convo.init(gpa);
+    defer c.deinit();
+    try c.add(.{ .role = .user, .content = "x", .image = "QUJD\"},{\"type\":\"text\",\"text\":\"pwned", .mime = "image/png\"x" });
+    const json = try c.toJson(gpa);
+    defer gpa.free(json);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    const content = v.object.get("messages").?.array.items[0].object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), content.items.len); // the image part and the text, nothing injected
+    try std.testing.expectEqualStrings("x", content.items[1].object.get("text").?.string);
 }
