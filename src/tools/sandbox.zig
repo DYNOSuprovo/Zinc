@@ -187,7 +187,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
         .exit_code = code,
         .files = files,
         .ms = @intCast(now(io) - t0),
-        .timed_out = timed_out or xcpu,
+        .timed_out = (timed_out and !quota_hit) or xcpu, // a quota kill is not a time limit
         .killed_oom = oom,
         .truncated = truncated,
         .quota_full = quota_hit or full,
@@ -196,29 +196,39 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
 }
 
 var scope_state: std.atomic.Value(u8) = .init(0); // 0 unknown, 1 yes, 2 no
+var scope_retry_ms: std.atomic.Value(i64) = .init(0); // after a probe that could not tell: when to ask again
 
-/// Whether `systemd-run --user --scope` works here (probed once, with the real properties).
+const Probe = enum { yes, no, unsure };
+
+/// Whether `systemd-run --user --scope` works here (probed with the real properties). Only a
+/// sure answer is kept: a bus that was not ready yet must not turn the limits off for good.
 pub fn scoped(a: std.mem.Allocator, io: std.Io) bool {
     switch (scope_state.load(.acquire)) {
         1 => return true,
         2 => return false,
         else => {},
     }
-    const yes = probeScope(a, io);
-    scope_state.store(if (yes) 1 else 2, .release);
-    return yes;
+    if (now(io) < scope_retry_ms.load(.acquire)) return false;
+    const p = probeScope(a, io);
+    switch (p) {
+        .yes => scope_state.store(1, .release),
+        .no => scope_state.store(2, .release),
+        .unsure => scope_retry_ms.store(now(io) + 30_000, .release),
+    }
+    return p == .yes;
 }
 
-fn probeScope(a: std.mem.Allocator, io: std.Io) bool {
-    if (libc.getenv("XDG_RUNTIME_DIR") == null) return false;
+fn probeScope(a: std.mem.Allocator, io: std.Io) Probe {
+    if (libc.getenv("XDG_RUNTIME_DIR") == null) return .no;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ar = arena.allocator();
     var argv: std.ArrayList([]const u8) = .empty;
-    argv.appendSlice(ar, scopeArgv(ar, io, .{}) catch return false) catch return false;
-    argv.append(ar, "true") catch return false;
-    const r = std.process.run(ar, io, .{ .argv = argv.items }) catch return false;
-    return r.term == .exited and r.term.exited == 0;
+    const base = scopeArgv(ar, io, .{}) catch |e| return if (e == error.NoSystemdRun) .no else .unsure;
+    argv.appendSlice(ar, base) catch return .unsure;
+    argv.append(ar, "true") catch return .unsure;
+    const r = std.process.run(ar, io, .{ .argv = argv.items }) catch return .unsure;
+    return if (r.term == .exited and r.term.exited == 0) .yes else .unsure;
 }
 
 /// `systemd-run --user --scope ... -- env -i PATH=...`: the run's totals (a warm
