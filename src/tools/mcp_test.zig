@@ -192,3 +192,19 @@ test "mcp http: a server that takes the connection and never answers the TLS hel
     try t.expectError(error.Timeout, h.request("{}", 1, rpc.now(t.io) + 400));
     try t.expect(std.Io.Clock.awake.now(t.io).nanoseconds - t0 < 5 * std.time.ns_per_s);
 }
+
+test "mcp manager: a second server of the same name is refused; tool_search leaves nothing behind (tools1 #27 #9)" {
+    const cfgs = [_]mcp.Config{ .{ .name = "fs", .command = "a" }, .{ .name = "fs", .command = "b" } };
+    var m = try mcp.Manager.init(a, t.io, &cfgs);
+    defer m.deinit();
+    try t.expectEqual(@as(?anyerror, null), m.entries[0].err);
+    try t.expectEqual(@as(?anyerror, error.DuplicateServerName), m.entries[1].err);
+    // a preset catalog: search runs bm25 over it; the test allocator reports any leak at exit
+    const defs = try a.alloc(mcp.ToolDef, 2);
+    defs[0] = .{ .name = try a.dupe(u8, "mcp__fs__read"), .description = try a.dupe(u8, "read a file"), .schema_json = try a.dupe(u8, "{}") };
+    defs[1] = .{ .name = try a.dupe(u8, "mcp__fs__write"), .description = try a.dupe(u8, "write a file"), .schema_json = try a.dupe(u8, "{}") };
+    m.catalog = defs;
+    const hits = try m.search("read file", 4);
+    defer a.free(hits);
+    try t.expect(hits.len >= 1 and std.mem.eql(u8, hits[0].name, "mcp__fs__read"));
+}

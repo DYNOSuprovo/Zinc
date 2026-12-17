@@ -69,7 +69,12 @@ pub const Manager = struct {
     /// Configures the servers without starting any of them.
     pub fn init(a: std.mem.Allocator, io: std.Io, cfgs: []const mcp.Config) !Manager {
         const es = try a.alloc(Entry, cfgs.len);
-        for (es, cfgs) |*e, c| e.* = .{ .cfg = c, .err = if (validName(c.name)) null else error.BadServerName };
+        for (es, cfgs, 0..) |*e, c, i| {
+            const dup = for (cfgs[0..i]) |p| {
+                if (std.mem.eql(u8, p.name, c.name)) break true;
+            } else false; // calls route by name: a second "fs" would reach the first
+            e.* = .{ .cfg = c, .err = if (!validName(c.name)) error.BadServerName else if (dup) error.DuplicateServerName else null };
+        }
         return .{ .a = a, .io = io, .entries = es };
     }
 
@@ -96,7 +101,7 @@ pub const Manager = struct {
             c.stop();
             e.client = null;
         }
-        if (e.err) |err| if (err == error.BadServerName or (!fast and rpc.now(m.io) - e.failed_at < retry_ms)) return err;
+        if (e.err) |err| if (err == error.BadServerName or err == error.DuplicateServerName or (!fast and rpc.now(m.io) - e.failed_at < retry_ms)) return err;
         const c = mcp.Client.start(m.a, m.io, e.cfg) catch |err| {
             e.err = err;
             e.failed_at = rpc.now(m.io);
@@ -188,7 +193,10 @@ pub const Manager = struct {
             try owned.append(m.a, text);
             try chunks.append(m.a, .{ .doc = t.name, .text = text, .line = 1 });
         }
-        const top = try bm25.search(m.a, chunks.items, query, @min(limit, 8));
+        // bm25 never frees its token lists: an arena keeps a long-running serve flat
+        var arena = std.heap.ArenaAllocator.init(m.a);
+        defer arena.deinit();
+        const top = try bm25.search(arena.allocator(), chunks.items, query, @min(limit, 8));
         var out: std.ArrayList(mcp.ToolDef) = .empty;
         for (top) |h| for (cat) |t| if (std.mem.eql(u8, t.name, h.doc)) {
             m.markLoaded(t.name) catch {};

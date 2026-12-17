@@ -291,11 +291,12 @@ fn checkMcp(v: Value) ?[]const u8 {
     if (v != .object) return "body must be an object";
     const list = v.object.get("servers") orelse return "servers: a list";
     if (list != .array) return "servers: a list";
-    for (list.array.items) |s| {
+    for (list.array.items, 0..) |s, i| {
         if (s != .object) return "each server is an object";
         const o = s.object;
         const name = o.get("name") orelse return "each server needs a name";
         if (name != .string or name.string.len == 0) return "name: a string";
+        for (list.array.items[0..i]) |p| if (p == .object) if (p.object.get("name")) |pn| if (pn == .string and std.mem.eql(u8, pn.string, name.string)) return "name: each server needs its own";
         const cmd = o.get("command");
         const url = o.get("url");
         if ((cmd == null) == (url == null)) return "each server has a command or a url";
@@ -308,6 +309,7 @@ fn checkMcp(v: Value) ?[]const u8 {
         if (o.get("env")) |x| {
             if (x != .object) return "env: an object of strings";
             for (x.object.values()) |e| if (e != .string) return "env: an object of strings";
+            for (x.object.keys()) |k| if (!@import("../tools/mcp_config.zig").envKeyOk(k)) return "env: names are not empty and have no '=' or NUL";
         }
         if (o.get("headers")) |x| {
             if (x != .object) return "headers: an object of strings";

@@ -11,6 +11,17 @@ fn kvs(a: std.mem.Allocator, v: ?Value) ![]const mcp.KV {
     return out.items;
 }
 
+fn envKvs(a: std.mem.Allocator, v: ?Value) ![]const mcp.KV {
+    var out: std.ArrayList(mcp.KV) = .empty;
+    for (try kvs(a, v)) |kv| if (envKeyOk(kv.name)) try out.append(a, kv);
+    return out.items;
+}
+
+/// An env key std.process.Environ.Map.put accepts: not empty, no '=' or NUL.
+pub fn envKeyOk(k: []const u8) bool {
+    return k.len > 0 and std.mem.indexOfAny(u8, k, "=\x00") == null;
+}
+
 /// Headers std.http accepts: a name without ':', no CR or LF anywhere.
 fn headerKvs(a: std.mem.Allocator, v: ?Value) ![]const mcp.KV {
     var out: std.ArrayList(mcp.KV) = .empty;
@@ -28,7 +39,11 @@ fn str(o: std.json.ObjectMap, k: []const u8) ?[]const u8 {
 
 /// The servers in `raw`; strings live in `a` (an arena).
 pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
-    const v = std.json.parseFromSliceLeaky(Value, a, raw, .{ .allocate = .alloc_always }) catch return &.{};
+    const v = std.json.parseFromSliceLeaky(Value, a, raw, .{ .allocate = .alloc_always }) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        if (std.mem.trim(u8, raw, " \t\r\n").len > 0) std.debug.print("zn: mcp.json is not valid JSON ({s}): no MCP servers loaded\n", .{@errorName(e)});
+        return &.{};
+    };
     const list = if (v == .object) v.object.get("servers") else null;
     if (list == null or list.? != .array) return &.{};
     var out: std.ArrayList(mcp.Config) = .empty;
@@ -47,9 +62,9 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
             .command = str(o, "command"),
             .url = str(o, "url"),
             .args = args.items,
-            .env = try kvs(a, o.get("env")),
+            .env = try envKvs(a, o.get("env")),
             .headers = try headerKvs(a, o.get("headers")),
-            .enabled = en == null or en.? != .bool or en.?.bool,
+            .enabled = if (en) |x| (x == .bool and x.bool) else true, // present but not a boolean: off
             .timeout_ms = if (to != null and to.? == .integer and to.?.integer > 0) @intCast(@min(to.?.integer, 600_000)) else 60_000,
             .exposure = if (ex != null and std.mem.eql(u8, ex.?, "direct")) .direct else .deferred,
         });
@@ -129,6 +144,13 @@ test "mcp.json: servers parsed, bad entries skipped" {
     try std.testing.expectEqual(@as(usize, 1), h[0].headers.len);
     try std.testing.expectEqualStrings("Ok", h[0].headers[0].name);
     try std.testing.expectEqual(@as(usize, 0), (try load(a, std.testing.io, "/nonexistent/mcp.json")).len);
+    // tools1 #6: env keys Environ.Map.put asserts on are dropped; #24: a non-boolean enabled is off
+    const e = try parse(a,
+        \\{"servers":[{"name":"e","command":"x","env":{"":"v","A=B":"v","N\u0000":"v","OK":"y"},"enabled":"false"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), e[0].env.len);
+    try std.testing.expectEqualStrings("OK", e[0].env[0].name);
+    try std.testing.expect(!e[0].enabled);
 }
 
 test "withProject: only keys present in the project file override" {
