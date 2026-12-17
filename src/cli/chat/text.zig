@@ -12,10 +12,13 @@ pub fn c1(b: u8) bool {
     return b >= 0x80 and b <= 0x9f;
 }
 
-/// Text from the model, a tool or a web page, printed as `{f}`: ESC, CR and the other C0
-/// controls but \n and \t, DEL, the C1 controls and invalid UTF-8 are dropped, so it cannot
-/// drive the terminal (OSC 52 clipboard, title, cursor moves). Every such print goes through
-/// here; our own colours are written around it, and the user's typed text is not filtered.
+/// Text from the model, a tool or a web page, printed as `{f}`: whole escape sequences
+/// (CSI such as colours and cursor moves, OSC such as the clipboard and title, DCS and the
+/// like), the other C0 controls but \n and \t, DEL, the C1 controls, bidi overrides and
+/// isolates, and invalid UTF-8 are dropped, so it cannot drive the terminal or make a
+/// command read differently from what runs. Ordinary right-to-left text stays. Every such
+/// print goes through here; our own colours are written around it, and the user's typed
+/// text is not filtered.
 pub const Safe = struct {
     s: []const u8,
 
@@ -27,13 +30,26 @@ pub const Safe = struct {
             const b = s[i];
             var n: usize = 1;
             var keep = true;
-            if (b < 0x80) {
+            if (b == 0x1b) {
+                keep = false;
+                n = escLen(s, i);
+            } else if (b < 0x80) {
                 keep = !((b < 0x20 and b != '\n' and b != '\t') or b == 0x7f);
             } else {
                 n = @min(seqLen(b), s.len - i);
                 const cp = if (n > 1 and n == seqLen(b)) std.unicode.utf8Decode(s[i..][0..n]) catch null else null;
-                keep = cp != null and !(cp.? >= 0x80 and cp.? <= 0x9f);
-                if (!keep and cp == null) n = 1;
+                if (cp) |c| {
+                    if (c == 0x9b) { // C1 CSI / OSC: the sequence goes with its lead
+                        keep = false;
+                        n += csiLen(s, i + n);
+                    } else if (c == 0x9d) {
+                        keep = false;
+                        n += stringLen(s, i + n);
+                    } else keep = !((c >= 0x80 and c <= 0x9f) or (c >= 0x202a and c <= 0x202e) or (c >= 0x2066 and c <= 0x2069));
+                } else {
+                    keep = false;
+                    n = 1;
+                }
             }
             if (!keep) {
                 try w.writeAll(s[run..i]);
@@ -44,6 +60,41 @@ pub const Safe = struct {
         try w.writeAll(s[run..]);
     }
 };
+
+/// Bytes of the escape sequence starting at the ESC at `i`.
+fn escLen(s: []const u8, i: usize) usize {
+    if (i + 1 >= s.len) return 1;
+    return switch (s[i + 1]) {
+        '[' => 2 + csiLen(s, i + 2),
+        ']', 'P', 'X', '^', '_' => 2 + stringLen(s, i + 2), // OSC, DCS, SOS, PM, APC
+        0x20...0x2f => blk: { // ESC ( B and the like: intermediates, then the final byte
+            var j = i + 2;
+            while (j < s.len and s[j] >= 0x20 and s[j] <= 0x2f) j += 1;
+            if (j < s.len and s[j] >= 0x30 and s[j] <= 0x7e) j += 1;
+            break :blk j - i;
+        },
+        else => |c| if (c >= 0x30 and c <= 0x7e) 2 else 1, // ESC c, ESC 7 ...; ESC and a control: just the ESC
+    };
+}
+
+/// Length of CSI parameters, intermediates and the final byte from `i` on.
+fn csiLen(s: []const u8, i: usize) usize {
+    var j = i;
+    while (j < s.len and s[j] >= 0x20 and s[j] <= 0x3f) j += 1;
+    if (j < s.len and s[j] >= 0x40 and s[j] <= 0x7e) j += 1;
+    return j - i;
+}
+
+/// Length of a string sequence body from `i` on: to BEL or ST (ESC \), else to the end,
+/// as a terminal would swallow it.
+fn stringLen(s: []const u8, i: usize) usize {
+    var j = i;
+    while (j < s.len) : (j += 1) {
+        if (s[j] == 0x07) return j + 1 - i;
+        if (s[j] == 0x1b and j + 1 < s.len and s[j + 1] == '\\') return j + 2 - i;
+    }
+    return s.len - i;
+}
 
 pub fn safe(s: []const u8) Safe {
     return .{ .s = s };
@@ -169,7 +220,7 @@ test "safe drops terminal controls and keeps UTF-8" {
     try std.testing.expectEqualStrings(keep, out.written());
     out.clearRetainingCapacity();
     try out.writer.print("{f}", .{safe("x\x1b]52;c;QUJD\x07y\r\x7f\xc2\x9b2Jz\x9b\xff\xe6\x97")});
-    try std.testing.expectEqualStrings("x]52;c;QUJDy2Jz", out.written());
+    try std.testing.expectEqualStrings("xyz", out.written());
 }
 
 test "utf8Clean replaces invalid bytes and leaves valid text alone" {
@@ -179,4 +230,18 @@ test "utf8Clean replaces invalid bytes and leaves valid text alone" {
     try std.testing.expectEqualStrings("héllo 日本", try utf8Clean(a, "héllo 日本"));
     const got = try utf8Clean(a, "a\xffb\xe6\x97");
     try std.testing.expectEqualStrings("a\u{fffd}b\u{fffd}\u{fffd}", got);
+}
+
+test "safe drops whole colour, cursor and OSC sequences and bidi controls" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.print("{f}", .{safe("\x1b[31mred\x1b[0m \x1b[1;32mgreen\x1b[m \x1b[2K\x1b]0;title\x1b\\ok \x1b]52;c;QQ==\x07done \x1bc\x1b(B end")});
+    try std.testing.expectEqualStrings("red green ok done  end", out.written());
+    out.clearRetainingCapacity();
+    // the bidi override that makes "ls evil" read as something else is gone; Hebrew stays
+    try out.writer.print("{f}", .{safe("rm \u{202e}txt.sh \u{2066}x\u{2069} שלום")});
+    try std.testing.expectEqualStrings("rm txt.sh x שלום", out.written());
+    out.clearRetainingCapacity();
+    try out.writer.print("{f}", .{safe("a\x1b]52;c;never ends")});
+    try std.testing.expectEqualStrings("a", out.written());
 }

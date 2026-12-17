@@ -516,7 +516,7 @@ test "plain output is the reply alone; a terminal gets the spinner and its curso
 
 test "tool text never reaches the terminal with control bytes; our colours and UTF-8 stay" {
     const evil = "a\x1b]52;c;QUJD\x07b\x1b[2Jc\xc2\x9bd\r e\xe6\x97\xa5 \xf0\x9f\x91\x8d";
-    const clean = "a]52;c;QUJDb[2Jcd e日 👍";
+    const clean = "abc e日 👍";
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var d: Display = .{ .out = &out.writer, .io = std.testing.io, .color = true, .width = 80, .gpa = std.testing.allocator };
