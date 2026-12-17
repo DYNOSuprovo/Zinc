@@ -119,12 +119,22 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         var buf: std.Io.Writer.Allocating = .init(a);
         try unitText(&buf.writer, o);
         try std.Io.Dir.cwd().createDirPath(io, dir);
+        // what is installed now: text and time, to know whether a running server is on old bits
+        const old = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 16)) catch null;
+        const unit_ns: ?i96 = if (std.Io.Dir.cwd().statFile(io, path, .{})) |st| st.mtime.nanoseconds else |_| null;
+        const exe_ns: ?i96 = if (std.Io.Dir.cwd().statFile(io, o.exe, .{})) |st| st.mtime.nanoseconds else |_| null;
+        const changed = needsRestart(old, buf.written(), unit_ns, exe_ns);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.written() });
         try out.print("zn service: wrote {s}\n", .{path});
         try out.flush();
         if (!systemctl(io, a, &.{"daemon-reload"})) try out.writeAll("zn service: systemctl --user daemon-reload failed (is a user systemd running?)\n");
-        // restart, not `enable --now`: that leaves an already running server on the old unit and config
-        if (start and !(systemctl(io, a, &.{ "enable", unit_name }) and systemctl(io, a, &.{ "restart", unit_name }))) try out.writeAll("zn service: could not start it; see systemctl --user status zn\n");
+        // restart, not `enable --now`: that leaves an already running server on the old unit and config;
+        // but not when nothing changed (a restart drops the loaded model and open conversations)
+        if (start) {
+            const running = systemctl(io, a, &.{ "is-active", "--quiet", unit_name });
+            const ok = systemctl(io, a, &.{ "enable", unit_name }) and (if (running and !changed) true else systemctl(io, a, &.{ "restart", unit_name }));
+            if (!ok) try out.writeAll("zn service: could not start it; see systemctl --user status zn\n") else if (running and changed) try out.writeAll("zn service: restarted the running server (new unit or binary)\n") else if (running) try out.writeAll("zn service: unit and binary unchanged; the running server was left alone\n");
+        }
         try out.print("  logs:   journalctl --user -u zn -f\n  status: zn service status\n  an API key: ZINC_API_KEY=... in {s}\n", .{o.env_file});
         try lingerHint(io, a, out);
     } else if (std.mem.eql(u8, cmd, "uninstall")) {
@@ -141,6 +151,20 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     }
     try out.flush();
     return 0;
+}
+
+/// The installed unit differs from the new one, is missing, or the binary is newer than it.
+fn needsRestart(old: ?[]const u8, new: []const u8, unit_ns: ?i96, exe_ns: ?i96) bool {
+    const o = old orelse return true;
+    if (!std.mem.eql(u8, o, new)) return true;
+    return if (unit_ns) |u| (if (exe_ns) |e| e > u else false) else true;
+}
+
+test "restart only when the unit or the binary changed" {
+    try std.testing.expect(needsRestart(null, "a", null, null));
+    try std.testing.expect(needsRestart("a", "b", 5, 1));
+    try std.testing.expect(needsRestart("a", "a", 5, 9)); // binary rebuilt after the unit was written
+    try std.testing.expect(!needsRestart("a", "a", 5, 1));
 }
 
 /// User services stop at logout and start at login unless lingering is on.
