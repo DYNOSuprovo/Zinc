@@ -126,7 +126,11 @@ pub fn runTasks(x: *Ctx) !Cat {
     }
     const all = try data.load(tasks.Item, x.io, x.a, x.o.data, "tasks");
     for (try data.pick(tasks.Item, x.a, all, x.o.tasks)) |it| {
-        const r = ask(x, try tasks.prompt(x.a, it), .{ .max_tokens = x.o.math_tokens }) catch |e| {
+        const prompt = tasks.prompt(x.a, it) catch |e| {
+            try t.failed(x, it.id, e);
+            continue;
+        };
+        const r = ask(x, prompt, .{ .max_tokens = x.o.math_tokens }) catch |e| {
             try t.failed(x, it.id, e);
             continue;
         };
@@ -237,7 +241,7 @@ pub fn runCompaction(x: *Ctx) ![]const Cat {
         const rate = @field(r, k);
         const subs = try x.a.dupe(@import("record.zig").Sub, &.{.{ .name = "whole_history", .pass = rate[1].pass }});
         const stat = stats.wilson(rate[0].pass, rate[0].n);
-        try l.append(x.a, .{ .name = "compact_" ++ k, .n = rate[0].n, .pass = rate[0].pass, .lo = stat[0], .hi = stat[1], .sub = subs });
+        try l.append(x.a, .{ .name = "compact_" ++ k, .n = rate[0].n, .pass = rate[0].pass, .errors = rate[0].errors + rate[1].errors, .lo = stat[0], .hi = stat[1], .sub = subs });
     }
     return l.items;
 }

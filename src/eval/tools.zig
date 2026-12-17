@@ -18,8 +18,11 @@ pub fn argsOk(a: std.mem.Allocator, schema: Value, args: []const u8, want: Value
     const v = std.json.parseFromSliceLeaky(Value, a, args, .{}) catch return false;
     if (v != .object) return false;
     const params = client.field(client.field(schema, "function") orelse return false, "parameters") orelse return false;
-    const props = client.field(params, "properties") orelse return false;
-    if (props != .object) return false;
+    // no properties (or not an object): a no-argument tool
+    const none: std.json.ObjectMap = .empty;
+    const pf = client.field(params, "properties");
+    const props_map = if (pf != null and pf.? == .object) pf.?.object else none;
+    const props: Value = .{ .object = props_map };
     if (client.field(params, "required")) |req| if (req == .array) for (req.array.items) |k| {
         if (k != .string or v.object.get(k.string) == null) return false;
     };
@@ -67,10 +70,21 @@ fn matches(got: Value, want: Value) bool {
     return false;
 }
 
+/// A number answer is a whole number in the reply: "3" is not in "13" or "2024".
+fn atWord(h: []const u8, at: usize, n: usize) bool {
+    const digits = for (h[at..][0..n]) |c| {
+        if (!std.ascii.isDigit(c) and c != '.') break false;
+    } else true;
+    if (!digits) return true;
+    if (at > 0 and std.ascii.isAlphanumeric(h[at - 1])) return false;
+    if (at + n < h.len and std.ascii.isAlphanumeric(h[at + n])) return false;
+    return true;
+}
+
 pub fn containsIgnoreCase(h: []const u8, n: []const u8) bool {
     if (n.len > h.len) return false;
     var i: usize = 0;
-    while (i + n.len <= h.len) : (i += 1) if (std.ascii.eqlIgnoreCase(h[i .. i + n.len], n)) return true;
+    while (i + n.len <= h.len) : (i += 1) if (std.ascii.eqlIgnoreCase(h[i .. i + n.len], n) and atWord(h, i, n.len)) return true;
     return false;
 }
 
@@ -240,4 +254,17 @@ test "tools: two calls to one tool, in either order" {
     } };
     try t.expectEqual(Score{ .choice = true, .args = true, .answer = true }, try run(a, &s, schemas, it, false, 64, &log));
     try t.expect(std.mem.indexOf(u8, log.items, "final: Cairo") != null);
+}
+
+test "tools: a no-argument tool without properties, and numbers that are whole" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try std.json.parseFromSliceLeaky(Value, a, "{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}", .{});
+    try t.expect(argsOk(a, schema, "{}", .null));
+    try t.expect(!argsOk(a, schema, "{\"x\":1}", .null));
+    try t.expect(!answerOk(a, "There are 13 open issues", &.{ "3", "three" }));
+    try t.expect(!answerOk(a, "in 2024", &.{"24"}));
+    try t.expect(answerOk(a, "There are 3 open issues.", &.{"3"}));
+    try t.expect(answerOk(a, "That is 1,240 in all", &.{"1240"}));
 }

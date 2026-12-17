@@ -78,7 +78,7 @@ pub fn unpickleStr(p: []const u8) ![]const u8 {
 pub fn files(a: std.mem.Allocator, p: Problem, reply: []const u8) ![]judge.File {
     const public = try std.json.parseFromSliceLeaky([]const Test, a, p.public_test_cases, .{ .ignore_unknown_fields = true });
     const priv = try std.json.parseFromSliceLeaky([]const Test, a, try private(a, p.private_test_cases), .{ .ignore_unknown_fields = true });
-    const meta = std.json.parseFromSliceLeaky(struct { func_name: []const u8 = "" }, a, p.metadata, .{ .ignore_unknown_fields = true }) catch return error.BadDataset;
+    const meta = std.json.parseFromSliceLeaky(struct { func_name: []const u8 = "" }, a, p.metadata, .{ .ignore_unknown_fields = true }) catch |e| return if (e == error.OutOfMemory) e else error.BadDataset;
     const tests = try std.mem.concat(a, Test, &.{ public, priv });
     const spec = try std.json.Stringify.valueAlloc(a, .{ .mode = if (callBased(p)) "call" else "stdin", .func = meta.func_name, .timeout = 6, .tests = tests }, .{});
     const code = coding.extract(reply, "");
@@ -130,9 +130,11 @@ pub const driver =
     \\    def _alarm(s, f): raise TO()
     \\    signal.signal(signal.SIGALRM, _alarm)
     \\    try:
+    \\        signal.alarm(D['timeout'])
     \\        g = {'__name__': 'sol'}
     \\        exec(compile(open('/work/sol.py').read(), 'sol.py', 'exec'), g)
     \\        m = getattr(g['Solution'](), D['func'])
+    \\        signal.alarm(0)
     \\    except BaseException as e:
     \\        print('ZN_FAIL load', repr(e)[:200]); sys.exit(0)
     \\    for i, t in enumerate(T):

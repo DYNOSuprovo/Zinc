@@ -21,6 +21,8 @@ pub const Link = struct {
 pub const Rate = struct {
     pass: usize = 0,
     n: usize = 0,
+    /// Probes whose ask failed: left out of n, not counted as wrong answers.
+    errors: usize = 0,
     pub fn frac(r: Rate) f64 {
         return if (r.n == 0) 0 else @as(f64, @floatFromInt(r.pass)) / @as(f64, @floatFromInt(r.n));
     }
@@ -45,6 +47,18 @@ pub const Result = struct {
     dropped: usize = 0,
     tokens_before: usize = 0,
     tokens_after: usize = 0,
+
+    fn rate(r: *Result, k: anytype) *[2]Rate {
+        return switch (k) {
+            .files => &r.files,
+            .decision => &r.decision,
+            .user_fact => &r.user_fact,
+            .tool_fact => &r.tool_fact,
+            .error_fact => &r.error_fact,
+            .only_fact => &r.only_fact,
+            .next_step => &r.next_step,
+        };
+    }
 };
 
 const paths = [_][]const u8{ "src/net/client.zig", "src/db/pool.zig", "src/ui/menu.zig", "src/cfg/parse.zig", "src/log/ring.zig", "src/auth/token.zig", "src/io/queue.zig" };
@@ -188,21 +202,30 @@ fn tally(r: *[2]Rate, which: usize, ok: bool) void {
     r[which].pass += @intFromBool(ok);
 }
 
+/// The answer letter alone ("C", "c)"), or "option C", at the start of the reply.
+fn letterOk(reply: []const u8, ans: []const u8) bool {
+    const t = std.mem.trim(u8, reply, " \r\n\t*.\"'");
+    if (t.len == 0 or ans.len == 0) return false;
+    const alone = t.len == 1 or !std.ascii.isAlphabetic(t[1]);
+    if (t[0] == ans[0] and alone) return true;
+    if (std.ascii.toUpper(t[0]) == ans[0] and (t.len == 1 or t[1] == ')' or t[1] == ':')) return true; // "c)"
+    const o = "option ";
+    return std.ascii.startsWithIgnoreCase(t, o) and t.len > o.len and std.ascii.toUpper(t[o.len]) == ans[0] and (t.len == o.len + 1 or !std.ascii.isAlphabetic(t[o.len + 1]));
+}
+
 fn grade(res: *Result, which: usize, p: Probe, reply: []const u8, truth: []const []const u8, a: std.mem.Allocator) !void {
     switch (p.kind) {
         .files => tally(&res.files, which, f1(try mentioned(a, reply), truth) >= 0.99),
         .decision => {
             // the letter alone, or "option C", at the start
-            const t = std.mem.trim(u8, reply, " \r\n\t*.\"'");
-            tally(&res.decision, which, t.len > 0 and (t[0] == p.a[0] and (t.len == 1 or !std.ascii.isAlphabetic(t[1])) or std.mem.indexOf(u8, t, std.fmt.allocPrint(a, "option {s}", .{p.a}) catch "") != null));
+            tally(&res.decision, which, letterOk(reply, p.a));
         },
         .user_fact => tally(&res.user_fact, which, std.mem.indexOf(u8, reply, p.a) != null),
         .tool_fact => tally(&res.tool_fact, which, std.mem.indexOf(u8, reply, p.a) != null),
         .error_fact => tally(&res.error_fact, which, std.mem.indexOf(u8, reply, p.a) != null),
         .only_fact => tally(&res.only_fact, which, std.mem.indexOf(u8, reply, p.a) != null),
         .next_step => {
-            const t = std.mem.trim(u8, reply, " \r\n\t*.\"'");
-            tally(&res.next_step, which, t.len > 0 and (t[0] == p.a[0] and (t.len == 1 or !std.ascii.isAlphabetic(t[1])) or std.mem.indexOf(u8, t, std.fmt.allocPrint(a, "option {s}", .{p.a}) catch "") != null));
+            tally(&res.next_step, which, letterOk(reply, p.a));
         },
     }
 }
@@ -247,7 +270,11 @@ pub fn run(a: std.mem.Allocator, link: Link, n: usize, tail: usize) !Result {
             try b.append(a, .{ .role = "user", .content = summary });
             for (all[tail_from..]) |m| try b.append(a, .{ .role = (m.object.get("role").?).string, .content = (m.object.get("content").?).string });
             try b.append(a, .{ .role = "user", .content = q });
-            try grade(&res, 0, p, link.ask(link.ctx, a, b.items) catch "", s.truth, a);
+            const got_b = link.ask(link.ctx, a, b.items) catch {
+                res.rate(p.kind)[0].errors += 1;
+                continue;
+            };
+            try grade(&res, 0, p, got_b, s.truth, a);
             // A: everything, tool results written into the assistant text
             var full: std.ArrayList(Msg) = .empty;
             for (all) |m| {
@@ -257,7 +284,11 @@ pub fn run(a: std.mem.Allocator, link: Link, n: usize, tail: usize) !Result {
                 try full.append(a, .{ .role = m.object.get("role").?.string, .content = text.items });
             }
             try full.append(a, .{ .role = "user", .content = q });
-            try grade(&res, 1, p, link.ask(link.ctx, a, full.items) catch "", s.truth, a);
+            const got_a = link.ask(link.ctx, a, full.items) catch {
+                res.rate(p.kind)[1].errors += 1;
+                continue;
+            };
+            try grade(&res, 1, p, got_a, s.truth, a);
         }
     }
     res.ledger_f1 = if (res.compacted == 0) 0 else f1_sum / @as(f64, @floatFromInt(res.compacted));
@@ -292,4 +323,14 @@ test "a session is deterministic and its truth is what the calls changed" {
     const ch = try summaryChanged(a, "x\n## Files (from tool calls)\n- src/a.zig: read at turn 1\n- src/b.zig: changed by Edit at turn 2\n## Next\n- src/c.zig: changed by x\n");
     try std.testing.expectEqual(@as(usize, 1), ch.len);
     try std.testing.expectEqualStrings("src/b.zig", ch[0]);
+}
+
+test "letter answers: the letter or option X at the start, not anywhere" {
+    const x = std.testing;
+    try x.expect(letterOk("C", "C"));
+    try x.expect(letterOk("c) ring buffer", "C"));
+    try x.expect(letterOk("Option C is best", "C"));
+    try x.expect(!letterOk("B, not option C", "C"));
+    try x.expect(!letterOk("a long answer", "A"));
+    try x.expect(!letterOk("Chose B", "C"));
 }

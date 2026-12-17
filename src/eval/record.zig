@@ -55,11 +55,11 @@ pub fn line(a: std.mem.Allocator, r: Record) ![]u8 {
 
 pub fn append(io: std.Io, a: std.mem.Allocator, path: []const u8, r: Record) !void {
     if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
-    const old = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20)) catch |e| switch (e) {
-        error.FileNotFound => "",
-        else => return e,
-    };
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(a, u8, &.{ old, try line(a, r), "\n" }) });
+    // only the new line is written, at the end: history is never read, truncated or rewritten
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+    defer f.close(io);
+    const at = (try f.stat(io)).size;
+    try f.writePositionalAll(io, try std.mem.concat(a, u8, &.{ try line(a, r), "\n" }), at);
 }
 
 /// The valid records with `key`, oldest first (unreadable lines skipped).
@@ -71,7 +71,10 @@ pub fn load(io: std.Io, a: std.mem.Allocator, path: []const u8, key: []const u8)
     var l: std.ArrayList(Record) = .empty;
     var it = std.mem.tokenizeScalar(u8, body, '\n');
     while (it.next()) |s| {
-        const r = std.json.parseFromSliceLeaky(Record, a, s, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+        const r = std.json.parseFromSliceLeaky(Record, a, s, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => continue,
+        };
         if (r.valid and std.mem.eql(u8, r.key, key)) try l.append(a, r);
     }
     return l.items;
@@ -193,4 +196,19 @@ test "record: history round trip by key" {
     var w: std.Io.Writer.Allocating = .init(a);
     try summary(got[0], &w.writer);
     try t.expect(std.mem.indexOf(u8, w.written(), "coding") != null);
+}
+
+test "record: append keeps what is there, whatever it holds" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "h.jsonl", .data = "not json at all\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.allocPrint(a, "{s}/h.jsonl", .{buf[0..try tmp.dir.realPath(t.io, &buf)]});
+    try append(t.io, a, path, .{ .key = "k" });
+    const body = try tmp.dir.readFileAlloc(t.io, "h.jsonl", a, .limited(1 << 20));
+    try t.expect(std.mem.startsWith(u8, body, "not json at all\n{"));
+    try t.expectEqual(@as(usize, 1), (try load(t.io, a, path, "k")).len);
 }

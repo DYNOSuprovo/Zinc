@@ -42,15 +42,21 @@ pub fn parse(a: std.mem.Allocator, body: []const u8) !Manifest {
 /// (`evals/`): its files stay under DIR/data, its URLs are https (curl gets them as
 /// arguments) and its hashes are hashes.
 pub fn safe(d: Dataset) bool {
-    if (d.file.len == 0 or d.file[0] == '/' or !std.mem.startsWith(u8, d.url, "https://")) return false;
+    if (!safeFile(d.file) or !std.mem.startsWith(u8, d.url, "https://")) return false;
     if (d.sha256.len != 64) return false;
     for (d.sha256) |c| if (!std.ascii.isHex(c)) return false;
-    var it = std.mem.splitScalar(u8, d.file, '/');
+    for (d.url) |c| if (c <= ' ' or c == 0x7f) return false;
+    return true;
+}
+
+/// A relative file name that stays under data/.
+fn safeFile(file: []const u8) bool {
+    if (file.len == 0 or file[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, file, '/');
     while (it.next()) |part| {
         if (part.len == 0 or part[0] == '.') return false;
         for (part) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
     }
-    for (d.url) |c| if (c <= ' ' or c == 0x7f) return false;
     return true;
 }
 
@@ -60,6 +66,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, file: []const u8) !Manifest {
 
 /// DIR/data/FILE, where `zn eval fetch` puts a dataset.
 pub fn path(a: std.mem.Allocator, dir: []const u8, d: Dataset) ![]u8 {
+    if (!safeFile(d.file)) return error.BadDataset; // a file that leaves data/ is never opened
     return std.fs.path.join(a, &.{ dir, "data", d.file });
 }
 
@@ -153,4 +160,9 @@ test "manifest: the checked-in evals/manifest.json parses and is complete" {
         var w = std.mem.tokenizeScalar(u8, d.from, ' ');
         while (w.next()) |n| try t.expect(m.dataset(n) != null);
     }
+}
+
+test "manifest: a dataset file that leaves data/ has no path" {
+    const d: Dataset = .{ .name = "x", .file = "../../../../dev/zero", .sha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", .url = "https://h/x" };
+    try t.expectError(error.BadDataset, path(t.allocator, "evals", d));
 }

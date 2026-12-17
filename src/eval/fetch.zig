@@ -14,7 +14,7 @@ pub fn all(io: std.Io, a: std.mem.Allocator, m: man.Manifest, dir: []const u8, o
     };
     for (m.datasets) |d| {
         const p = try man.path(a, dir, d);
-        total += d.bytes;
+        total +|= d.bytes;
         if (man.check(io, p, d) == .ok) {
             try out.print("  ok       {s} ({d} KB)\n", .{ d.file, d.bytes >> 10 });
             continue;
@@ -36,7 +36,7 @@ fn one(io: std.Io, a: std.mem.Allocator, d: man.Dataset, p: []const u8, out: *st
     const part = try std.fmt.allocPrint(a, "{s}.part", .{p});
     defer cwd.deleteFile(io, part) catch {};
     // https only, redirects included; no bigger than the manifest says (0: unknown)
-    const cap = try std.fmt.allocPrint(a, "{d}", .{if (d.bytes > 0) d.bytes + 4096 else 4 << 30});
+    const cap = try std.fmt.allocPrint(a, "{d}", .{if (d.bytes > 0) d.bytes +| 4096 else 4 << 30});
     const r = std.process.run(a, io, .{ .argv = &.{ "curl", "-fsSL", "--retry", "3", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", cap, "-o", part, d.url } }) catch |e| {
         try out.print("  {s}: curl failed to start: {s}\n", .{ d.name, @errorName(e) });
         return false;

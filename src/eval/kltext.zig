@@ -40,7 +40,7 @@ pub fn writeAll(io: std.Io, a: std.mem.Allocator, m: man.Manifest, dir: []const 
 pub fn heldOut(io: std.Io, a: std.mem.Allocator) ![]const []const u8 {
     const home = std.mem.span(libc.getenv("HOME") orelse return &.{});
     const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals/kl", .{ home, @import("../config.zig").dataDirName(io, home) });
-    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return &.{};
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |e| return if (e == error.FileNotFound) &.{} else e;
     defer d.close(io);
     var l: std.ArrayList([]const u8) = .empty;
     var it = d.iterate();

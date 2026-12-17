@@ -55,7 +55,7 @@ pub fn Ctx(comptime C: type) type {
 
         fn ids(x: *Self, suite: []const u8) ![]const []const u8 {
             const s = x.m.suite(suite) orelse return error.BadManifest;
-            const q: usize = if (s.quick == .integer) @intCast(s.quick.integer) else 0;
+            const q: usize = if (s.quick == .integer and s.quick.integer >= 0) @intCast(s.quick.integer) else 0;
             const n = if (x.o.quick) q else 0;
             const all = man.prefix(s.ids, n);
             return man.prefix(all, x.o.limit);
