@@ -563,6 +563,7 @@ pub const Session = struct {
         const saved_dev = self.st.dev;
         self.st.dev = null; // streamed prefill runs on the host state, as in streamPlain
         errdefer self.st.dev = saved_dev;
+        errdefer self.forget(); // a refusal must not leave this prompt's image spans in the state
         const part = if (self.prefixes != null) self.near(prompt) else 0;
         const r = try self.reuse(prompt);
         _ = try self.room(prompt.len, 0);

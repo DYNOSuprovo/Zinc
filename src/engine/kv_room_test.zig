@@ -460,3 +460,25 @@ test "kv room: refusal text carries the fit count" {
     try testing.expect(std.mem.indexOf(u8, s, "650000") != null);
     try testing.expect(std.mem.indexOf(u8, s, "at most") != null);
 }
+
+test "kv room: a refused beginStream leaves no image spans behind" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const f = Fake.set(std.math.maxInt(usize));
+    defer f.restore();
+    const H = t.model.cfg.hidden_size;
+    const emb = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb);
+    @memset(emb, 0.25);
+    const img = [_]@import("session.zig").Image{.{ .start = 2, .h = 1, .w = 2, .emb = emb, .hash = 1 }};
+    var s = try model_zig.Session.init(gpa, &t.model, null);
+    defer s.deinit();
+    s.images = &img;
+    fake = 1; // no room for any prompt
+    const prompt = [_]u32{ 11, 22, 7, 7, 33 };
+    try testing.expectError(error.ContextTooLargeForMemory, s.beginStream(&prompt));
+    try testing.expectEqual(@as(usize, 0), s.st.spans.items.len);
+    try testing.expectEqual(@as(usize, 0), s.img_hashes.items.len);
+}
