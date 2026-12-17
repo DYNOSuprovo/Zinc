@@ -8,6 +8,9 @@ const bpe = @import("bpe.zig");
 pub const max_span = 128;
 /// Longest period of a consecutive loop the guard catches beyond the span (3 copies kept).
 pub const max_period = 2048;
+/// Tokens of exact back-to-back copies before a long loop counts (and at least 4 copies).
+pub const long_cover = 1500;
+const hist_keep = 4 * max_period;
 /// Tokens of one unclosed tool call the guard skips before it watches again.
 pub const max_skipped = 4096;
 
@@ -73,15 +76,17 @@ pub const Guard = struct {
         return g.longLoop(alloc, id);
     }
 
-    /// Three consecutive copies of a block longer than the span can see: the last n tokens
-    /// were last seen P back (P > what the span covers), and the last 3P tokens are one
-    /// block three times. Compared token by token, so a hash collision cannot stop a reply.
+    /// A runaway block longer than the span can see: the last n tokens were last seen P back
+    /// (P past what the span covers), and the tokens before them repeat P back, copy after copy,
+    /// for at least `long_cover` tokens and at least 4 copies. Fewer is ordinary code (three
+    /// identical test bodies, a config block the user asked to repeat), never cut. Compared
+    /// token by token, so a hash collision cannot stop a reply.
     fn longLoop(g: *Guard, alloc: std.mem.Allocator, id: u32) !bool {
-        if (g.hist.items.len >= 4 * 3 * max_period) {
-            const cut = 3 * max_period;
-            std.mem.copyForwards(u32, g.hist.items, g.hist.items[cut..]);
-            g.hist.shrinkRetainingCapacity(g.hist.items.len - cut);
-            g.base += cut;
+        if (g.hist.items.len >= 2 * hist_keep) {
+            std.mem.copyForwards(u32, g.hist.items, g.hist.items[hist_keep..]);
+            g.hist.shrinkRetainingCapacity(g.hist.items.len - hist_keep);
+            g.base += hist_keep;
+            g.last.clearRetainingCapacity(); // every entry is a window old: forget them
         }
         try g.hist.append(alloc, id);
         const h = g.hist.items;
@@ -92,8 +97,10 @@ pub const Guard = struct {
         gop.value_ptr.* = end;
         if (!gop.found_existing) return false;
         const p: usize = @intCast(end - prev);
-        if (p <= (max_span - g.n) / 2 or p > max_period or h.len < 3 * p) return false;
-        for (0..2 * p) |j| if (h[h.len - 1 - j] != h[h.len - 1 - j - p]) return false;
+        if (p <= (max_span - g.n) / 2 or p > max_period) return false;
+        const cover = @max(long_cover, 4 * p);
+        if (h.len < cover) return false;
+        for (0..cover - p) |j| if (h[h.len - 1 - j] != h[h.len - 1 - j - p]) return false;
         return true;
     }
 
@@ -228,17 +235,40 @@ fn feedAll(a: std.mem.Allocator, g: *Guard, ids: []const u32) !?usize {
     return null;
 }
 
-test "a loop with a period past the span trips the guard on its third copy" {
+fn blockSeq(a: std.mem.Allocator, len: usize, copies: usize, seq: *std.ArrayList(u32)) !void {
+    var block: std.ArrayList(u32) = .empty;
+    defer block.deinit(a);
+    for (0..len) |i| try block.append(a, @intCast(1000 + (i * 7919) % 4001));
+    for (0..copies) |_| try seq.appendSlice(a, block.items);
+}
+
+test "a long block repeated back to back: 10 copies of 60 tokens pass, 30 stop" {
+    const a = std.testing.allocator;
+    for ([_]struct { len: usize, copies: usize, stop: bool }{
+        .{ .len = 60, .copies = 10, .stop = false },
+        .{ .len = 60, .copies = 30, .stop = true },
+        .{ .len = 1000, .copies = 3, .stop = false },
+        .{ .len = 400, .copies = 12, .stop = true },
+        .{ .len = 300, .copies = 4, .stop = false },
+        .{ .len = 300, .copies = 6, .stop = true },
+    }) |c| {
+        var g = try Guard.init(a, 16);
+        defer g.deinit(a);
+        var seq: std.ArrayList(u32) = .empty;
+        defer seq.deinit(a);
+        try blockSeq(a, c.len, c.copies, &seq);
+        try std.testing.expectEqual(c.stop, (try feedAll(a, &g, seq.items)) != null);
+    }
+}
+
+test "a 100K-token reply keeps the guard small" {
     const a = std.testing.allocator;
     var g = try Guard.init(a, 16);
     defer g.deinit(a);
-    var block: [90]u32 = undefined;
-    for (&block, 0..) |*b, i| b.* = @intCast(1000 + i * 7 % 83 + i / 3);
-    var seq: std.ArrayList(u32) = .empty;
-    defer seq.deinit(a);
-    for (0..3) |_| try seq.appendSlice(a, &block);
-    const at = (try feedAll(a, &g, seq.items)).?;
-    try std.testing.expect(at >= 2 * 90 and at < 3 * 90 + 16);
+    var rng = std.Random.DefaultPrng.init(3);
+    for (0..100_000) |_| _ = try g.feed(a, rng.random().int(u32));
+    try std.testing.expect(g.hist.items.len < 3 * hist_keep);
+    try std.testing.expect(g.last.count() < 3 * hist_keep);
 }
 
 test "real-looking code, a table and a list do not trip the long-loop check" {
