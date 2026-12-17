@@ -38,6 +38,10 @@ pub fn save(io: std.Io, a: std.mem.Allocator, model: *const engine.Model, st: *e
     var set = try ngram.Set.init(a, calib);
     defer set.deinit(a);
     const names = try texts(io, a, in_dir);
+    if (names.len == 0) {
+        try out.print("zn kld: no *.txt in {s}\n", .{in_dir});
+        return 4;
+    }
     for (names) |name| {
         const text = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ in_dir, name }), a, .limited(64 << 20));
         const hits = set.count(text);
@@ -95,7 +99,8 @@ pub fn windowFiles(io: std.Io, a: std.mem.Allocator, ref_dir: []const u8) ![]con
     defer d.close(io);
     var files: std.ArrayList([]const u8) = .empty;
     var it = d.iterate();
-    while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".topk")) try files.append(a, try a.dupe(u8, e.name));
+    // DOMAIN-NNN.topk: a stray notes.topk would panic the domain split
+    while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".topk") and std.mem.indexOfScalar(u8, e.name, '-') != null) try files.append(a, try a.dupe(u8, e.name));
     std.mem.sort([]const u8, files.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
@@ -103,6 +108,19 @@ pub fn windowFiles(io: std.Io, a: std.mem.Allocator, ref_dir: []const u8) ![]con
     }.lt);
     if (files.items.len == 0) return &.{};
     return files.items;
+}
+
+test "windowFiles keeps DOMAIN-NNN.topk only (a stray notes.topk would panic the compare)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    for ([_][]const u8{ "wiki-000.topk", "notes.topk", "wiki-001.topk", "readme.txt" }) |n| try tmp.dir.writeFile(io, .{ .sub_path = n, .data = "" });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const dir = try std.fmt.allocPrint(arena.allocator(), "{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const l = try windowFiles(io, arena.allocator(), dir);
+    try std.testing.expectEqual(@as(usize, 2), l.len);
+    try std.testing.expectEqualStrings("wiki-000.topk", l[0]);
 }
 
 /// Domain names of `files` (one a window), and the index of each file's domain.

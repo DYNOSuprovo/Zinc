@@ -51,6 +51,7 @@ fn lse(x: []const f32) f64 {
 /// Run the model over one window and write its reference file to `w`.
 pub fn saveWindow(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, k: usize, domain: []const u8, window: u32, batch: usize, w: *std.Io.Writer) !void {
     const V = model.cfg.vocab_size;
+    if (k == 0 or k > V) return error.BadTopk; // slots past the vocabulary would hold garbage
     var h: Header = .{ .k = @intCast(k), .vocab = @intCast(V), .fingerprint = fp, .tokens = @intCast(ids.len), .window = window };
     @memcpy(h.domain[0..@min(16, domain.len)], domain[0..@min(16, domain.len)]);
     try w.writeAll(std.mem.asBytes(&h));
@@ -142,6 +143,7 @@ fn fillRows(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.Stat
         for (0..rows_f.len / V) |i| {
             const t = ch.pos - rows_f.len / V + i;
             const r = ref[base + t * recBytes(k) ..][0..recBytes(k)];
+            for (std.mem.bytesAsSlice(u32, r[8..][0 .. 4 * k])) |id| if (id >= V) return error.BadRef;
             const p = position(r, k, rows_f[i * V ..][0..V], ids[t + 1]);
             try acc.kls.append(gpa, p.kl);
             if (rows) |rw| {
@@ -156,11 +158,12 @@ fn fillRows(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.Stat
             acc.mass += p.mass;
         }
     }
-    const m: f64 = @floatFromInt(n - 1);
+    const measured = n - 1 -| kld.skip; // --skip measures only the rows after it
+    const m: f64 = @floatFromInt(measured);
     if (rows) |rw| {
         try rw.win_sum.append(gpa, w_kl);
         try rw.win_top1_sum.append(gpa, @floatFromInt(w_top1));
-        try rw.win_n.append(gpa, n - 1);
+        try rw.win_n.append(gpa, measured);
     }
     acc.top1 += w_top1;
     acc.nll_ref += w_ref;
@@ -204,7 +207,7 @@ pub fn position(r: []const u8, k: usize, got: []const f32, next: u32) Pos {
     const pt = @max(0, 1 - pm);
     const qt = @max(1e-30, 1 - qm);
     if (pt > 1e-12) kl += pt * @log(pt / qt);
-    return .{ .kl = @max(kl, 0), .top1 = ids[0] == best, .nll_ref = lp_all - head[1], .nll = lq - got[next], .mass = pm };
+    return .{ .kl = if (std.math.isFinite(kl)) @max(kl, 0) else std.math.inf(f64), .top1 = ids[0] == best, .nll_ref = lp_all - head[1], .nll = lq - got[next], .mass = pm };
 }
 
 pub const Summary = struct {
@@ -295,7 +298,11 @@ pub fn regressed(cur: []const Summary, base: []const Summary, out: *std.Io.Write
     for (cur) |c| {
         const b = for (base) |x| {
             if (std.mem.eql(u8, x.name, c.name)) break x;
-        } else continue;
+        } else {
+            bad = true; // a domain with no baseline would otherwise pass unchecked
+            try out.print("  {s:<8} not in the baseline: REGRESSION (no bound to gate against)\n", .{c.name});
+            continue;
+        };
         const r = c.kl_mean > b.kl_hi or c.top1 < b.top1_lo;
         bad = bad or r;
         try out.print("  {s:<8} KL {d:.4} (baseline {d:.4}, upper {d:.4})  top-1 {d:.1}% (baseline lower {d:.1}%)  {s}\n", .{ c.name, c.kl_mean, b.kl_mean, b.kl_hi, 100 * c.top1, 100 * b.top1_lo, if (r) "REGRESSION" else "ok" });

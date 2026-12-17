@@ -307,7 +307,7 @@ pub fn printReport(rep: *const Report, out: *std.Io.Writer) !void {
     try printRow(&rep.pooled, out);
     const under = rep.pooled.delta_kl.hi - rep.pooled.delta_kl.lo > target_delta;
     if (under) {
-        try out.print("  note: the pooled interval is wider than {d}: under-powered for a {d} delta at this sd (needs ~{d} rows a domain)\n", .{ target_delta, target_delta, rep.pooled.required_rows });
+        try out.print("  note: the pooled interval is wider than {d}: under-powered for a {d} delta at this sd (needs ~{d} rows pooled over all domains)\n", .{ target_delta, target_delta, rep.pooled.required_rows });
     }
     try out.writeAll("  how to read: an interval clear of zero is a decision; one covering zero is not, however the means look.\n");
 }

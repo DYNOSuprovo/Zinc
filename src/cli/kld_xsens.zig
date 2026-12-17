@@ -46,7 +46,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
     const cwd = std.Io.Dir.cwd();
     var entries: std.ArrayList(xa.Sens.Entry) = .empty;
     const ids = kld.refIds(ref, model.cfg.vocab_size, fp).?;
-    var s: xa.Sens = .{ .base_kl = -1, .base_gate_up = base_gu, .base_down = base_dn, .rotated = model.layers[0].moe.bp.?.rot != null, .ref_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids)), .experts_hash = sample(experts) };
+    var s: xa.Sens = .{ .base_kl = -1, .base_gate_up = base_gu, .base_down = base_dn, .rotated = model.layers[0].moe.bp.?.rot != null, .ref_hash = std.hash.Wyhash.hash(kld.prefill_n *% 0x9e3779b97f4a7c15 +% kld.skip, std.mem.sliceAsBytes(ids)), .experts_hash = sample(experts) };
     if (cwd.readFileAlloc(io, path, arena, .limited(16 << 20))) |old| {
         const prev = std.json.parseFromSliceLeaky(xa.Sens, arena, old, .{ .ignore_unknown_fields = true }) catch null;
         // the same file (sampled), formats, rotation and reference tokens: else start over

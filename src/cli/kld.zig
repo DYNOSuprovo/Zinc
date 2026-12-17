@@ -160,7 +160,22 @@ pub fn refIds(ref: []const u8, vocab: usize, fp: u64) ?[]align(1) const u32 {
     const pos_bytes = std.math.mul(usize, vocab, @sizeOf(f32)) catch return null;
     const base = @sizeOf(Header) + id_bytes;
     if (n < skip + 2 or base > ref.len or (std.math.mul(usize, n - 1 - skip, pos_bytes) catch return null) != ref.len - base) return null;
-    return std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..base]);
+    const ids = std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..base]);
+    for (ids) |id| if (id >= vocab) return null; // every caller indexes logits with these
+    return ids;
+}
+
+test "refIds refuses a token id outside the vocabulary" {
+    var buf: [@sizeOf(Header) + 4 * 3 + 4 * 4 * 2]u8 align(4) = @splat(0);
+    const h: Header = .{ .tokens = 3, .vocab = 4, .fingerprint = 7 };
+    @memcpy(buf[0..@sizeOf(Header)], std.mem.asBytes(&h));
+    std.mem.writeInt(u32, buf[@sizeOf(Header)..][0..4], 3, .little);
+    const old = skip;
+    skip = 0;
+    defer skip = old;
+    try std.testing.expect(refIds(&buf, 4, 7) != null);
+    std.mem.writeInt(u32, buf[@sizeOf(Header) + 4 ..][0..4], 4, .little);
+    try std.testing.expect(refIds(&buf, 4, 7) == null);
 }
 
 /// Indices of the 5 largest of `x`, largest first.
@@ -388,8 +403,41 @@ pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
     return compareBatched(gpa, model, st, ref, fp, progress, 1);
 }
 
+/// Two NAME=value env specs that set the same variable.
+fn sameSwitch(a: []const u8, b: []const u8) bool {
+    const ea = std.mem.indexOfScalar(u8, a, '=') orelse a.len;
+    const eb = std.mem.indexOfScalar(u8, b, '=') orelse b.len;
+    return std.mem.eql(u8, a[0..ea], b[0..eb]);
+}
+
+test "paired env specs must name the same switch" {
+    try std.testing.expect(sameSwitch("ZINC_KV=nvfp4", "ZINC_KV=bf16"));
+    try std.testing.expect(!sameSwitch("ZINC_PLE_CODEC=q8", "ZINC_KV=nvfp4"));
+}
+
 /// --prefill N (0: off).
 pub var prefill_n: usize = 0;
+
+/// --skip and --prefill each set the context the measured rows follow; together they would
+/// score the wrong reference rows and prefill twice.
+fn skipPrefillClash() bool {
+    return skip > 0 and prefill_n > 0;
+}
+
+test "--skip with --prefill is refused" {
+    const s0, const p0 = .{ skip, prefill_n };
+    defer {
+        skip = s0;
+        prefill_n = p0;
+    }
+    skip = 4;
+    prefill_n = 0;
+    try std.testing.expect(!skipPrefillClash());
+    prefill_n = 8;
+    try std.testing.expect(skipPrefillClash());
+    skip = 0;
+    try std.testing.expect(!skipPrefillClash());
+}
 
 pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?Progress, batch: usize) !Result {
     const V = model.cfg.vocab_size;
@@ -574,6 +622,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             rows_cap = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--resamples")) {
             pairs_resamples = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+            if (pairs_resamples == 0) return bad(out); // every interval would print as 0
         } else if (std.mem.eql(u8, a, "--seed")) {
             pairs_seed = std.fmt.parseInt(u64, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--topk")) {
@@ -590,6 +639,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             var it = std.mem.splitScalar(u8, v, '-');
             xlayers[0] = std.fmt.parseInt(usize, it.first(), 10) catch return bad(out);
             xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
+            if (xlayers[0] >= xlayers[1]) return bad(out); // an empty or reversed range
         } else return badFlag(out, a);
     }
     const topk_save = o.texts != null and o.save_topk != null;
@@ -603,7 +653,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     dom.batch = batch;
     if (i != args.len) return badFlagFromArgs(out, args);
     if (dom.k == 0 or dom.window < 2) return bad(out);
-    if (o.model == null or (saving == comparing and !paired_mode) or tokens < 2 + skip or batch == 0 or batch > 256) return bad(out);
+    if (o.model == null or (saving == comparing and !paired_mode) or tokens < 2 + skip or batch == 0 or batch > 256 or skipPrefillClash() or (topk_save and skip > 0)) return bad(out); // a saved window must cover the whole text
 
     var ckpt: engine.Checkpoint = undefined;
     load.ple_exact = saving; // a reference reads the exact PLE rows
@@ -629,6 +679,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             if (!(v.len == 0 or std.mem.eql(u8, v, "bf16") or std.mem.eql(u8, v, "<unset>") or @import("../quant/rowq.zig").Codec.parse(v) != null)) return bad(out);
         }
     }
+    if (o.env_a != null and o.env_b != null and !sameSwitch(o.env_a.?, o.env_b.?)) return bad(out); // the other's setting would leak across
     if ((o.experts_a != null) != (o.experts_b != null)) return bad(out);
     if ((o.env_a != null) != (o.env_b != null)) return bad(out);
     if (paired_mode and o.experts_a != null and o.env_a != null) return bad(out);
@@ -743,6 +794,10 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     st.dev = dev;
     if (skip > 0 or prefill_n > 0) st.trunk = dev; // the skipped context and the prompt prefill on the GPU, as a session's
     if (libc.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+    if (saving and st.min_expert_w > 0) {
+        try out.print("zn kld: the reference must not prune experts (unset ZINC_MIN_EXPERT_W)\n", .{});
+        return fail(out);
+    }
     if (o.route_bias) |e| engine.moe_mod.route_bias_override = e;
     defer engine.moe_mod.route_bias_override = null;
     if (libc.getenv("ZINC_ROUTE_HIST") != null) {
@@ -1131,6 +1186,7 @@ test {
     _ = @import("kld_xsens.zig");
     _ = @import("kld_topk.zig");
     _ = @import("kld_paired.zig");
+    _ = @import("kld_domains.zig");
 }
 
 test "Ctrl+C stops kld at the next chunk" {

@@ -71,6 +71,20 @@ test "topk: intervals over windows and the KL gate" {
     try t.expect(try topk.regressed(&.{.{ .name = "wiki", .kl_mean = 0.05, .top1 = 0.8 }}, &base, &w.writer));
 }
 
+test "topk: a NaN candidate and a domain missing from the baseline both fail the gate" {
+    var w: std.Io.Writer.Allocating = .init(t.allocator);
+    defer w.deinit();
+    const base = [_]topk.Summary{.{ .name = "wiki", .kl_mean = 0.05, .kl_hi = 0.06, .top1_lo = 0.85 }};
+    try t.expect(try topk.regressed(&.{.{ .name = "code", .kl_mean = 0.01, .top1 = 0.9 }}, &base, &w.writer));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = [_]f32{ 2, 1, 0, -1 };
+    const q = [_]f32{ std.math.nan(f32), 1, 0, -1 };
+    const pos = topk.position(try record(a, &p, p.len, 0), p.len, &q, 0);
+    try t.expect(std.math.isInf(pos.kl)); // not clamped to 0
+}
+
 test "kld: domains saved as top-k windows, compared, gated, and calibration text refused" {
     const io = t.io;
     const gpa = t.allocator;
