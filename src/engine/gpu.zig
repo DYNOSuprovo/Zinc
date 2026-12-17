@@ -150,7 +150,7 @@ pub const Gpu = struct {
     q8g: [3]hal.Func, // int8 with a scale per 2^gl, float activations
     stream: hal.Stream, // the base stream
     cur: hal.Stream, // where launches, copies and waits go: stream, or a fork's side stream
-    fork_on: bool = false, // ZINC_MLP_FORK=1: independent chains of a block on side streams
+    fork_on: bool = false, // independent chains of a block on side streams (devstep sets it; ZINC_MLP_FORK=0: off)
     side: [2]hal.Stream = .{ null, null }, // lazily made side streams (fork)
     ev: [2]hal.Event = .{ null, null },
     open: u2 = 0, // side streams opened since the base was last current

@@ -53,7 +53,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_GPU_ATTN` | `0`: decode attention on the CPU. Default: on the GPU. |
 | `ZINC_ATTN_ROWS` | `1`: a speculative round's rows go through attention in one set of launches a layer (`layerRows`), each row's result bit-identical to `layerAt`. Default off: the round takes `layerRange`. CUDA only, NVFP4/BF16 KV; int8 KV and two-level selection fall back to the per-row loop. |
 | `ZINC_NO_FUSE` | A/B switch: no fused decode kernels. |
-| `ZINC_MLP_FORK` | `1`: in plain single-token decode on resident layers, run the MoE block's independent chains (shared expert, experts' input) on two side streams while the base stream routes, joined before the routed experts read their outputs. Same kernels, inputs and outputs: bit-identical. CUDA only; off by default. |
+| `ZINC_MLP_FORK` | On by default (`0` turns it off): in plain single-token decode on resident layers, run the MoE block's independent chains (shared expert, experts' input) on two side streams while the base stream routes, joined before the routed experts read their outputs. Same kernels, inputs and outputs: bit-identical. CUDA only. RTX 4070 Ti SUPER, 4-bit trunk: decode 175.9 -> 183.0 tok/s (+4.0%). |
 | `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
 | `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
 | `ZINC_DRAFT_VOCAB` | MTP draft vocabulary size (default 32768; `0`: the whole vocabulary). |

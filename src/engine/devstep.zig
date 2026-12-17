@@ -350,7 +350,7 @@ pub const Dev = struct {
         gpu.act8 = if (libc.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = libc.getenv("ZINC_NO_FUSE") != null;
         // the MoE block's independent chains on side streams (CUDA's streams and graphs)
-        gpu.fork_on = libc.getenv("ZINC_MLP_FORK") != null and !hal.metal and !hal.vulkan() and !hal.hip;
+        gpu.fork_on = (if (libc.getenv("ZINC_MLP_FORK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true) and !hal.metal and !hal.vulkan() and !hal.hip;
         rms2048 = blk: {
             const v = libc.getenv("ZINC_RMS2048") orelse break :blk false;
             break :blk !std.mem.eql(u8, std.mem.span(v), "0");
