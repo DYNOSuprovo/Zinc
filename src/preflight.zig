@@ -170,14 +170,19 @@ fn meminfoKb(content: []const u8, key: []const u8) u64 {
     return 0;
 }
 
+/// macOS/Windows memory into the result: bytes, like the /proc/meminfo path.
+fn setMem(pf: *Result, m: @import("sys/os.zig").MacMem) void {
+    pf.ram_total = m.total;
+    pf.ram_avail = m.avail;
+    pf.ram_used = pf.ram_total -| pf.ram_avail;
+    pf.swap_total = m.swap_total;
+    pf.swap_used = m.swap_used;
+}
+
 fn probeMemory(io: std.Io, pf: *Result) void {
     var buf: [8192]u8 = undefined;
     if (@import("sys/os.zig").macMem()) |m| {
-        pf.ram_total = m.total >> 10; // kB, as meminfo
-        pf.ram_avail = m.avail >> 10;
-        pf.ram_used = pf.ram_total -| pf.ram_avail;
-        pf.swap_total = m.swap_total >> 10;
-        pf.swap_used = m.swap_used >> 10;
+        setMem(pf, m);
     }
     if (readAbs(io, "/proc/meminfo", &buf)) |s| {
         pf.ram_total = meminfoKb(s, "MemTotal:");
@@ -428,6 +433,16 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
         if (pf.sizing.tier == .l3_lite) try w.print("  below the recommendation ({d:.1} GiB available < 20 GiB available; 28 for 1M, 24 for 512K): runs; use --lite / a smaller --ram budget for best results\n", .{gib(pf.ram_avail)});
         if (pf.swap_used > 256 * 1024 * 1024) try w.print("  swap in use: model pages may be swapped out; close apps, then `sudo swapoff /dev/zram0 && sudo swapon /dev/zram0`\n", .{});
     }
+}
+
+test "mac/windows memory is stored in bytes, so a 16 GiB Mac is not refused" {
+    const GiB: u64 = 1 << 30;
+    var pf: Result = .{ .physical_cores = 8 };
+    setMem(&pf, .{ .total = 16 * GiB, .avail = 10 * GiB, .swap_total = 2 * GiB, .swap_used = GiB, .swapins = 0, .swapouts = 0, .pageins = 0, .page_size = 16384, .pressure = 1 });
+    try std.testing.expectEqual(16 * GiB, pf.ram_total);
+    try std.testing.expectEqual(6 * GiB, pf.ram_used);
+    try std.testing.expectEqual(GiB, pf.swap_used);
+    try std.testing.expectApproxEqAbs(@as(f64, 10), gib(pf.ram_avail), 1e-9);
 }
 
 test "preflight sizing: l3_lite is smaller than l2 and keyed on available RAM" {

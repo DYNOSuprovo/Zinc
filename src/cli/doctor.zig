@@ -90,7 +90,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
         try cpu(io, a, &r, &pf);
         try memory(&r, &pf);
         const meminfo = readAll(io, a, "/proc/meminfo", 1 << 16) orelse "";
-        try @import("doctor_resid.zig").check(&r, meminfo, userName(), if (meminfo.len == 0) pf.ram_avail << 10 else null);
+        try @import("doctor_resid.zig").check(&r, meminfo, userName(), if (meminfo.len == 0) pf.ram_avail else null);
         try out.flush();
         const cu = cu_p.wait(dg.deadlineFrom(t0), watch.limitS());
         // Vulkan after CUDA's context is gone, as before: neither sees the other's VRAM
