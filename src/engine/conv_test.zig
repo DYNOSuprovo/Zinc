@@ -299,6 +299,32 @@ test "conv: a state saved under one trunk precision is refused under another" {
     try testing.expect(s4.match(&all, .bf16) == null);
 }
 
+test "conv: the saved-state key follows the mix and Q4_KEEP" {
+    const prec = model_zig.gpu_prec;
+    const pc = @import("../sys/pc.zig");
+    const unset = struct {
+        extern "c" fn unsetenv(n: [*:0]const u8) c_int;
+    }.unsetenv;
+    const was = .{ prec.mix, prec.trunk_q4 };
+    defer {
+        prec.mix, prec.trunk_q4 = was;
+        _ = unset("ZINC_TRUNK_Q4_KEEP");
+    }
+    prec.mix = null;
+    prec.trunk_q4 = true;
+    const base = prec.tag();
+    prec.mix = try prec.parseMix("attn=6");
+    const a = prec.tag();
+    prec.mix = try prec.parseMix("attn=6,lm_head=6");
+    const b = prec.tag();
+    prec.mix = null;
+    _ = pc.setenv("ZINC_TRUNK_Q4_KEEP", "attn", 1);
+    const keep = prec.tag();
+    try testing.expect(base != a and a != b and base != keep and a != keep);
+    // the tag is stable for the same settings
+    try testing.expectEqual(keep, prec.tag());
+}
+
 test "conv: a saved file is readable by its owner only" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var t: T = undefined;
