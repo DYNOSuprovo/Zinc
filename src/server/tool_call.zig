@@ -152,7 +152,7 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed 
 /// `parse`, plus the failure kind when the body is unparseable or a parameter
 /// was dropped (unterminated). Still never rejects: the result is the old one.
 pub fn check(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Check {
-    if (std.mem.indexOf(u8, body, "<function=") == null) if (try parseJson(alloc, body)) |j| return .{ .call = j };
+    if (try parseJson(alloc, body)) |j| return .{ .call = j }; // (a '<function=' inside a JSON string is data)
     var args: std.ArrayList(u8) = .empty;
     errdefer args.deinit(alloc);
     try args.append(alloc, '{');
@@ -166,18 +166,22 @@ pub fn check(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Check {
         return .{ .call = .{ .name = "unknown_tool", .arguments = try args.toOwnedSlice(alloc) }, .fault = .{ .kind = .unparseable } };
     };
     const after = body[fpos + open.len ..];
-    const gt = std.mem.indexOfScalar(u8, after, '>') orelse after.len;
+    // the name ends at '>'; a newline or '<' first means the '>' is missing (the next tag's would be taken)
+    const gt = std.mem.indexOfAny(u8, after, ">\n<") orelse after.len;
     const name = std.mem.trim(u8, after[0..gt], " \t\r\n");
-    if (gt == after.len) fault = .{ .kind = .unparseable, .detail = "unterminated <function=" };
+    const closed = gt < after.len and after[gt] == '>';
+    if (!closed) fault = .{ .kind = .unparseable, .detail = "unterminated <function=" };
 
     // (key, rendered value) in first-seen order; a repeated key overwrites in
     // place, keeping its first position (the reference's `args[key] = ...`).
     var seen: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     defer seen.deinit(alloc);
 
-    var rest = after[@min(gt + 1, after.len)..];
+    var rest = after[if (closed) gt + 1 else gt..];
     while (true) {
         const ppos = paramStart(rest, 0) orelse break;
+        // a parameter after this call's </function> belongs to another call
+        if (std.mem.indexOf(u8, rest, "</function>")) |fe| if (fe < ppos) break;
         const p = rest[ppos + "<parameter=".len ..];
         const pgt = std.mem.indexOfScalar(u8, p, '>') orelse {
             fault = .{ .kind = .unparseable, .detail = "unterminated <parameter=" };
@@ -334,4 +338,21 @@ test "check: dropped parameter and garbage count as unparseable, a clean call do
     defer c.call.deinit(alloc);
     try std.testing.expectEqual(@as(usize, @intCast(c0 + 2)), @as(usize, @intCast(@import("tool_fail.zig").counts()[0])));
     try std.testing.expect(c.fault == null);
+}
+
+test "a missing '>' after the name, a '<function=' inside JSON, parameters after </function>" {
+    const alloc = std.testing.allocator;
+    const a = try check(alloc, "<function=read_file\n<parameter=path>\n/x\n</parameter>\n</function>", null);
+    defer a.call.deinit(alloc);
+    try std.testing.expectEqualStrings("read_file", a.call.name);
+    try std.testing.expect(a.fault != null);
+    try std.testing.expectEqualStrings("{\"path\": \"/x\"}", a.call.arguments);
+    const j = try parse(alloc, "{\"name\":\"write_file\",\"arguments\":{\"path\":\"d.md\",\"content\":\"use <function=NAME> syntax\"}}", null);
+    defer j.deinit(alloc);
+    try std.testing.expectEqualStrings("write_file", j.name);
+    try std.testing.expect(std.mem.indexOf(u8, j.arguments, "d.md") != null);
+    const two = try parse(alloc, "<function=read_file>\n<parameter=path>\na\n</parameter>\n</function><function=write_file>\n<parameter=content>\nx\n</parameter>\n</function>", null);
+    defer two.deinit(alloc);
+    try std.testing.expectEqualStrings("read_file", two.name);
+    try std.testing.expectEqualStrings("{\"path\": \"a\"}", two.arguments);
 }
