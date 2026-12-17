@@ -16,6 +16,8 @@ const Ticket = lane.Ticket;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Gpu = engine.Gpu;
 const spec_sel = @import("../engine/spec_sel.zig");
+const replay = @import("replay.zig");
+const builtin = @import("builtin");
 
 /// A request's decode buffers and drafting state.
 pub const Round = struct {
@@ -93,7 +95,7 @@ pub const Round = struct {
 pub fn tick(s: *Scheduler) void {
     var all: [64]*Ticket = undefined;
     var n: usize = 0;
-    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended and !t.mem_paused) {
+    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended and !t.mem_paused and t.replay.len == 0) {
         all[n] = t;
         n += 1;
     };
@@ -134,8 +136,7 @@ pub fn tick(s: *Scheduler) void {
 /// (Qwen4-35B-A3B: 30 GDN layers, ~60 MiB, ~120 MiB moved a token). On Strix Halo that
 /// cost a quarter to a third of decode (serve, MTP 3, 2026-12-12: greedy code 86 -> 108
 /// tok/s, sampled prose 57 -> 75, 32K sampled prose 52 -> 71), so it is off by default:
-/// a GPU failure then fails that round's requests, the device path still retires and the
-/// host serves the next ones.
+/// a failed round then rebuilds each stream from its history (replay.zig).
 fn roundSnaps() bool {
     const S = struct {
         var v: ?bool = null;
@@ -144,23 +145,70 @@ fn roundSnaps() bool {
     return S.v.?;
 }
 
-/// A GPU step/round failed mid-pass: with roundSnaps, rewind each stream to its round-start
-/// snapshot and redo the round on the host, so the client never sees the failure (the
-/// snapshot must exist before the round: saveHost; drafts are dropped, pending token only).
-/// Without one (roundSnaps off, the default) the stream's state is lost: the request fails
-/// with `fault`.
+/// Tests: after `skip` more rounds, the next `n` rounds fail with `err` once they ran
+/// (their states half advanced, as a pass that died late).
+pub var test_fault: struct { skip: u32 = 0, n: u32 = 0, err: anyerror = error.GpuOom } = .{};
+
+fn injected() ?anyerror {
+    if (!builtin.is_test or test_fault.n == 0) return null;
+    if (test_fault.skip > 0) {
+        test_fault.skip -= 1;
+        return null;
+    }
+    test_fault.n -= 1;
+    // a dead device (not OOM) latches only its own Gpu, as an injected sync fault does
+    if (test_fault.err != error.GpuOom) _ = @import("../gpu/hal.zig").injected_pending.fetchAdd(1, .acq_rel);
+    return test_fault.err;
+}
+
+/// A device round of `rows` rows failed mid-pass: the device first (replay.deviceHit), then
+/// each stream of the round. A dead device takes every VRAM-held recurrent state with it:
+/// streams outside the round land theirs first, and are rebuilt too when that fails.
+fn deviceFault(s: *Scheduler, ts: []const *Ticket, e: anyerror, rows: usize) void {
+    var lost: [64]*Ticket = undefined;
+    var nl: usize = 0;
+    if (s.bd) |*b| if (e == error.GpuOom) {
+        for (ts) |t| if (b.find(&s.sessionOf(t.slot).st)) |slot| if (slot.ad) |a| a.dropMirror();
+    } else for (s.active.items) |o| {
+        if (nl == lost.len or o.replay.len > 0 or !o.ended or o.parkedGrow()) continue;
+        if (std.mem.indexOfScalar(*Ticket, ts, o) != null) continue;
+        const st = &s.sessionOf(o.slot).st;
+        if (!b.slotted(st)) continue;
+        b.landGdn(st) catch {
+            lost[nl] = o;
+            nl += 1;
+        };
+    };
+    replay.deviceHit(s, e, rows);
+    recoverRound(s, ts, e);
+    for (lost[0..nl]) |o| replay.begin(s, o, e);
+}
+
+/// finish after a device round: a failure in its cut-back (keep) is the device's; a stream
+/// whose round another's fault voided (replay) waits for its history to be rebuilt.
+fn finishDev(s: *Scheduler, t: *Ticket) void {
+    if (t.replay.len > 0) return;
+    finish(s, t) catch |e| {
+        if (gpuFault(e)) return deviceFault(s, &.{t}, e, t.rd.?.len);
+        s.fail(t, e);
+    };
+}
+
+/// A round failed mid-pass. With roundSnaps and a snapshot of this round, rewind each stream
+/// there and redo the round on the host (the device is retired then: drafts are dropped,
+/// pending token only). Otherwise the state is inconsistent: it is forgotten and rebuilt
+/// from the history, the request going on where it was (replay.zig; the same after an OOM,
+/// which leaves the device up).
 fn recoverRound(s: *Scheduler, ts: []const *Ticket, fault: anyerror) void {
     for (ts) |t| {
         const r = t.rd.?;
         const ss = s.sessionOf(t.slot);
         const st = &ss.st;
         st.gdn_round = null; // the chain was for the device round; the host replay is plain
-        if (r.snap != null and r.snap_live) {
+        if (r.snap != null and r.snap_live and fault != error.GpuOom and s.bd == null) {
             r.snap.?.restore(st) catch ss.forget();
         } else {
-            // no snapshot of this round: the state is inconsistent, forget it and fail
-            ss.forget();
-            s.fail(t, fault);
+            replay.begin(s, t, fault);
             continue;
         }
         undraft(s, r);
@@ -175,9 +223,9 @@ fn recoverRound(s: *Scheduler, ts: []const *Ticket, fault: anyerror) void {
     }
 }
 
-/// Whether e is a GPU execution failure worth a host retry (OOM is planned away;
-/// a transfer/sync/launch/graph failure means the device path is broken).
-fn gpuFault(e: anyerror) bool {
+/// Whether e is a GPU execution failure worth a retry: OOM leaves the device up, any other
+/// means the device path is broken (replay.deviceHit).
+pub fn gpuFault(e: anyerror) bool {
     return e == error.GpuSyncFailed or e == error.GpuTransferFailed or
         e == error.GpuLaunchFailed or e == error.GpuGraphFailed or
         e == error.GpuEventFailed or e == error.GpuDead or e == error.GpuOom;
@@ -343,7 +391,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             t.rd.?.o = o;
             t.rd.?.batched = true;
             o += t.rd.?.len;
-            // a round-start snapshot: the host retry rewinds here if the GPU fails mid-pass
+            // a round-start snapshot (ZINC_ROUND_SNAP=1 only): the host retry rewinds here if the GPU fails mid-pass
             if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         }
         // plan before allocating: the round's new buffers count against free VRAM.
@@ -356,44 +404,49 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             b.reclaim(need);
             for (group[0..k]) |t| if (b.find(&s.sessionOf(t.slot).st)) |slot| if (slot.ad) |a| a.dropMirror();
         }
-        b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null) catch |e| {
+        const ran = b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null);
+        if (ran) |_| {
+            if (injected()) |e| {
+                deviceFault(s, group[0..k], e, o);
+                break :batched;
+            }
+        } else |e| {
             if (gpuFault(e)) {
-                b.d.gpu.fail(e);
-                b.retireAll();
-                s.bd = null;
-                s.retireDevices();
-                recoverRound(s, group[0..k], e);
+                deviceFault(s, group[0..k], e, o);
             } else {
                 for (group[0..k]) |t| s.fail(t, e);
             }
             break :batched;
-        };
+        }
         for (group[0..k]) |t| {
             const r = t.rd.?;
             r.lg = s.logits[r.o * V ..][0 .. r.len * V];
             r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
         }
-        for (group[0..k]) |t| finish(s, t) catch |e| s.fail(t, e);
+        for (group[0..k]) |t| finishDev(s, t);
         s.max_batch = @max(s.max_batch, k);
     }
-    for (rest[0..nr]) |t| {
+    for (rest[0..nr], 0..) |t, i| {
+        if (s.bd == null) return hostOr(s, rest[i..nr]); // the device went down above
         t.rd.?.batched = false;
         t.rd.?.dev = true;
         t.rd.?.t0 = Gpu.now();
         if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
-        solo(s, b, t) catch |e| {
+        const ran = solo(s, b, t);
+        if (ran) |_| {
+            if (injected()) |e| {
+                deviceFault(s, &.{t}, e, t.rd.?.len);
+                continue;
+            }
+        } else |e| {
             if (gpuFault(e)) {
-                b.d.gpu.fail(e);
-                b.retireAll();
-                s.bd = null;
-                s.retireDevices();
-                recoverRound(s, &.{t}, e);
+                deviceFault(s, &.{t}, e, t.rd.?.len);
             } else {
                 s.fail(t, e);
             }
             continue;
-        };
-        finish(s, t) catch |e| s.fail(t, e);
+        }
+        finishDev(s, t);
     }
 }
 
@@ -419,6 +472,7 @@ fn onHost(s: *Scheduler, ts: []*Ticket) void {
     if (ts.len == 1) {
         ts[0].rd.?.t0 = Gpu.now();
         hostRound(s, ts[0]) catch |e| return s.fail(ts[0], e);
+        if (injected()) |e| return recoverRound(s, ts, e);
         return finish(s, ts[0]) catch |e| s.fail(ts[0], e);
     }
     var items: [64]batch.Item = undefined;
@@ -441,6 +495,7 @@ fn onHost(s: *Scheduler, ts: []*Ticket) void {
         return;
     };
     for (items[0..ts.len]) |it| it.st.gdn_round = null; // a replay in finish runs plainly
+    if (injected()) |e| return recoverRound(s, ts, e);
     for (ts) |t| {
         const r = t.rd.?;
         r.lg = s.logits[r.o * V ..][0 .. r.len * V];
@@ -601,6 +656,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             if (s.bd) |*b| {
                 if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
             } else if (consumed < r.len) {
+                if (!r.snap_live) return replay.begin(s, t, error.GpuDead); // no cut back to restore
                 try r.snap.?.restore(st);
                 try m.decodeBatch(st, path[0..consumed], null);
             }

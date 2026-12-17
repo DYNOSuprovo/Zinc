@@ -18,6 +18,7 @@ const lane = @import("lane.zig");
 const Snapshot = @import("../engine/snapshot.zig").Snapshot;
 const Saver = @import("../engine/disk_saver.zig").Saver;
 const decode = @import("decode.zig");
+const replay = @import("replay.zig");
 const Drafts = @import("drafts.zig").Drafts;
 const kv_share = @import("kv_share.zig");
 const Ticket = lane.Ticket;
@@ -93,6 +94,7 @@ pub const Scheduler = struct {
     mem_pauses: u64 = 0, // replies paused for a window younger requests held
     mem_cuts: u64 = 0, // replies cut beside requests in flight (for now: they may recover)
     mem_overruns: u64 = 0, // oldest-paused windows granted past the share (e-pause-2)
+    replays: u64 = 0, // replies rebuilt from their history after a failed GPU round (replay.zig)
     reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
     kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
     // serve's system prompt prefix (warm): pending (under `lock`), then the last result
@@ -350,7 +352,7 @@ pub const Scheduler = struct {
         for (s.active.items) |t| {
             if (t.parkedGrow()) continue; // slot released for the tool run (item 6)
             if (!t.spec) real += 1;
-            if (t.fed < t.prompt.len or (t.grow_mode and t.growPending()) or (t.exact and !t.ended)) {
+            if (t.replay.len > 0 or t.fed < t.prompt.len or (t.grow_mode and t.growPending()) or (t.exact and !t.ended)) {
                 // an exact retry has fed == prompt.len but still needs its first
                 // chunk (the head over the restored state) before it can decode
                 if (pre == null) pre = t;
@@ -718,6 +720,7 @@ pub const Scheduler = struct {
     /// Prefill t's next slice: opts.chunk tokens beside decoding streams, else a few of
     /// prefill's own chunks (pings and cancel checks after each).
     fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
+        if (t.replay.len > 0) return replay.chunk(s, t, alone);
         const ss = s.sessionOf(t.slot);
         // streaming prefill: take whatever grew, under the ticket's lock
         var grow_done = false;
@@ -1279,6 +1282,7 @@ pub const Scheduler = struct {
         if (s.bd) |*b| b.detach(&ss.st) catch {
             ss.forget();
         };
+        if (t.replay.len > 0) ss.forget(); // cut mid-replay: the state is not its history's
         // a prompt cut short keeps the chunks done, so a retry resumes; images not reached
         // go in again with it (as Session)
         if (!t.ended) {
@@ -1360,6 +1364,8 @@ pub const Scheduler = struct {
             break;
         };
         _ = s.marks.remove(t);
+        if (t.replay.len > 0) s.gpa.free(t.replay);
+        t.replay = &.{};
         if (t.rd) |r| r.deinit(s.gpa);
         t.rd = null;
         t.watch.deinit(s.gpa);
@@ -1388,6 +1394,8 @@ pub const Scheduler = struct {
             break;
         };
         _ = s.marks.remove(t);
+        if (t.replay.len > 0) s.gpa.free(t.replay);
+        t.replay = &.{};
         if (t.rd) |r| r.deinit(s.gpa);
         t.rd = null;
         t.watch.deinit(s.gpa);
@@ -1422,7 +1430,7 @@ pub const Scheduler = struct {
         defer alloc.free(pc);
         const w = s.lastWarm();
         const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
-        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"overruns\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.mem_overruns, s.reclaimed, pc });
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d},\"gpu_replays\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"overruns\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, s.replays, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.mem_overruns, s.reclaimed, pc });
     }
 };
 
@@ -1442,4 +1450,5 @@ test {
     _ = @import("gen_limit_test.zig");
     _ = @import("kv_budget_sched_test.zig");
     _ = @import("kv_share.zig");
+    _ = @import("replay_test.zig");
 }

@@ -189,7 +189,8 @@ pub const BatchDev = struct {
 
     /// The GPU failed: free every slot's device state without touching the dead
     /// context, clear the round buffers, and mark all streams host-resident.
-    /// States rewind from their snapshots (their VRAM GDN copies are gone with it).
+    /// Their VRAM GDN copies are gone with it: the caller rewinds each state from a round
+    /// snapshot (ZINC_ROUND_SNAP=1) or rebuilds it from its history (server/replay.zig).
     pub fn retireAll(b: *BatchDev) void {
         b.d.retire();
         for (b.slots.items) |s| {
@@ -337,6 +338,18 @@ pub const BatchDev = struct {
             },
         }
         s.where = .host;
+    }
+
+    /// st's slot is given up without reading it back: a round failed mid-pass and its
+    /// state is half advanced. The caller rebuilds the host state (server/replay.zig).
+    pub fn drop(b: *BatchDev, st: *State) void {
+        if (b.resident == st) b.resident = null;
+        const s = b.find(st) orelse return;
+        if (s.ad) |a| a.dropMirror();
+        s.st = null;
+        s.where = .host;
+        s.len = 0;
+        s.ga = null;
     }
 
     /// Dev's GDN buffers free for another user (prefill, a batch): the resident stream

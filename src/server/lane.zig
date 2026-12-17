@@ -66,6 +66,9 @@ pub const Ticket = struct {
     grant: usize = 0, // the admitted budget: set before `admitted`, read by run()
     next: u32 = 0, // the pending token (handed over, not yet fed)
     rd: ?*@import("decode.zig").Round = null, // its decode buffers
+    replay: []u32 = &.{}, // a failed GPU round: the history being re-prefilled (replay.zig, the scheduler's gpa)
+    replay_fed: usize = 0,
+    replays: u8 = 0, // replays so far
     t0: u64 = 0,
     // streaming prefill (tools/loop.zig): the prompt grows while it prefills; the
     // connection thread appends token chunks to `grow` (under lock) and sets

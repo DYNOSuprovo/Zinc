@@ -779,7 +779,7 @@ fn check(on_gpu: bool) !void {
 }
 
 /// One client through the scheduler gets its reply alone.
-fn expectAlone(s: *Scheduler, rig: *Rig, c: Client) !void {
+pub fn expectAlone(s: *Scheduler, rig: *Rig, c: Client) !void {
     var one = [_]Client{c};
     defer one[0].got.deinit(testing.allocator);
     try runAll(s, &rig.model, &one);

@@ -1786,6 +1786,15 @@ const ChatFailure = struct {
                 init(api, "529 Overloaded", "", "overloaded_error", "the model's memory is held by other requests; retry in a moment")
             else
                 init(api, "503 Service Unavailable", "overloaded", "", "the model's memory is held by other requests; retry in a moment"),
+            // a GPU round failed and the reply could not be resumed (server/replay.zig): retryable
+            error.GpuOom => if (api == .anthropic)
+                init(api, "529 Overloaded", "", "overloaded_error", "the GPU ran out of memory mid-reply (another program may be using it) and the reply could not be resumed; retry in a moment")
+            else
+                init(api, "503 Service Unavailable", "gpu_out_of_memory", "", "the GPU ran out of memory mid-reply (another program may be using it) and the reply could not be resumed; retry in a moment"),
+            error.GpuSyncFailed, error.GpuTransferFailed, error.GpuLaunchFailed, error.GpuGraphFailed, error.GpuEventFailed, error.GpuDead => if (api == .anthropic)
+                init(api, "529 Overloaded", "", "overloaded_error", "the GPU failed mid-reply and the reply could not be resumed; the server now runs on the CPU: retry")
+            else
+                init(api, "503 Service Unavailable", "gpu_failed", "", "the GPU failed mid-reply and the reply could not be resumed; the server now runs on the CPU: retry"),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix"),
         };
     }
@@ -1805,7 +1814,7 @@ pub fn reportChatFailureMode(fd: libc.fd_t, api: chat.Api, err: anyerror, stream
 
     const failure = ChatFailure.fromErrorMode(api, err, fit, mode);
     if (!streaming) {
-        if (err == error.MemoryBusy) return sendHttpWith(fd, failure.status, "application/json", "Retry-After: 10\r\n", failure.body);
+        if (err == error.MemoryBusy or std.mem.startsWith(u8, @errorName(err), "Gpu")) return sendHttpWith(fd, failure.status, "application/json", "Retry-After: 10\r\n", failure.body);
         sendHttp(fd, failure.status, "application/json", failure.body);
         return;
     }
