@@ -137,7 +137,7 @@ pub const Drafter = struct {
         self.subset = try a.dupe(u32, subset);
         self.hidden = try a.alloc(f32, dims.w);
         self.mark_hidden = try a.alloc(f32, dims.w);
-        self.buf = try a.alloc(f32, 5 * dims.d + @max(dims.w, dims.d) + 2 * dims.h + self.subset.len);
+        self.buf = try a.alloc(f32, 6 * dims.d + @max(dims.w, dims.d) + 2 * dims.h + self.subset.len); // (mid after the logits: it must not sit inside tmp, the We input)
         return self;
     }
 
@@ -205,18 +205,18 @@ pub const Drafter = struct {
         const t = @max(w, d);
         const o1 = 2 * d;
         const o2 = o1 + d;
-        const o3 = o2 + d;
-        const o4 = o3 + d;
+        const o4 = o2 + 2 * d;
         const o5 = o4 + t;
         const o6 = o5 + h;
         const o7 = o6 + h;
+        const o8 = o7 + self.subset.len;
         const b = self.buf;
         return .{
             .y0 = b[0..d],
             .y1 = b[d..][0..d],
             .acc = b[o1..][0..d],
             .tmp = b[o2..][0..t],
-            .mid = b[o3..][0..d],
+            .mid = b[o8..][0..d],
             .embrow = b[o5..][0..h],
             .outh = b[o6..][0..h],
             .logits = b[o7..][0..self.subset.len],
@@ -626,6 +626,40 @@ test "drafter: a step matches a scalar reference over the dequantized weights" {
     const flat = try a.alloc(f32, subset.len);
     @memset(flat, 0);
     try testing.expectApproxEqAbs(@as(f32, 1.0 / @as(f32, @floatFromInt(subset.len))), topProb(flat, 0), 1e-6);
+}
+
+test "drafter: a step is the same with the pool and without (h above d: We reads what mid would overwrite)" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tgt = try tinyTarget();
+    defer tgt.model.deinit();
+    defer tgt.ckpt.deinit();
+    const c = tgt.model.cfg;
+    const dims: Dims = .{ .w = c.hidden_size * c.hc_count, .h = c.hidden_size, .d = 32, .layers = 2, .vocab = c.vocab_size, .subset_n = 64, .own_head = false, .eps = c.rms_norm_eps };
+    try testing.expect(dims.h > dims.d);
+    var subset: [64]u32 = undefined;
+    for (&subset, 0..) |*v, i| v.* = @intCast(5 * i);
+    const tw = try toyWeights(a, dims, 39);
+    var one = try Drafter.initF32(gpa, dims, tw.norms, tw.wh, tw.we, tw.w1, tw.w2, tw.wo, null, &subset, tgt.model.embed, tgt.model.lm_head);
+    defer one.deinit();
+    var many = try Drafter.initF32(gpa, dims, tw.norms, tw.wh, tw.we, tw.w1, tw.w2, tw.wo, null, &subset, tgt.model.embed, tgt.model.lm_head);
+    defer many.deinit();
+    const pool = try engine.Pool.create(gpa, testing.io, 3);
+    defer pool.destroy();
+    many.pool = pool;
+    var prng = std.Random.DefaultPrng.init(7);
+    const hidden = try a.alloc(f32, dims.w);
+    for (hidden) |*v| v.* = prng.random().floatNorm(f32);
+    const y1 = try a.alloc(f32, dims.d);
+    const y2 = try a.alloc(f32, dims.d);
+    var ix1: usize = 0;
+    var ix2: usize = 0;
+    _ = one.step(hidden, false, 17, y1, &ix1);
+    _ = many.step(hidden, false, 17, y2, &ix2);
+    try testing.expectEqualSlices(f32, y1, y2);
+    try testing.expectEqual(ix1, ix2);
 }
 
 test "drafter: a Session with the toy drafter keeps plain greedy output (lossless)" {
