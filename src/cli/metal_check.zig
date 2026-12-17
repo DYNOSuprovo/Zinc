@@ -36,9 +36,14 @@ pub const Ctx = struct {
         try B.launch(f, grid, block, smem, null, &ptrs);
         try B.syncStream(null);
     }
+    /// Fill an output buffer with NaN bytes before a kernel runs: one that writes nothing must not pass on the last result.
+    pub fn poison(c: *Ctx, d: hal.DevPtr, bytes: usize) !void {
+        const v = try c.a.alloc(u8, bytes);
+        @memset(v, 0xFF);
+        try B.upload(d, v, null);
+    }
     pub fn report(c: *Ctx, name: []const u8, want: []const f32, got: []const f32, tol: f32) !void {
-        var worst: f32 = 0;
-        for (want, got) |w, g| worst = @max(worst, @abs(w - g) / (1 + @abs(w)));
+        const worst = worstError(want, got);
         const ok = worst <= tol and !std.math.isNan(worst);
         if (!ok) c.fails += 1;
         try c.out.print("{s} {s: <22} worst relative error {e:.2}\n", .{ if (ok) "PASS" else "FAIL", name, worst });
@@ -50,6 +55,22 @@ pub const Ctx = struct {
         return v;
     }
 };
+
+/// The largest relative error; NaN when any element is NaN (@max would drop it).
+pub fn worstError(want: []const f32, got: []const f32) f32 {
+    var worst: f32 = 0;
+    for (want, got) |w, g| {
+        const e = @abs(w - g) / (1 + @abs(w));
+        if (std.math.isNan(e)) return e;
+        worst = @max(worst, e);
+    }
+    return worst;
+}
+
+test "a NaN element fails the check" {
+    try std.testing.expect(std.math.isNan(worstError(&.{ 1, 2, 3 }, &.{ 1, std.math.nan(f32), 3 })));
+    try std.testing.expectEqual(@as(f32, 0), worstError(&.{ 1, 2 }, &.{ 1, 2 }));
+}
 
 /// `zn metal-check [--bench]`: --bench times the expert phase on the GPU and the CPU (metal_bench.zig).
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
@@ -118,10 +139,13 @@ fn matvecs(c: *Ctx) !void {
     const encs = .{ .{ "bf16", std.mem.sliceAsBytes(wb) }, .{ "f16", std.mem.sliceAsBytes(wh) }, .{ "f32", std.mem.sliceAsBytes(wf) } };
     inline for (encs) |e| {
         const dw = try up(u8, e[1]);
+        try c.poison(dy, N * R * 4);
         try c.run("mv_warp_" ++ e[0], .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
         try c.report("mv_warp_" ++ e[0], want[0..R], try c.down(f32, dy, R), 1e-4);
+        try c.poison(dy, N * R * 4);
         try c.run("mv_block_" ++ e[0], .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
         try c.report("mv_block_" ++ e[0], want[0..R], try c.down(f32, dy, R), 1e-4);
+        try c.poison(dy, N * R * 4);
         try c.run("mm_" ++ e[0], .{ (R * 32 + 255) / 256, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, N) });
         try c.report("mm_" ++ e[0], want, try c.down(f32, dy, N * R), 1e-4);
     }
@@ -153,12 +177,16 @@ fn q8s(c: *Ctx) !void {
     const dw = try up(u8, w);
     const dx = try up(f32, x);
     const dy = try B.alloc(R * 4);
+    try c.poison(dy, R * 4);
     try c.run("mv_warp_q8", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
     try c.report("mv_warp_q8", want, try c.down(f32, dy, R), 1e-4);
+    try c.poison(dy, R * 4);
     try c.run("mv_block_q8", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C) });
     try c.report("mv_block_q8", want, try c.down(f32, dy, R), 1e-4);
+    try c.poison(dy, R * 4);
     try c.run("mv_warp_q8g", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, 6) });
     try c.report("mv_warp_q8g", want, try c.down(f32, dy, R), 1e-4);
+    try c.poison(dy, R * 4);
     try c.run("mv_block_q8g", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dx, dy, @as(u32, R), @as(u32, C), @as(u32, 6) });
     try c.report("mv_block_q8g", want, try c.down(f32, dy, R), 1e-4);
     // 10 tokens, two tiles of 8
@@ -172,8 +200,10 @@ fn q8s(c: *Ctx) !void {
     };
     const dxn = try up(f32, xn);
     const dyn = try B.alloc(N * R * 4);
+    try c.poison(dyn, N * R * 4);
     try c.run("mm_q8", .{ (R * 32 + 255) / 256, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dxn, dyn, @as(u32, R), @as(u32, C), @as(u32, N) });
     try c.report("mm_q8", wn, try c.down(f32, dyn, N * R), 1e-4);
+    try c.poison(dyn, N * R * 4);
     try c.run("mm_q8g", .{ (R * 32 + 255) / 256, (N + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dxn, dyn, @as(u32, R), @as(u32, C), @as(u32, N), @as(u32, 6) });
     try c.report("mm_q8g", wn, try c.down(f32, dyn, N * R), 1e-4);
     // int8 activations: quantize on the GPU, then int8 x int8

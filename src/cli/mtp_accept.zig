@@ -129,7 +129,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var pr: [max_depth]f64 = undefined;
     for (0..depth) |k| pr[k] = @as(f64, @floatFromInt(hits[k])) / @as(f64, @floatFromInt(@max(1, trials[k])));
     try out.print("zn mtp-accept: {d} positions, draft vocabulary {d}\n", .{ toks.len - 2, if (mtp.vocab) |v| v.len else V });
-    for (0..depth) |k| try out.print("draft {d}: {d:.2}% accepted given drafts 1..{d} were ({d}/{d}); tokens a round at depth {d}: {d:.3}\n", .{ k + 1, 100 * pr[k], k, hits[k], trials[k], k + 1, cost.chainTokens(pr[0..depth], k + 1) });
+    for (0..depth) |k| {
+        if (trials[k] == 0) try out.print("draft {d}: n/a (no position had drafts 1..{d} accepted); tokens a round at depth {d}: {d:.3}\n", .{ k + 1, k, k + 1, cost.chainTokens(pr[0..depth], k + 1) }) else try out.print("draft {d}: {d:.2}% accepted given drafts 1..{d} were ({d}/{d}); tokens a round at depth {d}: {d:.3}\n", .{ k + 1, 100 * pr[k], k, hits[k], trials[k], k + 1, cost.chainTokens(pr[0..depth], k + 1) });
+    }
     try out.print("first draft = the main model's argmax: {d:.2}%\n", .{100 * @as(f64, @floatFromInt(first_top)) / @as(f64, @floatFromInt(toks.len - 2))});
     try out.print("head: {d:.2} ms a draft (with the cut backs), {d} drafts{s}\n", .{ ms / @as(f64, @floatFromInt(@max(1, drafts))), drafts, if (h.dev != null) ", its own device step" else ", on the host" });
     try mtp.report(out, 0);
