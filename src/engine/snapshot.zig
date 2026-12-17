@@ -105,6 +105,26 @@ pub const Snapshot = struct {
         };
     }
 
+    /// The GDN states (2 MB a layer, ~60 MB in all) to the snapshot or back, a layer a pool task:
+    /// saved before every reply and every 1024 prefilled tokens.
+    const GdnCopy = struct {
+        snap: []LayerSnap,
+        live: @FieldType(State, "layers"),
+        back: bool,
+
+        fn run(snap: []LayerSnap, st: *State, back: bool) void {
+            var j: GdnCopy = .{ .snap = snap, .live = st.layers, .back = back };
+            if (st.pool) |pl| pl.run(snap.len, &j, layer) else for (0..snap.len) |li| layer(&j, li);
+        }
+
+        fn layer(p: *anyopaque, li: usize) void {
+            const j: *GdnCopy = @ptrCast(@alignCast(p));
+            const g = &(j.live[li].gdn orelse return);
+            const l = &j.snap[li];
+            for ([_][]f32{ g.s, g.hist }, [_][]f32{ l.gdn_s, l.gdn_hist }) |a, b| if (j.back) @memcpy(a, b) else @memcpy(b, a);
+        }
+    };
+
     pub fn save(self: *Snapshot, st: *State) !void {
         // a GPU PLE step may hold this state's rings in VRAM (devstep.zig)
         if (st.dev orelse st.trunk) |d| try d.plePull(st);
@@ -119,11 +139,8 @@ pub const Snapshot = struct {
         self.kv_f32 = st.kv_f32;
         if (self.x.len == st.x.len) @memcpy(self.x, st.x);
         if (self.streams.len == st.streams.len) @memcpy(self.streams, st.streams);
+        if (self.gdn) GdnCopy.run(self.layers, st, false);
         for (self.layers, st.layers) |*l, *ls| {
-            if (ls.gdn) |g| if (self.gdn) {
-                @memcpy(l.gdn_s, g.s);
-                @memcpy(l.gdn_hist, g.hist);
-            };
             if (ls.attn) |*as| {
                 for (&l.kv.?, as.tables()) |*r, src| r.assign(src);
                 @memcpy(l.tail, as.tail);
@@ -182,11 +199,8 @@ pub const Snapshot = struct {
         if (self.x.len == st.x.len) @memcpy(st.x, self.x);
         if (self.streams.len == st.streams.len) @memcpy(st.streams, self.streams);
         st.truncateSpans(self.spans_len);
+        if (self.gdn) GdnCopy.run(@constCast(self.layers), st, true);
         for (self.layers, st.layers) |*l, *ls| {
-            if (ls.gdn) |*g| if (self.gdn) {
-                @memcpy(g.s, l.gdn_s);
-                @memcpy(g.hist, l.gdn_hist);
-            };
             if (ls.attn) |*as| {
                 for (&l.kv.?, as.tables()) |*r, dst| dst.assign(r);
                 @memcpy(as.tail, l.tail);
