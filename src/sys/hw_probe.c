@@ -141,7 +141,8 @@ void zinc_probe_storage(ZincStorageProbe *out, bool run_bench) {
     if (posix_memalign(&buf, 4096, blk) != 0 || !buf) return;
     memset(buf, 0xA5, blk);
 
-    int wfd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    unlink(path); /* never write through a link left in the cwd */
+    int wfd = open(path, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0600);
     if (wfd < 0) { free(buf); return; }
     for (size_t off = 0; off < total; off += blk) {
         if (write(wfd, buf, blk) != (ssize_t)blk) { close(wfd); unlink(path); free(buf); return; }
@@ -187,11 +188,14 @@ typedef struct {
     size_t s, e;
     int cpu, iters;
     pthread_barrier_t *bar;
+    volatile int *go; /* 1 = all workers exist, -1 = a spawn failed: return */
     double triad_sec, read_sec, sink;
 } DdrWorker;
 
 static void *ddr_worker(void *arg) {
     DdrWorker *w = arg;
+    while (__atomic_load_n(w->go, __ATOMIC_ACQUIRE) == 0) sched_yield();
+    if (*w->go < 0) return nullptr;
     zinc_pin_thread_cpu(w->cpu);
     for (size_t i = w->s; i < w->e; i++) w->a[i] = 0.0;
     pthread_barrier_wait(w->bar);
@@ -325,13 +329,18 @@ void zinc_bench_ddr(uint32_t nt, const int *cpu_ids, double *out_triad, double *
     pthread_barrier_init(&bar, nullptr, nt);
 
     size_t chunk = ((n / nt) / 32) * 32;
+    volatile int go = 0;
+    uint32_t started = 0;
     for (uint32_t t = 0; t < nt; t++) {
-        ws[t] = (DdrWorker){ a, b, c, t * chunk, (t == nt - 1) ? n : (t + 1) * chunk, cpu_ids ? cpu_ids[t] : (int)t, iters, &bar, 0, 0, 0 };
-        pthread_create(&tids[t], nullptr, ddr_worker, &ws[t]);
+        ws[t] = (DdrWorker){ a, b, c, t * chunk, (t == nt - 1) ? n : (t + 1) * chunk, cpu_ids ? cpu_ids[t] : (int)t, iters, &bar, &go, 0, 0, 0 };
+        if (pthread_create(&tids[t], nullptr, ddr_worker, &ws[t]) != 0) break;
+        started++;
     }
+    /* a missing worker would leave the others waiting on the barrier: release them to quit */
+    __atomic_store_n(&go, started == nt ? 1 : -1, __ATOMIC_RELEASE);
     double mt = 0, mr = 0;
     volatile double sink = 0;
-    for (uint32_t t = 0; t < nt; t++) {
+    for (uint32_t t = 0; t < started; t++) {
         pthread_join(tids[t], nullptr);
         if (ws[t].triad_sec > mt) mt = ws[t].triad_sec;
         if (ws[t].read_sec  > mr) mr = ws[t].read_sec;

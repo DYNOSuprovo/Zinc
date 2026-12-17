@@ -130,28 +130,31 @@ pub fn probe(f: File, span: u64, n: usize, depth: usize) !Probe {
     const lat = try std.heap.page_allocator.alloc(u64, n);
     defer std.heap.page_allocator.free(lat);
     const W = struct {
-        fn run(file: File, np: u64, out: []u64, seed: u64) void {
+        fn run(file: File, np: u64, out: []u64, seed: u64, bad: *std.atomic.Value(u32)) void {
             var buf: [page]u8 align(page) = undefined;
             var rng = std.Random.DefaultPrng.init(seed);
             for (out) |*l| {
                 const t0 = os.monoNs();
-                _ = file.readPages(rng.random().uintLessThan(u64, np) * page, &buf) catch 0;
+                const got = file.readPages(rng.random().uintLessThan(u64, np) * page, &buf) catch 0;
+                if (got != page) _ = bad.fetchAdd(1, .monotonic);
                 l.* = os.monoNs() - t0;
             }
         }
     };
+    var bad: std.atomic.Value(u32) = .init(0); // reads that failed or came back short
     const d = @max(1, @min(depth, 32, n));
     var ts: [32]?std.Thread = @splat(null);
     const t0 = os.monoNs();
     for (0..d) |i| {
         const part = lat[i * n / d .. (i + 1) * n / d];
-        ts[i] = std.Thread.spawn(.{}, W.run, .{ f, pages, part, 0x5eed + i }) catch blk: {
-            W.run(f, pages, part, 0x5eed + i);
+        ts[i] = std.Thread.spawn(.{}, W.run, .{ f, pages, part, 0x5eed + i, &bad }) catch blk: {
+            W.run(f, pages, part, 0x5eed + i, &bad);
             break :blk null;
         };
     }
     for (ts[0..d]) |t| if (t) |th| th.join();
     const secs = @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e9;
+    if (bad.load(.monotonic) != 0) return error.Read; // not a fast read
     std.mem.sort(u64, lat, {}, std.sort.asc(u64));
     return .{
         .mb_s = @as(f64, @floatFromInt(n * page)) / 1e6 / @max(secs, 1e-9),
@@ -247,6 +250,7 @@ test "direct reads match the bytes; rows across a page boundary; probe and keep-
     try t.expect(!f.readAt(8 * page - 10, &row, &tmp)); // past the end
     const p = try probe(f, f.size, 64, 4);
     try t.expect(p.mb_s > 0 and p.p99_us >= p.p50_us);
+    try t.expectError(error.Read, probe(f, 64 * f.size, 64, 2)); // pages past the end read short
     var k: KeepAlive = .{ .f = f, .period_ms = 2, .linger_ms = 40 };
     k.touch();
     k.start();
