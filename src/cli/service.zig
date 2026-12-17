@@ -82,7 +82,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         try out.flush();
         return bad;
     }
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = config.homeDir();
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = libc.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
@@ -97,20 +97,16 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
             continue;
         }
         if (i + 1 >= args.len) {
-            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
-            return bad;
+            return try @import("cli_io.zig").badFlag(out, "service", f, usage);
         }
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch {
-            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
-            return bad;
+            return try @import("cli_io.zig").badFlag(out, "service", f, usage);
         } else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch {
-            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
-            return bad;
+            return try @import("cli_io.zig").badFlag(out, "service", f, usage);
         } else {
-            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
-            return bad;
+            return try @import("cli_io.zig").badFlag(out, "service", f, usage);
         }
     }
     const cfg_home = if (libc.getenv("XDG_CONFIG_HOME")) |x| std.mem.span(x) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
@@ -127,7 +123,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         try out.print("zn service: wrote {s}\n", .{path});
         try out.flush();
         if (!systemctl(io, a, &.{"daemon-reload"})) try out.writeAll("zn service: systemctl --user daemon-reload failed (is a user systemd running?)\n");
-        if (start and !systemctl(io, a, &.{ "enable", "--now", unit_name })) try out.writeAll("zn service: could not start it; see systemctl --user status zn\n");
+        // restart, not `enable --now`: that leaves an already running server on the old unit and config
+        if (start and !(systemctl(io, a, &.{ "enable", unit_name }) and systemctl(io, a, &.{ "restart", unit_name }))) try out.writeAll("zn service: could not start it; see systemctl --user status zn\n");
         try out.print("  logs:   journalctl --user -u zn -f\n  status: zn service status\n  an API key: ZINC_API_KEY=... in {s}\n", .{o.env_file});
         try lingerHint(io, a, out);
     } else if (std.mem.eql(u8, cmd, "uninstall")) {
@@ -140,8 +137,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         _ = systemctl(io, a, &.{ "status", "--no-pager", unit_name });
         try lingerHint(io, a, out);
     } else {
-        _ = try @import("cli_io.zig").badFlag(out, "service", cmd, usage);
-        return bad;
+        return try @import("cli_io.zig").badFlag(out, "service", cmd, usage);
     }
     try out.flush();
     return 0;
@@ -164,6 +160,16 @@ test "service install --port x names the flag and returns 1 before writing" {
     defer arena.deinit();
     try testing.expectEqual(@as(u8, 1), try run(testing.io, arena.allocator(), &.{ "install", "--port", "x" }, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "unknown flag '--port'") != null);
+}
+
+test "service --help and install --help exit 0" {
+    if (!supported(@import("builtin").os.tag)) return error.SkipZigTest;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, arena.allocator(), &.{"--help"}, &out.writer));
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, arena.allocator(), &.{ "install", "--help" }, &out.writer));
 }
 
 test "supported: systemd only on Linux" {
