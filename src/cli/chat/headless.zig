@@ -11,6 +11,7 @@ const agent_turn = @import("agent_turn.zig");
 const tools_mod = @import("../../tools/tools.zig");
 const vocab_zig = @import("../../tok/grammar_vocab.zig");
 const config = @import("../../config.zig");
+const tools_settings = @import("../../tools/settings.zig");
 
 pub const Format = enum { text, json, stream_json };
 
@@ -179,6 +180,16 @@ pub fn allowedList(a: std.mem.Allocator, spec: ?[]const u8) !?[][]const u8 {
     return list.items;
 }
 
+/// The saved tools switch and approval mode, as `zn serve` loads them: -p honours them
+/// (a saved "manual" denies what nobody can approve; a saved off offers no tools).
+/// Returns the switch; the mode is read through tools_settings.get().
+pub fn useSavedTools(io: std.Io, home: []const u8) bool {
+    const api = @import("../../server/settings_api.zig");
+    api.loadTools(io, home);
+    tools_settings.source = api.toolSettings;
+    return tools_settings.get().enabled;
+}
+
 /// One headless task (chat.zig's driveHeadless calls this): the message goes in as a
 /// user turn, the agent loop runs it with zn's tools, and the reply is rendered in the
 /// chosen --output-format. Exit 0 on a final answer, non-zero on error/timeout.
@@ -187,6 +198,7 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
     const io = x.io;
     const gpa = x.gpa;
     const deadline = Deadline.init(io, x.o.timeout_s);
+    const tools_on = useSavedTools(io, x.home) and !x.o.no_tools;
     // the built-ins (and the user's MCP servers), as serve registers them
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ x.home, config.dataDirName(io, x.home) });
     var store: tools_mod.files.Store = .{ .root = data, .io = io };
@@ -194,10 +206,10 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
     search.cache = try std.fmt.allocPrint(a, "{s}/cache/searx-public.json", .{data});
     var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
     defer reg.deinit();
-    if (!x.o.no_tools) try tools_mod.builtins.addAll(&reg);
+    if (tools_on) try tools_mod.builtins.addAll(&reg);
     var mcps: ?tools_mod.builtins.mcp.Manager = null;
     defer if (mcps) |*m| m.deinit();
-    if (!x.o.no_tools) {
+    if (tools_on) {
         const mcp = tools_mod.builtins.mcp;
         const cfgs = try mcp.config.load(a, io, try std.fmt.allocPrint(a, "{s}/mcp.json", .{data}));
         if (cfgs.len > 0) {
@@ -488,4 +500,22 @@ test "B6: manual mode refuses a scripted run_code through the real loop; auto ru
         try h.noteRefused(&err.writer);
         try std.testing.expectEqual(@as(usize, 0), err.written().len);
     }
+}
+
+test "-p honours the saved tools switch and approval mode" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer tools_settings.source = tools_settings.defaults;
+    const api = @import("../../server/settings_api.zig");
+    defer api.loadTools(io, "/nonexistent");
+    try std.testing.expect(useSavedTools(io, home)); // nothing saved: on, auto
+    try std.testing.expectEqual(tools_settings.Mode.auto, tools_settings.get().mode);
+    _ = (try api.handle(a, io, home, "PUT", "/zinc/settings", "{\"tools\":{\"mode\":\"manual\",\"enabled\":false}}", null, .{ .peer = .loopback, .keyed = true })).?;
+    try std.testing.expect(!useSavedTools(io, home));
+    try std.testing.expectEqual(tools_settings.Mode.manual, tools_settings.get().mode);
 }

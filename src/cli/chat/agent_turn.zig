@@ -13,6 +13,7 @@ const bpe = @import("../../tok/bpe.zig");
 const grammar_req = @import("../../tok/grammar_req.zig");
 const loop = @import("../../tools/loop.zig");
 const tools_settings = @import("../../tools/settings.zig");
+const sampler = @import("../../tok/sampler.zig");
 const tools_mod = @import("../../tools/tools.zig");
 const guard = @import("../../tools/guard.zig");
 const conv_mod = @import("convo.zig");
@@ -179,6 +180,12 @@ fn convNonce() u64 {
     return std.mem.readInt(u64, &b, .little);
 }
 
+/// A step's sampling: the mode defaults fill the fields nobody set (as turn.zig does), so a
+/// model dir without generation_config.json is not greedy.
+fn stepParams(p: sampler.SampleParams, thinking: bool, tools: bool) sampler.SampleParams {
+    return sampler.effectiveOver(p, sampler.modelDefaults(thinking, tools));
+}
+
 /// One generation on the local session (agent.zig's Gen.step, for the local engine):
 /// the marks and prefix reuse of turn.zig, with a tool grammar when tools are on.
 const Gen = struct {
@@ -254,7 +261,7 @@ const Gen = struct {
         const saved_hook = s.st.chunk_hook;
         s.st.chunk_hook = .{ .ctx = &live, .f = Live.onChunk };
         defer s.st.chunk_hook = saved_hook;
-        const n = s.generateStream(arena, prompt, max, im_end, e.params, &live, Live.onToken) catch |err|
+        const n = s.generateStream(arena, prompt, max, im_end, stepParams(e.params, g.thinking, g.tools.len > 0), &live, Live.onToken) catch |err|
             if (err == error.ClientDisconnected and live.stopped) 0 else return err;
         _ = n;
         try live.dec.flush(&live, Live.onEvent);
@@ -549,4 +556,13 @@ test "a </think> in one step leaves the next step's decoder in thinking" {
     try step2.dec.flush(&step2, Live.onEvent);
     try std.testing.expectEqual(@as(usize, 1), step2.reasoning);
     try std.testing.expect(sk.reasoning > 0 and sk.content == 0);
+}
+
+test "a tool step samples with the mode defaults when nothing was configured" {
+    const p = stepParams(.{}, true, true);
+    try std.testing.expectEqual(@as(f32, 1.0), p.temperature);
+    try std.testing.expectEqual(@as(f32, 0.0), p.presence_penalty);
+    var given: sampler.SampleParams = .{ .temperature = 0.2 };
+    given.given = sampler.SampleParams.given_temperature;
+    try std.testing.expectEqual(@as(f32, 0.2), stepParams(given, false, true).temperature);
 }
