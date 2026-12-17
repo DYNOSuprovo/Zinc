@@ -239,8 +239,9 @@ const Gen = struct {
         g.n += 1;
 
         const im_end = e.tok.special_to_id.get("<|im_end|>");
-        const answer = e.answerCap(prompt.len + (g.cap orelse 0));
-        var budget = if (g.cap) |c| try think_budget.init(arena, e.tok, c, answer) else null;
+        const cap = e.fitCap(prompt.len, g.cap);
+        const answer = e.answerCap(prompt.len + (cap orelse 0));
+        var budget = if (cap) |c| try think_budget.init(arena, e.tok, c, answer) else null;
         if (budget) |*b| s.think = b;
         defer s.think = null;
         const max = if (budget) |b| b.limit + b.bridge.len + 1 + answer else answer;
@@ -295,7 +296,7 @@ const Gen = struct {
         e.takeMark();
         const cut = s.truncated and !live.stopped;
         e.keepLast(if (cut) prompt else &.{}, live.ids.items, images, g.thinking);
-        e.last_cap = g.cap orelse 0;
+        e.last_cap = cap orelse 0;
         e.last_thought = if (budget) |b| b.thought else 0;
         e.last = .{
             .prompt = prompt.len,

@@ -191,9 +191,16 @@ pub const Engine = struct {
         return @min(left, 131072);
     }
 
-    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink, params: sampler.SampleParams) !Reply {
+    /// A thinking cap that leaves room for an answer: at most half of what is left of the
+    /// context after the prompt (a long chat or small window would else think to the end).
+    pub fn fitCap(e: *const Engine, used: usize, cap: ?usize) ?usize {
+        return fitCapIn(e.session.max_context, used, cap);
+    }
+
+    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap_in: ?usize, thinking: bool, sink: Sink, params: sampler.SampleParams) !Reply {
         const s = e.session;
         if (ids.len >= s.max_context) return error.ContextTooLong;
+        const cap = e.fitCap(ids.len, cap_in);
         try e.rewind(ids);
         s.images = images;
         if (e.seed) |seed| s.prng = .init(seed);
@@ -426,6 +433,19 @@ pub const Engine = struct {
         e.marks.append(e.gpa, m) catch m.deinit(e.gpa);
     }
 };
+
+fn fitCapIn(max_context: usize, used: usize, cap: ?usize) ?usize {
+    const c = cap orelse return null;
+    return @min(c, (max_context -| used) / 2);
+}
+
+test "a thinking cap leaves room for the answer" {
+    try std.testing.expectEqual(@as(?usize, null), fitCapIn(32768, 100, null));
+    try std.testing.expectEqual(@as(?usize, 8192), fitCapIn(32768, 100, 8192)); // plenty of room: untouched
+    try std.testing.expectEqual(@as(?usize, 16184), fitCapIn(32768, 400, 32768)); // /think xhigh on a 32K window
+    try std.testing.expectEqual(@as(?usize, 100), fitCapIn(4096, 3896, 8192)); // the prompt nearly fills it
+    try std.testing.expectEqual(@as(?usize, 0), fitCapIn(4096, 5000, 8192));
+}
 
 test "per-turn params: /presence kept, mode defaults do not overwrite or leak" {
     const e: sampler.SampleParams = .{ .presence_penalty = 0.25, .given = sampler.SampleParams.given_presence };
