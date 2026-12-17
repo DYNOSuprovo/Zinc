@@ -80,7 +80,10 @@ fn readApproval(ctx: *anyopaque, out: ?*std.Io.Writer) anyerror![]const u8 {
     const p: *term.Poller = @ptrCast(@alignCast(ctx));
     // what was typed before this prompt appeared (queued, or still unread) is not an
     // answer to it: it goes to the typeahead, for the composer
-    if (term.Poller.check(p)) return ""; // Ctrl+C typed ahead: deny
+    // all of it, a long paste too (bounded: 4096 reads of 256 bytes); Ctrl+C typed ahead denies
+    if (term.Poller.check(p)) return "";
+    var reads: usize = 0;
+    while (reads < 4096 and term.moreInput(p.fd)) : (reads += 1) if (term.Poller.check(p)) return "";
     return term.readApprovalLine(p.fd, out, &p.answer); // the answer lives in the Poller, not on this frame
 }
 
@@ -259,6 +262,10 @@ test "typed-ahead text does not answer an approval prompt and is kept for the co
     defer p.line.deinit(std.testing.allocator);
     try p.typeahead.appendSlice(std.testing.allocator, "yes please\ny\n"); // queued during the reply
     _ = libc.write(fds[1], "always\n", 7); // typed after the last poll, before the prompt
+    var big: [1000]u8 = undefined; // a long paste, more than one drain read
+    @memset(&big, 'y');
+    big[big.len - 1] = '\n';
+    _ = libc.write(fds[1], &big, big.len);
     const T = struct {
         fn answer(fd: libc.fd_t) void {
             const ts: libc.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
@@ -272,7 +279,8 @@ test "typed-ahead text does not answer an approval prompt and is kept for the co
     try std.testing.expectEqualStrings("n", got);
     // the answer is Poller storage, not the dead frame of readApproval
     try std.testing.expect(@intFromPtr(got.ptr) == @intFromPtr(&p.answer));
-    try std.testing.expectEqualStrings("yes please\ny\nalways\n", p.typeahead.items);
+    try std.testing.expectEqual(@as(usize, "yes please\ny\nalways\n".len + 1000), p.typeahead.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, p.typeahead.items, "yes please\ny\nalways\n"));
 }
 
 test "Esc out of Ctrl+R takes the search header off the later prompts" {
