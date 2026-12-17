@@ -41,6 +41,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             budget = std.fmt.parseFloat(f64, v) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--base-kl")) {
             base_kl = std.fmt.parseFloat(f64, v) catch return bad(out);
+            if (!std.math.isFinite(base_kl.?) or base_kl.? < 0) return bad(out); // a negative KL inverts the plan
         } else if (std.mem.eql(u8, a, "--gate-up")) {
             o.gate_up = kinds(arena, v) catch return bad(out);
             o.cacheable_only = false; // explicit formats (item 2: tcq3 only here)
@@ -61,6 +62,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.print("zn alloc: '{s}' is not an error table\n", .{errors.?});
         return fail(out);
     };
+    var l: engine.bpx.Layout = .{ .layers = t.layers, .experts = t.experts, .hidden = t.hidden, .inter = t.inter };
+    if (!l.ok() or t.experts == 0 or t.rows.len != t.layers or (t.per_expert != null and t.per_expert.?.len != t.layers * t.experts)) {
+        try out.print("zn alloc: '{s}' has no valid layout ({d} layers, {d} rows, hidden {d}, inter {d}: both multiples of 128)\n", .{ errors.?, t.layers, t.rows.len, t.hidden, t.inter });
+        return fail(out);
+    }
     var sens: ?xa.Sens = null;
     if (sens_path) |p| sens = std.json.parseFromSliceLeaky(xa.Sens, arena, try cwd.readFileAlloc(io, p, arena, .limited(16 << 20)), .{ .ignore_unknown_fields = true }) catch {
         try out.print("zn alloc: '{s}' is not a sensitivity file\n", .{p});
@@ -70,11 +76,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.writeAll("zn alloc: the sensitivity file does not match the error table\n");
         return fail(out);
     };
-    var l: engine.bpx.Layout = .{ .layers = t.layers, .experts = t.experts, .hidden = t.hidden, .inter = t.inter };
-    if (!l.ok() or t.rows.len != t.layers or (t.per_expert != null and t.per_expert.?.len != t.layers * t.experts)) {
-        try out.print("zn alloc: '{s}' has no valid layout ({d} layers, {d} rows, hidden {d}, inter {d}: both multiples of 128)\n", .{ errors.?, t.layers, t.rows.len, t.hidden, t.inter });
-        return fail(out);
-    }
     if (o.per_expert and t.per_expert == null) {
         try out.writeAll("zn alloc: --per-expert needs routed-token counts in the error table (re-run zn quant --gptq --bitplane --errors)\n");
         return fail(out);
@@ -187,6 +188,23 @@ fn fail(out: *std.Io.Writer) !u8 {
 
 test {
     _ = @import("alloc_test.zig");
+}
+
+test "alloc: a malformed table is refused before the predictor, a negative --base-kl is a usage error" {
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e.json", .data = "{\"layers\":300,\"experts\":0,\"hidden\":128,\"inter\":128,\"rows\":[]}" });
+    const path = try std.fmt.allocPrint(ar.allocator(), "{s}/{s}/e.json", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    var out: std.Io.Writer.Allocating = .init(ar.allocator());
+    defer out.deinit();
+    const code = try run(testing.io, testing.allocator, ar.allocator(), &.{ "--errors", path, "--budget-gib", "10", "--base-kl", "0.1" }, &out.writer);
+    try testing.expect(code != 0);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "no valid layout") != null or std.mem.indexOf(u8, out.written(), "not an error table") != null);
+    out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 1), try run(testing.io, testing.allocator, ar.allocator(), &.{ "--errors", path, "--budget-gib", "10", "--base-kl", "-0.5" }, &out.writer));
 }
 
 test "alloc: an unknown flag names the flag, shows usage, exits nonzero" {

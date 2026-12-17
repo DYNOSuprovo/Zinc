@@ -54,7 +54,10 @@ pub fn conversation(a: std.mem.Allocator, s: *engine.Session, tok: *const bpe.To
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, try p.text(a));
     for (0..lim.turns) |k| {
-        if (ids.items.len + lim.turn_tokens > lim.context) break;
+        if (ids.items.len +| lim.turn_tokens > lim.context) {
+            if (k == 0) return error.PromptTooLong; // no turn ran: not a conversation
+            break;
+        }
         // as chat.encode opens the reply
         if (k > 0) try scaffold(a, tok, if (p.effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>", &ids, &text);
         const at = ids.items.len;
@@ -63,7 +66,7 @@ pub fn conversation(a: std.mem.Allocator, s: *engine.Session, tok: *const bpe.To
         const called = if (tok.special_to_id.get("</tool_call>")) |c| std.mem.indexOfScalar(u32, ids.items[at..], c) != null else false;
         try scaffold(a, tok, "<|im_end|>\n", &ids, &text);
         if (!called or k + 1 == lim.turns) break;
-        if (ids.items.len + lim.tool_tokens + lim.turn_tokens > lim.context) break;
+        if (ids.items.len +| lim.tool_tokens +| lim.turn_tokens > lim.context) break;
         try scaffold(a, tok, "<|im_start|>tool\n", &ids, &text);
         const r = try turn(a, s, tok, params, lim.tool_tokens, &ids, &text);
         // the template's tool turn: content, newline, end
@@ -134,12 +137,20 @@ test "calib-gen on the tiny model: well-formed rendered conversations, tool turn
     for (&all, 0..) |*v, i| v.* = @intCast(i);
     const tools = [_]u32{ tok.special_to_id.get("</tool_call>").?, tok.special_to_id.get("<|im_end|>").? };
     var tool_turns: usize = 0;
+    var none: std.ArrayList(u8) = .empty;
+    try std.testing.expectError(error.PromptTooLong, conversation(a, &s, &tok, seeds[0], .{}, .{ .turn_tokens = 24, .tool_tokens = 6, .turns = 3, .context = 8 }, &none));
     for ([_][]const u32{ &all, &tools }) |allowed| {
         s.output = try engine.RestrictedOutput.init(a, allowed);
         for (seeds, 0..) |seed, k| {
             s.prng = .init(k);
             var out: std.ArrayList(u8) = .empty;
-            const ids = try conversation(a, &s, &tok, seed, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20 }, .{ .turn_tokens = 24, .tool_tokens = 6, .turns = 3, .context = 400 }, &out);
+            const ids = conversation(a, &s, &tok, seed, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20 }, .{ .turn_tokens = 24, .tool_tokens = 6, .turns = 3, .context = 400 }, &out) catch |e| {
+                if (e == error.PromptTooLong) { // a seed that leaves no room for a turn is not a conversation
+                    try std.testing.expectError(error.PromptTooLong, conversation(a, &s, &tok, seed, .{}, .{ .turn_tokens = 24, .tool_tokens = 6, .turns = 3, .context = 8 }, &out));
+                    continue;
+                }
+                return e;
+            };
             try expectWellFormed(out.items);
             try std.testing.expectEqualSlices(u32, try tok.encode(a, out.items), ids);
             if (k < 2) tool_turns += std.mem.count(u8, out.items, "<|im_start|>tool\n");

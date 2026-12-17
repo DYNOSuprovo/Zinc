@@ -75,14 +75,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
     // seeds, minus any that quote an excluded text
     var excl: std.ArrayList([]const u8) = .empty;
+    var missing_gate: usize = 0;
     for (if (excl_paths.items.len > 0) excl_paths.items else &gate) |p| {
-        const t = cwd.readFileAlloc(io, p, arena, .limited(64 << 20)) catch {
-            if (excl_paths.items.len == 0) continue; // the default gate files are optional
+        const t = cwd.readFileAlloc(io, p, arena, .limited(64 << 20)) catch |e| {
+            if (excl_paths.items.len == 0 and e == error.FileNotFound) { // the default gate files are optional
+                missing_gate += 1;
+                continue;
+            }
             try out.print("zn calib-gen: cannot read '{s}'\n", .{p});
             return fail(out);
         };
         try excl.append(arena, t);
     }
+    if (excl_paths.items.len == 0 and missing_gate == gate.len) try out.writeAll("zn calib-gen: warning: tools/gate/*.txt not found from this directory (run from the repo root, or pass --exclude): seeds are not filtered against the gate texts\n");
     // and the benchmark KL texts (`zn eval fetch`), when there
     if (excl_paths.items.len == 0) try excl.appendSlice(arena, try @import("../eval/kltext.zig").heldOut(io, arena));
     const seed_text = cwd.readFileAlloc(io, seeds_path, arena, .limited(64 << 20)) catch {

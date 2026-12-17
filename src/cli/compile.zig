@@ -125,6 +125,8 @@ fn cat(a: std.mem.Allocator, parts: []const []const []const u8) ![]const []const
 /// experts file to compare with (resolved), if any.
 pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, kl_code: bool, cur: ?[]const u8) ![]const steps.Step {
     var l: std.ArrayList(steps.Step) = .empty;
+    // the checkpoint itself: a model replaced in place must redo the steps that read it
+    const mi: []const []const u8 = &.{ try std.fmt.allocPrint(a, "{s}/config.json", .{o.model}), o.model };
     var texts: std.ArrayList([]const u8) = .empty;
     var text_files: std.ArrayList([]const u8) = .empty;
     if (o.texts.len > 0) {
@@ -157,12 +159,12 @@ pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, kl_
     const extra: f64 = (if (o.refine) @as(f64, 9) else 0) + (if (o.gptaq) @as(f64, 2) else 0) + (if (o.scale_tune) @as(f64, 2) else 0);
     const walk_x = std.fmt.parseFloat(f64, o.balance) catch 1;
     if (o.sens) {
-        try l.append(a, .{ .name = "base", .argv = try cat(a, &.{ q.items, &.{ "--errors", p.errors, "--out", p.base } }), .inputs = text_files.items, .outputs = try a.dupe([]const u8, &.{ p.errors, p.base }), .minutes = 3 * walk_x + 4 + extra });
+        try l.append(a, .{ .name = "base", .argv = try cat(a, &.{ q.items, &.{ "--errors", p.errors, "--out", p.base } }), .inputs = try cat(a, &.{ text_files.items, mi }), .outputs = try a.dupe([]const u8, &.{ p.errors, p.base }), .minutes = 3 * walk_x + 4 + extra });
     } else {
-        try l.append(a, .{ .name = "errors", .argv = try cat(a, &.{ q.items, &.{ "--errors", p.errors } }), .inputs = text_files.items, .outputs = try a.dupe([]const u8, &.{p.errors}), .minutes = 3 * walk_x + 1 });
+        try l.append(a, .{ .name = "errors", .argv = try cat(a, &.{ q.items, &.{ "--errors", p.errors } }), .inputs = try cat(a, &.{ text_files.items, mi }), .outputs = try a.dupe([]const u8, &.{p.errors}), .minutes = 3 * walk_x + 1 });
     }
-    if (kl) try l.append(a, .{ .name = "reference", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--text", o.kl_text, "--save", p.ref, "--tokens", "512" }), .inputs = try a.dupe([]const u8, &.{o.kl_text}), .outputs = try a.dupe([]const u8, &.{p.ref}), .minutes = 4 });
-    if (kl_code) try l.append(a, .{ .name = "reference-code", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--text", o.kl_code_text, "--save", p.ref_code, "--tokens", "512" }), .inputs = try a.dupe([]const u8, &.{o.kl_code_text}), .outputs = try a.dupe([]const u8, &.{p.ref_code}), .minutes = 4 });
+    if (kl) try l.append(a, .{ .name = "reference", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--text", o.kl_text, "--save", p.ref, "--tokens", "512" }), .inputs = try cat(a, &.{ &.{o.kl_text}, mi }), .outputs = try a.dupe([]const u8, &.{p.ref}), .minutes = 4 });
+    if (kl_code) try l.append(a, .{ .name = "reference-code", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--text", o.kl_code_text, "--save", p.ref_code, "--tokens", "512" }), .inputs = try cat(a, &.{ &.{o.kl_code_text}, mi }), .outputs = try a.dupe([]const u8, &.{p.ref_code}), .minutes = 4 });
     var al: std.ArrayList([]const u8) = .empty;
     try al.appendSlice(a, &.{ "alloc", "--errors", p.errors, "--budget-gib", o.budget, "--out", p.plan });
     if (o.sens) {
@@ -170,7 +172,7 @@ pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, kl_
         try al.appendSlice(a, &.{ "--sens", p.sens });
     }
     try l.append(a, .{ .name = "plan", .argv = al.items, .inputs = if (o.sens) try a.dupe([]const u8, &.{ p.errors, p.sens }) else try a.dupe([]const u8, &.{p.errors}), .outputs = try a.dupe([]const u8, &.{p.plan}), .minutes = 0.1 });
-    try l.append(a, .{ .name = "final", .argv = try cat(a, &.{ q.items, &.{ "--alloc", p.plan, "--out", p.final } }), .inputs = try cat(a, &.{ text_files.items, &.{p.plan} }), .outputs = try a.dupe([]const u8, &.{p.final}), .minutes = 3 * walk_x + 4 + extra });
+    try l.append(a, .{ .name = "final", .argv = try cat(a, &.{ q.items, &.{ "--alloc", p.plan, "--out", p.final } }), .inputs = try cat(a, &.{ text_files.items, &.{p.plan}, mi }), .outputs = try a.dupe([]const u8, &.{p.final}), .minutes = 3 * walk_x + 4 + extra });
     if (!kl) return l.items;
     try l.append(a, .{ .name = "kl-new", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--experts", p.final, "--ref", p.ref, "--json", p.kl_new }), .inputs = try a.dupe([]const u8, &.{ p.final, p.ref }), .outputs = try a.dupe([]const u8, &.{p.kl_new}), .minutes = 1.5 });
     if (cur) |c| try l.append(a, .{ .name = "kl-current", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--experts", c, "--ref", p.ref, "--json", p.kl_cur }), .inputs = try a.dupe([]const u8, &.{ c, p.ref }), .outputs = try a.dupe([]const u8, &.{p.kl_cur}), .minutes = 1.5, .optional = true });
@@ -241,10 +243,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // calibration never sees the benchmark KL texts (docs/34)
     const held = try @import("../eval/kltext.zig").heldOut(io, arena);
     for (if (o.texts.len > 0) o.texts else if (mix) |mt| mt else &.{p0.calib}) |tf| {
-        const body = cwd.readFileAlloc(io, std.mem.sliceTo(tf, ':'), arena, .limited(256 << 20)) catch continue;
+        const tpath = @import("texts.zig").parse(tf).path; // "C:\\x.txt" or "a:v2.txt" are paths, not path:weight
+        const body = cwd.readFileAlloc(io, tpath, arena, .limited(256 << 20)) catch |e| {
+            try out.print("zn compile: cannot read calibration text '{s}' ({s})\n", .{ tpath, @errorName(e) });
+            try out.flush();
+            return 4;
+        };
         const n = try @import("../eval/kltext.zig").shared(arena, body, held);
         if (n > 0) {
             try out.print("zn compile: calibration text {s} shares {d} 13-grams with ~/.zinc/evals/kl: pick another text\n", .{ tf, n });
+            try out.flush();
             return 4;
         }
     }
@@ -261,6 +269,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (o.texts.len == 0 and o.gen_tokens > 0 and !gen and gen_set) try out.print("zn compile: no seeds file or no experts file to generate with: calibrating on the built-in text only\n", .{});
 
     const kl = exists(io, o.kl_text);
+    if (o.sens and !kl and !dry) {
+        try out.print("zn compile: --sens needs the KL text ({s}): run `zn eval fetch` or pass --kl-text\n", .{o.kl_text});
+        try out.flush();
+        return 1;
+    }
     if (!kl) try out.print("zn compile: no KL text '{s}' (--kl-text FILE: any text not used for calibration): no KL check{s}\n", .{ o.kl_text, if (cur != null) ", so the current file stays" else "" });
     const kl_code = kl and exists(io, o.kl_code_text);
     if (kl and !kl_code) try out.print("zn compile: no code KL text '{s}' (--kl-code-text FILE): the switch rule falls back to prose KL only\n", .{o.kl_code_text});
