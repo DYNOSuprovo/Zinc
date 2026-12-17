@@ -107,7 +107,7 @@ test "replay: the GPU trunk, a dead device retires it and every stream goes on o
 
 /// Four clients, spec rounds with seeded sampling and penalties, once undisturbed and once
 /// with `fault`: the same tokens (the walk's sampler state is spent once, not twice).
-fn same(on_gpu: bool, fault: @TypeOf(decode.test_fault)) !void {
+fn same(on_gpu: bool, fault: @TypeOf(decode.test_fault), in_batch: bool) !void {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa, on_gpu);
@@ -142,9 +142,9 @@ fn same(on_gpu: bool, fault: @TypeOf(decode.test_fault)) !void {
             // alone, as the rounds with drafts run (batched rounds draft none here)
             .{ .prompt = &rep, .max = 30 },
         };
-        decode.test_fault = if (i == 1 and !fault.keep) fault else .{};
+        decode.test_fault = if (i == 1 and (!fault.keep or in_batch)) fault else .{};
         try st.runAll(s, &rig.model, round[0..4]);
-        decode.test_fault = if (i == 1 and fault.keep) fault else .{};
+        decode.test_fault = if (i == 1 and fault.keep and !in_batch) fault else .{};
         try st.runAll(s, &rig.model, round[4..5]);
         decode.test_fault = .{};
     }
@@ -158,13 +158,15 @@ fn same(on_gpu: bool, fault: @TypeOf(decode.test_fault)) !void {
 }
 
 test "replay: a cut-back that fails after the walk (drafts, seeded sampling, penalties) changes no token" {
-    try same(false, .{ .skip = 0, .n = 2, .err = error.GpuSyncFailed, .keep = true });
+    try same(false, .{ .skip = 0, .n = 2, .err = error.GpuSyncFailed, .keep = true }, false);
 }
 
 test "replay: the GPU trunk, a failed keep after the walk changes no token" {
-    try same(true, .{ .skip = 1, .n = 2, .err = error.GpuOom, .keep = true });
-    try same(true, .{ .skip = 1, .n = 1, .err = error.GpuTransferFailed, .keep = true });
-    try same(true, .{ .skip = 1, .n = 1, .err = error.GpuOom }); // (a host round with drafts rewinds its snapshot instead)
+    try same(true, .{ .skip = 1, .n = 2, .err = error.GpuOom, .keep = true }, false);
+    try same(true, .{ .skip = 1, .n = 1, .err = error.GpuTransferFailed, .keep = true }, false);
+    try same(true, .{ .skip = 1, .n = 1, .err = error.GpuOom }, false);
+    // a dead device in a batch: the members after the failed keep finish with it gone, drafts all accepted or not
+    try same(true, .{ .skip = 0, .n = 1, .err = error.GpuTransferFailed, .keep = true }, true);
 }
 
 test "replay: out of memory again and again retires the device, every stream ends cleanly, the host serves" {

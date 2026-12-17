@@ -219,7 +219,11 @@ fn recoverRound(s: *Scheduler, ts: []const *Ticket, fault: anyerror) void {
         const st = &ss.st;
         st.gdn_round = null; // the chain was for the device round; the host replay is plain
         if (r.snap != null and r.snap_live and s.bd == null) {
-            r.snap.?.restore(st) catch ss.forget();
+            r.snap.?.restore(st) catch |e| {
+                ss.forget();
+                s.fail(t, e);
+                continue;
+            };
         } else {
             _ = replay.begin(s, t, fault);
             continue;
@@ -263,6 +267,7 @@ fn devSlotted(s: *Scheduler, st: *engine.State) bool {
 fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     const r = t.rd.?;
     r.snap_live = false;
+    r.dev = false; // set again by a device round (a stale flag misroutes a host round)
     r.len = 1;
     r.k = 0;
     r.proposed = 0;
@@ -400,12 +405,13 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
         for (group[0..k]) |t| t.rd.?.dev = true;
         const fed = streamFed(group[0..k]);
         var o: usize = 0;
-        for (group[0..k]) |t| {
+        for (group[0..k], items[0..k]) |t, *it| {
+            // a round-start snapshot (ZINC_ROUND_SNAP=1 only): the host retry rewinds here if the GPU fails mid-pass
+            if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
+            it.tokens = t.rd.?.toks[0..t.rd.?.len]; // (undraft may have cut it)
             t.rd.?.o = o;
             t.rd.?.batched = true;
             o += t.rd.?.len;
-            // a round-start snapshot (ZINC_ROUND_SNAP=1 only): the host retry rewinds here if the GPU fails mid-pass
-            if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         }
         // plan before allocating: the round's new buffers count against free VRAM.
         // (Only a planning gate: when short, shrink the cache/mirrors first and
@@ -436,7 +442,6 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             r.lg = s.logits[r.o * V ..][0 .. r.len * V];
             r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
         }
-        s.oom_streak = 0;
         for (group[0..k]) |t| if (runnable(s, t)) finish(s, t) catch |e| s.fail(t, e);
         s.max_batch = @max(s.max_batch, k);
     }
@@ -470,7 +475,6 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             }
             continue;
         }
-        s.oom_streak = 0;
         finish(s, t) catch |e| s.fail(t, e);
     }
 }
@@ -688,14 +692,12 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
                 (if (r.batched) b.keep(m, st, path, consumed) else b.soloKeep(m, st, 0, path, consumed)) catch |e| {
                     lost = e;
                 };
-            } else if (consumed < r.len) {
-                if (!r.snap_live) {
-                    lost = error.GpuDead; // no cut back to restore
-                } else {
+            } else if (r.snap_live) {
+                if (consumed < r.len) {
                     try r.snap.?.restore(st);
                     try m.decodeBatch(st, path[0..consumed], null);
                 }
-            }
+            } else lost = error.GpuDead; // the device went down: no cut back, no proof the host state is current
         } else if (consumed < r.len) {
             try r.snap.?.restore(st);
             try m.decodeBatch(st, path[0..consumed], null);
@@ -706,7 +708,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     if (lost) |e| {
         if (gpuFault(e)) deviceDown(s, &.{t}, e, r.len);
         if (!replay.begin(s, t, e)) return; // failed: its request is over
-    }
+    } else if (r.dev) s.oom_streak = 0; // a round committed with nothing lost
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);
