@@ -29,14 +29,14 @@ pub const feats = [_]Feat{
     .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 19, .name = "sse4_1", .zig = .sse4_1 },
     .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 20, .name = "sse4_2", .zig = .sse4_2 },
     .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 28, .name = "avx", .zig = .avx },
-    .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 29, .name = "fma", .zig = .fma },
-    .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 12, .name = "f16c", .zig = .f16c },
-    .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 9, .name = "movbe", .zig = .movbe },
+    .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 12, .name = "fma", .zig = .fma },
+    .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 29, .name = "f16c", .zig = .f16c },
+    .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 22, .name = "movbe", .zig = .movbe },
     .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 23, .name = "popcnt", .zig = .popcnt },
     .{ .leaf = 1, .sub = 0, .reg = 2, .bit = 30, .name = "rdrnd", .zig = .rdrnd },
     .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 5, .name = "avx2", .zig = .avx2 },
-    .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 3, .name = "bmi2", .zig = .bmi2 },
-    .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 28, .name = "avx512f", .zig = .avx512f },
+    .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 8, .name = "bmi2", .zig = .bmi2 },
+    .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 16, .name = "avx512f", .zig = .avx512f },
     .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 30, .name = "avx512bw", .zig = .avx512bw },
     .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 19, .name = "adx", .zig = .adx },
     .{ .leaf = 7, .sub = 0, .reg = 1, .bit = 17, .name = "avx512dq", .zig = .avx512dq },
@@ -45,7 +45,7 @@ pub const feats = [_]Feat{
     .{ .leaf = 7, .sub = 0, .reg = 2, .bit = 11, .name = "avx512_vnni", .zig = .avx512vnni },
     .{ .leaf = 7, .sub = 0, .reg = 2, .bit = 9, .name = "vaes", .zig = .vaes },
     .{ .leaf = 7, .sub = 0, .reg = 2, .bit = 1, .name = "avx512vbmi", .zig = .avx512vbmi },
-    .{ .leaf = 7, .sub = 0, .reg = 2, .bit = 2, .name = "avx512vbmi2", .zig = .avx512vbmi2 },
+    .{ .leaf = 7, .sub = 0, .reg = 2, .bit = 6, .name = "avx512vbmi2", .zig = .avx512vbmi2 },
     .{ .leaf = 7, .sub = 1, .reg = 0, .bit = 5, .name = "avx512_bf16", .zig = .avx512bf16 },
     .{ .leaf = 7, .sub = 1, .reg = 0, .bit = 4, .name = "avx_vnni", .zig = .avxvnni },
 };
@@ -183,6 +183,28 @@ test "guard: missingNames names only the assumed features the fake CPU lacks" {
     if (x86) try std.testing.expectEqualStrings("", missingNames(&buf, builtin.cpu.features, nativeSnap()));
 }
 
+test "guard: each cpuid row sits on the manual's bit" {
+    // Intel SDM vol 2 CPUID: {name, bit}; l1 = leaf 1 ecx, l7b/l7c = leaf 7.0 ebx/ecx
+    const l1 = [_]struct { []const u8, u5 }{ .{ "fma", 12 }, .{ "f16c", 29 }, .{ "movbe", 22 }, .{ "popcnt", 23 }, .{ "avx", 28 }, .{ "sse4_1", 19 }, .{ "sse4_2", 20 } };
+    const l7b = [_]struct { []const u8, u5 }{ .{ "avx2", 5 }, .{ "bmi2", 8 }, .{ "avx512f", 16 }, .{ "avx512dq", 17 }, .{ "avx512bw", 30 }, .{ "avx512vl", 31 } };
+    const l7c = [_]struct { []const u8, u5 }{ .{ "avx512vbmi", 1 }, .{ "avx512vbmi2", 6 }, .{ "gfni", 8 }, .{ "vaes", 9 }, .{ "avx512_vnni", 11 } };
+    var buf: [256]u8 = undefined;
+    const all = std.Target.x86.featureSet(&.{ .sse4_1, .sse4_2, .avx, .fma, .f16c, .movbe, .popcnt, .avx2, .bmi2, .avx512f, .avx512dq, .avx512bw, .avx512vl, .avx512vbmi, .avx512vbmi2, .gfni, .vaes, .avx512vnni });
+    const ones = std.math.maxInt(u32);
+    for (l1) |e| {
+        const snap: Snap = .{ .l1_ecx = ~(@as(u32, 1) << e[1]), .l1_edx = ones, .l7_eax = ones, .l7_ebx = ones, .l7_ecx = ones, .l7_edx = ones, .l7s1_eax = ones };
+        try std.testing.expectEqualStrings(e[0], missingNames(&buf, all, snap));
+    }
+    for (l7b) |e| {
+        const snap: Snap = .{ .l1_ecx = ones, .l1_edx = ones, .l7_eax = ones, .l7_ebx = ~(@as(u32, 1) << e[1]), .l7_ecx = ones, .l7_edx = ones, .l7s1_eax = ones };
+        try std.testing.expectEqualStrings(e[0], missingNames(&buf, all, snap));
+    }
+    for (l7c) |e| {
+        const snap: Snap = .{ .l1_ecx = ones, .l1_edx = ones, .l7_eax = ones, .l7_ebx = ones, .l7_ecx = ~(@as(u32, 1) << e[1]), .l7_edx = ones, .l7s1_eax = ones };
+        try std.testing.expectEqualStrings(e[0], missingNames(&buf, all, snap));
+    }
+}
+
 pub const cpu_exit = 1;
 
 /// The startup check: on an x86_64 build whose assumed features are missing
@@ -291,14 +313,15 @@ fn faultAddr(info: ?*const c.siginfo_t) usize {
 fn onBus(_: c.SIG, info: ?*const c.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     const addr = faultAddr(info);
     if (lookupAddr(addr)) |hit| {
-        var line: [1024]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&line);
-        w.writeAll("zn: the model file was truncated or changed on disk while mapped (SIGBUS at ") catch {};
-        if (hit.path.len != 0) w.print("{s}", .{hit.path}) catch {} else w.writeAll("<mapped file>") catch {};
-        w.print("+offset {d}); re-run `zn zir verify`\n", .{hit.off}) catch {};
-        wrAll(w.buffered());
+        // pieces, not one buffer: a path can be max_path_bytes long
+        wrAll("zn: the model file was truncated or changed on disk while mapped (SIGBUS at ");
+        wrAll(if (hit.path.len != 0) hit.path else "<mapped file>");
+        var num: [48]u8 = undefined;
+        wrAll(std.fmt.bufPrint(&num, "+offset {d}); re-run `zn zir verify`\n", .{hit.off}) catch ")\n");
         c._exit(ExitAfterSignal);
     }
+    // unregistered (the table is full) or not a model file: still say why
+    wrAll("zn: SIGBUS: a mapped file was truncated or changed on disk (or a mapping fault); re-run `zn zir verify`\n");
     c._exit(ExitAfterSignal);
 }
 
