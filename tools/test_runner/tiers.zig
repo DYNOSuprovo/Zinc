@@ -79,6 +79,7 @@ const gpu = [_][]const u8{
     "engine.q6_dispatch_test.",
     "q4q: weights with -8",
     "q4q: ZINC_TRUNK_Q4_KEEP",
+    "q6q: weights with -32",
     "gpu.vulkan.",
     "cli.gpu_opt.test.item 3",
     "cli.gpu_opt.test.gpu auto: a failed weight upload",

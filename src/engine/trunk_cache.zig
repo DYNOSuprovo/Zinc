@@ -17,7 +17,7 @@ const Header = extern struct { magic: [4]u8 = "ZNTC".*, version: u32 = version, 
 const Entry = extern struct { key: u64, off: u64, len: u64 };
 
 /// What upload stores for a matrix.
-pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = 'Q', bp4 = 'b', q6 = '6' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows
+pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = 'Q', bp4 = 'b', q6 = 'S' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows ('6' was the max/31 rounding: never read)
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;

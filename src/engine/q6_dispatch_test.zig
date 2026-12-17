@@ -16,25 +16,21 @@ const tiny = @import("testdata.zig");
 
 const Pair = struct { m8: Mat, m6: Mat };
 
-/// Two host copies (regions are keyed by host address) of one q8r64 matrix whose codes are
-/// quantRowQ6G's: the int8 copy goes up as is, the other is re-quantized to q6 at upload,
-/// which reproduces the codes (a group's largest code is +-31, so its scale comes back).
+/// Two host copies (regions are keyed by host address) of one q8r64 matrix: the int8 copy goes
+/// up as is, the other is re-quantized to q6 at upload, which reproduces the codes (a group holds
+/// -31 and 31, so the quantizer's first candidate, scale max/31, is exact and cannot be beaten).
 fn makePair(a: std.mem.Allocator, rnd: std.Random, rows: usize, cols: usize) !Pair {
     const rb8 = q8RowBytes(cols);
-    const rb6 = gz.q6gRowBytes(cols, 64);
     const d8 = try a.alloc(u8, rows * rb8);
     const d6 = try a.alloc(u8, rows * rb8);
     @memset(d8, 0);
-    const f = try a.alloc(f32, cols);
-    const row6 = try a.alloc(u8, rb6);
-    const codes = try a.alloc(i8, cols);
     for (0..rows) |r| {
-        for (f) |*v| v.* = rnd.floatNorm(f32) * 3;
-        gz.quantRowQ6G(f, row6, 64);
-        gz.unpackQ6(row6, codes);
         const row8 = d8[r * rb8 ..][0..rb8];
-        for (codes, row8[0..cols]) |c, *b| b.* = @bitCast(c);
-        @memcpy(row8[cols..][0 .. 2 * (cols / 64)], row6[cols / 4 * 3 ..][0 .. 2 * (cols / 64)]);
+        for (0..cols / 64) |g| {
+            for (row8[g * 64 ..][0..64], 0..) |*b, i| b.* = @bitCast(if (i < 2) @as(i8, if (i == 0) 31 else -31) else rnd.intRangeAtMost(i8, -31, 31));
+            const sc: f16 = @floatCast(0.02 + 0.2 * rnd.float(f32));
+            std.mem.writeInt(u16, row8[cols + 2 * g ..][0..2], @bitCast(sc), .little);
+        }
     }
     @memcpy(d6, d8);
     return .{
