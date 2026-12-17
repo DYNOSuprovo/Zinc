@@ -153,15 +153,31 @@ pub fn alive(pid: libc.pid_t) bool {
     return isServe(buf[0..@intCast(n)]);
 }
 
-/// A command line (NUL-separated) of `zn serve`: the program is zn (or zinc) and its
+/// A command line (NUL-separated) of `zn serve`: the program is zn, zinc (release files are
+/// zn-x86_64-linux-v3, zn-aarch64-macos, zn.exe...) or this executable's own name, and its
 /// first argument is `serve`, so a reused pid of `ollama serve` or `npx serve` is not ours.
 pub fn isServe(cmdline: []const u8) bool {
+    var nb: [std.fs.max_path_bytes]u8 = undefined;
+    const n = libc.readlink("/proc/self/exe", &nb, nb.len);
+    const own: []const u8 = if (n > 0) std.fs.path.basename(nb[0..@intCast(n)]) else "";
+    return isServeAs(cmdline, own);
+}
+
+fn znName(base: []const u8) bool {
+    for ([_][]const u8{ "zn", "zinc" }) |p| {
+        if (!std.mem.startsWith(u8, base, p)) continue;
+        if (base.len == p.len or base[p.len] == '-' or base[p.len] == '.' or base[p.len] == '_') return true;
+    }
+    return false;
+}
+
+fn isServeAs(cmdline: []const u8, own: []const u8) bool {
     var it = std.mem.splitScalar(u8, cmdline, 0);
     const prog = it.next() orelse return false;
     const sub = it.next() orelse return false;
     if (it.peek() == null) return false; // `serve` must be a whole NUL-ended argument
-    const base = prog[(std.mem.lastIndexOfScalar(u8, prog, '/') orelse std.math.maxInt(usize)) +% 1 ..];
-    return std.mem.eql(u8, sub, "serve") and (std.mem.eql(u8, base, "zn") or std.mem.eql(u8, base, "zinc"));
+    const base = std.fs.path.basename(prog);
+    return std.mem.eql(u8, sub, "serve") and (znName(base) or (own.len > 0 and std.mem.eql(u8, base, own)));
 }
 
 pub const PidState = union(enum) { none, stale: libc.pid_t, live: libc.pid_t };
@@ -227,6 +243,11 @@ test "setup stores a key once, kept with the file's other lines" {
 test "only `zn serve` counts as the server (a reused pid is left alone)" {
     try std.testing.expect(isServe("zn\x00serve\x00"));
     try std.testing.expect(isServe("/usr/bin/zn\x00serve\x00--port\x009000\x00"));
+    try std.testing.expect(isServe("/opt/zn-x86_64-linux-v3\x00serve\x00"));
+    try std.testing.expect(isServe("zn-aarch64-macos\x00serve\x00--port\x001\x00"));
+    try std.testing.expect(isServeAs("/x/my-build\x00serve\x00", "my-build"));
+    try std.testing.expect(!isServeAs("/x/my-build\x00serve\x00", "other"));
+    try std.testing.expect(!isServe("/usr/bin/znap\x00serve\x00"));
     try std.testing.expect(!isServe("ollama\x00serve\x00"));
     try std.testing.expect(!isServe("/usr/bin/npx\x00serve\x00"));
     try std.testing.expect(!isServe("zn\x00chat\x00serve\x00"));
