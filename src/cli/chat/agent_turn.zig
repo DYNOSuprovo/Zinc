@@ -235,7 +235,7 @@ const Gen = struct {
         const spec0 = s.spec_stats;
         s.generation_usage = &usage;
         defer s.generation_usage = null;
-        var live: Live = .{ .g = g, .a = arena, .dec = .initWithThinking(arena, g.thinking), .sink = sink };
+        var live: Live = .{ .g = g, .a = arena, .thinking = g.thinking, .dec = .initWithThinking(arena, g.thinking), .sink = sink };
         defer live.dec.deinit();
         defer live.ids.deinit(g.a.gpa);
         defer live.out.deinit(g.a.gpa);
@@ -307,6 +307,7 @@ const Live = struct {
     dec: sd.StreamDecoder,
     sink: loop.Sink,
     ids: std.ArrayList(u32) = .empty,
+    thinking: bool,
     reasoning: usize = 0,
     calls: std.ArrayList([]const u8) = .empty,
     out: std.ArrayList(u8) = .empty,
@@ -319,9 +320,9 @@ const Live = struct {
             l.stopped = true;
             return error.StopSequence;
         }
-        if (l.g.thinking and e.tok.special_to_id.get("</think>") != id) l.reasoning += 1;
+        if (l.thinking and e.tok.special_to_id.get("</think>") != id) l.reasoning += 1;
         try l.ids.append(l.g.a.gpa, id);
-        if (e.tok.special_to_id.get("</think>") == id) l.g.thinking = false;
+        if (e.tok.special_to_id.get("</think>") == id) l.thinking = false; // this step only: Gen.thinking is the turn's
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(l.g.a.gpa);
         try e.tok.appendDecodedTokenMarked(l.g.a.gpa, &buf, id);
@@ -499,4 +500,53 @@ test "B7: Agent.conversation names the loop workspace instead of a nonce" {
     try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 8 }, .{ .prompt = prompt, .thinking = false, .conversation = conv_id }, .{ .ctx = &sink, .f = Sink.f });
     try std.testing.expectEqualStrings("c1", Rec.seen);
     try std.testing.expectEqual(@as(usize, 1), o.steps.len);
+}
+
+test "a </think> in one step leaves the next step's decoder in thinking" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tok = try @import("chat_test.zig").tinyTokenizer(a);
+    defer tok.deinit();
+    var eng: turn.Engine = .{ .gpa = gpa, .session = undefined, .tok = &tok };
+    defer eng.deinit();
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    var ag: Agent = .{ .gpa = gpa, .io = std.testing.io, .eng = &eng, .reg = &reg, .tenv = .{} };
+    var g: Gen = .{ .a = &ag, .run_arena = a, .tools = &.{}, .thinking = true };
+    const Sink = struct {
+        reasoning: usize = 0,
+        content: usize = 0,
+        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .reasoning => s.reasoning += 1,
+                .content => s.content += 1,
+                else => {},
+            }
+        }
+    };
+    var sk: Sink = .{};
+    const sink: loop.Sink = .{ .ctx = &sk, .f = Sink.f };
+    var step1: Live = .{ .g = &g, .a = a, .thinking = g.thinking, .dec = .initWithThinking(a, g.thinking), .sink = sink };
+    defer step1.dec.deinit();
+    defer step1.ids.deinit(gpa);
+    defer step1.think.deinit(gpa);
+    defer step1.out.deinit(gpa);
+    try step1.onToken('h');
+    try step1.onToken(203); // </think>
+    try std.testing.expect(!step1.thinking);
+    try std.testing.expect(g.thinking);
+    // step 2 starts from the turn's flag: its reasoning is reasoning
+    var step2: Live = .{ .g = &g, .a = a, .thinking = g.thinking, .dec = .initWithThinking(a, g.thinking), .sink = sink };
+    defer step2.dec.deinit();
+    defer step2.ids.deinit(gpa);
+    defer step2.think.deinit(gpa);
+    defer step2.out.deinit(gpa);
+    sk = .{};
+    try step2.onToken('h');
+    try step2.dec.flush(&step2, Live.onEvent);
+    try std.testing.expectEqual(@as(usize, 1), step2.reasoning);
+    try std.testing.expect(sk.reasoning > 0 and sk.content == 0);
 }
