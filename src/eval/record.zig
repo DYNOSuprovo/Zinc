@@ -2,6 +2,7 @@
 //! paired comparison with the last comparable run.
 const std = @import("std");
 const stats = @import("stats.zig");
+const libc = @import("../sys/pc.zig").c;
 
 pub const Sub = struct { name: []const u8, pass: usize };
 
@@ -26,8 +27,13 @@ pub const Cat = struct {
     }
 };
 
+/// How scores are computed. Bump when a category's grading moves (tools answers, compaction
+/// letters and errors, ...): compare never sets a run against one graded another way.
+pub const score_version: u32 = 2;
+
 pub const Record = struct {
     v: u32 = 1,
+    score_v: u32 = 0, // score_version of the run; records from before it read 0
     time: i64 = 0,
     suite: []const u8 = "", // quick, full, long, dry: compared only within one
     key: []const u8 = "", // machine + model + config + data: compare only within one key
@@ -56,10 +62,27 @@ pub fn line(a: std.mem.Allocator, r: Record) ![]u8 {
 pub fn append(io: std.Io, a: std.mem.Allocator, path: []const u8, r: Record) !void {
     if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
     // only the new line is written, at the end: history is never read, truncated or rewritten
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
-    defer f.close(io);
-    const at = (try f.stat(io)).size;
-    try f.writePositionalAll(io, try std.mem.concat(a, u8, &.{ try line(a, r), "\n" }), at);
+    var text = try line(a, r);
+    {
+        // a history cut off mid-line (a killed run) must not get this record glued to it
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true });
+        defer f.close(io);
+        const size = (try f.stat(io)).size;
+        var last: [1]u8 = undefined;
+        if (size > 0 and try f.readPositionalAll(io, &last, size - 1) == 1 and last[0] != '\n') text = try std.mem.concat(a, u8, &.{ "\n", text });
+    }
+    text = try std.mem.concat(a, u8, &.{ text, "\n" });
+    // O_APPEND: two evals ending together each land at the end, not at one offset
+    const pz = try std.fmt.allocPrintSentinel(a, "{s}", .{path}, 0);
+    const fd = libc.open(pz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(libc.mode_t, 0o644));
+    if (fd < 0) return error.IoFailed;
+    defer _ = libc.close(fd);
+    var off: usize = 0;
+    while (off < text.len) {
+        const n = libc.write(fd, text.ptr + off, text.len - off);
+        if (n <= 0) return error.IoFailed;
+        off += @intCast(n);
+    }
 }
 
 /// The valid records with `key`, oldest first (unreadable lines skipped).
@@ -103,7 +126,13 @@ pub fn compare(a: std.mem.Allocator, cur: Record, prev: []const Record, out: *st
         try out.writeAll("compare: no earlier valid run with this key (machine, model, config, data)\n");
         return false;
     }
-    const last = prev[prev.len - 1];
+    const last = for (0..prev.len) |k| {
+        const x = prev[prev.len - 1 - k];
+        if (x.score_v == cur.score_v) break x;
+    } else {
+        try out.print("compare: skipped, earlier runs were graded another way (score version {d}, this run {d}); the scores moved\n", .{ prev[prev.len - 1].score_v, cur.score_v });
+        return false;
+    };
     try out.print("compare: against {s} ({d} s earlier; {d} comparable runs)\n", .{ last.commit, cur.time - last.time, prev.len });
     var bad = false;
     var tl: usize = 0;
@@ -178,6 +207,24 @@ test "record: paired compare flags a significant loss only" {
     try t.expect(!try compare(a, cur, &.{old}, &w.writer));
 }
 
+test "record: compare never sets a run against one graded another way" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cats: []const Cat = &.{.{ .name = "tools", .n = 10, .pass = 5, .fail = &.{ "a", "b", "c", "d", "e" } }};
+    const old: Record = .{ .key = "k", .cats = cats, .score_v = 1 };
+    const cur: Record = .{ .key = "k", .cats = &.{.{ .name = "tools", .n = 10, .pass = 1, .fail = &.{ "a", "b", "c", "d", "e", "f", "g", "h", "i" } }}, .score_v = 2 };
+    var w: std.Io.Writer.Allocating = .init(a);
+    try t.expect(!try compare(a, cur, &.{old}, &w.writer));
+    try t.expect(std.mem.indexOf(u8, w.written(), "graded another way") != null);
+    // the same version still compares, and a newer one found earlier is used
+    var w2: std.Io.Writer.Allocating = .init(a);
+    var same = old;
+    same.score_v = 2;
+    _ = try compare(a, cur, &.{ same, old }, &w2.writer);
+    try t.expect(std.mem.indexOf(u8, w2.written(), "against") != null);
+}
+
 test "record: history round trip by key" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -211,4 +258,22 @@ test "record: append keeps what is there, whatever it holds" {
     const body = try tmp.dir.readFileAlloc(t.io, "h.jsonl", a, .limited(1 << 20));
     try t.expect(std.mem.startsWith(u8, body, "not json at all\n{"));
     try t.expectEqual(@as(usize, 1), (try load(t.io, a, path, "k")).len);
+}
+
+test "record: a history that does not end in a newline gets the next record on its own line" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.allocPrint(a, "{s}/h.jsonl", .{buf[0..try tmp.dir.realPath(t.io, &buf)]});
+    try append(t.io, a, path, .{ .key = "k", .commit = "one" });
+    var body = try tmp.dir.readFileAlloc(t.io, "h.jsonl", a, .limited(1 << 20));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "h.jsonl", .data = body[0 .. body.len - 1] }); // a run killed before its newline
+    try append(t.io, a, path, .{ .key = "k", .commit = "two" });
+    const got = try load(t.io, a, path, "k");
+    try t.expectEqual(@as(usize, 2), got.len);
+    body = try tmp.dir.readFileAlloc(t.io, "h.jsonl", a, .limited(1 << 20));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n"));
 }

@@ -127,7 +127,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         return 4;
     };
 
-    var r: rec.Record = .{ .suite = @tagName(o.mode), .harness = @import("build_info").commit };
+    var r: rec.Record = .{ .suite = @tagName(o.mode), .harness = @import("build_info").commit, .score_v = rec.score_version };
     r.time = std.Io.Timestamp.now(io, .real).toSeconds();
     r.build = try std.fmt.allocPrint(a, "{s} {s}", .{ @tagName(builtin.mode), builtin.cpu.model.name });
     r.host = env.line(a, io, "/proc/sys/kernel/hostname");
