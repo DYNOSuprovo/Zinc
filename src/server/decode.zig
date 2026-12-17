@@ -542,8 +542,10 @@ fn onHost(s: *Scheduler, ts: []*Ticket) void {
 
 fn saveHost(s: *Scheduler, r: *Round, st: *engine.State) !void {
     // a device round's GDN lives in its slot: land it first, or the snapshot
-    // holds the stale host copy and a host replay after a GPU failure diverges
-    if (s.bd) |*b| b.landGdn(st) catch {};
+    // holds the stale host copy and a host replay after a GPU failure diverges.
+    // A failed land leaves no snapshot: the callers drop the drafts, recovery has none to restore.
+    r.snap_live = false;
+    if (s.bd) |*b| try b.landGdn(st);
     if (r.snap == null) r.snap = try Snapshot.initGdn(s.gpa, st, gdn_round.old());
     try r.snap.?.save(st);
     r.snap_live = true;
