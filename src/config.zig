@@ -14,6 +14,21 @@ pub fn dataDirName(io: std.Io, home: []const u8) []const u8 {
     return ".zinc";
 }
 
+/// $HOME, else our password entry's directory; never a shared /tmp (another user could
+/// pre-populate a config there). Neither: a path that does not exist, so nothing is read or written.
+pub fn homeDir() []const u8 {
+    const libc = @import("sys/pc.zig").c;
+    if (libc.getenv("HOME")) |h| if (h[0] != 0) return std.mem.span(h);
+    if (@import("builtin").os.tag != .windows) {
+        if (libc.getpwuid(libc.getuid())) |pw| if (pw.dir) |d| if (d[0] != 0) return std.mem.span(d);
+    }
+    return "/nonexistent-home";
+}
+
+test "homeDir is never empty or /tmp" {
+    try std.testing.expect(homeDir().len > 0 and !std.mem.eql(u8, homeDir(), "/tmp"));
+}
+
 pub const ExitCode = enum(u8) {
     ok = 0,
     usage = 1,

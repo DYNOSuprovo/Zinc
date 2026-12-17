@@ -202,19 +202,27 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
 
     var json_buf: [2048]u8 = undefined;
     const content = try formatConfig(&json_buf, cfg);
-    // keys this version does not know (another tool's) are kept
+    // keys this version does not know (another tool's) are kept; a file we cannot
+    // read as ours is left as it is (it may hold the API key) and the save is refused
     var old_buf: [64 << 10]u8 = undefined;
-    const old = std.Io.Dir.cwd().readFile(io, file_path, &old_buf) catch "";
-    const merged = mergeJson(arena.allocator(), old, content) catch content;
-    const tmp = try std.fmt.allocPrint(arena.allocator(), "{s}.tmp", .{file_path});
-    // 0600: it may hold the API key (api_key)
-    const win = @import("builtin").os.tag == .windows;
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = merged, .flags = .{ .permissions = if (win) .default_file else .fromMode(0o600) } });
-    if (comptime !win) {
-        const z = try arena.allocator().dupeSentinel(u8, tmp, 0);
-        _ = std.c.chmod(z, 0o600); // an old .tmp left behind keeps its mode otherwise
-    }
-    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file_path, io);
+    const old = std.Io.Dir.cwd().readFile(io, file_path, &old_buf) catch |e| switch (e) {
+        error.FileNotFound => "",
+        else => return e,
+    };
+    if (old.len == old_buf.len) return error.BadConfig;
+    const merged = try mergeOld(arena.allocator(), old, content);
+    // unique temp name: two saves at once must not share (and tear) a file
+    try @import("../server/settings_api.zig").writeAtomic(arena.allocator(), io, file_path, merged);
+}
+
+/// `new` merged over the saved `old`. error.BadConfig: `old` is not a JSON object;
+/// error.NewerConfig: a newer zinc wrote it. Empty `old`: just `new`.
+fn mergeOld(a: std.mem.Allocator, old: []const u8, new: []const u8) ![]const u8 {
+    if (std.mem.trim(u8, old, " \t\r\n").len == 0) return new;
+    const o = std.json.parseFromSliceLeaky(std.json.Value, a, old, .{}) catch return error.BadConfig;
+    if (o != .object) return error.BadConfig;
+    if (o.object.get("version")) |x| if (x == .integer and x.integer > schema_version) return error.NewerConfig;
+    return mergeJson(a, old, new) catch error.BadConfig;
 }
 
 /// `new`'s keys over `old`'s (both JSON objects), indented.
@@ -328,13 +336,19 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
         return;
     };
 
+    if (!driverOrdinals(&cfg, gpus)) {
+        try out.print("zn: '{s}' is not a CUDA card: the saved GPU is a CUDA driver ordinal, so only NVIDIA cards can be picked; nothing saved\n", .{raw});
+        try out.flush();
+        return;
+    }
+
     try out.print("Filter prompt text to ASCII (replace accents and punctuation, drop other scripts)? [y/N]: ", .{});
     try out.flush();
     var yn_buf: [16]u8 = undefined;
     const yn = ask.line(&yn_buf);
     cfg.ascii_only = yn.len > 0 and (yn[0] == 'y' or yn[0] == 'Y');
 
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = config.homeDir();
     // model files, memory, context and agents
     const data_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     defer alloc.free(data_dir);
@@ -377,6 +391,18 @@ fn keepServeChoices(cfg: *SavedConfig, old: SavedConfig) void {
     cfg.telemetry_asked = old.telemetry_asked;
 }
 
+/// The wizard's picks are list indexes; the config holds CUDA driver ordinals (they differ
+/// when an earlier card did not probe). False: a pick is not an NVIDIA card.
+fn driverOrdinals(cfg: *SavedConfig, gpus: []const pool.GpuDevice) bool {
+    for (cfg.ordinals[0..cfg.n_ordinals]) |*o| {
+        const g = gpus[@intCast(o.*)];
+        if (g.vendor != .nvidia_cuda) return false;
+        o.* = @intCast(g.ordinal);
+    }
+    if (cfg.n_ordinals > 0) cfg.gpu_ordinal = cfg.ordinals[0];
+    return true;
+}
+
 /// "Also reachable over Tailscale?" when this machine has a Tailscale address.
 fn tailscaleAsk(ask: setup.Ask, out: *std.Io.Writer, current: bool) !bool {
     const a = @import("../server/access.zig").tailscaleAddr() orelse return current;
@@ -388,8 +414,9 @@ fn tailscaleAsk(ask: setup.Ask, out: *std.Io.Writer, current: bool) !bool {
 
 /// Where the model's parts would go with these choices (serve's defaults: 3 sessions).
 fn showPlan(io: std.Io, alloc: std.mem.Allocator, cfg: SavedConfig, gpus: []const pool.GpuDevice, data_dir: []const u8, out: *std.Io.Writer) !void {
-    const i: usize = @intCast(@max(0, cfg.gpu_ordinal));
-    const vram: ?u64 = if (cfg.cpu_only or i >= gpus.len) null else gpus[i].vram_free;
+    const vram: ?u64 = if (cfg.cpu_only) null else for (gpus) |g| {
+        if (g.vendor == .nvidia_cuda and g.ordinal == cfg.gpu_ordinal) break g.vram_free;
+    } else null;
     const mtp_path = try std.fmt.allocPrint(alloc, "{s}/models/mtp.safetensors", .{data_dir});
     const mtp = if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |_| true else |_| false;
     try out.writeAll("\n\x1b[36mPlan\x1b[0m \x1b[2m(VRAM and RAM free now; `zn plan` shows it again)\x1b[0m\n  ");
@@ -402,6 +429,33 @@ test {
     _ = setup;
     _ = @import("setup_steps.zig");
     _ = @import("load.zig");
+}
+
+test "save: a config we cannot read or from a newer zinc is refused, not replaced" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const new = "{\"version\": 2, \"host\": \"127.0.0.1\"}";
+    try std.testing.expectError(error.BadConfig, mergeOld(a, "{\"host\": \"0.0.0.0\",}", new));
+    try std.testing.expectError(error.BadConfig, mergeOld(a, "[1]", new));
+    try std.testing.expectError(error.NewerConfig, mergeOld(a, "{\"version\": 99, \"api_key\": \"k\"}", new));
+    try std.testing.expectEqualStrings(new, try mergeOld(a, " \n", new));
+    const m = try mergeOld(a, "{\"api_key\": \"k\", \"version\": 1}", new);
+    try std.testing.expect(std.mem.indexOf(u8, m, "api_key") != null);
+}
+
+test "wizard picks become driver ordinals; non-CUDA picks are refused" {
+    const dev = struct {
+        fn of(v: pool.Vendor, o: u32) pool.GpuDevice {
+            return .{ .vendor = v, .ordinal = o, .name = @splat(0), .vram_total = 0, .vram_free = 0 };
+        }
+    }.of;
+    const gpus = [_]pool.GpuDevice{ dev(.nvidia_cuda, 0), dev(.nvidia_cuda, 2), dev(.amd_rocm, 0) };
+    var c = parseChoice("1", 3).?;
+    try std.testing.expect(driverOrdinals(&c, &gpus));
+    try std.testing.expectEqual(@as(c_int, 2), c.gpu_ordinal);
+    var r = parseChoice("2", 3).?;
+    try std.testing.expect(!driverOrdinals(&r, &gpus));
 }
 
 test "config: current format round trip" {
