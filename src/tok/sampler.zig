@@ -260,6 +260,11 @@ fn wholeVocabHead(alloc: std.mem.Allocator, logits: []const f32, params: SampleP
     const max_v = scan.max(logits);
     if (std.math.isInf(max_v) or !std.math.isFinite(inv_t)) return null;
     const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
+    // Cheap exit for flat rows: the 1025th weight must be under half an ulp of a head sum of at
+    // most 1024, i.e. below 2^-14 = e^-9.70; more than 1024 logits within 9.7/t of the best
+    // (e^-9.7 > 2^-14) cannot pass, so skip the selection.
+    if (!try band(alloc, logits, @max(min_logit, max_v - 9.7 / inv_t), 1024, cands)) return null;
+    cands.clearRetainingCapacity();
     try selectTop(alloc, logits, 1025, min_logit, cands);
     if (cands.items.len < 1025) return null;
     for (cands.items) |*c| c.p = @exp((c.p - max_v) * inv_t);
