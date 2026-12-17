@@ -707,23 +707,16 @@ fn nonZero(x: u64) ?u64 {
     return if (x == 0) null else x;
 }
 
-/// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
+/// MemAvailable, capped by the cgroup v2 headroom of our cgroup and its ancestors; 0 if unknown.
 pub fn availableRam(io: std.Io) u64 {
     if (@import("../sys/os.zig").macMem()) |m| return m.avail -| engine.warm.pendingBytes();
     const cwd = std.Io.Dir.cwd();
     var buf: [8192]u8 = undefined;
     var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;
     avail -|= engine.warm.pendingBytes(); // the background experts copy will take it
-    const dir = cgroupDir(cwd.readFile(io, "/proc/self/cgroup", &buf) catch return avail) orelse return avail;
-    var pbuf: [1024]u8 = undefined;
-    const max_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.max", .{dir}) catch return avail;
-    var mbuf: [64]u8 = undefined;
-    const max = cwd.readFile(io, max_p, &mbuf) catch return avail;
-    const cur_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.current", .{dir}) catch return avail;
-    var cbuf: [64]u8 = undefined;
-    const cur = cwd.readFile(io, cur_p, &cbuf) catch return avail;
-    if (cgroupHeadroom(max, cur)) |h| avail = @min(avail, h);
-    return avail;
+    // at most what our cgroup and every ancestor still allow (each level's memory.max is
+    // enforced; reclaimable page cache counted free, as MemAvailable counts it)
+    return engine.kv_room.capped(avail, "");
 }
 
 /// Bytes from the "MemAvailable: N kB" line of /proc/meminfo.
@@ -738,29 +731,10 @@ fn parseMemAvailable(text: []const u8) ?u64 {
     return null;
 }
 
-/// The cgroup v2 path ("0::/path") from /proc/self/cgroup.
-fn cgroupDir(text: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |l| if (std.mem.startsWith(u8, l, "0::/")) return std.mem.trimEnd(u8, l[3..], " \r");
-    return null;
-}
-
-/// memory.max - memory.current; null without a limit ("max") or on bad input.
-fn cgroupHeadroom(max_text: []const u8, cur_text: []const u8) ?u64 {
-    const max = std.fmt.parseInt(u64, std.mem.trim(u8, max_text, " \n"), 10) catch return null;
-    const cur = std.fmt.parseInt(u64, std.mem.trim(u8, cur_text, " \n"), 10) catch return null;
-    return max -| cur;
-}
-
-test "available RAM from meminfo and cgroup files" {
+test "available RAM from meminfo" {
     const meminfo = "MemTotal:       65536000 kB\nMemFree:         1000000 kB\nMemAvailable:   20000000 kB\nBuffers:  1 kB\n";
     try std.testing.expectEqual(@as(?u64, 20000000 * 1024), parseMemAvailable(meminfo));
     try std.testing.expectEqual(@as(?u64, null), parseMemAvailable("MemTotal: 1 kB\n"));
-    try std.testing.expectEqualStrings("/user.slice/app.scope", cgroupDir("0::/user.slice/app.scope\n").?);
-    try std.testing.expectEqual(@as(?[]const u8, null), cgroupDir("1:name=systemd:/x\n"));
-    try std.testing.expectEqual(@as(?u64, null), cgroupHeadroom("max\n", "123\n"));
-    try std.testing.expectEqual(@as(?u64, 900), cgroupHeadroom("1000\n", "100\n"));
-    try std.testing.expectEqual(@as(?u64, 0), cgroupHeadroom("100\n", "1000\n"));
 }
 
 fn monoSecs() f64 {
