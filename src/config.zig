@@ -25,6 +25,39 @@ pub fn homeDir() []const u8 {
     return "/nonexistent-home";
 }
 
+/// A switch variable: set, not empty and not "0" (`ZINC_SERIAL=0` is off).
+pub fn envOn(name: [*:0]const u8) bool {
+    return onValue(if (@import("sys/pc.zig").c.getenv(name)) |v| std.mem.span(v) else null);
+}
+
+pub fn onValue(v: ?[]const u8) bool {
+    const x = v orelse return false;
+    return x.len > 0 and !std.mem.eql(u8, x, "0");
+}
+
+/// One line to stderr when HOME is not set: which home is used instead, or that there is none;
+/// and an older /tmp/.zinc of this user (what earlier zn versions used) is named, not silently skipped.
+pub fn homeNotice(io: std.Io, out: *std.Io.Writer) void {
+    const libc = @import("sys/pc.zig").c;
+    if (@import("builtin").os.tag == .windows) return;
+    if (libc.getenv("HOME")) |h| if (h[0] != 0) return;
+    const home = homeDir();
+    if (std.mem.eql(u8, home, "/nonexistent-home")) {
+        out.writeAll("zn: HOME is not set and no home directory is known for this user; set HOME\n") catch {};
+        return;
+    }
+    out.print("zn: HOME is not set; using {s} (from the password file)\n", .{home}) catch {};
+    // writable by us (a directory of another user in /tmp is not): the data earlier versions kept here
+    const old = std.Io.Dir.cwd().openDir(io, "/tmp/.zinc", .{}) catch return;
+    defer old.close(io);
+    old.access(io, ".", .{ .write = true }) catch return;
+    const dir = std.Io.Dir.cwd().openDir(io, home, .{}) catch return;
+    defer dir.close(io);
+    dir.access(io, ".zinc", .{}) catch {
+        out.print("zn: your older /tmp/.zinc has the data earlier versions used; move it to {s}/.zinc to keep it\n", .{home}) catch {};
+    };
+}
+
 test "homeDir is never empty or /tmp" {
     try std.testing.expect(homeDir().len > 0 and !std.mem.eql(u8, homeDir(), "/tmp"));
 }

@@ -30,7 +30,7 @@ const usage =
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     var dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
     var codec: ?rowq.Codec = .q8g32;
     var limit: ?usize = null;

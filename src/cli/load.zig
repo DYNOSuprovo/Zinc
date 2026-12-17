@@ -145,7 +145,7 @@ test extractCodecs {
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
 pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
-    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
+    const home = @import("../config.zig").homeDir();
     return std.fmt.allocPrint(a, "{s}/{s}/cache/ple", .{ home, config.dataDirName(io, home) });
 }
 

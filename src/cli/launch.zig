@@ -457,7 +457,7 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
     for ([_][]const u8{ "apps", "memories", "goals", "plugins", "image_generation", "browser_use", "computer_use", "in_app_browser" }) |f| {
         try list.appendSlice(a, &.{ "--disable", f });
     }
-    const home = if (libc.getenv("CODEX_HOME")) |h| try a.dupe(u8, std.mem.span(h)) else try std.fmt.allocPrint(a, "{s}/.codex", .{std.mem.span(libc.getenv("HOME") orelse "/tmp")});
+    const home = if (libc.getenv("CODEX_HOME")) |h| try a.dupe(u8, std.mem.span(h)) else try std.fmt.allocPrint(a, "{s}/.codex", .{@import("../config.zig").homeDir()});
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config.toml", .{home});
     const cfg = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(4 << 20)) catch return list.items;
     for (try mcpServers(a, cfg)) |name| {
@@ -471,7 +471,7 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
 fn opencodeConfig(io: std.Io, a: std.mem.Allocator, port: u16) ![:0]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "{{\"model\":\"zinc/{s}\",\"provider\":{{\"zinc\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"zinc (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"zinc\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (zinc)\",\"limit\":{{\"context\":1048576,\"output\":32768}}}}}}}}}}", .{ http.model_id, port, http.model_id });
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const path = try std.fmt.allocPrint(a, "{s}/.config/opencode/opencode.json", .{home});
     if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20))) |raw| {
         if (std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) |v| {
@@ -521,7 +521,7 @@ pub fn runAgent(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, p
 fn runAgentAlive(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, persist: bool, extra_args: []const []const u8, out: *std.Io.Writer, alive: bool) !u8 {
     _ = persist;
     const split = splitServeArgs(extra_args);
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const dry = blk: {
         for (split.rest) |x| if (std.mem.eql(u8, x, "--dry-run")) break :blk true;
         break :blk false;

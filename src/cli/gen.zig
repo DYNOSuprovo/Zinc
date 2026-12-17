@@ -29,24 +29,6 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR | --drafter FILE] [--ascii-only | --no-ascii-only] [--ascii-output]`
-/// ZINC_DFLASH_MIX=1 with --dflash: lookup, the DFlash2 drafter and (with --mtp) the MTP
-/// head as sources mixed each round (spec_mix.zig).
-/// Greedy completion from the original safetensors weights or a ZIR package.
-/// With --user, --think caps the thinking (think_level.zig; default auto) within --max-tokens.
-/// ZINC_PLAN_DRY: set and not "0"/"" turns the dry run on.
-fn planDry(v: ?[*:0]const u8) bool {
-    const t = std.mem.span(v orelse return false);
-    return t.len > 0 and !std.mem.eql(u8, t, "0");
-}
-
-test "ZINC_PLAN_DRY=0 is off" {
-    try std.testing.expect(!planDry(null));
-    try std.testing.expect(!planDry("0"));
-    try std.testing.expect(!planDry(""));
-    try std.testing.expect(planDry("1"));
-}
-
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     return runWith(io, gpa, args, out, null);
 }
@@ -73,7 +55,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var max_tokens: usize = 32;
     var user: ?[]const u8 = null;
     var threads: usize = @import("../sys/os.zig").defaultThreads();
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
@@ -144,7 +126,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
     engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
-    if (planDry(libc.getenv("ZINC_PLAN_DRY"))) {
+    if (@import("../config.zig").envOn("ZINC_PLAN_DRY")) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
@@ -229,7 +211,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         session.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = if (spec_n) |n| @min(n, engine.spec.Depth.max) else engine.spec.Depth.max, .adapt = true };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (lookup_depth > 0 and dflash_dir == null and drafter_path == null and (mtp_path == null or libc.getenv("ZINC_SPEC_TREE") != null)) {
+    if (lookup_depth > 0 and dflash_dir == null and drafter_path == null and (mtp_path == null or @import("../config.zig").envOn("ZINC_SPEC_TREE"))) {
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
         session.lookup.?.adapt = lookup_adapt;
     }

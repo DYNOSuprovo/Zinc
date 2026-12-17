@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     io = init.io;
     var args = init.minimal.args.iterate();
     _ = args.next();
-    const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
+    const home = @import("config.zig").homeDir();
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const dir = args.next() orelse try std.fmt.allocPrint(a, "{s}/models/raw", .{data});
     const chunks = if (args.next()) |s| try std.fmt.parseInt(usize, s, 10) else 16;

@@ -635,22 +635,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     return 0;
 }
 
-/// A switch variable: set, not empty and not "0" (`ZINC_SERIAL=0` is off).
-fn envOn(name: [*:0]const u8) bool {
-    return onValue(if (libc.getenv(name)) |v| std.mem.span(v) else null);
-}
-
-fn onValue(v: ?[]const u8) bool {
-    const x = v orelse return false;
-    return x.len > 0 and !std.mem.eql(u8, x, "0");
-}
+const envOn = config.envOn;
 
 /// --spec is capped here: the batched scheduler sizes its logits by depth + 1.
 const max_spec: usize = 16;
 
 test "switch variables: =0 and empty are off; --ctx 0 is refused" {
-    try std.testing.expect(!onValue(null) and !onValue("0") and !onValue(""));
-    try std.testing.expect(onValue("1"));
+    try std.testing.expect(!config.onValue(null) and !config.onValue("0") and !config.onValue(""));
+    try std.testing.expect(config.onValue("1"));
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);

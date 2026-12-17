@@ -103,7 +103,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (args.len > 0 and std.mem.eql(u8, args[0], "check")) return @import("eval_check.zig").run(io, a, args[1..], out);
     for (args) |x| if (std.mem.eql(u8, x, "--suite")) return @import("eval_bench.zig").run(io, a, args, out);
     const o = parse(a, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "eval", args, usage, &.{ "--quick", "--full", "--long", "--dry", "--compare", "--no-save", "--no-think", "--temp", "--key", "--local", "--serve", "--data", "--history", "--json", "--only", "--recall", "--port", "--seed", "--coding", "--tools", "--math", "--compaction", "--math-tokens", "--suite", "--model" });
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
     const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ dir, if (o.mode == .dry) "dry" else "history" });
     var ro = o.run;
@@ -199,7 +199,7 @@ test "eval: a skipped coding or tasks category, a failed item or an empty run ma
 }
 
 pub fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     return std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
 }
 

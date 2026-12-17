@@ -109,7 +109,7 @@ fn usage(out: *std.Io.Writer) !u8 {
 
 fn scratch(a: std.mem.Allocator) []const u8 {
     if (std.c.getenv("ZINC_SCRATCH")) |s| return std.mem.span(s);
-    return std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(libc.getenv("HOME") orelse "/tmp")}) catch ".";
+    return std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{@import("../config.zig").homeDir()}) catch ".";
 }
 
 fn mb(b: usize) f64 {

@@ -195,7 +195,7 @@ fn runZn(ctx: *anyopaque, argv: []const []const u8) bool {
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     _ = gpa;
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var o: Options = .{ .model = try std.fmt.allocPrint(arena, "{s}/models/raw", .{data}), .experts = try std.fmt.allocPrint(arena, "{s}/models/experts.q4x", .{data}), .work = try std.fmt.allocPrint(arena, "{s}/compile", .{data}) };
     var status_path: ?[]const u8 = null;

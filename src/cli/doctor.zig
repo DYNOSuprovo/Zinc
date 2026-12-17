@@ -60,7 +60,7 @@ fn size(io: std.Io, path: []const u8) ?u64 {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     const p = try setup.Paths.init(a, data);
     var model_dir = p.model;
@@ -423,7 +423,7 @@ fn portLevel(who: []const u8, ours: bool) chk.Level {
 }
 
 fn portCheck(io: std.Io, a: std.mem.Allocator, r: *Report) !void {
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const port = @import("running.zig").servePort(io, a, home);
     const fr = @import("friendly.zig");
     if (fr.portOwner(a, port)) |who| {

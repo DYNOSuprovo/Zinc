@@ -366,7 +366,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const o = parse(args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(err, "bench --share", args, usage, &.{ "--dry", "--model", "--experts", "--mtp", "--gpu", "--threads", "--spec" });
-    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
+    const home = @import("../config.zig").homeDir();
     const model_dir = try modelDirOf(io, a, home, &o);
     if (!dirExists(io, model_dir)) {
         try err.print("zn bench --share: no model found at '{s}'\n", .{model_dir});

@@ -532,7 +532,7 @@ pub const Gpu = struct {
     /// device name + cc + driver + zn version). Empty string: no cache (ZINC_TUNE=0).
     pub fn ktunePath(self: *Gpu, buf: []u8) ![]u8 {
         if (self.kt_off) return buf[0..0];
-        const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
+        const home = @import("../config.zig").homeDir();
         const io = std.Io.Threaded.global_single_threaded.io();
         const d = B.info() orelse return error.NoGpu;
         var h = std.hash.Wyhash.init(0);
@@ -972,7 +972,7 @@ pub const Gpu = struct {
 
     /// Where zn tune keeps this machine's picks.
     pub fn tunePath(self: *const Gpu, buf: []u8) ![]u8 {
-        const home = std.mem.span(libc.getenv("HOME") orelse return error.NoHome);
+        const home = @import("../config.zig").homeDir();
         const io = std.Io.Threaded.global_single_threaded.io();
         const d = B.info() orelse return error.NoGpu;
         return spec.path(buf, home, @import("../config.zig").dataDirName(io, home), d.nameSlice(), self.src);
