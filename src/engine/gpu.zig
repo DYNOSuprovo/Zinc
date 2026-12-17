@@ -1287,12 +1287,16 @@ pub const Gpu = struct {
         self.resident_bytes += buf.len;
     }
 
-    /// The 4-bit trunk: on by default on CUDA (unless ZINC_TRUNK_Q4=0 or ZINC_TRUNK_Q6=1),
-    /// opt-in elsewhere with ZINC_TRUNK_Q4=1, and every path a q4 weight takes has its kernels.
+    /// Whether CUDA takes the 4-bit trunk unasked. Off: against int8 it decodes ~30% faster, but KL vs
+    /// BF16 goes 0.033 -> 0.090 on code and 0.123 -> 0.293 on prose (zn gate, RTX 3070 Ti, 2026-12-17).
+    const q4_default = false;
+
+    /// The 4-bit trunk: opt-in with ZINC_TRUNK_Q4=1 (or q4_default on CUDA, unless ZINC_TRUNK_Q4=0 or
+    /// ZINC_TRUNK_Q6=1), and every path a q4 weight takes has its kernels.
     pub fn trunkQ4Usable() bool {
         const asked = trunkQ4Asked();
         if (std.c.getenv("ZINC_TRUNK_Q4") != null and !asked) return false;
-        if (!asked and (envIs("ZINC_TRUNK_Q6", "1") or hal.api != .cuda or hal.hip)) return false;
+        if (!asked and (!q4_default or envIs("ZINC_TRUNK_Q6", "1") or hal.api != .cuda or hal.hip)) return false;
         const why: ?[]const u8 = blk: {
             if (hal.metal or hal.hip) break :blk "only the CUDA and Vulkan backends have q4 kernels";
             if (!hal.vulkan() and envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";

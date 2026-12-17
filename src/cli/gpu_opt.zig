@@ -75,7 +75,7 @@ fn setupOnce(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     var gpu_live = true; // the auto fallback below frees it itself: an error after that must not again
     errdefer if (gpu_live) gpu.deinit();
     engine.startup.mark("cuda");
-    // the 4-bit trunk (default on CUDA) / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
+    // ZINC_TRUNK_MIX / ZINC_TRUNK_Q4=1 / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
     engine.gpu_prec.mix = if (q4_ok) trunkMix() else null; // (a mix is asked for: it is never retried)
     if (engine.gpu_prec.mix) |t| {
         engine.gpu_prec.trunk_q4 = std.mem.indexOfScalar(u8, &t, 4) != null;
