@@ -1607,9 +1607,10 @@ fn forkMoe(d: *Dev, c: anytype, m: anytype, xc: *xcache.XCache, scale_done: bool
     gpu.fork(0) catch return false;
     try d.shared(c, m, scale_done);
     gpu.unfork();
-    try gpu.fork(1);
+    // no second side stream: the experts' input goes on the base, beside side 0 (still joined below)
+    const second = if (gpu.fork(1)) true else |_| false;
     rin.* = try expertIn(xc, m, d.xl);
-    gpu.unfork();
+    if (second) gpu.unfork();
     xc.setLayer(m.bp.?);
     try xc.route(Dev.off(d.xl, @intCast(c.hidden_size)), c.num_experts, c.top_k, c.norm_topk_prob);
     try gpu.join();

@@ -96,3 +96,21 @@ test "the MoE fork gives the same logits, streams and tokens (graphs and direct)
         if (graphs and hal.Backend.graphsAvailable()) try testing.expect(on.replays > 0);
     }
 }
+
+test "a failed second fork runs the serial order: same logits, streams and tokens" {
+    const a = testing.allocator;
+    for ([_]bool{ true, false }) |graphs| {
+        const off = try run(a, false, graphs);
+        defer freeRun(a, &off);
+        @import("gpu.zig").test_fork_fail = 1;
+        defer @import("gpu.zig").test_fork_fail = null;
+        const on = try run(a, true, graphs);
+        defer freeRun(a, &on);
+        try testing.expect(on.forked); // side 0 was used
+        for (0..ntok) |t| {
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(off.logits[t]), std.mem.sliceAsBytes(on.logits[t]));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(off.streams[t]), std.mem.sliceAsBytes(on.streams[t]));
+            try testing.expectEqual(off.ids[t], on.ids[t]);
+        }
+    }
+}

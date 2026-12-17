@@ -131,6 +131,9 @@ fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
     return ps;
 }
 
+/// Tests: `Gpu.fork(i)` fails for this side (an injected fault).
+pub var test_fork_fail: ?u2 = null;
+
 pub const Gpu = struct {
     gpa: std.mem.Allocator,
     mod: hal.Module,
@@ -1840,6 +1843,7 @@ pub const Gpu = struct {
     /// base: two side chains are then independent of each other.
     pub fn fork(self: *Gpu, i: u2) !void {
         if (!self.fork_on) return error.ForkOff;
+        if (@import("builtin").is_test and test_fork_fail == i) return error.ForkStream;
         if (i >= self.side.len) return error.ForkStream;
         if (self.cur != self.stream) return error.ForkNested;
         if (self.graphs_on and self.mode == .direct) self.seg_direct = true; // a graph would miss the launches before it
