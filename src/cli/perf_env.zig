@@ -164,13 +164,24 @@ fn macAll(a: std.mem.Allocator, self: u32) []Proc {
     return all.items;
 }
 
-/// `NAME=value` of every ZINC_* variable set: they change what is measured.
+/// A name that looks like it carries a secret: never saved to history.
+pub fn secretName(name: []const u8) bool {
+    const words = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CRED", "COOKIE", "BEARER" };
+    var up: [128]u8 = undefined;
+    if (name.len > up.len) return true;
+    const u = std.ascii.upperString(&up, name);
+    for (words) |w| if (std.mem.indexOf(u8, u, w) != null) return true;
+    return false;
+}
+
+/// `NAME=value` of every ZINC_* variable set (secret-looking names left out): they change what is measured.
 pub fn zincEnv(a: std.mem.Allocator) []const []const u8 {
     var l: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (libc.environ[i]) |e| : (i += 1) {
         const s = std.mem.span(e);
-        if (std.mem.startsWith(u8, s, "ZINC_")) l.append(a, s) catch break;
+        const name = s[0 .. std.mem.indexOfScalar(u8, s, '=') orelse s.len];
+        if (std.mem.startsWith(u8, s, "ZINC_") and !secretName(name)) l.append(a, s) catch break;
     }
     std.mem.sort([]const u8, l.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
@@ -178,6 +189,12 @@ pub fn zincEnv(a: std.mem.Allocator) []const []const u8 {
         }
     }.lt);
     return l.items;
+}
+
+test "secret-looking env names are not saved" {
+    try std.testing.expect(secretName("ZINC_API_KEY"));
+    try std.testing.expect(secretName("ZINC_hf_token"));
+    try std.testing.expect(!secretName("ZINC_MLP_FORK"));
 }
 
 test "fields from proc text" {
