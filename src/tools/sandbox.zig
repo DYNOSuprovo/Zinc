@@ -208,6 +208,13 @@ pub fn scoped(a: std.mem.Allocator, io: std.Io) bool {
         2 => return false,
         else => {},
     }
+    scope_mu.lockUncancelable(io); // one probe at a time; the others wait for its answer
+    defer scope_mu.unlock(io);
+    switch (scope_state.load(.acquire)) {
+        1 => return true,
+        2 => return false,
+        else => {},
+    }
     if (now(io) < scope_retry_ms.load(.acquire)) return false;
     const p = probeScope(a, io);
     switch (p) {
@@ -218,6 +225,9 @@ pub fn scoped(a: std.mem.Allocator, io: std.Io) bool {
     return p == .yes;
 }
 
+var scope_mu: std.Io.Mutex = .init;
+const probe_timeout_ms = 5000;
+
 fn probeScope(a: std.mem.Allocator, io: std.Io) Probe {
     if (libc.getenv("XDG_RUNTIME_DIR") == null) return .no;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -227,8 +237,39 @@ fn probeScope(a: std.mem.Allocator, io: std.Io) Probe {
     const base = scopeArgv(ar, io, .{}) catch |e| return if (e == error.NoSystemdRun) .no else .unsure;
     argv.appendSlice(ar, base) catch return .unsure;
     argv.append(ar, "true") catch return .unsure;
-    const r = std.process.run(ar, io, .{ .argv = argv.items }) catch return .unsure;
-    return if (r.term == .exited and r.term.exited == 0) .yes else .unsure;
+    return probeArgv(io, argv.items, probe_timeout_ms);
+}
+
+/// Run `argv` and judge it: exit 0 is yes, any other exit status is no (no user bus here), and
+/// only a failure to start, a signal or running past `timeout_ms` (killed) is unsure.
+fn probeArgv(io: std.Io, argv: []const []const u8, timeout_ms: i64) Probe {
+    var child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return .unsure;
+    const pid = child.id orelse return .unsure;
+    child.id = null; // reaped here, below: std's wait must not see it again
+    const t0 = now(io);
+    var status: c_int = 0;
+    while (true) {
+        if (std.c.waitpid(pid, &status, std.c.W.NOHANG) == pid) break;
+        if (now(io) - t0 >= timeout_ms) {
+            _ = std.c.kill(pid, .KILL);
+            _ = std.c.waitpid(pid, &status, 0);
+            return .unsure;
+        }
+        var ts: libc.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = libc.nanosleep(&ts, null);
+    }
+    if (status & 0x7f != 0) return .unsure; // killed by a signal
+    return if ((status >> 8) & 0xff == 0) .yes else .no;
+}
+
+test "probeArgv: exit 0 yes, other exit no, no program or a hang unsure (review 5)" {
+    if (win) return error.SkipZigTest;
+    try std.testing.expectEqual(Probe.yes, probeArgv(std.testing.io, &.{ "/bin/sh", "-c", "exit 0" }, 5000));
+    try std.testing.expectEqual(Probe.no, probeArgv(std.testing.io, &.{ "/bin/sh", "-c", "exit 1" }, 5000));
+    try std.testing.expectEqual(Probe.unsure, probeArgv(std.testing.io, &.{"/nonexistent/systemd-run"}, 5000));
+    const t0 = now(std.testing.io);
+    try std.testing.expectEqual(Probe.unsure, probeArgv(std.testing.io, &.{ "/bin/sh", "-c", "exec sleep 30" }, 200));
+    try std.testing.expect(now(std.testing.io) - t0 < 5000);
 }
 
 /// `systemd-run --user --scope ... -- env -i PATH=...`: the run's totals (a warm
