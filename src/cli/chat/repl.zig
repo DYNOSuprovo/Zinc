@@ -384,8 +384,11 @@ pub const Chat = struct {
                     try c.fail("nothing to retry", .{});
                     return true;
                 };
-                if (last.role == .assistant) _ = c.convo.pop();
-                c.generate() catch |err| if (err != error.ReplyFailed) return err;
+                const prev = if (last.role == .assistant) c.convo.pop() else null;
+                c.generate() catch |err| {
+                    if (err != error.ReplyFailed) return err;
+                    if (prev) |m| try c.convo.add(m); // the failed retry keeps the old reply
+                };
             },
             .undo => {
                 var dropped: usize = 0;

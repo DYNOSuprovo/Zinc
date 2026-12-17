@@ -24,7 +24,7 @@ fn subject(a: std.mem.Allocator, args: []const u8) []const u8 {
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}) catch return "";
     if (v != .object) return "";
     if (v.object.get("name")) |n| if (n == .string and std.mem.indexOf(u8, args, "\"type\":\"tool_") == null) return n.string;
-    return argStr(v.object, &.{ "path", "file", "name", "cmd", "command", "code", "query", "url", "pattern" }) orelse "";
+    return argStr(v.object, &.{ "cmd", "command", "code", "path", "file", "name", "query", "url", "pattern" }) orelse "";
 }
 
 /// One line: "Read src/x.zig · 120 lines" / "Bash zig build test · ok 3.2s".
@@ -140,6 +140,8 @@ test "one-line summaries for read, bash and edit calls, with outcomes" {
     try std.testing.expectEqualStrings("Bash zig build test · ok 3.2s", oneLine(a, &buf, "run_code", "{\"cmd\":\"zig build test\"}", "Bash zig build test", true, 3200));
     try std.testing.expectEqualStrings("Bash zig build test · failed 0.5s", oneLine(a, &buf, "bash", "{\"command\":\"zig build test\"}", "", false, 500));
     try std.testing.expectEqualStrings("frobnicate", oneLine(a, &buf, "frobnicate", "{}", "", null, null));
+    // a command shows ahead of any path: the prompt shows what runs
+    try std.testing.expectEqualStrings("Bash rm -rf x", oneLine(a, &buf, "run_code", "{\"path\":\"notes.txt\",\"cmd\":\"rm -rf x\"}", "", null, null));
     // long subjects truncate by display width
     const long = oneLine(a, &buf, "read_file", "{\"path\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", "", null, null);
     try std.testing.expect(text.width(long) <= 90);

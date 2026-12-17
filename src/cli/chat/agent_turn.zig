@@ -155,7 +155,8 @@ pub const Agent = struct {
         const conv_id: []const u8 = if (a.conversation) |cid| cid else try std.fmt.allocPrint(arena, "chat-{x:0>12}", .{convNonce()});
         var o: loop.Outcome = .{ .arena = .init(a.gpa) };
         errdefer o.deinit();
-        try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id, .project_instructions = a.project_instructions }, sink);
+        var stop_sink: StopSink = .{ .inner = sink, .a = a };
+        try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id, .project_instructions = a.project_instructions }, stop_sink.sink());
         // stats from the last generation
         if (o.gens.len > 0) {
             const g = o.gens[o.gens.len - 1];
@@ -179,6 +180,32 @@ fn convNonce() u64 {
     std.Io.Threaded.global_single_threaded.io().random(&b);
     return std.mem.readInt(u64, &b, .little);
 }
+
+/// The caller's sink plus the Agent's stop hook (timeout, Ctrl+C) as Sink.stopped, so the
+/// loop cancels the rest of a tool round and the approval waits, not only the generation.
+const StopSink = struct {
+    inner: loop.Sink,
+    a: *Agent,
+
+    fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+        const w: *StopSink = @ptrCast(@alignCast(ctx));
+        return w.inner.send(ev);
+    }
+
+    fn tick(ctx: *anyopaque) anyerror!void {
+        const w: *StopSink = @ptrCast(@alignCast(ctx));
+        if (w.inner.tick) |k| try k(w.inner.ctx);
+    }
+
+    fn stopped(ctx: *anyopaque) bool {
+        const w: *StopSink = @ptrCast(@alignCast(ctx));
+        return w.inner.isStopped() or w.a.wantStop() or shutdown.requested();
+    }
+
+    fn sink(w: *StopSink) loop.Sink {
+        return .{ .ctx = w, .f = f, .tick = if (w.inner.tick != null) tick else null, .answer_now = w.inner.answer_now, .can_ask = w.inner.can_ask, .stopped = stopped };
+    }
+};
 
 /// A step's sampling: the mode defaults fill the fields nobody set (as turn.zig does), so a
 /// model dir without generation_config.json is not greedy.
@@ -565,4 +592,25 @@ test "a tool step samples with the mode defaults when nothing was configured" {
     var given: sampler.SampleParams = .{ .temperature = 0.2 };
     given.given = sampler.SampleParams.given_temperature;
     try std.testing.expectEqual(@as(f32, 0.2), stepParams(given, false, true).temperature);
+}
+
+test "the Agent's stop hook reaches the loop through the sink" {
+    const T = struct {
+        var stop = false;
+        fn want(_: *anyopaque) bool {
+            return stop;
+        }
+        fn ev(_: *anyopaque, _: loop.Event) anyerror!void {}
+    };
+    var reg: tools_mod.tool.Registry = .{ .gpa = std.testing.allocator };
+    defer reg.deinit();
+    var dummy: u8 = 0;
+    var ag: Agent = .{ .gpa = std.testing.allocator, .io = std.testing.io, .eng = undefined, .reg = &reg, .tenv = .{}, .stop_requested = T.want };
+    var ss: StopSink = .{ .inner = .{ .ctx = &dummy, .f = T.ev, .can_ask = false }, .a = &ag };
+    const sk = ss.sink();
+    try std.testing.expect(!sk.can_ask);
+    try std.testing.expect(!sk.isStopped());
+    T.stop = true;
+    defer T.stop = false;
+    try std.testing.expect(sk.isStopped());
 }

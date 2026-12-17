@@ -125,6 +125,16 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     try std.testing.expect(try c.line("/retry"));
     try std.testing.expectEqual(before_retry_prompt, eng.last.reused);
 
+    // a retry that fails (the context cannot hold the prompt) keeps the previous reply
+    const kept = c.convo.msgs.items.len;
+    const old_reply = try arena.dupe(u8, c.convo.last().?.content);
+    const old_ctx = session.max_context;
+    session.max_context = 8;
+    try std.testing.expect(try c.line("/retry"));
+    session.max_context = old_ctx;
+    try std.testing.expectEqual(kept, c.convo.msgs.items.len);
+    try std.testing.expectEqualStrings(old_reply, c.convo.last().?.content);
+
     try std.testing.expect(try c.line("/image x.png")); // no vision encoder: refused, no crash
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "no vision encoder") != null);
     try std.testing.expect(!try c.line("/exit"));
@@ -511,8 +521,7 @@ test "audit4: a tool call runs, then the timeout stops the loop before the next 
         var oc = out0;
         oc.deinit();
     }
-    try std.testing.expectEqual(@as(usize, 1), out0.gens.len); // the (empty) first step, then stop
-    try std.testing.expectEqual(@as(usize, 0), out0.gens[0].produced);
+    try std.testing.expectEqual(@as(usize, 0), out0.gens.len); // stopped before the first step: nothing generated
     try std.testing.expectEqual(@as(usize, 0), sink.steps);
     Stop.flag = false;
     // and with no stop, a plain run still finishes within max_steps and records stats
