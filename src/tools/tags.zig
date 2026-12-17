@@ -84,17 +84,22 @@ pub const Iter = struct {
             if (closing) j += 1;
             const nb = j;
             while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '!' or s[j] == '?' or s[j] == '-' or s[j] == ':')) j += 1;
-            if (j == nb) { // a lone '<' in text
+            if (j == nb or (!closing and std.ascii.isDigit(s[nb]))) { // a lone '<' ("I <3 this") in text
                 it.i = lt + 1;
                 continue;
             }
             const gt = endOfTag(s, j) orelse s.len;
             var t: Tag = .{ .name = s[nb..j], .attrs = s[j..gt], .start = lt, .end = @min(gt + 1, s.len), .closing = closing };
             t.self_close = gt > 0 and gt < s.len and s[gt - 1] == '/';
-            if (!closing and (t.is("script") or t.is("style"))) {
+            if (!closing and (t.is("script") or t.is("style")) and endsName(s, j)) {
                 var close: [10]u8 = undefined;
                 const c = std.fmt.bufPrint(&close, "</{s}", .{t.name}) catch unreachable;
-                t.end = if (indexOfIgnoreCase(s, t.end, c)) |x| (if (std.mem.indexOfScalarPos(u8, s, x, '>')) |g| g + 1 else s.len) else s.len;
+                var from = t.end;
+                // "</scriptx>" is not the close tag: the name must end there
+                const at = while (indexOfIgnoreCase(s, from, c)) |x| : (from = x + 1) {
+                    if (endsName(s, x + c.len)) break x;
+                } else null;
+                t.end = if (at) |x| (if (std.mem.indexOfScalarPos(u8, s, x, '>')) |g| g + 1 else s.len) else s.len;
                 t.raw = true;
             }
             it.i = t.end;
@@ -104,6 +109,11 @@ pub const Iter = struct {
         return null;
     }
 };
+
+/// A tag name ends at `i`: end of input, whitespace, '/' or '>'.
+fn endsName(s: []const u8, i: usize) bool {
+    return i >= s.len or std.ascii.isWhitespace(s[i]) or s[i] == '/' or s[i] == '>';
+}
 
 /// The '>' that ends a tag, past quoted attribute values.
 fn endOfTag(s: []const u8, from: usize) ?usize {
@@ -272,6 +282,13 @@ test "tags, attributes, spans" {
     const sc = it.next().?;
     try std.testing.expect(sc.raw and std.mem.endsWith(u8, s[0..sc.end], "</script>"));
     try std.testing.expectEqual(@as(?u8, 2), (Tag{ .name = "H2", .start = 0, .end = 0 }).heading());
+    // tools1 #30 #31: "<3" is text; "</scriptx>" does not close a script; "<script_x>" is no script
+    var lt: Iter = .{ .s = "I <3 this <b>x" };
+    try std.testing.expectEqualStrings("b", lt.next().?.name);
+    var rs: Iter = .{ .s = "<script>a</scriptx>b</script>c" };
+    try std.testing.expectEqualStrings("c", rs.s[rs.next().?.end..]);
+    var sx: Iter = .{ .s = "<script_x>a</script_x>" };
+    try std.testing.expect(!sx.next().?.raw);
     var un: Iter = .{ .s = "<div><div></div>" };
     try std.testing.expect(span(un.s, un.next().?) == null);
 }
