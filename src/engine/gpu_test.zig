@@ -890,7 +890,11 @@ test "gdnRun with ZINC_GDN_CONV2D on and off gives identical bits" {
     bufs[10] = try gpu.allocF32(n * vd);
     bufs[11] = try gpu.allocF32(n * cd);
     var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){.{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] }};
+    const cnt = try gpu.allocF32(64); // the rows kernel's reader counts, zero between launches
+    defer gpu.freeDev(cnt);
+    try gpu.put(cnt, &@as([64]f32, @splat(0)));
     var d: devstep.Dev = undefined;
+    d.cnt = cnt;
     d.gpu = gpu;
     d.gdn = &gds;
     d.gdn_on_dev = false;
@@ -950,7 +954,11 @@ test "gdnRun default does not pick the TF32 tc80 kernels (PR75 afd1918d)" {
     var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){
         .{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] },
     };
+    const cnt = try gpu.allocF32(64); // the rows kernel's reader counts, zero between launches
+    defer gpu.freeDev(cnt);
+    try gpu.put(cnt, &@as([64]f32, @splat(0)));
     var d: devstep.Dev = undefined;
+    d.cnt = cnt;
     d.gpu = gpu;
     d.gdn = &gds;
     d.gdn_on_dev = false;
@@ -1007,7 +1015,11 @@ test "gdnRun default (no ZINC_GDN_TC) matches the sequential FP32 recurrence (PR
     var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){
         .{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] },
     };
+    const cnt = try gpu.allocF32(64); // the rows kernel's reader counts, zero between launches
+    defer gpu.freeDev(cnt);
+    try gpu.put(cnt, &@as([64]f32, @splat(0)));
     var d: devstep.Dev = undefined;
+    d.cnt = cnt;
     d.gpu = gpu;
     d.gdn = &gds;
     d.gdn_on_dev = false;
@@ -1135,7 +1147,11 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     bufs[10] = try gpu.allocF32(n * vd); // o
     bufs[11] = try gpu.allocF32(n * cd); // qkv
     var gds = [_]std.meta.Child(@FieldType(devstep.Dev, "gdn")){.{ .s = bufs[0], .hist = bufs[1], .conv = bufs[2], .a_exp = bufs[3], .dt_bias = bufs[4], .norm = bufs[5] }};
+    const cnt = try gpu.allocF32(64); // the rows kernel's reader counts, zero between launches
+    defer gpu.freeDev(cnt);
+    try gpu.put(cnt, &@as([64]f32, @splat(0)));
     var d: devstep.Dev = undefined;
+    d.cnt = cnt;
     d.gpu = gpu;
     d.gdn = &gds;
     d.gdn_on_dev = false;

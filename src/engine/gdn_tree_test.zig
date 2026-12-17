@@ -38,7 +38,7 @@ pub fn Rig(comptime s: Shape) type {
         gds: [1]?devstep.GdnDev,
         host_s: []f32,
         host_h: []f32,
-        bufs: [12]Ptr = @splat(0),
+        bufs: [13]Ptr = @splat(0),
         n: usize,
 
         pub fn init(x: *@This(), gpu: *Gpu, a: std.mem.Allocator, r: std.Random, n: usize) !void {
@@ -52,9 +52,12 @@ pub fn Rig(comptime s: Shape) type {
             }
             x.bufs[10] = try gpu.allocF32(n * vd); // o
             x.bufs[11] = try gpu.allocF32(n * cd + ns); // qkv, then the general kernel's scratch
+            x.bufs[12] = try gpu.allocF32(64); // the rows kernel's reader counts, zero between launches
+            try gpu.put(x.bufs[12], &@as([64]f32, @splat(0)));
             x.gds[0] = .{ .s = x.bufs[0], .hist = x.bufs[1], .conv = x.bufs[2], .a_exp = x.bufs[3], .dt_bias = x.bufs[4], .norm = x.bufs[5] };
             x.d = undefined;
             x.d.gpu = gpu;
+            x.d.cnt = x.bufs[12];
             x.d.gdn = &x.gds;
             x.d.gdn_on_dev = true;
             x.d.kn = null;
