@@ -119,7 +119,10 @@ pub const Cache = struct {
             const lo = @intFromPtr(b.ptr);
             if (p < lo or p + m.data.len > lo + b.len) continue;
             var h = std.hash.Wyhash.init(version);
+            // the packed rows come from a quantizer: a new one (gpu_prec.quant_version) reads no old rows
+            const qv: u64 = if (kind == .q4 or kind == .q6) @import("gpu_prec.zig").quant_version else 0;
             for ([_]u64{ i, p - lo, m.data.len, m.rows, m.cols, @backingInt(m.enc), @backingInt(kind), gl }) |v| h.update(std.mem.asBytes(&v));
+            if (qv != 0) h.update(std.mem.asBytes(&qv)); // (int8 and raw keys stay as they were)
             return h.final();
         }
         return null;
@@ -416,7 +419,7 @@ fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, mode: P
             }
         }
     };
-    const nt: usize = if (m.rows * m.cols >= 1 << 22) @min(8, std.Thread.getCpuCount() catch 1) else 1;
+    const nt: usize = if (m.rows * m.cols >= 1 << 20) @min(8, std.Thread.getCpuCount() catch 1) else 1;
     const tmp = try gpa.alloc(f32, m.cols * nt);
     defer gpa.free(tmp);
     var ts: [8]?std.Thread = @splat(null);
