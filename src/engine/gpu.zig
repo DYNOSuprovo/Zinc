@@ -53,6 +53,10 @@ pub var q6tc_off = false;
 /// and the int8 GEMM (RTX 3070 Ti, 2048 tokens, GDN layer: 8.2 ms against 3.7; its warps each
 /// unpack the weights they read). The unpack path is as fast as q4's.
 pub var q6tc_80 = false;
+/// The smallest row chunk the q6/q4 unpack path shrinks to when its scratch does not fit.
+const q6_min_chunk: usize = 256;
+/// Tests: the scratch (q6w + q6y) fits only up to this many bytes.
+pub var test_q6_room: usize = std.math.maxInt(usize);
 /// Fused prefill hyper-up mix TC kernel: opt-in ZINC_HC_PF=1 (default off, same reason:
 /// its reduction order differs from mmDev+k_mix_qn, so default prefill logits stay put).
 var hcpf_off = true;
@@ -248,6 +252,7 @@ pub const Gpu = struct {
     spec: spec.Table = .{}, // matvecs built for the model's widths (mv_spec.zig)
     q6w: hal.DevPtr = 0, // scratch: q6 rows unpacked to int8 rows for the GEMMs (mmQ6), bytes in q6w_cap
     q6w_cap: usize = 0,
+    q6_direct_forced: bool = false, // the unpack scratch did not fit: the direct q6/q4 GEMMs, whatever the defaults
     q6y: hal.DevPtr = 0, // scratch: a row chunk's outputs, [n][chunk], before k_rows_scatter
     q6y_cap: usize = 0,
     k_q6: ?[2]hal.Func = null, // k_q6_unpack, k_rows_scatter
@@ -2028,7 +2033,7 @@ pub const Gpu = struct {
         }
         const tc_blocks = (rows_n + 63) / 64 * ((n + 31) / 32);
         // direct q4g x q8 Tensor Core GEMM: skips k_q4_unpack, q6w/q6y scratch, and halves weight bandwidth
-        if (w.q4 and !q4tc_off and !self.k_q4_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
+        if (w.q4 and (!q4tc_off or self.q6_direct_forced) and !self.k_q4_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
             if (self.k_q4_80 == null) {
                 if (self.mod120 != null) {
                     const f0 = try self.func120("mm_q4q8_tc120");
@@ -2064,7 +2069,7 @@ pub const Gpu = struct {
             }
         }
         // direct q6g x q8 Tensor Core GEMM: skips k_q6_unpack and q6w/q6y scratch
-        if (w.q6 and !q6tc_off and (self.mod120 != null or q6tc_80) and !self.k_q6_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
+        if (w.q6 and !q6tc_off and (self.mod120 != null or q6tc_80 or self.q6_direct_forced) and !self.k_q6_80_off and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and self.mod80 != null) {
             if (self.k_q6_80 == null) {
                 if (self.mod120 != null) {
                     const f0 = try self.func120("mm_q6q8_tc120");
@@ -2100,7 +2105,7 @@ pub const Gpu = struct {
             }
         }
         // Vulkan direct q4g/q6g x q8 cooperative-matrix GEMM: unpacks in fetch(), skips unpack scratch
-        if (hal.vulkan() and self.coop and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and ((w.q4 and !q4tc_off) or (w.q6 and !q6tc_off))) {
+        if (hal.vulkan() and self.coop and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and ((w.q4 and (!q4tc_off or self.q6_direct_forced)) or (w.q6 and !q6tc_off))) {
             const fns = if (w.q4) blk: {
                 if (self.k_q4_tc == null) self.k_q4_tc = .{ try self.func("mm_q4q8_tc"), try self.func("mm_q4q8_tc64") };
                 break :blk self.k_q4_tc.?;
@@ -2132,8 +2137,22 @@ pub const Gpu = struct {
         const unpack_f = if (w.q4) self.k_q4_unpack.? else self.k_q6.?[0];
         var r0: usize = 0;
         while (r0 < rows_n) : (r0 += chunk) {
-            const cr = @min(chunk, rows_n - r0);
-            try self.ensureQ6(cr * rb8, if (cr < rows_n) n * cr * 4 else 0);
+            var cr = @min(chunk, rows_n - r0);
+            // the scratch is allocated outside the plan: when it does not fit, smaller chunks, then the direct kernel
+            while (true) {
+                self.ensureQ6(cr * rb8, if (cr < rows_n) n * cr * 4 else 0) catch |e| {
+                    if (cr > q6_min_chunk) {
+                        chunk = @max(q6_min_chunk, cr / 2);
+                        cr = chunk;
+                        continue;
+                    }
+                    if (self.q6_direct_forced) return e;
+                    self.q6_direct_forced = true; // (for good: the scratch will not fit later either)
+                    std.debug.print("zn: no room for the q6/q4 unpack scratch ({s}); prefill uses the direct kernels\n", .{@errorName(e)});
+                    return self.mmPacked(w, enc, rows_n, cols_n, n, x, y);
+                };
+                break;
+            }
             var ps = w.dev + r0 * rbp;
             var pd = self.q6w;
             var rows: u32 = @intCast(cr);
@@ -2156,6 +2175,7 @@ pub const Gpu = struct {
 
     /// q6w of `w_bytes` and q6y of `y_bytes` (0: not needed), or more.
     fn ensureQ6(self: *Gpu, w_bytes: usize, y_bytes: usize) !void {
+        if (@import("builtin").is_test and w_bytes + y_bytes > test_q6_room) return error.OutOfMemory;
         if (w_bytes <= self.q6w_cap and y_bytes <= self.q6y_cap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
         if (w_bytes > self.q6w_cap) {

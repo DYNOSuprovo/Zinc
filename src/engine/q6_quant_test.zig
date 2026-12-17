@@ -165,3 +165,54 @@ test "q6q: weights with -32 codes and negative scales equal the CPU reference bi
         }
     }
 }
+
+test "q6q: an unpack scratch that does not fit shrinks the chunks, then falls to the direct kernel" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.metal or hal.hip) return @import("../testkit.zig").skip("CUDA and Vulkan only (q6 kernels)", .{});
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    defer gz.test_q6_room = std.math.maxInt(usize);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x666a);
+    const rnd = prng.random();
+    const rows = 512;
+    const cols = 512;
+    const n = 70;
+    const raw = try a.alloc(u16, rows * cols);
+    const wf = try a.alloc(f32, rows * cols);
+    for (0..rows * cols / 64) |g| for (0..64) |i| {
+        const c: i32 = if (i == 0) -32 else @as(i32, @intCast(rnd.uintLessThan(u32, 64))) - 32;
+        wf[g * 64 + i] = @as(f32, @floatFromInt(c)) * 0.125;
+        raw[g * 64 + i] = @import("../pack/safetensors.zig").f32ToBf16(wf[g * 64 + i]);
+    };
+    const m6: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ6(m6);
+    const xh = try a.alloc(f32, n * cols);
+    for (0..n * cols / 64) |g| for (0..64) |i| {
+        xh[g * 64 + i] = if (i == 3) 127 else @floatFromInt(@as(i32, @intCast(rnd.uintLessThan(u32, 255))) - 127);
+    };
+    const dx = try gpu.allocF32(n * cols);
+    defer gpu.freeDev(dx);
+    const dy = try gpu.allocF32(n * rows);
+    defer gpu.freeDev(dy);
+    try gpu.put(dx, xh);
+    const rb8 = @import("mat.zig").q8RowBytes(cols);
+    // all fits; half the rows fit; only a quarter of that fits (still chunked); nothing fits
+    for ([_]usize{ std.math.maxInt(usize), 256 * rb8 + n * 256 * 4, 64 * rb8 + n * 64 * 4, 0 }) |room| {
+        if (room == 0 and !hal.vulkan() and gpu.mod80 == null) continue; // (no direct kernel: the error stands)
+        gz.test_q6_room = room;
+        gpu.q6_direct_forced = false;
+        try gpu.mmDev(m6, n, dx, dy);
+        const got = try a.alloc(f32, n * rows);
+        try gpu.get(got, dy);
+        for (0..n) |t| for (0..rows) |r| {
+            var s: f64 = 0;
+            for (0..cols) |c| s += @as(f64, wf[r * cols + c]) * xh[t * cols + c];
+            try testing.expectEqual(@as(f32, @floatCast(s)), got[t * rows + r]);
+        };
+        try testing.expectEqual(room == 0, gpu.q6_direct_forced);
+    }
+}
