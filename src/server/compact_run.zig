@@ -138,6 +138,8 @@ fn modelWriter(ctx: *anyopaque, a: Alloc, span: []const Value, attempt: u8) anye
     // a conversation already near the limit cannot be read whole: the oldest part is left out of what
     // the model reads (the sections made by code still cover all of it)
     var from: usize = 0;
+    const VOut = @import("../engine/model.zig").vision_input.Out;
+    var vis: ?VOut = null; // the chosen span's encoded images, for the session
     const prompt = while (true) {
         const sp = span[from..];
         // thinking off for the summary: the reply budget is the schema's max_out (1200), and
@@ -154,12 +156,13 @@ fn modelWriter(ctx: *anyopaque, a: Alloc, span: []const Value, attempt: u8) anye
         // one token each and the count still fits (generate refuses such a turn).
         // `a` is the turn arena in serve; the expanded ids are adopted into p and
         // the Out's store rides the arena (never freed separately: no double free).
-        var pvis: ?@import("../engine/model.zig").vision_input.Out = (http.withImages(a, cfg, tok, &p) catch null);
+        var pvis: ?VOut = (http.withImages(a, cfg, tok, &p) catch null);
         const expanded = if (pvis) |v| v.ids else p.ids;
         if (expanded.len + max_out + 64 < http.contextSize(cfg)) {
             // adopt the expansion as the prompt's ids; the Out's store/images ride
             // along in the arena (writer only reads p.ids) — no double free.
             if (pvis) |v| p.ids = v.ids;
+            vis = pvis;
             break p;
         }
         if (pvis) |*v| v.deinit(a);
@@ -169,7 +172,8 @@ fn modelWriter(ctx: *anyopaque, a: Alloc, span: []const Value, attempt: u8) anye
         from = k;
     };
     const root = try std.json.parseFromSliceLeaky(Value, a, schema, .{});
-    const lm = try http.sessionFor(cfg, prompt.ids, &.{});
+    const lm = try http.sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{});
+    defer lm.images = &.{};
     defer http.doneWith(cfg);
     lm.limit = .{}; // no time caps: max_out bounds it, and salvage would store a cut summary as partial
     http.reseed(cfg, lm, 1000 + @as(u64, attempt));

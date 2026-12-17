@@ -114,7 +114,7 @@ fn mcpTools(alloc: std.mem.Allocator, cfg: http.ServerConfig) !http.Response {
         if (!std.mem.startsWith(u8, t.name, "mcp__")) continue;
         const rest = t.name[5..];
         const sep = std.mem.indexOf(u8, rest, "__") orelse continue;
-        const schema = std.json.parseFromSliceLeaky(std.json.Value, a, t.schema, .{}) catch std.json.Value{ .object = .empty };
+        const schema = std.json.parseFromSliceLeaky(std.json.Value, a, if (t.full_schema.len > 0) t.full_schema else t.schema, .{}) catch std.json.Value{ .object = .empty };
         try list.append(a, .{ .server = rest[0..sep], .name = rest[sep + 2 ..], .description = t.description, .schema = schema });
     };
     return reply(alloc, "200 OK", "application/json", try std.json.Stringify.valueAlloc(a, list.items, .{}));
@@ -393,6 +393,16 @@ test "GET /zinc/mcp/tools lists a running fake server's tools" {
     try t.expectEqualStrings("fk", list[0].server);
     try t.expectEqualStrings("echo", list[0].name);
     try t.expect(list[0].schema.object.get("properties") != null);
+}
+
+test "GET /zinc/mcp/tools lists a deferred tool's real schema, not the stub" {
+    const t = std.testing;
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = t.allocator } };
+    defer rt.reg.deinit();
+    try rt.reg.add(.{ .name = "mcp__fk__echo", .description = "d", .schema = tools.tool.stub_schema, .call = undefined, .deferred = true, .full_schema = "{\"type\":\"object\",\"properties\":{\"x\":{}}}" });
+    const r = (try route(t.allocator, .{ .io = t.io, .tools = &rt }, "GET /zinc/mcp/tools HTTP/1.1\r\n\r\n")).?;
+    defer t.allocator.free(r.body);
+    try t.expect(std.mem.indexOf(u8, r.body, "\"properties\"") != null);
 }
 
 test "multipart: the file part" {
