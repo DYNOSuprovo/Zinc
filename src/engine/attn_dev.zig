@@ -226,6 +226,21 @@ pub var budget: ?usize = null;
 /// Before sizing: make `bytes` free past vram_keep if the expert cache borrowed them
 /// (xadapt.mirrorGrant, ZINC_MIRROR_BORROW).
 pub var grant: ?*const fn (bytes: u64, keep: u64) void = null;
+/// The mirror `zn serve` keeps between requests, at most one: the last conversation's, so its
+/// next request sends only the rows that changed. The first VRAM to go when anything asks.
+pub var idle: ?*AttnDev = null;
+/// Marks of the host rows a mirror copied (Rows.mark): never the same twice.
+var stamps = std.atomic.Value(u64).init(0);
+
+/// Free the kept mirror. True if it held VRAM. Never while its stream decodes: attach takes it out of `idle`.
+pub fn dropIdle() bool {
+    const a = idle orelse return false;
+    idle = null;
+    if (a.cap == 0) return false;
+    B.syncStream(a.gpu.stream) catch {};
+    a.dropMirror();
+    return true;
+}
 
 pub const AttnDev = struct {
     gpa: std.mem.Allocator,
@@ -266,6 +281,9 @@ pub const AttnDev = struct {
     off: bool = false, // building failed (out of VRAM): the CPU core until the next push
     st: ?*const State = null,
     pos: usize = 0, // the position the mirror takes next
+    kept: bool = false, // stale only because the host may have moved on (hostMoved): its rows are sound
+    stamp: u64 = 0, // the host rows' mark at the last build
+    sent: usize = 0, // the token rows a layer the last build sent (tests, ttft)
     /// VRAM this mirror may take (several conversations' mirrors share the budget).
     limit: usize = std.math.maxInt(usize),
     /// Tokens it may hold in place of max_cap (an MTP head's mirror: its own plan).
@@ -349,6 +367,7 @@ pub const AttnDev = struct {
     }
 
     pub fn deinit(a: *AttnDev) void {
+        if (idle == a) idle = null;
         a.setLong(0);
         a.free();
         a.gpa.destroy(a);
@@ -367,6 +386,15 @@ pub const AttnDev = struct {
         if (a.ring.host_ptr != null) B.freeHostRing(&a.ring) else a.gpa.free(a.host_stage);
     }
 
+    /// The host state may have been cut, extended or restored since (a new request): the next
+    /// build sends the rows past what the host still has as it was. After an error the mirror is
+    /// unsound and stays so: only a sound one is kept.
+    pub fn hostMoved(a: *AttnDev) void {
+        a.kept = a.kept or !a.stale;
+        a.stale = true;
+        a.off = false;
+    }
+
     pub fn dropMirror(a: *AttnDev) void {
         for (a.layers) |*l| if (l.*) |*x| {
             for ([_]*Ptr{ &x.k, &x.v, &x.g, &x.tail }) |p| {
@@ -383,6 +411,7 @@ pub const AttnDev = struct {
         a.cs = 0;
         a.cap = 0;
         a.stale = true;
+        a.kept = false;
     }
 
     /// Room for cap tokens' scores (the mirror's own buffers are build's).
@@ -527,12 +556,15 @@ pub const AttnDev = struct {
             const kv = if (is_i8) [2]*Rows{ &as.k8, &as.v8 } else if (nv4) [2]*Rows{ &as.k4, &as.v4 } else [2]*Rows{ &as.k, &as.v };
             if (kv[0].len != n or kv[1].len != n or as.groups.len != n / m.gsz or as.tail_n != n % m.gsz) return error.KvMismatch;
         };
+        var sound = a.kept and a.st == st;
+        a.kept = false; // until this build is whole
         try a.gpu.segEnd(); // allocating and copying sync the stream: no capture open
         const grow = a.needLong(n + more);
         const shrink = n + more <= long_from and a.long_held > 0; // a long grant back
         if (shrink) a.setLong(0);
         if (n + more > a.cap or nv4 != a.nv4 or is_i8 != a.i8 or shrink or grow) {
             a.dropMirror();
+            sound = false; // new buffers: every row goes up
             if (grow) a.takeLong();
             a.nv4 = nv4;
             a.i8 = is_i8;
@@ -570,14 +602,30 @@ pub const AttnDev = struct {
             @import("gpu.zig").noteVram(.mirror);
         }
         try a.gpu.segEnd();
+        a.sent = 0;
         for (st.layers, a.layers) |*ls, *l| if (l.*) |*x| {
-            if (x.on) try a.upLayer(&ls.attn.?, x.*, 0);
-            if (x.keys) try a.upKeys(x, &ls.attn.?.groups, 0);
+            const as = &ls.attn.?;
+            const lo = if (sound and x.on) a.keptRows(as, n) else 0;
+            if (x.on) try a.upLayer(as, x.*, lo);
+            if (x.keys) try a.upKeys(x, &as.groups, if (sound) @min(x.kg, as.groups.kept(a.stamp)) else 0);
+            a.sent = @max(a.sent, n - lo);
         };
         try B.syncStream(a.gpu.stream); // the host pages may change once this returns
+        a.stamp = stamps.fetchAdd(1, .monotonic) + 1;
+        for (st.layers, a.layers) |*ls, l| if (l != null) {
+            const as = &ls.attn.?;
+            for (a.kvRows(as) ++ [_]*Rows{&as.groups}) |r| r.mark(a.stamp);
+        };
         a.st = st;
         a.pos = n;
         a.stale = false;
+    }
+
+    /// The leading tokens whose K, V and index keys the host has not touched since the last build
+    /// and the mirror holds (decode's own rows count as touched: they go up again).
+    fn keptRows(a: *const AttnDev, as: *AttnState, n: usize) usize {
+        const kv = a.kvRows(as);
+        return @min(n, a.pos, kv[0].kept(a.stamp), kv[1].kept(a.stamp), as.groups.kept(a.stamp) * a.m.gsz);
     }
 
     /// A layer's host rows from token lo (keys from group lo/gsz) and open group up.

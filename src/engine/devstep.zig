@@ -495,10 +495,7 @@ pub const Dev = struct {
         // state's resident rings come back first, this state's go stale-by-design (dropped)
         if (d.ple_state) |old| if (!pleIs(old, @constCast(st))) try d.plePull(old);
         d.pleInvalidate(@constCast(st));
-        if (d.ad) |a| {
-            a.stale = true;
-            a.off = false;
-        }
+        if (d.ad) |a| a.hostMoved();
         for (st.layers, d.gdn) |*ls, g| {
             if (g) |gd| {
                 try d.gpu.put(gd.s, ls.gdn.?.s);

@@ -1184,3 +1184,109 @@ test "GQA attend equals the per-head attend bit for bit (bf16, nvfp4, int8)" {
     }
     try testing.expect(!gpu.failed);
 }
+
+/// Every row the mirror holds for st is the host's, byte for byte (FP8 keys: the host's, encoded).
+fn expectMirror(t: *Tiny, a: *attn_dev.AttnDev, st: *model_zig.State) !void {
+    const gpa = testing.allocator;
+    try testing.expectEqual(st.pos, a.pos);
+    for (st.layers, a.layers) |*ls, l| if (l) |x| {
+        const as = &ls.attn.?;
+        try testing.expect(x.on);
+        const kv = if (a.nv4) [2]*Rows{ &as.k4, &as.v4 } else [2]*Rows{ &as.k, &as.v };
+        for (kv, [_]hal.DevPtr{ x.k, x.v }) |r, p| {
+            try testing.expectEqual(st.pos, r.len);
+            const dev = try gpa.alloc(u8, r.len * r.row_bytes);
+            defer gpa.free(dev);
+            try B.download(dev, p, t.gpu.stream);
+            try B.syncStream(t.gpu.stream);
+            for (0..r.len) |i| try testing.expectEqualSlices(u8, r.row(i), dev[i * r.row_bytes ..][0..r.row_bytes]);
+        }
+        const g = &as.groups;
+        const D = t.model.cfg.idx_head_dim;
+        const rb = if (a.f8) fp8.rowBytes(D) else g.row_bytes;
+        const dev = try gpa.alloc(u8, g.len * rb);
+        defer gpa.free(dev);
+        if (g.len > 0) try B.download(dev, x.g, t.gpu.stream);
+        const tail = try gpa.alloc(f32, as.tail.len);
+        defer gpa.free(tail);
+        try B.download(std.mem.sliceAsBytes(tail), x.tail, t.gpu.stream);
+        try B.syncStream(t.gpu.stream);
+        var row: [64]u8 = undefined;
+        for (0..g.len) |i| {
+            if (a.f8) fp8.encodeRow(@alignCast(std.mem.bytesAsSlice(f32, g.row(i))), row[0..rb]);
+            try testing.expectEqualSlices(u8, if (a.f8) row[0..rb] else g.row(i), dev[i * rb ..][0..rb]);
+        }
+        try testing.expectEqualSlices(f32, as.tail, tail);
+    };
+}
+
+test "a kept mirror sends only the rows the host changed since, and holds the host's bytes" {
+    const gpa = testing.allocator;
+    defer model_zig.devstep.gpu_attn = false;
+    defer attn_dev.idx_fp8 = false;
+    for ([_]struct { @import("state.zig").KvCodec, bool }{ .{ .bf16, false }, .{ .nvfp4, true } }) |k| {
+        var t: Tiny = undefined;
+        try t.init();
+        defer t.deinit();
+        attn_dev.idx_fp8 = k[1];
+        const V = t.model.cfg.vocab_size;
+        const out = try gpa.alloc(f32, 40 * V);
+        defer gpa.free(out);
+        var st = try t.run(k[0], true, out);
+        defer st.deinit();
+        const a = t.dev.ad.?;
+        const gsz = t.model.cfg.idx_group;
+        // a new request on the same conversation: the first build was at token 0, so every row goes up
+        a.hostMoved();
+        try testing.expect(a.ready(&st));
+        try testing.expectEqual(@as(usize, 40), a.sent);
+        try expectMirror(&t, a, &st);
+        a.hostMoved(); // nothing changed: at most the open group's tokens
+        try testing.expect(a.ready(&st) and a.sent < gsz);
+
+        // the host goes on alone (a follow-up's prompt): its rows only
+        try t.dev.pull(&st);
+        st.dev = null;
+        model_zig.devstep.gpu_attn = false;
+        var snap = try @import("snapshot.zig").Snapshot.init(gpa, &st);
+        defer snap.deinit();
+        try snap.save(&st);
+        for (0..15) |i| _ = try t.model.step(&st, @intCast(3 + i), true);
+        a.hostMoved();
+        try testing.expect(a.ready(&st) and a.sent >= 15 and a.sent < 15 + gsz);
+        try expectMirror(&t, a, &st);
+        // cut back to the snapshot, then other tokens
+        try snap.restore(&st);
+        for (0..3) |i| _ = try t.model.step(&st, @intCast(90 - i), true);
+        a.hostMoved();
+        try testing.expect(a.ready(&st) and a.sent >= 3 and a.sent < 3 + gsz);
+        try expectMirror(&t, a, &st);
+
+        // after an error nothing the mirror holds is trusted, however many requests start since
+        a.stale = true;
+        a.hostMoved();
+        a.hostMoved();
+        try testing.expect(a.ready(&st));
+        try testing.expectEqual(st.pos, a.sent);
+        // another conversation, and back: whole each time
+        var other = try model_zig.State.init(gpa, &t.model);
+        defer other.deinit();
+        other.kv_codec = k[0];
+        for (0..20) |i| _ = try t.model.step(&other, @intCast(7 + i), true);
+        a.hostMoved();
+        try testing.expect(a.ready(&other));
+        try testing.expectEqual(@as(usize, 20), a.sent);
+        try expectMirror(&t, a, &other);
+        a.hostMoved();
+        try testing.expect(a.ready(&st));
+        try testing.expectEqual(st.pos, a.sent);
+        // given up for its VRAM
+        attn_dev.idle = a;
+        try testing.expect(attn_dev.dropIdle() and attn_dev.idle == null and a.cap == 0 and !attn_dev.dropIdle());
+        a.hostMoved();
+        try testing.expect(a.ready(&st));
+        try testing.expectEqual(st.pos, a.sent);
+        try expectMirror(&t, a, &st);
+        try testing.expect(!t.gpu.failed);
+    }
+}

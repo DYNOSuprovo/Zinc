@@ -539,3 +539,89 @@ test "a refused grow leaks nothing and leaves the buffers usable (host Scratch, 
     }
     try bd.ensure(&m, 4);
 }
+
+/// Conversations taking turns, each turn a short prompt and a few tokens: every logit, in order.
+/// `sent`: the rows each turn's first mirror build sent.
+fn turns(gpa: std.mem.Allocator, m: *const model_zig.Model, gpu: *Gpu, dev: *devstep.Dev, keep: bool, sent: *std.ArrayList(usize)) ![]f32 {
+    const batch_dev = @import("batch_dev.zig");
+    const attn_dev = @import("attn_dev.zig");
+    batch_dev.keep_mirrors = keep;
+    defer batch_dev.keep_mirrors = null;
+    var bd = BatchDev.init(gpa, dev, m);
+    bd.margin = 0;
+    defer bd.deinit();
+    var all: std.ArrayList(f32) = .empty;
+    errdefer all.deinit(gpa);
+    const V = m.cfg.vocab_size;
+    var sts: [2]State = undefined;
+    for (&sts) |*st| {
+        st.* = try State.init(gpa, m);
+        st.gpu = gpu;
+    }
+    defer for (&sts) |*st| st.deinit();
+    const two = try gpa.alloc(f32, 2 * V);
+    defer gpa.free(two);
+    // 0 and 1: that conversation alone; 2: both at once
+    for ([_]usize{ 0, 0, 1, 1, 0, 2, 1, 0, 0 }, 0..) |who, turn| {
+        const ids: []const usize = if (who == 2) &.{ 0, 1 } else if (who == 0) &.{0} else &.{1};
+        var next: [2]u32 = undefined;
+        for (ids) |i| {
+            const p = [_]u32{ @intCast(5 + turn), @intCast(40 + i), 7, @intCast(90 - turn) };
+            next[i] = argmax((try m.prefill(&sts[i], p[0 .. 2 + turn % 3], true, null)).?);
+            try bd.attach(&sts[i]);
+        }
+        for (0..5) |t| {
+            if (ids.len == 2) {
+                try bd.step(m, &.{ &sts[0], &sts[1] }, &next, two);
+                for (0..2) |i| next[i] = argmax(two[i * V ..][0..V]);
+                try all.appendSlice(gpa, two);
+            } else {
+                const lg = try bd.single(m, &sts[ids[0]], next[ids[0]], false);
+                next[ids[0]] = argmax(lg);
+                try all.appendSlice(gpa, lg[0..V]);
+                if (t == 0) try sent.append(gpa, bd.find(&sts[ids[0]]).?.ad.?.sent);
+            }
+        }
+        for (ids) |i| try bd.detach(&sts[i]);
+        try testing.expectEqual(keep, attn_dev.idle != null);
+        if (attn_dev.idle) |a| try testing.expect(a.cap > 0 and a.st == &sts[ids[ids.len - 1]]);
+        var held: usize = 0; // at most one mirror between requests
+        for (bd.slots.items) |s| if (s.ad) |a| {
+            held += @intFromBool(a.cap > 0);
+        };
+        try testing.expectEqual(@as(usize, @intFromBool(keep)), held);
+    }
+    return all.toOwnedSlice(gpa);
+}
+
+test "a conversation's mirror kept between requests: the same logits, only the new rows sent" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer m.deinit();
+    _ = try offload.upload(gpu, &m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, &m);
+    defer dev.deinit();
+    devstep.gpu_attn = true;
+    defer devstep.gpu_attn = false;
+    var s0: std.ArrayList(usize) = .empty;
+    defer s0.deinit(gpa);
+    var s1: std.ArrayList(usize) = .empty;
+    defer s1.deinit(gpa);
+    const want = try turns(gpa, &m, gpu, dev, false, &s0);
+    defer gpa.free(want);
+    const got = try turns(gpa, &m, gpu, dev, true, &s1);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+    // turns 0 0 1 1 0 (both) 1 0 0: whole without it; with it, whole only after the other conversation
+    for (s0.items, s1.items, 0..) |w, g, i| switch (i) {
+        1 => try testing.expect(g <= w), // (two tokens before: no whole group to keep)
+        3, 5, 7 => try testing.expect(g < w and g <= 5 + 4 + m.cfg.idx_group), // the last reply, the prompt, an open group
+        else => try testing.expectEqual(w, g),
+    };
+    try testing.expect(!gpu.failed);
+}

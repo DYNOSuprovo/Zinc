@@ -210,6 +210,7 @@ pub const Adapt = struct {
         const b = a.budget.load(.acquire);
         if (b == none) return false;
         const x = a.x;
+        if (idle and b < x.heldBytes() + a.stageBytes()) _ = @import("attn_dev.zig").dropIdle(); // others want VRAM: the kept mirror too
         const t = a.target(b);
         const t0 = Gpu.now();
         const before = x.heldBytes() + a.stageBytes();
@@ -413,14 +414,17 @@ pub fn oomHook(bytes: usize) bool {
     if (std.Thread.getCurrentId() != a.step_tid.load(.monotonic)) return false;
     if (a.x.gpu.mode != .direct or !a.mu.tryLock()) return false;
     defer a.mu.unlock();
+    // the mirror kept for the last conversation goes first: alone if that is enough
+    const dropped = @import("attn_dev.zig").dropIdle();
+    if (dropped) if (B.memInfo()) |m| if (m.free >= bytes +| 64 * MiB) return true;
     const h = a.x.heldBytes() + a.stageBytes();
-    if (h == 0) return false;
+    if (h == 0) return dropped;
     a.st.oom += 1;
     a.budget.store(h -| (bytes +| 64 * MiB), .release);
     a.refused.store(true, .release);
     B.syncStream(a.x.gpu.stream) catch return false;
     _ = a.work(false);
-    return a.x.heldBytes() + a.stageBytes() < h;
+    return dropped or a.x.heldBytes() + a.stageBytes() < h;
 }
 
 /// attn_dev.grant: the mirror wants `bytes` free past `keep`; the cache gives back the rest.

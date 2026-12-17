@@ -51,6 +51,9 @@ pub const Slot = struct {
 /// A GDN layer's projections for a round's rows (keep reruns from them).
 pub const Proj = struct { raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
 
+/// Whether detach keeps a conversation's mirror (keepMirror); null: where the expert cache adapts. Tests set it.
+pub var keep_mirrors: ?bool = null;
+
 pub const BatchDev = struct {
     gpa: std.mem.Allocator,
     d: *Dev,
@@ -265,7 +268,7 @@ pub const BatchDev = struct {
     /// (it then steps alone) when there is no room for one.
     pub fn attach(b: *BatchDev, st: *State) !void {
         if (b.find(st) != null) return;
-        const s = for (b.slots.items) |s| {
+        const s = b.keptSlot(st) orelse for (b.slots.items) |s| {
             if (s.st == null) break s;
         } else blk: {
             const s = try b.gpa.create(Slot);
@@ -280,8 +283,8 @@ pub const BatchDev = struct {
         s.where = .host;
         // the state may have been rewound since its mirror last saw it (as Dev.push)
         if (s.ad) |a| {
-            a.stale = true;
-            a.off = false;
+            if (attn_dev.idle == a) attn_dev.idle = null; // in use again
+            a.hostMoved();
         }
         var made: usize = 0;
         for (b.slots.items) |o| made += @intFromBool(o.gdn.len > 0);
@@ -325,13 +328,28 @@ pub const BatchDev = struct {
         };
     }
 
-    /// st stops decoding: its GDN state back on the host, its slot free (buffers kept,
-    /// the mirror's rows freed: the next request rebuilds it anyway).
+    /// The free slot whose kept mirror is st's, so its next request sends only what changed.
+    fn keptSlot(b: *BatchDev, st: *const State) ?*Slot {
+        const a = attn_dev.idle orelse return null;
+        for (b.slots.items) |s| if (s.st == null and s.ad == a and a.st == st) return s;
+        return null;
+    }
+
+    /// st's mirror stays in VRAM for its next request, in place of the one kept before; only
+    /// where VRAM gives way on demand (xadapt's hook drops it first), else it is freed.
+    fn keepMirror(a: *attn_dev.AttnDev) void {
+        if (attn_dev.idle != a) _ = attn_dev.dropIdle();
+        if (a.stale or a.off or !(keep_mirrors orelse (@import("xadapt.zig").active != null))) return a.dropMirror();
+        a.hostMoved();
+        attn_dev.idle = a;
+    }
+
+    /// st stops decoding: its GDN state back on the host, its slot free (buffers kept).
     pub fn detach(b: *BatchDev, st: *State) !void {
         const s = b.find(st) orelse return;
         defer s.st = null;
         try b.d.plePull(st); // (its host rings may be stale after GPU PLE steps)
-        if (s.ad) |a| a.dropMirror();
+        if (s.ad) |a| keepMirror(a);
         switch (s.where) {
             .host => {},
             .slot => for (st.layers, s.gdn) |*ls, g| if (g) |x| {
@@ -406,6 +424,7 @@ pub const BatchDev = struct {
             break :blk null;
         };
         const a = s.ad orelse return null;
+        if (attn_dev.idle != a) _ = attn_dev.dropIdle(); // another stream's, kept: a working one comes first
         var want: usize = 0;
         for (a.layers) |l| want += @intFromBool(l != null);
         const total = std.math.mul(usize, attn_dev.max_cap, want * a.m.tokBytes()) catch std.math.maxInt(usize);

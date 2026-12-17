@@ -37,6 +37,9 @@ pub const Rows = struct {
     row_bytes: usize,
     shift: u5,
     len: usize = 0,
+    /// Rows below `low` are as they were at the last `mark`; `by` is that mark's stamp (0: none).
+    low: usize = 0,
+    by: u64 = 0,
     pages: std.ArrayList(Page) = .empty,
     free: [free_max]?Page = @splat(null),
 
@@ -74,6 +77,17 @@ pub const Rows = struct {
         return (r.pages.items[t >> r.shift] + (t & (r.pageRows() - 1)) * r.row_bytes)[0..r.row_bytes];
     }
 
+    /// A copy of every row was just taken (the GPU mirror's): `kept` tells what is still as copied.
+    pub fn mark(r: *Rows, stamp: u64) void {
+        r.low = r.len;
+        r.by = stamp;
+    }
+
+    /// The leading rows unchanged since `mark(stamp)`; 0 if another mark came after it.
+    pub fn kept(r: *const Rows, stamp: u64) usize {
+        return if (r.by == stamp and stamp != 0) r.low else 0;
+    }
+
     /// Page i's rows below len.
     pub fn used(r: *const Rows, i: usize) []const u8 {
         return r.pages.items[i][0 .. @min(r.pageRows(), r.len - i * r.pageRows()) * r.row_bytes];
@@ -82,6 +96,7 @@ pub const Rows = struct {
     /// Row t to write (t <= len); rows past t are dropped.
     pub fn put(r: *Rows, alloc: std.mem.Allocator, t: usize) ![]u8 {
         if (t > r.len) return error.KvCacheGap;
+        r.low = @min(r.low, t);
         const pi = t >> r.shift;
         const off = t & (r.pageRows() - 1);
         if (pi == r.pages.items.len) {
@@ -109,6 +124,7 @@ pub const Rows = struct {
     /// Keep the first n rows.
     pub fn truncate(r: *Rows, n: usize) void {
         if (n >= r.len) return;
+        r.low = @min(r.low, n);
         r.len = n;
         r.dropPages((n + r.pageRows() - 1) >> r.shift);
     }
@@ -157,8 +173,10 @@ pub const Rows = struct {
         }
         const n = src.pages.items.len;
         std.debug.assert(r.pages.capacity >= n);
+        r.low = @min(r.low, src.len); // and no row of a page that is replaced below
         for (src.pages.items, 0..) |p, i| {
             if (i < r.pages.items.len and r.pages.items[i] == p) continue;
+            r.low = @min(r.low, i << r.shift);
             _ = hdr(p).rc.fetchAdd(1, .acq_rel);
             if (i < r.pages.items.len) r.release(r.pages.items[i]) else r.pages.appendAssumeCapacity(p);
             r.pages.items[i] = p;
@@ -324,4 +342,52 @@ test "pages: resetTo holds fresh pages to fill" {
     try testing.expectEqualSlices(u8, &.{ 16, 17 }, r.row(8));
     try fill(&r, a, 9, 10, 0); // appends after the filled rows without a copy
     try testing.expectEqual(@as(usize, 3), r.pages.items.len);
+}
+
+test "pages: rows below low are as they were at the mark, through any puts, cuts, forks and resets" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x10e);
+    const rnd = prng.random();
+    var r = Rows.init(8);
+    r.shift = 2;
+    defer r.deinit(a);
+    var forks: [3]?Rows = @splat(null);
+    defer for (&forks) |*f| if (f.*) |*x| x.deinit(a);
+    var seen: std.ArrayList(u64) = .empty; // the rows at the mark
+    defer seen.deinit(a);
+    var stamp: u64 = 0;
+    var kept_any: usize = 0;
+    for (0..20_000) |_| {
+        switch (rnd.uintLessThan(u8, 12)) {
+            0...5 => std.mem.writeInt(u64, (try r.put(a, r.len))[0..8], rnd.int(u64), .little),
+            6 => if (r.len > 0) std.mem.writeInt(u64, (try r.put(a, rnd.uintLessThan(usize, r.len)))[0..8], rnd.int(u64), .little),
+            7 => r.truncate(r.len -| rnd.uintLessThan(usize, 6)),
+            8 => {
+                const f = &forks[rnd.uintLessThan(usize, forks.len)];
+                if (f.*) |*x| x.deinit(a);
+                f.* = try fork(&r, a);
+                f.*.?.shift = r.shift;
+            },
+            9 => if (forks[rnd.uintLessThan(usize, forks.len)]) |*f| {
+                try r.reserve(a, f.pages.items.len);
+                r.assign(f);
+            },
+            10 => if (rnd.uintLessThan(u8, 20) == 0) {
+                try r.resetTo(a, rnd.uintLessThan(usize, 12));
+                for (0..r.pages.items.len) |i| rnd.bytes(r.fresh(i));
+            },
+            else => if (rnd.boolean()) {
+                stamp += 1;
+                r.mark(stamp);
+                seen.clearRetainingCapacity();
+                for (0..r.len) |t| try seen.append(a, std.mem.readInt(u64, r.row(t)[0..8], .little));
+            },
+        }
+        const k = r.kept(stamp);
+        try testing.expect(k <= r.len and k <= seen.items.len);
+        kept_any += @intFromBool(k > 0);
+        for (seen.items[0..k], 0..) |v, t| try testing.expectEqual(v, std.mem.readInt(u64, r.row(t)[0..8], .little));
+        try testing.expectEqual(@as(usize, 0), r.kept(stamp + 1));
+    }
+    try testing.expect(kept_any > 5_000);
 }

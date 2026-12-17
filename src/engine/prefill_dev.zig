@@ -330,6 +330,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // decode's attention mirror is rebuilt from the host after every prefill (push marks it
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
+    if (tokens.len >= keep_mirror_below) _ = @import("attn_dev.zig").dropIdle();
     // unmap empty or barely-populated decode cache slabs during prefill so chunkPlan gets 4K chunks without lending lm_head
     var xc_slabs: usize = 0;
     if (tokens.len >= 512 and @import("xadapt.zig").active == null) if (d.xc) |xc_| {
@@ -388,7 +389,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const need = fitBytes(d, b, c, @min(tokens.len, per));
         const free = @import("placement.zig").avail(gpu);
         if (need > free) {
-            if (hal.oom_hook) |h| _ = h(@intCast(need - free));
+            if (hal.oom_hook) |h| _ = h(@intCast(need - free)); // (the kept mirror goes first)
             if (d.ad) |a| a.dropMirror();
         }
     }
@@ -440,7 +441,10 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const ahead = st.pf_ahead;
     const total = st.pos + tokens.len + ahead;
     // at long context decode's mirror (rebuilt after the prompt anyway) gives up its VRAM
-    if (total > long_from) if (d.ad) |x| x.dropMirror();
+    if (total > long_from) {
+        if (d.ad) |x| x.dropMirror();
+        if (tokens.len >= 1024) _ = @import("attn_dev.zig").dropIdle();
+    }
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
     const n_res = resCount(m, d);
     const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytesRes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0, n_res < m.layers.len, false) else 0) else 0;
@@ -927,6 +931,9 @@ const GatherBy = struct {
 
 /// Context past which a prefill frees decode's mirror first.
 pub var long_from: usize = 16384;
+/// A prompt shorter than this leaves serve's kept mirror (attn_dev.idle) in VRAM: a follow-up then sends
+/// only its own rows. Longer ones want the room for their chunks (past long_from from 1024 tokens on).
+pub var keep_mirror_below: usize = 4096;
 
 /// A retired conversation's long-context mirror grant back to the planner.
 pub fn releaseLong(st: *const State) void {
