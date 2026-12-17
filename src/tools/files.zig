@@ -38,6 +38,7 @@ pub const Store = struct {
         const name = cleanPath(a, name_in) catch try cleanName(a, name_in);
         const dir = try s.path(a, &.{ "files", id });
         try cwd().createDirPath(s.io, dir);
+        errdefer cwd().deleteTree(s.io, dir) catch {}; // no half-written upload left unlisted
         const data_path = try std.fs.path.join(a, &.{ dir, "data" });
         try cwd().writeFile(s.io, .{ .sub_path = data_path, .data = data });
         const kind = extract.kindOf(name);
@@ -209,7 +210,8 @@ pub const Store = struct {
     fn addAttached(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8) !void {
         const p = try s.attachedPath(a, conv);
         try cwd().createDirPath(s.io, try s.path(a, &.{"attached"}));
-        const list = cwd().readFileAlloc(s.io, p, a, .limited(1 << 20)) catch "";
+        // only a missing list starts a new one: any other error must not wipe the earlier ids
+        const list = cwd().readFileAlloc(s.io, p, a, .limited(1 << 20)) catch |e| if (e == error.FileNotFound) "" else return e;
         if (std.mem.indexOf(u8, list, id) == null) try cwd().writeFile(s.io, .{ .sub_path = p, .data = try std.fmt.allocPrint(a, "{s}{s}\n", .{ list, id }) });
     }
 

@@ -105,6 +105,22 @@ test "files: a tar entry that claims 2^64-512 bytes is TooLarge, not an overflow
     try testing.expectError(error.TooLarge, s.attachBlock(a, null, "c1", saved.id));
 }
 
+test "an attached list that cannot be read is not rewritten with one id (tools1 #23)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try tmpStore(a, &tmp);
+    const doc = try s.save(a, "n.md", "hello");
+    try tmp.dir.createDirPath(testing.io, "attached");
+    const big = try a.alloc(u8, (1 << 20) + 16); // past the read limit
+    @memset(big, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "attached/c3", .data = big });
+    try testing.expect(std.meta.isError(s.attachBlock(a, null, "c3", doc.id)));
+    try testing.expectEqual(big.len, (try tmp.dir.statFile(testing.io, "attached/c3", .{})).size);
+}
+
 test "attachBlock again keeps the agent's edit, rewrites only a missing copy" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
