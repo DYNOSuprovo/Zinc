@@ -332,14 +332,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     var session = try engine.Session.init(gpa, &model, pool);
     defer session.deinit();
     session.max_context = ctx_cap;
-    // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
-    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), null);
     defer session.saveConv();
     var seed_bytes: [8]u8 = undefined;
     io.random(&seed_bytes);
     session.prng = .init(@bitCast(seed_bytes));
     const gpu = gpu_opt.setup(gpa, &model, o.gpu, log) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
+    // (keyed after the GPU setup: the trunk's precision is part of the key)
+    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), null);
     if (!o.ctx_given) if (engine.kv_room.budgetFit(&model)) |f2| {
         session.max_context = engine.kv_room.contextCap(o.ctx, false, f2);
     };

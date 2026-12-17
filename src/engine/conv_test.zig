@@ -274,3 +274,27 @@ test "conv: a save stops when a stop's time is nearly up and leaves no file" {
     var it = d.iterate();
     try testing.expect(try it.next(testing.io) == null);
 }
+
+test "conv: a state saved under one trunk precision is refused under another" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const prec = model_zig.gpu_prec;
+    const was = prec.trunk_q4;
+    defer prec.trunk_q4 = was;
+    const conv_setup = @import("../cli/conv_setup.zig");
+    prec.trunk_q4 = false;
+    const v8 = conv_setup.variant(&t.ckpt, &t.model, &.{});
+    prec.trunk_q4 = true;
+    const v4 = conv_setup.variant(&t.ckpt, &t.model, &.{});
+    try testing.expect(v8 != v4);
+    var s8 = Store.init(testing.io, testing.allocator, t.dir, v8, 1 << 40);
+    s8.min_tokens = 1;
+    const all = tokens(53, 1);
+    const ref = try saveAndRef(&t, &s8, .bf16, &all, 40);
+    defer testing.allocator.free(ref);
+    try testing.expect(s8.match(&all, .bf16) != null);
+    var s4 = Store.init(testing.io, testing.allocator, t.dir, v4, 1 << 40);
+    s4.min_tokens = 1;
+    try testing.expect(s4.match(&all, .bf16) == null);
+}

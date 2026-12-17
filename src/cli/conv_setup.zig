@@ -12,10 +12,12 @@ fn isExpert(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".mlp.experts.gate_up_proj") or std.mem.endsWith(u8, name, ".mlp.experts.down_proj");
 }
 
-/// States are keyed to the experts, the dense weights, the experts file and the PLE codec/hot rows.
+/// States are keyed to the experts, the dense weights, the experts file, the PLE codec/hot rows
+/// and the GPU trunk's precision (so call it after gpu_opt.setup).
 pub fn variant(ckpt: *const engine.Checkpoint, model: *const engine.Model, xbytes: []const u8) u64 {
     var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
+    vh.update(std.mem.asBytes(&engine.gpu_prec.tag())); // trunk precision: call after gpu_opt.setup
     // Every non-expert tensor, in name order: name, byte length, 8 samples of 64 bytes (xfile.fingerprint's scheme).
     var it = ckpt.map.keyIterator();
     var names: std.ArrayList([]const u8) = .empty;

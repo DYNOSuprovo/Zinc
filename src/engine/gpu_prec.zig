@@ -85,6 +85,19 @@ pub fn classOf(model: *const Model, m: Mat) ?Class {
 pub var trunk_q6 = false;
 pub var trunk_q4 = false;
 
+/// What decides the GPU trunk's numbers, for the saved-state key: the packed-trunk flags and
+/// the precision env switches. (auto_exact, set from free VRAM, is left out: a key that moved
+/// with other programs' VRAM would drop states.)
+pub fn tag() u64 {
+    var h = std.hash.Wyhash.init(0x7a1c);
+    h.update(&.{ @intFromBool(trunk_q4), @intFromBool(trunk_q6), @intFromBool(trunkQ4HypOn()), fineGl() });
+    for ([_][*:0]const u8{ "ZINC_GPU_EXACT", "ZINC_GPU_FINE", "ZINC_GPU_ACT8" }) |n| {
+        h.update(std.mem.span(libc.getenv(n) orelse "\x00unset"));
+        h.update("\x00");
+    }
+    return h.final();
+}
+
 /// Whether `m`, were it stored as int8 per 64, goes up as q6 (Gpu.uploadQ6Many) instead: its
 /// model has the specialized kernels (so every one-row matvec on it has an mvs_q6q8 kernel for
 /// its width) and no fused kernel reads it as int8 (q6Excluded). The switch is `trunk_q6`'s.
