@@ -214,15 +214,79 @@ fn sampleInnerAlloc(alloc: std.mem.Allocator, logits: []const f32, params: Sampl
 
     var cands: std.ArrayList(Candidate) = .empty;
     defer cands.deinit(alloc);
-    const mass = try weights(alloc, logits, params, &cands);
+    var u: ?f32 = null; // drawn once: the full path reuses it
+    if (try wholeVocabHead(alloc, logits, params, &cands)) |m| {
+        // the draw lands in the head: the token the full sort would give
+        const x = rnd.float(f32);
+        u = x;
+        var r = x * m;
+        for (cands.items) |c| {
+            r -= c.p;
+            if (r <= 0.0) return c.id;
+        }
+    }
+    cands.clearRetainingCapacity();
+    return drawSorted(alloc, logits, params, rnd, u, &cands);
+}
+
+/// The reference path: every candidate weighed and sorted, then one draw (`u` if already taken).
+pub fn sampleSorted(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
+    if (logits.len == 0) return error.EmptyLogits;
+    if (params.temperature <= 0.0) return argmax(logits);
+    var cands: std.ArrayList(Candidate) = .empty;
+    defer cands.deinit(alloc);
+    return drawSorted(alloc, logits, params, rnd, null, &cands);
+}
+
+fn drawSorted(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random, u: ?f32, cands: *std.ArrayList(Candidate)) !u32 {
+    const mass = try weights(alloc, logits, params, cands);
     if (cands.items.len == 0) return argmax(logits);
 
-    var r = rnd.float(f32) * mass;
+    var r = (u orelse rnd.float(f32)) * mass;
     for (cands.items) |c| {
         r -= c.p;
         if (r <= 0.0) return c.id;
     }
     return cands.items[0].id;
+}
+
+/// top_p at 1 with no top_k (or one past the vocabulary) keeps every token, which the full
+/// path sorts at every step. The best 1024 as weights() would order them, and the mass it
+/// would return, when that mass is provably the same: the rest of the vocabulary is so
+/// small that adding it in sorted order cannot change the running sum. Else null (full path).
+fn wholeVocabHead(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, cands: *std.ArrayList(Candidate)) !?f32 {
+    if (params.top_p < 1.0 or (params.top_k != 0 and params.top_k < logits.len)) return null;
+    const inv_t = 1.0 / params.temperature;
+    const max_v = scan.max(logits);
+    if (std.math.isInf(max_v) or !std.math.isFinite(inv_t)) return null;
+    const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
+    try selectTop(alloc, logits, 1025, min_logit, cands);
+    if (cands.items.len < 1025) return null;
+    for (cands.items) |*c| c.p = @exp((c.p - max_v) * inv_t);
+    const items = cands.items;
+    // equal weights must be in index order, and none past the head may tie its last
+    if (!(items[1024].p < items[1023].p)) return null;
+    for (items[0..1023], items[1..1024]) |a, b| if (a.p == b.p and a.id > b.id) return null;
+    // the largest weight left out is under half an ulp of the head's sum: every later add rounds away
+    var head_sum: f32 = 0.0;
+    for (items[0..1024]) |c| head_sum += c.p;
+    const half_ulp = (std.math.nextAfter(f32, head_sum, std.math.inf(f32)) - head_sum) / 2;
+    if (!(items[1024].p < half_ulp)) return null; // a flat row: the full path
+    cands.shrinkRetainingCapacity(1024);
+    var sum: f32 = 0.0;
+    for (logits) |v| {
+        if (v != -std.math.inf(f32) and v >= min_logit) sum += @exp((v - max_v) * inv_t);
+    }
+    const thresh = params.top_p * sum;
+    var cum: f32 = 0.0;
+    for (cands.items, 0..) |c, i| {
+        cum += c.p;
+        if (cum >= thresh) {
+            cands.shrinkRetainingCapacity(i + 1);
+            return cum;
+        }
+    }
+    return cum;
 }
 
 const Candidate = struct { id: u32, p: f32 };
@@ -769,4 +833,36 @@ test "the nucleus from the band is the one from the best 1024, weights and all" 
         compared += 1;
     }
     try std.testing.expect(compared >= 150);
+}
+
+test "top_p 1 draws the same token as the full sort, for many seeds" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(41);
+    const r = prng.random();
+    const xs = try a.alloc(f32, 20000);
+    defer a.free(xs);
+    var fast_rows: usize = 0;
+    for (0..24) |round| {
+        const scale: f32 = 1 + @as(f32, @floatFromInt(round % 8)) * 2; // flat to peaked
+        for (xs) |*v| v.* = r.floatNorm(f32) * scale;
+        if (round % 5 == 0) for (0..300) |_| {
+            xs[r.uintLessThan(usize, xs.len)] = -std.math.inf(f32);
+        };
+        if (round % 7 == 0) for (0..2000) |_| {
+            xs[r.uintLessThan(usize, xs.len)] = 3.5; // ties
+        };
+        const p: SampleParams = .{ .temperature = 0.4 + r.float(f32) * 1.4, .top_p = 1.0, .min_p = if (round % 4 == 0) 0.001 else 0, .top_k = if (round % 3 == 0) 1 << 20 else 0 };
+        var heads: std.ArrayList(Candidate) = .empty;
+        defer heads.deinit(a);
+        if (try wholeVocabHead(a, xs, p, &heads) != null) fast_rows += 1;
+        for (0..40) |seed| {
+            var r1 = std.Random.DefaultPrng.init(seed * 7919 + round);
+            var r2 = std.Random.DefaultPrng.init(seed * 7919 + round);
+            const got = try sampleInnerAlloc(a, xs, p, r1.random());
+            const want = try sampleSorted(a, xs, p, r2.random());
+            try std.testing.expectEqual(want, got);
+            try std.testing.expectEqual(r2.random().int(u64), r1.random().int(u64)); // same draws consumed
+        }
+    }
+    try std.testing.expect(fast_rows >= 6);
 }

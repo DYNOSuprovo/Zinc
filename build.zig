@@ -118,6 +118,17 @@ pub fn build(b: *std.Build) void {
     });
     b.step("bench-lm-head", "Time full and restricted BF16 output projections").dependOn(&b.addRunArtifact(lm_head_bench).step);
 
+    const sampler_bench = b.addExecutable(.{
+        .name = "bench-sampler",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_sampler.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    b.step("bench-sampler", "Time a top_p=1 draw: full sort against the head path").dependOn(&b.addRunArtifact(sampler_bench).step);
+
     const indexer_bench = b.addExecutable(.{
         .name = "bench-indexer",
         .root_module = b.createModule(.{
