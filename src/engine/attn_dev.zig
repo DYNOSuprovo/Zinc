@@ -893,14 +893,16 @@ pub const AttnDev = struct {
         if (n <= a.bcap and need <= a.rscores_n) return true;
         a.loadRows() catch return false;
         try a.gpu.segEnd(); // allocating syncs: not inside a capture
+        const cap = @max(n, a.bcap); // never shrink: a smaller round after a bigger one keeps its room
+        const sn = @max(need, a.rscores_n);
         a.freeRows();
         const m = a.m;
-        a.rq = a.gpu.allocF32(n * m.nh * m.hd) catch return false;
-        a.rsel = a.gpu.allocF32(n * m.kb) catch return false;
-        a.rpart = a.gpu.allocF32(n * m.nh * a.splits * (m.hd + 2)) catch return false;
-        a.rscores = a.gpu.allocF32(n * need) catch return false;
-        a.bcap = n;
-        a.rscores_n = need;
+        a.rq = a.gpu.allocF32(cap * m.nh * m.hd) catch return false;
+        a.rsel = a.gpu.allocF32(cap * m.kb) catch return false;
+        a.rpart = a.gpu.allocF32(cap * m.nh * a.splits * (m.hd + 2)) catch return false;
+        a.rscores = a.gpu.allocF32(cap * sn) catch return false;
+        a.bcap = cap;
+        a.rscores_n = sn;
         return true;
     }
 
@@ -1000,14 +1002,13 @@ pub const AttnDev = struct {
     /// [n][2q | k | v | idx] (the indexer queries are normed in place, as layerAt's).
     pub fn layerRows(a: *AttnDev, li: usize, n: usize, proj: Ptr, out: Ptr) !void {
         if (n == 0) return;
-        std.debug.assert(a.metas != 0 and a.stages != 0 and n <= a.rcap); // beginRound(n)
+        if (a.metas == 0 or a.stages == 0 or n > a.rcap) return error.RoundNotBegun; // beginRound(n)
         const m = a.m;
         const qd = m.nh * m.hd;
         const kvd = m.kvd();
         const pw = 2 * qd + 2 * kvd + (m.ih + 1) * m.D;
         if (a.i8 or a.twoLevel() or n > a.bcap or !a.rows_on or a.cap / m.gsz > a.rscores_n) { // no room: the per-row loop
-            for (0..n) |t| try a.layerAt(li, t, proj + t * pw * 4, out + t * qd * 4);
-            return;
+            return a.layerRange(li, 0, n, proj, out);
         }
         try a.loadRows();
         const x = a.layers[li].?;
