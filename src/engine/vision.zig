@@ -57,6 +57,11 @@ pub const VConfig = struct {
         const nz = [_]usize{ c.depth, c.hidden, c.heads, c.inter, c.out, c.patch, c.merge, c.temporal, c.pos_side };
         for (nz) |x| if (x == 0) return null;
         if (c.hidden % c.heads != 0 or c.hidden / c.heads > vattn.max_hd) return null;
+        // image.zig cuts 16 px patches and the merger/GPU tower assume merge 2; rope fills
+        // quarter-width tables; every matmul width must fit qmat's stack rows
+        if (c.patch != 16 or c.merge != 2 or (c.hidden / c.heads) % 4 != 0) return null;
+        const wide = [_]usize{ c.hidden, c.inter, c.out, c.hidden * c.merge * c.merge, c.patchDim() };
+        for (wide) |x| if (x > @import("qmat.zig").max_cols) return null;
         return c;
     }
 

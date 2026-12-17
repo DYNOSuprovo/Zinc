@@ -193,6 +193,7 @@ pub const State = struct {
     attn_v: []f32,
     attn_out: []f32,
     attn_w: []f32,
+    idx_group: usize = 0, // the config's index group size (0: unknown); saved states must match it
     idx_qk: []f32,
     idx_sel: []u32,
     idx_scores: std.ArrayList(f32) = .empty,
@@ -295,6 +296,7 @@ pub const State = struct {
             .attn_v = try zeroed(a, kv_dim),
             .attn_out = try zeroed(a, q_dim),
             .attn_w = try zeroed(a, c.num_heads * (budget_groups + 1) * c.idx_group), // per head
+            .idx_group = c.idx_group,
             .idx_qk = try zeroed(a, (c.idx_heads + 1) * c.idx_head_dim),
             .idx_sel = try a.alloc(u32, budget_groups),
             .moe_logits = try zeroed(a, c.num_experts),

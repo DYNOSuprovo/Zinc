@@ -104,6 +104,7 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
     if (d.output_multiplier) |m| if (m != 1) return error.UnsupportedDFlash;
     if (d.final_logit_softcapping) |s| if (s != 0) return error.UnsupportedDFlash;
     if (d.attention_value_scale != null or (d.shift_label orelse false) or (d.attention_sink_bias orelse false)) return error.UnsupportedDFlash;
+    if (!std.math.isFinite(theta) or !(theta > 0)) return error.UnsupportedDFlash;
     const heads = r.num_attention_heads;
     if (heads == 0) return error.UnsupportedDFlash; // (head_dim below divides by it)
     const c: Config = .{

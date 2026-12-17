@@ -380,6 +380,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, embed: Mat, lm_head: Mat
     const own = std.mem.eql(u8, hdr.mode, "own");
     if (!own and !std.mem.eql(u8, hdr.mode, "target")) return error.BadDrafterFile;
     if (hdr.w != target_w or hdr.h != target_hidden or hdr.vocab != target_vocab) return error.DrafterTargetMismatch;
+    if (hdr.w > qmat.max_cols or hdr.h > qmat.max_cols) return error.BadDrafterFile; // qmat's stack rows
     if (hdr.d == 0 or hdr.d > 8192 or hdr.layers == 0 or hdr.layers > 16 or hdr.subset_n == 0 or hdr.subset_n > hdr.vocab) return error.BadDrafterFile;
     if (embed.cols != hdr.h or lm_head.cols != hdr.h or lm_head.rows != hdr.vocab) return error.DrafterTargetMismatch;
     const dims: Dims = .{ .w = hdr.w, .h = hdr.h, .d = hdr.d, .layers = hdr.layers, .vocab = hdr.vocab, .subset_n = hdr.subset_n, .own_head = own, .eps = hdr.eps };

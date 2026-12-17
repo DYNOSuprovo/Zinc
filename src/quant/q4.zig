@@ -177,3 +177,25 @@ test "M3: gemv_q4 AVX-512 bit-exact vs C23 oracle" {
     }
     _ = bp3;
 }
+
+test "a NaN weight quantizes as code 0, and leaves the rest alone (no float-to-int UB)" {
+    const a = std.testing.allocator;
+    var w: [8 * 128]f32 = undefined;
+    for (&w, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    var with_zero = w;
+    with_zero[5] = 0;
+    var with_nan = w;
+    with_nan[5] = std.math.nan(f32);
+    for ([_]bool{ false, true }) |asym| {
+        var m0 = try OwnedQ4.init(a, 8, 128, asym);
+        defer m0.deinit();
+        var m1 = try OwnedQ4.init(a, 8, 128, asym);
+        defer m1.deinit();
+        zinc_q4_quantize_matrix(&with_zero, 8, 128, asym, m0.nibbles.ptr, m0.scales.ptr, if (m0.zeros) |z| z.ptr else null);
+        zinc_q4_quantize_matrix(&with_nan, 8, 128, asym, m1.nibbles.ptr, m1.scales.ptr, if (m1.zeros) |z| z.ptr else null);
+        try std.testing.expectEqual(@as(u8, 0), m1.nibbles[2] >> 4); // row 0, column 5: the high nibble of byte 2
+        m0.nibbles[2] &= 0x0F;
+        m1.nibbles[2] &= 0x0F;
+        try std.testing.expectEqualSlices(u8, m0.nibbles, m1.nibbles); // nothing else moved
+    }
+}

@@ -249,6 +249,7 @@ pub fn checkGroups(st: *const State, n: usize, groups: u64, tail_n: u64) !void {
     if ((n - tail_n) % groups != 0) return error.BadState;
     const gsz = (n - tail_n) / groups;
     if (tail_n >= gsz or heads_x_group % gsz != 0) return error.BadState;
+    if (st.idx_group != 0 and gsz != st.idx_group) return error.BadState; // saved under another indexer_compress_ratio
 }
 
 /// What `save` writes, in memory, with the first attention layer's lengths and the first

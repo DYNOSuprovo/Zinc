@@ -49,7 +49,7 @@ void zinc_q4_quantize_matrix(const float *w, size_t rows, size_t cols, bool asym
                 float inv = 1.0f / scale;
                 for (size_t i = 0; i < glen; i++) {
                     float qf = roundf(wrow[start + i] * inv + zp);
-                    if (qf < 0.0f) qf = 0.0f;
+                    if (!(qf >= 0.0f)) qf = 0.0f; /* NaN too: the cast below is UB on it */
                     if (qf > 15.0f) qf = 15.0f;
                     q4_set_code(out_nibbles, ng, r, start + i, (uint8_t)qf);
                 }
@@ -63,7 +63,7 @@ void zinc_q4_quantize_matrix(const float *w, size_t rows, size_t cols, bool asym
                 float inv = 1.0f / scale;
                 for (size_t i = 0; i < glen; i++) {
                     float qf = roundf(wrow[start + i] * inv + 7.5f);
-                    if (qf < 0.0f) qf = 0.0f;
+                    if (!(qf >= 0.0f)) qf = 0.0f; /* NaN too: the cast below is UB on it */
                     if (qf > 15.0f) qf = 15.0f;
                     q4_set_code(out_nibbles, ng, r, start + i, (uint8_t)qf);
                 }

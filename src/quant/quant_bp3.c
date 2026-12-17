@@ -210,7 +210,7 @@ void quarry_bp3_quantize_matrix(const float *weights,
                     float inv_s = 1.0f / scale;
                     for (size_t i = 0; i < glen; i++) {
                         float qf = roundf(wrow[start + i] * inv_s + zp);
-                        if (qf < 0.0f) qf = 0.0f;
+                        if (!(qf >= 0.0f)) qf = 0.0f; /* NaN too: the cast below is UB on it */
                         if (qf > 7.0f) qf = 7.0f;
                         quarry_bp3_set_code(&mat, r, start + i, (uint8_t)qf);
                     }
@@ -226,7 +226,7 @@ void quarry_bp3_quantize_matrix(const float *weights,
                         float inv_s = 1.0f / scale;
                         for (size_t i = 0; i < glen; i++) {
                             float qf = roundf(wrow[start + i] * inv_s + 3.5f);
-                            if (qf < 0.0f) qf = 0.0f;
+                            if (!(qf >= 0.0f)) qf = 0.0f; /* NaN too: the cast below is UB on it */
                             if (qf > 7.0f) qf = 7.0f;
                             quarry_bp3_set_code(&mat, r, start + i, (uint8_t)qf);
                         }

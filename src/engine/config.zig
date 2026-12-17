@@ -91,6 +91,7 @@ pub const Config = struct {
     }
 
     pub fn parse(alloc: std.mem.Allocator, json_bytes: []const u8) !Config {
+        if (json_bytes.len > 1 << 20) return Error.InvalidConfig; // real ones are a few KB
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{});
         defer parsed.deinit();
         var o = try obj(parsed.value);
@@ -240,6 +241,10 @@ pub const Config = struct {
             return bad;
         }
         if (c.hidden_size == 0 or c.vocab_size == 0 or c.hc_count == 0 or c.hc_lowrank == 0) return bad;
+        if (c.eos_token_id >= c.vocab_size) { // sampled ids are below it: the stop would never fire
+            diag.set("config.json: 'eos_token_id' {d} is not below vocab_size {d}", .{ c.eos_token_id, c.vocab_size });
+            return bad;
+        }
         if (c.conv_kernel == 0 or c.num_k_heads == 0 or c.num_v_heads % c.num_k_heads != 0) return bad;
         if (c.k_head_dim == 0 or c.v_head_dim == 0) return bad;
         if (c.num_kv_heads == 0 or c.num_heads % c.num_kv_heads != 0 or c.head_dim == 0) return bad;
@@ -441,4 +446,8 @@ test "config: the real model's widths fit the CPU kernels' fixed buffers" {
     for (swaps) |s| txt = try std.mem.replaceOwned(u8, aa, txt, s[0], s[1]);
     const cfg = try Config.parse(aa, txt);
     try std.testing.expectEqual(@as(usize, d.hidden), cfg.hidden_size);
+}
+
+test {
+    _ = @import("bounds_test.zig");
 }

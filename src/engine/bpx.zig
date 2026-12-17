@@ -54,8 +54,8 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return bad("unknown header fields");
     const a0 = model.arena.allocator();
     if (h.version == 4) {
-        const kt_len = @as(usize, h.layers) * h.experts * 2;
         if (h.layers != l.layers or h.experts != l.experts) return bad("made for another model shape");
+        const kt_len = @as(usize, h.layers) * h.experts * 2;
         if (bytes.len < @sizeOf(Header) + kt_len) return bad("too short for its kind table");
         l.plan = Header.planFromTable(&h, a0, bytes[@sizeOf(Header)..][0..kt_len], l.layers, l.experts) orelse return bad("unknown expert formats");
     } else l.plan = h.plan() orelse return bad("unknown expert formats");
@@ -268,6 +268,7 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
     if (l.plan.perExpert()) {
         const kt = try gpa.alloc(u8, l.kindTableBytes());
         defer gpa.free(kt);
+        @memset(kt, 0); // the padding goes to disk
         Header.writeKindTable(l, kt);
         try sink.put(@sizeOf(Header), kt);
     }
