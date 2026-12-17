@@ -152,8 +152,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             } else {
                 var it = std.mem.splitScalar(u8, v, ',');
                 while (it.next()) |name| try methods.append(arena, std.meta.stringToEnum(Method, name) orelse return bad(out));
-                if (methods.items.len > std.enums.values(Method).len) return bad(out);
             }
+            if (methods.items.len > std.enums.values(Method).len) return bad(out); // the method arrays hold one of each
         } else if (eq(a, "--balance")) {
             balance = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (eq(a, "--alloc")) {
@@ -196,6 +196,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // (at least hidden_size rows: gate_up's H keeps full rank for the busy experts)
     if (balance > 1) o.cap = @max(2 * tokens * model.cfg.top_k / model.cfg.num_experts, model.cfg.hidden_size);
     const n = ids.len;
+    if (n == 0) {
+        try out.writeAll("zn quant: no calibration tokens (an empty --text or --tokens 0): every expert would be plain rounding\n");
+        return fail(out);
+    }
+    for (ids) |t| if (t >= model.cfg.vocab_size) {
+        try out.print("zn quant: the tokenizer gives id {d}, past the model's {d} embedding rows\n", .{ t, model.cfg.vocab_size });
+        return fail(out);
+    };
+    // the probe reaches rot.fwht without the bitplane layout's check below
+    if (o.rot_seed != null and !(engine.rot.ok(model.cfg.hidden_size) and engine.rot.ok(model.cfg.moe_inter))) {
+        try out.writeAll("zn quant: --rotate needs hidden and expert sizes that are powers of two\n");
+        return fail(out);
+    }
 
     var st = try engine.State.init(gpa, &model);
     defer st.deinit();
@@ -252,7 +265,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
     // a --layers chunk keeps the in-memory walk: the streamed one writes every layer and the header
-    const use_stream = stream_on and o.layers == null and probe == null and errors == null and !o.gptaq and !gl.whole(o);
+    const use_stream = stream_on and o.layers == null and probe == null and errors == null and !o.gptaq and !gl.whole(o) and !lay.plan.trellis(model.cfg.numLayers(), c.num_experts); // tcq3 needs the in-memory collector
     if (use_stream) {
         const sdir = stream_dir_arg orelse blk: {
             const d = try std.fmt.allocPrint(arena, "{s}.gptq-stream", .{path.?});
@@ -601,4 +614,13 @@ fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
 fn fail(out: *std.Io.Writer) !u8 {
     try out.flush();
     return 4;
+}
+
+test "quant gptq: --methods all after another --methods is a usage error, not an overflow" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const args = [_][]const u8{ "--gptq", "--model", "m", "--text", "t", "--probe", "0", "--methods", "all", "--methods", "gptq" };
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, ar.allocator(), &args, &out.writer));
 }

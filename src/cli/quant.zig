@@ -43,7 +43,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const a = argv[i];
         const v = argv[i + 1];
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--out")) path = v else if (std.mem.eql(u8, a, "--measure")) {
-            measure = std.fmt.parseInt(usize, v, 10) catch null;
+            measure = std.fmt.parseInt(usize, v, 10) catch return bad(out); // not null: --out would then quantize and replace the file
         } else if (std.mem.eql(u8, a, "--gate-up")) {
             gu = load.parseFormat(v) orelse return bad(out);
         } else if (std.mem.eql(u8, a, "--down")) {
@@ -216,4 +216,12 @@ fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, p
     try out.print("done in {d:.0}s: relative error gate_up {e:.3}, down {e:.3}\n", .{ secs, tot.gate_up.rel(), tot.down.rel() });
     try out.flush();
     return 0;
+}
+
+test "quant: an unparseable --measure is a usage error before anything is written" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, ar.allocator(), &.{ "--model", "m", "--out", "o", "--measure", "3x" }, &out.writer));
 }
