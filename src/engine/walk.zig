@@ -48,6 +48,7 @@ pub const Walk = struct {
         var spill_path: ?[]u8 = null;
         var tmp: ?[]f32 = null; // one scratch row, reused for every spilled token
         errdefer if (spill) |f| f.close(st.io());
+        errdefer if (spill_path) |p| std.Io.Dir.cwd().deleteFile(st.io(), p) catch {}; // the kept file: a failed init leaves none
         if (keep < ids.len) {
             tmp = try a.alloc(f32, H4);
             var pb: [std.fs.max_path_bytes]u8 = undefined;
@@ -78,9 +79,9 @@ pub const Walk = struct {
     }
 
     pub fn deinit(w: *Walk) void {
-        w.arena.deinit();
-        if (w.spill_path) |p| std.Io.Dir.cwd().deleteFile(w.walkIo(), p) catch {};
+        if (w.spill_path) |p| std.Io.Dir.cwd().deleteFile(w.walkIo(), p) catch {}; // p lives in the arena
         if (w.spill) |f| f.close(w.walkIo());
+        w.arena.deinit();
     }
 
     pub fn walkIo(w: *const Walk) std.Io {
@@ -195,6 +196,47 @@ test "the layer-major walk gives prefill's final streams" {
     defer w.deinit();
     for (0..model.layers.len) |li| try w.layer(li);
     for (want, w.streams) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5 * (1 + @abs(a)));
+}
+
+test "a kept spill file is deleted on deinit and on a failed init" {
+    const gpa = std.testing.allocator;
+    const mz = @import("model.zig");
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(gpa, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&db, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var pb: [160]u8 = undefined;
+    const spill = try std.fmt.bufPrint(&pb, "{s}/walk-spill-{d}", .{ dir, libc.getpid() });
+    const gone = struct {
+        fn f(path: []const u8) bool {
+            std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return true;
+            return false;
+        }
+    }.f;
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(i % model.cfg.vocab_size);
+    var w = try Walk.initCap(gpa, &model, &st, &ids, 16, 8, 8, dir);
+    try std.testing.expect(!gone(spill));
+    w.deinit();
+    try std.testing.expect(gone(spill));
+    var k: usize = 0; // fail each allocation in turn, the spill exists for the later ones
+    while (k < 64) : (k += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+        var w2 = Walk.initCap(fa.allocator(), &model, &st, &ids, 16, 8, 8, dir) catch {
+            try std.testing.expect(gone(spill));
+            continue;
+        };
+        w2.deinit();
+        break;
+    }
+    try std.testing.expect(k < 64);
 }
 
 test "the walk on the GPU trunk matches the CPU walk" {
