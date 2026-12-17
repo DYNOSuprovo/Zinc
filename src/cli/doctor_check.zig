@@ -1,6 +1,7 @@
 //! The pure parts of `zn doctor`: parsing and verdicts, tested without the machine.
 const std = @import("std");
 const bpx = @import("../engine/bpx.zig");
+const pin = @import("../gpu/ptx_pin.zig");
 
 pub const Level = enum { ok, info, warn, block };
 
@@ -107,18 +108,19 @@ pub fn cudaVersion(buf: []u8, v: c_int) []const u8 {
     return std.fmt.bufPrint(buf, "{d}.{d}", .{ @divTrunc(v, 1000), @divTrunc(@mod(v, 1000), 10) }) catch "?";
 }
 
-/// Which kernels engine/gpu.zig loads: sm_75 needs compute 7.5 and CUDA 13.5 (PTX ISA 9.5);
+/// Which kernels engine/gpu.zig loads: sm_75 needs compute 7.5 and CUDA 10.2 (PTX ISA 6.5, gpu/ptx_pin.zig);
 /// sm_61 (no tensor cores: vision scalar) compute 6.1 and CUDA 10.1 (ISA 6.4).
 pub const Kernels = enum { none, sm61, sm75 };
 
 pub fn gpuKernels(cc: c_int, driver: c_int) Kernels {
-    if (cc >= 75 and driver >= 13050) return .sm75;
+    if (cc >= 75 and driver >= pin.main_driver) return .sm75;
     return if (cc >= 61 and driver >= 10010) .sm61 else .none;
 }
 
 test gpuKernels {
     try std.testing.expectEqual(Kernels.sm75, gpuKernels(86, 13050));
-    try std.testing.expectEqual(Kernels.sm61, gpuKernels(86, 12080));
+    try std.testing.expectEqual(Kernels.sm75, gpuKernels(86, 11000));
+    try std.testing.expectEqual(Kernels.sm61, gpuKernels(86, 10010));
     try std.testing.expectEqual(Kernels.sm61, gpuKernels(61, 12080));
     try std.testing.expectEqual(Kernels.none, gpuKernels(52, 13050));
     try std.testing.expectEqual(Kernels.none, gpuKernels(61, 9020));

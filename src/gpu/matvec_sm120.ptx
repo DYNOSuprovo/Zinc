@@ -6,7 +6,7 @@
 // Based on NVVM 23.0.0
 //
 
-.version 9.4
+.version 8.8
 .target sm_120
 .address_size 64
 

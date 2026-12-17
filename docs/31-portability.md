@@ -8,7 +8,7 @@ The rest is design: what each port needs, what it costs, and the order to do the
 ## 1. Pascal (GTX 10-series, sm_61): built
 
 - **Two PTX modules**, both committed and both rebuilt by `just ptx`:
-  - `matvec.ptx`: nvcc, compute_75, PTX ISA 9.5 (needs a CUDA 13.5 driver).
+  - `matvec.ptx`: nvcc, compute_75, PTX ISA 6.5 (needs a CUDA 10.2 driver; `matvec_sm80.ptx` 7.0 / CUDA 11.0, `matvec_sm120.ptx` 8.8 / CUDA 12.9; pinned in `src/gpu/ptx_pin.zig`, rewritten and ptxas-checked by `zig build ptx`).
   - `matvec_sm61.ptx`: clang++, sm_61, ISA 6.4 (needs a CUDA 10.1 driver).
   - nvcc 13.5 (`/opt/cuda`) rejects compute_61 because CUDA 13 dropped sm_5x-7.0.
   - clang 23 targets sm_61 using the CUDA 13.5 headers and libdevice. It lacks a body for
@@ -30,8 +30,8 @@ The rest is design: what each port needs, what it costs, and the order to do the
 - **Selection** (`engine/gpu.zig` `loadMod`): the sm_61 module is loaded in three cases:
   - compute below 7.5;
   - `ZINC_PTX=61`;
-  - the driver rejects the sm_75 module (a driver older than CUDA 13.5), which also helps
-    Turing and Ampere users on older drivers.
+  - the driver rejects the sm_75 module (a driver older than CUDA 10.2), after a message that says to update it. The sm_80 and sm_120 overlays
+    fall back to the base kernels the same way.
 
   `Gpu.hasMma()` says which module is loaded. Doctor reports which kernels a card gets
   (`doctor_check.gpuKernels`). The placement math is unchanged, because the same bytes are

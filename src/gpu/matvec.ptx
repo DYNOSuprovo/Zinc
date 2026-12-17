@@ -6,7 +6,7 @@
 // Based on NVVM 7.0.1
 //
 
-.version 9.5
+.version 6.5
 .target sm_75
 .address_size 64
 

@@ -152,6 +152,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("fuzz_tests.zig");
     _ = @import("engine/mv_spec_test.zig");
+    _ = @import("gpu/ptx_pin_test.zig");
     _ = @import("engine/skinny_test.zig");
     _ = @import("engine/attn.zig"); // its tests were not reached from root
     _ = @import("server/think_req.zig");

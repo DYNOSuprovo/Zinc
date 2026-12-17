@@ -390,10 +390,15 @@ pub fn build(b: *std.Build) void {
     clang.addFileInput(b.path("src/gpu/xexact.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
     const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx, matvec_sm120.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
-    ptx.dependOn(&nvcc.step);
-    ptx.dependOn(&nvcc80.step);
-    ptx.dependOn(&nvcc120.step);
-    ptx.dependOn(&clang.step);
+    // then pin each file's `.version` (gpu/ptx_pin.zig) and check it with ptxas for every arch it loads on
+    const gen_steps = [_]*std.Build.Step{ &nvcc.step, &nvcc80.step, &nvcc120.step, &clang.step };
+    for (@import("src/gpu/ptx_pin.zig").pins, gen_steps) |pn, gen| {
+        const run = b.addSystemCommand(&.{ "sh", "tools/ptx_pin.sh", b.fmt("src/gpu/{s}", .{pn.file}), pn.isa });
+        run.addArgs(pn.archs);
+        if (env.get("NVCC")) |n| if (std.fs.path.dirname(n)) |d| run.setEnvironmentVariable("PTXAS", b.fmt("{s}/ptxas", .{d}));
+        run.step.dependOn(gen);
+        ptx.dependOn(&run.step);
+    }
 
     // The SPIR-V is committed too; this rebuilds it with glslc (shaderc; GLSLC=path).
     const spirv = b.step("spirv", "Rebuild src/gpu/vk/spv/*.spv from src/gpu/vk/*.comp (glslc)");
