@@ -98,6 +98,19 @@ pub fn settle(s: *Scheduler, slot: usize, own: ?*const Ticket, total: usize) boo
     return false;
 }
 
+/// The log line of a request that waits (no --ram: no budget, so no share to name).
+fn noteWait(total: usize, held: u64) void {
+    const share = if (engine.ram_budget.current) |b| (b.kv +| b.sessions) >> 20 else 0;
+    std.debug.print("zn serve: a request of {d} tokens waits for memory: other requests hold or reserve {d} MiB of the {d} MiB KV share; it starts when one ends\n", .{ total, held >> 20, share });
+}
+
+test "the wait note without a RAM budget does not unwrap null" {
+    const saved = engine.ram_budget.current;
+    defer engine.ram_budget.current = saved;
+    engine.ram_budget.current = null;
+    noteWait(100, 5 << 20);
+}
+
 /// After room() admitted t on `slot`: whether its prompt and first reply window fit beside
 /// the others (go), or it waits for them (wait), as it does while a reply is paused for
 /// room (no one passes it). Alone it always goes, as today.
@@ -108,8 +121,7 @@ pub fn admit(s: *Scheduler, t: *Ticket, slot: usize, grant: usize) enum { go, wa
     const fits = settle(s, slot, t, total);
     if (!othersActive(s, slot) or (fits and !anyPaused(s))) return .go;
     if (t.mem_since == 0 and !t.grow_mode and !builtin.is_test) {
-        const b = engine.ram_budget.current.?;
-        std.debug.print("zn serve: a request of {d} tokens waits for memory: other requests hold or reserve {d} MiB of the {d} MiB KV share; it starts when one ends\n", .{ total, st.charge >> 20, (b.kv +| b.sessions) >> 20 });
+        noteWait(total, st.charge);
     }
     return .wait;
 }

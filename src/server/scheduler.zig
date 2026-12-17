@@ -1224,11 +1224,9 @@ pub const Scheduler = struct {
         defer ss.images = &.{};
         const part = s.near(t.prompt);
         const r = try ss.reuse(t.prompt);
-        if (t.fed > r.start) {
-            // the parked prefix was fed on the old slot: on this slot, refed
-            // from the reused end is handled by prefillChunk (t.fed reset)
-            t.fed = r.start;
-        }
+        // the parked prefix was fed on the old slot: this slot's state is what reuse left
+        // (below the reused end it is refed from there, past it nothing is fed twice)
+        t.fed = r.start;
         _ = try ss.room(t.prompt.len, t.max_tokens);
         // the stash belongs to the old slot: a rollback must restore THIS
         // slot's reused end, not the old slot's state (finish() restores it)
@@ -1330,6 +1328,7 @@ pub const Scheduler = struct {
         bd.d.gpu.fail(e); // the real error, not a sync: GpuOom must not latch ctx_dead
         var b = bd;
         b.retireAll();
+        b.deinit();
         s.bd = null;
         s.retireDevices();
         const ss = s.sessionOf(t.slot);

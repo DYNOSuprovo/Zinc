@@ -35,6 +35,7 @@ pub fn deviceHit(s: *Scheduler, e: anyerror, rows: usize, dead: bool) void {
     }
     b.d.gpu.fail(e);
     b.retireAll();
+    b.deinit(); // the slot records too: nothing of it is used again
     s.bd = null;
     s.retireDevices();
 }
