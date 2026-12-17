@@ -118,6 +118,12 @@ pub const Store = struct {
         try f.writeStreamingAll(s.io, data);
     }
 
+    /// Write `data` only when the workspace file is absent: an edit by the agent survives.
+    pub fn writeWorkspaceIfMissing(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8, data: []const u8) !void {
+        if (s.workspaceSig(a, conv, rel)) |_| return else |_| {}
+        try s.writeWorkspace(a, conv, rel, data);
+    }
+
     /// Identity of the workspace copy `attachBlock` wrote: size+mtime+ctime+inode,
     /// so an unedited attachment is recognised without rereading the upload.
     /// ctime is the load-bearing field: it bumps on every write, chmod and rename,
@@ -131,6 +137,12 @@ pub const Store = struct {
         try checkConv(conv);
         try checkId(id);
         return s.path(a, &.{ "attached", try std.fmt.allocPrint(a, "{s}-{s}.sig", .{ conv, id }) });
+    }
+
+    fn markPath(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8) ![]const u8 {
+        try checkConv(conv);
+        try checkId(id);
+        return s.path(a, &.{ "attached", try std.fmt.allocPrint(a, "{s}-{s}.unp", .{ conv, id }) });
     }
 
     fn workspaceSig(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8) !Sig {
@@ -200,28 +212,37 @@ pub const Store = struct {
 
     /// Put file `id` into the conversation (workspace copy, archives unpacked) and return
     /// the text for the user message: the document whole, or a note when it is huge.
+    /// Repeat calls (every render) leave an existing copy alone, so the agent's edits stay.
     pub fn attachBlock(s: *const Store, a: std.mem.Allocator, _: ?std.Io, conv: []const u8, id: []const u8) ![]const u8 {
         const f = try s.info(a, id);
-        const data = try s.read(a, id);
         switch (f.kind) {
             .archive => {
                 const stem = try cleanName(a, stemOf(f.name));
-                const names = try s.unpack(a, conv, stem, f.name, data);
+                const mark = try s.markPath(a, conv, id);
+                if (cwd().access(s.io, mark, .{})) |_| {
+                    return std.fmt.allocPrint(a, "\n\n[Attached archive {s}, in the workspace as {s}/]", .{ f.name, stem });
+                } else |_| {}
+                const names = try s.unpack(a, conv, stem, f.name, try s.read(a, id));
                 var b: std.ArrayList(u8) = .empty;
                 try b.print(a, "\n\n[Attached archive {s}, unpacked into the workspace as {s}/ ({d} files):", .{ f.name, stem, names.len });
                 for (names[0..@min(names.len, 60)]) |n| try b.print(a, "\n{s}/{s}", .{ stem, n });
                 if (names.len > 60) try b.appendSlice(a, "\n...");
                 try b.appendSlice(a, "\nUse read_file to read them.]");
+                try cwd().createDirPath(s.io, try s.path(a, &.{"attached"}));
+                cwd().writeFile(s.io, .{ .sub_path = mark, .data = "1\n" }) catch {};
                 return b.items;
             },
             .image => {
-                try s.writeWorkspace(a, conv, f.name, data);
+                if (std.meta.isError(s.workspaceSig(a, conv, f.name))) try s.writeWorkspace(a, conv, f.name, try s.read(a, id));
                 return std.fmt.allocPrint(a, "\n\n[Attached image {s}, in the workspace]", .{f.name});
             },
             .document, .code => {
-                try s.writeWorkspace(a, conv, f.name, data);
-                try s.addAttached(a, conv, id);
-                s.recordSig(a, conv, id, f.name) catch {};
+                // copy (and re-record its signature) only when new or gone: an edit stays
+                if (s.recordedSig(a, conv, id) == null or std.meta.isError(s.workspaceSig(a, conv, f.name))) {
+                    try s.writeWorkspace(a, conv, f.name, try s.read(a, id));
+                    try s.addAttached(a, conv, id);
+                    s.recordSig(a, conv, id, f.name) catch {};
+                }
                 if (f.tokens > s.max_doc_tokens) return std.fmt.allocPrint(a, "\n\n[Attached file {s}: about {d} tokens, too large to include whole. Use search_files to find passages and read_file to read parts.]", .{ f.name, f.tokens });
                 return std.fmt.allocPrint(a, "\n\n[Attached file {s}]\n{s}", .{ f.name, try s.text(a, id) });
             },

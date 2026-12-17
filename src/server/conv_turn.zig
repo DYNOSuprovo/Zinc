@@ -352,7 +352,7 @@ pub fn requestBodyFiles(a: std.mem.Allocator, msgs: []const Value, s: TurnSettin
         const role = cs.str(m.object, "role") orelse continue;
         if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
         // a reply's tool steps first: per-round assistant messages, then the final answer
-        const has_parts = std.mem.eql(u8, role, "assistant") and m.object.get("content_parts") != null;
+        const has_parts = std.mem.eql(u8, role, "assistant") and nonEmptyParts(m);
         if (m.object.get("tools")) |st| if (st == .array and std.mem.eql(u8, role, "assistant")) try conv_tools.writeReply(&j, a, m);
         if (std.mem.eql(u8, role, "user")) {
             try writeUser(&j, a, m, store, conv);
@@ -377,6 +377,12 @@ pub fn requestBodyFiles(a: std.mem.Allocator, msgs: []const Value, s: TurnSettin
     try j.endArray();
     try j.endObject();
     return out.written();
+}
+
+/// An imported message may carry any JSON as content_parts: only a non-empty array counts.
+fn nonEmptyParts(m: Value) bool {
+    const cp = m.object.get("content_parts") orelse return false;
+    return cp == .array and cp.array.items.len > 0;
 }
 
 /// One user message: attachments (documents first, then images) before its typed text,
@@ -407,7 +413,7 @@ fn writeUser(j: *std.json.Stringify, a: std.mem.Allocator, m: Value, store: ?*co
             if (info != null) {
                 const st = store.?;
                 const data = try st.read(a, id);
-                if (conv.len > 0) st.writeWorkspace(a, conv, name, data) catch {};
+                if (conv.len > 0) st.writeWorkspaceIfMissing(a, conv, name, data) catch {};
                 const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(data.len));
                 _ = std.base64.standard.Encoder.encode(b64, data);
                 const url = try std.mem.concat(a, u8, &.{ "data:", mediaType(name), ";base64,", b64 });
@@ -425,12 +431,12 @@ fn writeUser(j: *std.json.Stringify, a: std.mem.Allocator, m: Value, store: ?*co
         if (info) |f| {
             const st = store.?;
             // workspace copy, as attachBlock did, without its leading "\n\n" (documents-first)
-            _ = st.attachBlock(a, null, conv, id) catch {};
+            const unpacked = if (st.attachBlock(a, null, conv, id)) |_| true else |_| false;
             block = if (f.tokens > st.max_doc_tokens)
                 try std.fmt.allocPrint(a, "[Attached file {s}: about {d} tokens, too large to include whole. Use search_files to find passages and read_file to read parts.]\n\n", .{ f.name, f.tokens })
             else
                 try std.fmt.allocPrint(a, "[Attached file {s}]\n{s}\n\n", .{ f.name, try st.text(a, id) });
-            if (std.mem.eql(u8, kind_name, "archive")) block = try std.fmt.allocPrint(a, "[Attached archive {s}, in the workspace]\n\n", .{f.name});
+            if (std.mem.eql(u8, kind_name, "archive")) block = try std.fmt.allocPrint(a, "[Attached archive {s}, {s}]\n\n", .{ f.name, if (unpacked) "in the workspace" else "could not be unpacked" });
         } else if (hint.len == 0 or std.mem.eql(u8, hint, "document") or std.mem.eql(u8, hint, "code") or std.mem.eql(u8, hint, "archive")) {
             block = try std.fmt.allocPrint(a, "[Attached file {s}]\n\n", .{name});
         }
@@ -1019,4 +1025,18 @@ test "rich answers: a system section only when the turn asks" {
     const req = try std.json.parseFromSliceLeaky(Value, a, "{\"rich\":true}", .{});
     try std.testing.expect(settingsFor(a, .{}, req).rich);
     try std.testing.expect(!settingsFor(a, .{}, null).rich);
+}
+
+test "imported content_parts that is empty or not an array falls back to content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var odd: [3]Value = .{ .{ .array = .init(a) }, .{ .integer = 5 }, .{ .string = "x" } };
+    for (&odd) |cp| {
+        var reply = try cs.message(a, "r1", "assistant", "kept answer");
+        try reply.object.put(a, "content_parts", cp);
+        const msgs = [_]Value{ try cs.message(a, "u1", "user", "hi"), reply };
+        const b = try requestBody(a, &msgs, .{ .thinking = "off" }, null);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"content\":\"kept answer\"") != null);
+    }
 }

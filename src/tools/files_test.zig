@@ -104,3 +104,29 @@ test "files: a tar entry that claims 2^64-512 bytes is TooLarge, not an overflow
     const saved = try s.save(a, "x.tar", &tar);
     try testing.expectError(error.TooLarge, s.attachBlock(a, null, "c1", saved.id));
 }
+
+test "attachBlock again keeps the agent's edit, rewrites only a missing copy" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try tmpStore(a, &tmp);
+    const doc = try s.save(a, "n.md", "original");
+    _ = try s.attachBlock(a, null, "c1", doc.id);
+    try testing.expect(s.isUnedited(a, "c1", doc.id, "n.md"));
+    try s.writeWorkspace(a, "c1", "n.md", "edited by the agent");
+    _ = try s.attachBlock(a, null, "c1", doc.id); // every later render
+    try testing.expectEqualStrings("edited by the agent", try s.readWorkspace(a, "c1", "n.md", 100));
+    try testing.expect(!s.isUnedited(a, "c1", doc.id, "n.md"));
+    try tmp.dir.deleteFile(testing.io, try std.fmt.allocPrint(a, "workspaces/c1/n.md", .{}));
+    _ = try s.attachBlock(a, null, "c1", doc.id);
+    try testing.expectEqualStrings("original", try s.readWorkspace(a, "c1", "n.md", 100));
+
+    const z = try s.save(a, "pack.zip", @embedFile("testdata/two.zip"));
+    _ = try s.attachBlock(a, null, "c1", z.id);
+    try s.writeWorkspace(a, "c1", "pack/a.txt", "mine");
+    const again = try s.attachBlock(a, null, "c1", z.id);
+    try testing.expect(std.mem.indexOf(u8, again, "pack/") != null);
+    try testing.expectEqualStrings("mine", try s.readWorkspace(a, "c1", "pack/a.txt", 100));
+}
