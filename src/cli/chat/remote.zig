@@ -86,7 +86,7 @@ pub const Remote = struct {
         if (num(p.object.get("temperature"))) |t| r.params.temperature = t;
         if (num(p.object.get("top_p"))) |t| r.params.top_p = t;
         if (num(p.object.get("min_p"))) |t| r.params.min_p = t;
-        if (int(p.object.get("top_k"))) |k| r.params.top_k = @intCast(k);
+        if (int(p.object.get("top_k"))) |k| r.params.top_k = @intCast(@min(k, 1 << 20)); // a broken server cannot overflow it
         return r;
     }
 

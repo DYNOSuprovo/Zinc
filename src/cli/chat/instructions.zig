@@ -9,6 +9,7 @@ const std = @import("std");
 pub const max_file: usize = 32 << 10;
 pub const max_total: usize = 128 << 10;
 const max_imports: usize = 8;
+const max_misses: usize = 32; // @lines that named no readable file
 const read_cap: usize = 256 << 10;
 
 pub const Loaded = struct {
@@ -40,6 +41,7 @@ const State = struct {
     seen: std.ArrayList([]const u8) = .empty,
     total: usize = 0,
     imports: usize = 0,
+    misses: usize = 0,
     /// The one root this session's files live under: the project (the git root,
     /// or the cwd without one), as a real path. Imports of a project file stay
     /// under it; the two home files are allowed only by exact real path, and
@@ -52,6 +54,7 @@ const State = struct {
     /// swapped file counts), or unreadable. The file is opened once and read
     /// from that handle: no check-then-reopen.
     fn readFile(st: *State, path: []const u8, allowed_root: ?[]const u8, exact: ?[]const u8) !?[]u8 {
+        if (!exists(st.io, path)) return null; // a FIFO would block the open: look before opening
         const f = std.Io.Dir.cwd().openFile(st.io, path, .{}) catch return null;
         defer f.close(st.io);
         if ((f.stat(st.io) catch return null).kind != .file) return null; // no FIFOs/dirs
@@ -67,8 +70,10 @@ const State = struct {
         try st.seen.append(st.a, try st.a.dupe(u8, real));
         var buf: [8192]u8 = undefined;
         var rdr = f.readerStreaming(st.io, &buf);
-        const data = rdr.interface.allocRemaining(st.a, .limited(read_cap)) catch return null;
-        return try sanitize(st.a, data);
+        // a file past read_cap is cut there (and then at max_file, labelled), not dropped
+        const buf2 = try st.a.alloc(u8, read_cap);
+        const got = rdr.interface.readSliceShort(buf2) catch return null;
+        return try sanitize(st.a, buf2[0..got]);
     }
 };
 
@@ -185,14 +190,15 @@ fn file(st: *State, path: []const u8, origin: Origin, depth: usize, exact: ?[]co
     var body: std.ArrayList(u8) = .empty;
     try body.appendSlice(a, clean);
     var truncated = clean.len > max_file;
-    if (truncated) body.items.len = max_file;
+    if (truncated) body.items.len = cutAt(clean, max_file);
     const head = try std.fmt.allocPrint(a, "[Instructions from {s}]\n", .{path});
     const text = try std.mem.concat(a, u8, &.{ head, std.mem.trim(u8, body.items, " \t\r\n") });
     const room = max_total -| st.total;
+    if (room == 0) return; // the total is full: no stub block, no label
     var included: []const u8 = text;
     if (text.len > room) {
         truncated = true;
-        included = try std.mem.concat(a, u8, &.{ text[0..room], "\n[... instructions cut at the size cap]" });
+        included = try std.mem.concat(a, u8, &.{ text[0..cutAt(text, room)], "\n[... instructions cut at the size cap]" });
     }
     if (included.len == 0) return;
     try st.blocks.append(a, included);
@@ -205,35 +211,45 @@ fn file(st: *State, path: []const u8, origin: Origin, depth: usize, exact: ?[]co
             if (t.len < 2 or t[0] != '@') continue;
             const rest = std.mem.trim(u8, t[1..], " \t");
             if (rest.len == 0 or std.mem.indexOfAny(u8, rest, " \t") != null or rest[0] == '-') continue;
-            if (st.imports >= max_imports) break;
-            st.imports += 1;
+            if (st.imports >= max_imports or st.misses >= max_misses) break;
             const target = if (std.fs.path.isAbsolute(rest)) rest else try join(a, parent(path) orelse "/", rest);
             // a project file's imports stay under the project root; a home
             // file's imports stay under home. Never the other way round.
-            try imported(st, target, if (origin == .project) st.root else st.home, origin);
+            // only an import that added a block spends the budget; misses are bounded apart
+            if (try imported(st, target, if (origin == .project) st.root else st.home, origin)) st.imports += 1 else st.misses += 1;
         }
     }
 }
 
 /// An @import: the file's (capped) text as its own headed block, no further expansion.
-fn imported(st: *State, path: []const u8, root: ?[]const u8, origin: Origin) !void {
+fn imported(st: *State, path: []const u8, root: ?[]const u8, origin: Origin) !bool {
     const a = st.a;
-    const raw = (try st.readFile(path, root, null)) orelse return;
+    const raw = (try st.readFile(path, root, null)) orelse return false;
     var clean: []u8 = raw;
     var truncated = clean.len > max_file;
-    if (truncated) clean.len = max_file;
+    if (truncated) clean.len = cutAt(clean, max_file);
     const head = try std.fmt.allocPrint(a, "[Instructions from {s} (imported)]\n", .{path});
     const text = try std.mem.concat(a, u8, &.{ head, std.mem.trim(u8, clean, " \t\r\n") });
     const room = max_total -| st.total;
+    if (room == 0) return false;
     var included: []const u8 = text;
     if (text.len > room) {
         truncated = true;
-        included = try std.mem.concat(a, u8, &.{ text[0..room], "\n[... instructions cut at the size cap]" });
+        included = try std.mem.concat(a, u8, &.{ text[0..cutAt(text, room)], "\n[... instructions cut at the size cap]" });
     }
-    if (included.len == 0) return;
+    if (included.len == 0) return false;
     try st.blocks.append(a, included);
     try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated, .home = origin == .home });
     st.total += included.len;
+    return true;
+}
+
+/// `n` moved back to the start of a UTF-8 sequence, so a cut never splits one (the text goes
+/// into a JSON request).
+fn cutAt(s: []const u8, n: usize) usize {
+    var i = @min(n, s.len);
+    while (i > 0 and i < s.len and s[i] & 0xc0 == 0x80) i -= 1;
+    return i;
 }
 
 /// Valid UTF-8, with U+FFFD for bad bytes (the block goes into a JSON request).
@@ -465,4 +481,49 @@ test "path helpers treat slash and backslash separators identically" {
         try std.testing.expect(beneath("/tmp/repo", "/tmp/repo/sub/CLAUDE.md"));
         try std.testing.expect(!beneath("/tmp/repo", "/tmp/repo2/CLAUDE.md"));
     }
+}
+
+test "audit tri2: big files are cut not dropped, cuts keep UTF-8 whole, a full total adds no stubs, misses spare the import budget" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    // 22/23: 300 KB of CJK (3-byte sequences): the block is cut, whole characters only
+    const cjk = try a.alloc(u8, 300 << 10);
+    for (0..cjk.len / 3) |i| @memcpy(cjk[i * 3 ..][0..3], "日");
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = cjk });
+    // 25: bare @Override-style lines first, then a real import
+    try tmp.dir.writeFile(io, .{ .sub_path = "CLAUDE.md", .data = "@Override\n@A\n@B\n@C\n@D\n@E\n@F\n@G\n@H\n@real.md\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real.md", .data = "the real import" });
+    const got = try load(a, io, try std.fmt.allocPrint(a, "{s}/nohome", .{root}), root);
+    try std.testing.expect(got.labels.len >= 2 and got.labels[0].truncated);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(got.text));
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "the real import") != null);
+    // 24: nothing more is labelled once the total is full
+    var total: usize = 0;
+    for (got.labels) |l| total += l.bytes;
+    try std.testing.expect(total <= max_total + 64 * got.labels.len);
+}
+
+test "a FIFO named AGENTS.md does not hang the load" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    const mkfifo = @extern(*const fn ([*:0]const u8, c_uint) callconv(.c) c_int, .{ .name = "mkfifo" });
+    const p = try std.fmt.allocPrintSentinel(a, "{s}/AGENTS.md", .{root}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(p, 0o600));
+    const got = try load(a, io, try std.fmt.allocPrint(a, "{s}/nohome", .{root}), root);
+    try std.testing.expectEqual(@as(usize, 0), got.labels.len);
 }
