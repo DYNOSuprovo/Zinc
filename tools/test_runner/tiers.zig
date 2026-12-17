@@ -80,6 +80,8 @@ const gpu = [_][]const u8{
     "q4q: weights with -8",
     "q4q: ZINC_TRUNK_Q4_KEEP",
     "q6q: weights with -32",
+    "q6q: a mixed trunk",
+    "q6q: a layer run",
     "gpu.vulkan.",
     "cli.gpu_opt.test.item 3",
     "cli.gpu_opt.test.gpu auto: a failed weight upload",

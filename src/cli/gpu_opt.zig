@@ -30,6 +30,17 @@ pub const Spec = struct {
 /// Test seam: pack the 4-bit trunk even where there is no descriptor (the tiny model), as a default.
 pub var test_q4 = false;
 
+/// ZINC_TRUNK_MIX as a table (it overrides ZINC_TRUNK_Q4/Q6), or null: unset, malformed or unusable.
+fn trunkMix() ?[engine.gpu_prec.n_classes]u8 {
+    const v = std.mem.span(libc.getenv("ZINC_TRUNK_MIX") orelse return null);
+    if (v.len == 0) return null;
+    const t = engine.gpu_prec.parseMix(v) catch {
+        std.debug.print("zn: ZINC_TRUNK_MIX ignored: want class=4|6|8,... (classes: {s}; groups hyper, gdn, gdn_rest)\n", .{engine.gpu_prec.class_names});
+        return null;
+    };
+    return if (engine.Gpu.trunkMixUsable()) t else null;
+}
+
 /// Copy the per-token weights to VRAM. Null means everything runs on the CPU. When the 4-bit
 /// trunk was only the default (not asked for) and its upload fails in auto mode, once more
 /// with the int8 trunk (a new GPU context and a plan for int8 sizes) before the CPU run.
@@ -65,14 +76,21 @@ fn setupOnce(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     errdefer if (gpu_live) gpu.deinit();
     engine.startup.mark("cuda");
     // the 4-bit trunk (default on CUDA) / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
-    engine.gpu_prec.trunk_q4 = q4_ok and (engine.Gpu.trunkQ4Usable() or test_q4);
-    engine.gpu_prec.trunk_q6 = !engine.gpu_prec.trunk_q4 and engine.Gpu.trunkQ6Usable();
+    engine.gpu_prec.mix = if (q4_ok) trunkMix() else null; // (a mix is asked for: it is never retried)
+    if (engine.gpu_prec.mix) |t| {
+        engine.gpu_prec.trunk_q4 = std.mem.indexOfScalar(u8, &t, 4) != null;
+        engine.gpu_prec.trunk_q6 = std.mem.indexOfScalar(u8, &t, 6) != null;
+    } else {
+        engine.gpu_prec.trunk_q4 = q4_ok and (engine.Gpu.trunkQ4Usable() or test_q4);
+        engine.gpu_prec.trunk_q6 = !engine.gpu_prec.trunk_q4 and engine.Gpu.trunkQ6Usable();
+    }
     if (engine.gpu_prec.trunk_q4 or engine.gpu_prec.trunk_q6) {
         gpu.spec.model = engine.descr.match(&model.cfg);
         if (gpu.spec.model == null and !test_q4) {
             if (engine.gpu_prec.trunk_q6 or engine.Gpu.trunkQ4Asked()) std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
             engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
+            engine.gpu_prec.mix = null;
         }
     }
     // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
@@ -91,12 +109,13 @@ fn setupOnce(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     if (test_before_upload) |hook| hook();
     const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6, .q4 = engine.gpu_prec.trunk_q4 }) catch |e| {
         closeCache(gpu, out);
-        const retry_int8 = spec.mode == .auto and engine.gpu_prec.trunk_q4 and !engine.Gpu.trunkQ4Asked();
+        const retry_int8 = spec.mode == .auto and engine.gpu_prec.trunk_q4 and engine.gpu_prec.mix == null and !engine.Gpu.trunkQ4Asked();
         if (spec.mode == .auto) {
             // auto asked for the GPU only opportunistically: turn the failed upload into the
             // CPU run, undoing what setup set for the GPU (the errdefer below stays for .on)
             engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
+            engine.gpu_prec.mix = null;
             engine.gpu_prec.auto_exact = engine.gpu_prec.default_exact;
             gpu.deinit();
             gpu_live = false;
@@ -277,10 +296,10 @@ test "gpu auto: a failed weight upload falls back to the CPU; on mode stays fata
     gpu_probe.deinit();
     const attn_dev = @import("../engine/attn_dev.zig");
     const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
-    const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact };
+    const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.mix };
     defer {
         engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
-        engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact = saved_prec;
+        engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.mix = saved_prec;
         hal.resetForTest();
         test_before_upload = null;
     }
@@ -364,10 +383,10 @@ test "gpu auto: a default 4-bit trunk that fails to upload is retried as int8, n
     gpu_probe.deinit();
     const attn_dev = @import("../engine/attn_dev.zig");
     const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
-    const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any };
+    const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any, engine.gpu_prec.mix };
     defer {
         engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
-        engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any = saved_prec;
+        engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact, engine.gpu_prec.q6_test_any, engine.gpu_prec.mix = saved_prec;
         hal.resetForTest();
         test_before_upload = null;
         test_q4 = false;

@@ -90,32 +90,101 @@ pub fn classOf(model: *const Model, m: Mat) ?Class {
 }
 
 /// ZINC_TRUNK_Q6=1 / ZINC_TRUNK_Q4=1 and usable: set once by gpu_opt.setup, before the plan.
+/// With `mix` they say which packings occur (trunk_q4: some class is 4-bit, trunk_q6: some 6-bit).
 pub var trunk_q6 = false;
 pub var trunk_q4 = false;
 
-/// What decides the GPU trunk's numbers, for the saved-state key: the packed-trunk flags and
-/// the precision env switches. (auto_exact, set from free VRAM, is left out: a key that moved
-/// with other programs' VRAM would drop states.)
+/// What decides the GPU trunk's numbers, for the saved-state key: the packed-trunk flags, the
+/// mix, the Q4_KEEP classes, the quantizer's version and the precision env switches. (auto_exact,
+/// set from free VRAM, is left out: a key that moved with other programs' VRAM would drop states.)
 pub fn tag() u64 {
     var h = std.hash.Wyhash.init(0x7a1c);
-    h.update(&.{ @intFromBool(trunk_q4), @intFromBool(trunk_q6), @intFromBool(trunkQ4HypOn()), fineGl() });
-    for ([_][*:0]const u8{ "ZINC_GPU_WEIGHTS", "ZINC_GPU_EXACT", "ZINC_GPU_FINE", "ZINC_GPU_ACT8" }) |n| {
+    h.update(&.{ @intFromBool(trunk_q4), @intFromBool(trunk_q6), @intFromBool(trunkQ4HypOn()), fineGl(), quant_version });
+    h.update(std.mem.asBytes(&mixTag()));
+    for ([_][*:0]const u8{ "ZINC_GPU_WEIGHTS", "ZINC_GPU_EXACT", "ZINC_GPU_FINE", "ZINC_GPU_ACT8", "ZINC_TRUNK_Q4_KEEP" }) |n| {
         h.update(std.mem.span(libc.getenv(n) orelse "\x00unset"));
         h.update("\x00");
     }
     return h.final();
 }
 
-/// Whether `m`, were it stored as int8 per 64, goes up as q6 (Gpu.uploadQ6Many) instead: its
+/// Bump when the q4g/q6g quantizers change: saved states made from rows of the old rounding differ.
+/// 1: max/7 and max/31 rounding (before the scale search); 2: the scale search (q4_quant.zig).
+const quant_version: u8 = 2;
+
+pub const n_classes = std.enums.values(Class).len;
+pub const class_names = "lm_head, mixer, hyper_down, hyper_up, hyper_inj, gdn_ab, gdn_qkv, gdn_z, gdn_out, attn, shared, ple";
+
+/// ZINC_TRUNK_MIX, parsed by gpu_opt.setup: bits (4, 6 or 8) per class, set once before the plan.
+/// Null: the ZINC_TRUNK_Q4 / ZINC_TRUNK_Q6 presets decide (packBits).
+pub var mix: ?[n_classes]u8 = null;
+
+/// "attn=8,gdn=6,lm_head=6": bits per class or group (inList names), a later entry over an
+/// earlier; classes not named stay 8.
+pub fn parseMix(s: []const u8) error{BadMix}![n_classes]u8 {
+    var t: [n_classes]u8 = @splat(8);
+    var it = std.mem.splitScalar(u8, s, ',');
+    while (it.next()) |e| {
+        const eq = std.mem.indexOfScalar(u8, e, '=') orelse return error.BadMix;
+        const bits: u8 = if (std.mem.eql(u8, e[eq + 1 ..], "4")) 4 else if (std.mem.eql(u8, e[eq + 1 ..], "6")) 6 else if (std.mem.eql(u8, e[eq + 1 ..], "8")) 8 else return error.BadMix;
+        var any = false;
+        for (std.enums.values(Class)) |c| if (inList(e[0..eq], c)) {
+            t[@backingInt(c)] = bits;
+            any = true;
+        };
+        if (!any) return error.BadMix;
+    }
+    return t;
+}
+
+/// The mix for the saved-state key (0 without one): a different mix is a different trunk.
+pub fn mixTag() u64 {
+    const t = mix orelse return 0;
+    return std.hash.Wyhash.hash(0x6d1c, &t);
+}
+
+/// Hyper-connections, GDN gates and mixer.up: never 4-bit (they amplify errors), 6-bit or int8.
+fn sensitive(model: *const Model, m: Mat, c: Class) bool {
+    return c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab or m.data.ptr == model.mixer.up.data.ptr;
+}
+
+/// The one rule: bits per weight (4, 6 or 8 = int8) `m` is stored with in a packed trunk, by
+/// class. The plan, the upload, the sizes and the kernel dispatch all follow it (packFor).
+/// Without a mix: ZINC_TRUNK_Q4 packs all 4-bit but the sensitive ones (int8, or 6 with
+/// ZINC_TRUNK_Q4_HYP=1) and the ZINC_TRUNK_Q4_KEEP classes (int8); ZINC_TRUNK_Q6 packs all 6-bit.
+pub fn packBits(model: *const Model, m: Mat) u8 {
+    if (!Gpu.q8Ok(m)) return 8;
+    const c = classOf(model, m) orelse return 8;
+    if (c == .router) return 8;
+    var b: u8 = 8;
+    if (mix) |t| {
+        b = t[@backingInt(c)];
+        if (b == 4 and sensitive(model, m, c)) b = 8;
+    } else if (trunk_q4) {
+        b = if (inList(env("ZINC_TRUNK_Q4_KEEP", ""), c)) 8 else if (sensitive(model, m, c)) (if (trunkQ4HypOn()) @as(u8, 6) else 8) else 4;
+    } else if (trunk_q6) b = 6;
+    return b;
+}
+
+/// The packing `m` goes up with: its bits, if its model has the kernels (q4Role, q6Role).
+pub fn packFor(model: *const Model, m: Mat) Pack {
+    return switch (packBits(model, m)) {
+        4 => if (q4Role(model, m)) .q4 else .q8,
+        6 => if (q6Role(model, m)) .q6 else .q8,
+        else => .q8,
+    };
+}
+
+/// Whether `m`, were it stored as int8 per 64, could go up as q6 (Gpu.uploadQ6Many): its
 /// model has the specialized kernels (so every one-row matvec on it has an mvs_q6q8 kernel for
-/// its width) and no fused kernel reads it as int8 (q6Excluded). The switch is `trunk_q6`'s.
+/// its width) and no fused kernel reads it as int8 (q6Excluded). Whether it does is packBits'.
 pub fn q6Role(model: *const Model, m: Mat) bool {
     if (!Gpu.q8Ok(m)) return false;
     if (!q6_test_any and (mv_spec.choices(.q6q8, m.cols).len == 0 or descr.match(&model.cfg) == null)) return false;
     return !q6Excluded(model, m);
 }
 
-/// Whether `m`, were it stored as int8 per 64, goes up as 4-bit q4g64 (Gpu.uploadQ4Many) instead.
+/// Whether `m`, were it stored as int8 per 64, could go up as 4-bit q4g64 (Gpu.uploadQ4Many).
 /// Excludes precision-sensitive hyper-connections, GDN gates, routers, and fused int8 matrices.
 pub fn q4Role(model: *const Model, m: Mat) bool {
     if (!Gpu.q8Ok(m)) return false;
@@ -132,14 +201,6 @@ pub fn trunkQ4HypOn() bool {
     return if (libc.getenv("ZINC_TRUNK_Q4_HYP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
-/// Whether `m` is one of the precision-sensitive hyper/gdn_ab/mixer.up matrices that
-/// ZINC_TRUNK_Q4=1 packs as q6 instead of q4 (rather than upgrading arbitrary non-q4 widths).
-pub fn q6FallbackRole(model: *const Model, m: Mat) bool {
-    if (!trunkQ4HypOn() or !q6Role(model, m)) return false;
-    const c = classOf(model, m) orelse return false;
-    return c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab or m.data.ptr == model.mixer.up.data.ptr;
-}
-
 /// Matrices excluded from 6-bit trunk: routers (bf16) and those outside the plan's classes.
 pub fn q6Excluded(model: *const Model, m: Mat) bool {
     const c = classOf(model, m) orelse return true;
@@ -152,8 +213,7 @@ pub fn q4Excluded(model: *const Model, m: Mat) bool {
     if (q6Excluded(model, m)) return true;
     const c = classOf(model, m) orelse return true;
     if (inList(env("ZINC_TRUNK_Q4_KEEP", ""), c)) return true; // sweeps: these classes stay int8
-    if (c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab) return true;
-    return m.data.ptr == model.mixer.up.data.ptr;
+    return sensitive(model, m, c);
 }
 
 /// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6/q4, `q8` is its packed

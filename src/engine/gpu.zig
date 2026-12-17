@@ -1297,6 +1297,20 @@ pub const Gpu = struct {
         return true;
     }
 
+    /// A ZINC_TRUNK_MIX trunk: the paths of the q4 and q6 trunks (CUDA and Vulkan, specialized
+    /// matvecs, int8 activations, the device step). Says why in one line when it is ignored.
+    pub fn trunkMixUsable() bool {
+        const why: ?[]const u8 = blk: {
+            if (hal.metal or hal.hip) break :blk "only the CUDA and Vulkan backends have q4/q6 kernels";
+            if (!hal.vulkan() and envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
+            if (envIs("ZINC_GPU_ACT8", "0")) break :blk "it needs int8 activations (ZINC_GPU_ACT8=0)";
+            if (std.c.getenv("ZINC_NO_DEVSTEP") != null) break :blk "it needs the device step (ZINC_NO_DEVSTEP)";
+            break :blk null;
+        };
+        if (why) |w| std.debug.print("zn: ZINC_TRUNK_MIX ignored: {s}\n", .{w});
+        return why == null;
+    }
+
     /// ZINC_TRUNK_Q4=1 set explicitly (a fallback from the default is silent).
     pub fn trunkQ4Asked() bool {
         return envIs("ZINC_TRUNK_Q4", "1");

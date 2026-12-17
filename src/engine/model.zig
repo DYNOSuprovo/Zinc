@@ -572,6 +572,7 @@ test {
     _ = @import("q6_dispatch_test.zig");
     _ = @import("q4_quant_test.zig");
     _ = @import("q6_quant_test.zig");
+    _ = @import("q6_mix_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("long_cost.zig");
     _ = @import("attn_dev_test.zig");
