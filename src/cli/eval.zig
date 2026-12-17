@@ -180,18 +180,21 @@ fn invalidReasons(a: std.mem.Allocator, cats: []const rec.Cat) ![]const []const 
     if (cats.len == 0) try why.append(a, "no category ran (does --only name one?)");
     for (cats) |k| {
         if (k.errors > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {d} items failed to run", .{ k.name, k.errors }));
-        if (k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ k.name, k.skipped }));
+        // a recall haystack the server's n_ctx cannot hold is skipped, not failed: the run stays
+        // valid and compare() leaves that category out (n == 0)
+        if (k.skipped.len > 0 and !std.mem.startsWith(u8, k.name, "recall")) try why.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ k.name, k.skipped }));
     }
     return why.items;
 }
 
-test "eval: a skipped category, a failed item or an empty run makes the record invalid" {
+test "eval: a skipped coding or tasks category, a failed item or an empty run makes the record invalid; a skipped recall does not" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{})).len);
     try std.testing.expectEqual(@as(usize, 0), (try invalidReasons(a, &.{.{ .name = "math", .n = 3 }})).len);
-    try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{.{ .name = "recall_8k", .skipped = "needs 9216 tokens" }})).len);
+    try std.testing.expectEqual(@as(usize, 0), (try invalidReasons(a, &.{.{ .name = "recall_8k", .skipped = "needs 9216 tokens" }})).len);
+    try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{.{ .name = "coding", .skipped = "no sandbox" }})).len);
     try std.testing.expectEqual(@as(usize, 1), (try invalidReasons(a, &.{.{ .name = "tools", .errors = 1 }})).len);
 }
 
