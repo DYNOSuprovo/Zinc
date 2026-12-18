@@ -472,12 +472,19 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
     // The ticket is cut only when a tick runs lane.run's limit check, which the
     // connection thread polls between tokens: tick until it is cancelled.
     {
+        // t lives on the connection thread's stack (lane.run): read it only while the paused
+        // scheduler still holds it. Once finished, lane.run returns and the thread may exit,
+        // and Windows frees a thread's stack at its exit, before the join (an access
+        // violation in ReleaseFast, where the thread got there before this read).
         const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
-        while (!cancelled(t.?)) {
+        while (true) {
             if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
             sched.pause();
             _ = sched.tick();
+            const held = std.mem.indexOfScalar(*lane.Ticket, sched.active.items, t.?) != null;
+            const cut = !held or cancelled(t.?);
             sched.unpause();
+            if (cut) break;
             std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
         }
     }
