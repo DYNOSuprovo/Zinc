@@ -252,9 +252,20 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
         ref.map.getPtr(kv.key_ptr.*).?.* = .{ .dtype = .f32, .shape = t.shape, .data = std.mem.sliceAsBytes(dec) };
     }
     try testing.expect(n_q8 > 10);
-    const want = try rawLogits(&f, &ref);
+    // Compared with BF16 routed experts on both sides: Q4ZB rounds each expert's input to
+    // int8, and the ~1e-6 between a q8r64 dot and its decoded rows' can cross a rounding
+    // boundary (one code flipped moved a logit 3e-3 here).
+    var xit = ref.map.iterator();
+    while (xit.next()) |kv| if (std.mem.indexOf(u8, kv.key_ptr.*, ".mlp.experts.") != null)
+        try ck.map.put(ck.arena.allocator(), try ck.arena.allocator().dupe(u8, kv.key_ptr.*), kv.value_ptr.*);
+    var xm = try engine.Model.init(gpa, &ck, ck.files.get("config.json").?);
+    defer xm.deinit();
+    var rm_x = try engine.Model.init(gpa, &ref, f.cfg);
+    defer rm_x.deinit();
+    const want = try logits(a, &rm_x);
+    const got_x = try logits(a, &xm);
+    for (want, got_x) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
     const got = try logits(a, &model);
-    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
 
     // and within int8 rounding of the BF16 weights
     var raw = Checkpoint.init(gpa);
@@ -267,18 +278,19 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
         worst = @max(worst, @abs(w - g));
         norm = @max(norm, @abs(w));
     }
-    try testing.expect(worst < 0.15 * norm); // 0.09 of 1.8 here: 54 int8 matrices over 5 layers
+    try testing.expect(worst < 0.15 * norm); // 0.064 of 1.8 here
 
     // on the GPU: q8r64 goes up as is (int8 even though bf16 would fit), same logits
-    const on_gpu = (try gpuLogits(a, &model, false, false)) orelse return;
-    for (got, on_gpu) |c, d| try testing.expectApproxEqAbs(c, d, 1e-3 * @max(1.0, @abs(c)));
+    const on_gpu = (try gpuLogits(a, &xm, false, false)) orelse return;
+    for (got_x, on_gpu) |c, d| try testing.expectApproxEqAbs(c, d, 1e-3 * @max(1.0, @abs(c)));
     // the GPU-resident decode step (what gen and serve run) equals the raw checkpoint's with
     // its weights made int8 at upload: the same bytes in VRAM
     var rm = try engine.Model.init(gpa, &raw, f.cfg);
     defer rm.deinit();
     try engine.bpx.attach(&rm, f.q4zb);
-    // (classes off: the package's int8 is per 64 throughout)
-    const want_dev = (try gpuLogitsC(a, &rm, true, true, false)).?;
+    // (classes on: gpu_prec.default_exact keeps raw what build.zig's q8_suffixes leave raw, and
+    // the rest is int8 per 64 as the package's)
+    const want_dev = (try gpuLogits(a, &rm, true, true)).?;
     const got_dev = (try gpuLogits(a, &model, false, true)).?;
     try testing.expectEqualSlices(f32, want_dev, got_dev);
 }

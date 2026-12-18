@@ -69,7 +69,7 @@ read it, because its chat format is built in (`src/tok/chat.zig`). `verify` igno
 | codec | bytes | used for |
 |---|---|---|
 | `raw` | the source dtype (`bf16 f16 f32 f64 i64 i32 u8`), row-major | embeddings, norms, conv, PLE tables (default), routers, vision, MTP |
-| `q8r64` | per row: `cols` int8, then `cols/64` f16 scales, zero-padded to 16 bytes: `Gpu.q8RowBytes`, `gpu.quantRowQ8`, byte for byte | trunk matrices and lm_head (what `offload.zig` sends to VRAM as int8); PLE with `--ple-q8` |
+| `q8r64` | per row: `cols` int8, then `cols/64` f16 scales, zero-padded to 16 bytes: `Gpu.q8RowBytes`, `gpu.quantRowQ8`, byte for byte | trunk matrices and lm_head (what `offload.zig` sends to VRAM as int8), except the hyper-connection and mixer matrices (`input_mix_weight_*`, `block_inject_weight`) and the GDN `in_proj_a/b` gates, which stay `raw` so the GPU can run them bf16 (`gpu_prec.default_exact`); PLE with `--ple-q8` |
 | `q8g128` | per row: `cols` int8, then one f16 scale per 128 (last group may be short), unpadded: `rowq.zig` | PLE with `--ple-codec q8g128` |
 | `q4g32` | per row: `ceil(cols/2)` bytes of nibbles (value i in byte i/2, even i low), then one f16 scale per 32; value = (nibble - 8) * scale: `rowq.zig` | PLE with `--ple-codec q4g32` |
 | `q8g32` | as `q8g128` in groups of 32 (0.47% row error): `rowq.zig` | PLE, the build default, with hot rows |
@@ -155,7 +155,7 @@ pieces of that size.
 |---|---|
 | experts (Q4ZB, `experts-bp.q4x`) | 12.97 |
 | PLE n-gram tables, bf16 / q8r64 / q8g128 / q4g32 | 38.15 / 21.46 / 19.37 / 10.73 |
-| trunk (q8r64 + exact raw) | 1.76 |
+| trunk (q8r64 + exact raw; hyper, mixer and GDN a/b raw since 2026-12-18: about +0.3 GiB over this figure, not recomputed) | 1.76 |
 | embed (bf16) | 0.95 |
 | lm_head (q8r64) | 0.49 |
 | vision (optional, bf16) | 0.83 |

@@ -85,7 +85,7 @@ pub fn gpuWeights(model: *const engine.Model, gpu: ?*engine.Gpu) []const u8 {
     for (list.items) |m| {
         const q8 = g.residentQ8(m) orelse continue;
         const c = engine.gpu_prec.classOf(model, m);
-        const hg = if (c) |cl| engine.gpu_prec.inList("hyper,gdn", cl) else false;
+        const hg = if (c) |cl| engine.gpu_prec.inList(engine.gpu_prec.roomy_exact, cl) else false;
         if (q8) {
             saw_q8 = true;
             if (!hg and c != .router) other_q8 = true;
