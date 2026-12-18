@@ -18,7 +18,7 @@ inputs. The two are kept in separate columns.
 | 5. Layer-skip self-speculation | - (the tiny model's random weights can't give acceptance) | needs > 76% acceptance at 75% of layers skipped to beat MTP | drop |
 | 6. Plane-split cache (top bitplanes of many experts in VRAM) | replayed Qwen-skew traces, default slot policy: 3.1x the slots give 1.5-1.85x the hits (2.96x needed); whole slots leave 9-36% fewer CPU bytes | i.i.d. Zipf: whole slots save 1.7-2x more | drop |
 | 7. Low-plane skip for low-weight experts | real gate_up error 0.19-0.26 -> 0.36-0.40 | 0.3-4.8% fewer bytes for ~+0.001-0.014 KL | drop (tiny-model KL not run: random router) |
-| 8. PLE rows read ahead from draft tokens | real n-gram hashes: 6.7 rows to read a decode token, 13.3 a round of 2; NVMe: one row 71-168 us; 16 rows on 8 threads 0.14-0.19 ms median quiet, 0.84 contended | rounds (no read-ahead today; each token's misses read serially): at least ~2-5% of a round; draft rows a step early in plain decode: nothing on a quiet drive | **round read-ahead kept**, landed off (`ZINC_PLE_ROUND_AHEAD=1`), needs a real-model run; step-early draft read-ahead dropped |
+| 8. PLE rows read ahead from draft tokens | real n-gram hashes: 6.7 rows to read a decode token, 13.3 a round of 2; NVMe: one row 71-168 us; 16 rows on 8 threads 0.14-0.19 ms median quiet, 0.84 contended | rounds (no read-ahead today; each token's misses read serially): at least ~2-5% of a round; draft rows a step early in plain decode: nothing on a quiet drive | **round read-ahead on by default** (12-18 real model: 16-17 -> 2-3 ms a round; `ZINC_PLE_ROUND_AHEAD=0` turns it off); step-early draft read-ahead dropped |
 | 9. Next-layer expert prediction (L3 prefetch) | not measured here: already built (`prefetch.zig`, `ZINC_PREFETCH=1`) | - | real-model run pending (§9) |
 
 ## 1. Split-link expert decode
@@ -375,7 +375,13 @@ was shared with other agents' builds, so three runs (load 5-7) are given:
     but far more on the zstd-compressed checkpoint, where a 4 KiB fault decompresses a whole
     extent. So these are lower bounds for a checkpoint-backed table.
 
-**Landed, default off: `ZINC_PLE_ROUND_AHEAD=1`.**
+**On by default since 12-18 (`ZINC_PLE_ROUND_AHEAD=0` turns it off).** Real model, MTP rounds of 5
+rows at fixed depth on a loaded machine (`ZINC_ROUND_PROF=1` with the PLE layer split): the round's row
+reads took 17.1 and 16.3 ms of a round serially, 3.0 and 2.2 ms read ahead (2 pairs); 12.6 -> 20.0 and
+13.2 -> 17.7 tok/s. The model above put it at 2-5% of a round: the rows read through the mmap fault
+far more slowly than `ple_rowlat`'s O_DIRECT reads (see Conditions).
+
+Landed first default off (`ZINC_PLE_ROUND_AHEAD=1`):
 - `ple.prefetchRound` posts every node's rows before the round's first layer. Each branch is
   a path from the round's start.
 - `Ahead` now takes posts of up to 256 rows (16 tokens).
@@ -411,7 +417,7 @@ only and must leave the output bit for bit unchanged, so check `zn kld` against 
 zn bench model                                   # baseline, 3 repeats
 ZINC_ROUTE_PREDICT=1 zn bench model              # §9: prints prediction recall at exit
 ZINC_PREFETCH=1 zn bench model                   # §9: speed with the L3 prefetch
-ZINC_PLE_ROUND_AHEAD=1 zn bench model --spec 1   # §8: rounds read their PLE rows ahead (vs --spec 1 alone)
+ZINC_PLE_ROUND_AHEAD=0 zn bench model --spec 1   # §8: rounds without the PLE read-ahead (vs --spec 1 alone)
 ```
 
 Split-link (§1) needs wiring first (`ZINC_SPLIT_K=k`, default off). After that:
