@@ -96,7 +96,9 @@ The shared prefix cache (`src/engine/prefix_cache.zig`) is the one mechanism for
 any prefix; read-ahead while typing uses it through `Session.share` too.
 
 - **Checkpoints.** Any prefill leaves an entry (GDN state copy plus KV page-table forks)
-  every `every` tokens, 1024 by default (`ZINC_PREFIX_EVERY=N`, 0 off), at absolute positions,
+  every `every` tokens, 1024 by default (`ZINC_PREFIX_EVERY=N`, 0 off), and every 4096 past
+  8192 tokens (`ZINC_PREFIX_WIDE=N` moves that point, 0 keeps `every` throughout; each entry
+  ends a prefill slice, and each slice streams every expert once), at absolute positions,
   so the same prefix leaves the same entries in every conversation and a cold run chunks
   exactly like a resumed one. An edit, regeneration or branch restores the longest entry
   that is a prefix of the new prompt: the nearest checkpoint at or before the first changed

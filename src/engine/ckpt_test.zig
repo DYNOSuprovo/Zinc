@@ -88,6 +88,43 @@ test "checkpoints: an edit in the middle resumes from the nearest one with the c
     try testing.expectEqualSlices(u32, want, none);
 }
 
+test "checkpoints: past wide_from the marks are wider; an edit there resumes from the nearest with the cold run's reply" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    const base = prompt(null);
+    const edited = prompt(70);
+    var c = cache(8);
+    defer c.deinit();
+    c.wide_from = 32;
+    c.wide_every = 32;
+    var a = try session(&t, &c);
+    defer a.deinit();
+    testing.allocator.free(try a.generate(testing.allocator, &base, 6, null, .{}));
+    // 8, 16, 24, 32, then 64 and 96: no entry at 40, 48 or 56
+    for (c.entries.items) |e| try testing.expect(!(e.tokens.len > 32 and e.tokens.len < 96 and e.tokens.len != 64));
+    var b = try session(&t, &c);
+    defer b.deinit();
+    const got = try b.generate(testing.allocator, &edited, 6, null, .{});
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 64), b.reused_tokens);
+    var cold_c = cache(8);
+    defer cold_c.deinit();
+    cold_c.wide_from = 32;
+    cold_c.wide_every = 32;
+    var d = try session(&t, &cold_c);
+    defer d.deinit();
+    const want = try d.generate(testing.allocator, &edited, 6, null, .{});
+    defer testing.allocator.free(want);
+    try testing.expectEqual(@as(usize, 0), d.reused_tokens);
+    try testing.expectEqualSlices(u32, want, got);
+    var plain = try model_zig.Session.init(testing.allocator, &t.model, null);
+    defer plain.deinit();
+    const none = try plain.generate(testing.allocator, &edited, 6, null, .{});
+    defer testing.allocator.free(none);
+    try testing.expectEqualSlices(u32, want, none);
+}
+
 test "checkpoints: a prompt finds another session's prefix by content, longest first" {
     var t: T = undefined;
     try t.init();

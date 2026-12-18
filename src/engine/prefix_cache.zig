@@ -104,6 +104,11 @@ pub const Cache = struct {
     /// Prefill leaves an entry every `every` tokens (absolute positions: the same prefix
     /// leaves the same ones in every conversation); 0: none.
     every: usize = 1024,
+    /// Past `wide_from` tokens, every `wide_every` instead (absolute too, so a hit still
+    /// chunks like a miss): each mark ends a prefill slice that streams every expert once,
+    /// and a long prompt's slices grow to 4096 tokens anyway (chunkPlan). 0: `every` throughout.
+    wide_from: usize = 8192,
+    wide_every: usize = 4096,
     clock: u64 = 0,
     held: usize = 0,
     copies: usize = 0, // held's copied state; the rest KV pages (the ledger's notes, mem.zig)
@@ -171,10 +176,13 @@ pub const Cache = struct {
     }
 
     /// The next place past `from` where prefill leaves an entry of its own accord (0: none):
-    /// a multiple of `every`, short of `end` and not past the first image (at `img`).
+    /// a multiple of `every` up to `wide_from`, of `wide_every` past it, short of `end` and
+    /// not past the first image (at `img`).
     pub fn nextPeriodic(c: *const Cache, from: usize, end: usize, img: ?usize) usize {
         if (c.every == 0) return 0;
-        const n = (from / c.every + 1) * c.every;
+        var n = (from / c.every + 1) * c.every;
+        if (c.wide_from > 0 and c.wide_every > c.every and n > c.wide_from)
+            n = (@max(from, c.wide_from) / c.wide_every + 1) * c.wide_every;
         if (n >= end or n < c.min_len or (img != null and img.? < n)) return 0;
         return n;
     }
@@ -183,7 +191,7 @@ pub const Cache = struct {
     pub fn json(c: *const Cache, alloc: std.mem.Allocator) ![]u8 {
         const r = c.reuse_hits;
         const t = c.reuse_tokens;
-        return std.fmt.allocPrint(alloc, "\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d},\"spilled\":{d},\"misses\":{d},\"every\":{d},\"min_len\":{d},\"reuse\":{{\"slot\":{{\"hits\":{d},\"tokens\":{d}}},\"shared\":{{\"hits\":{d},\"tokens\":{d}}},\"disk\":{{\"hits\":{d},\"tokens\":{d}}}}}}}", .{ c.entries.items.len, c.held, c.budget, c.hits, c.puts, c.evictions, c.rejected, c.spilled, c.misses, c.every, c.min_len, r[0], t[0], r[1], t[1], r[2], t[2] });
+        return std.fmt.allocPrint(alloc, "\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d},\"spilled\":{d},\"misses\":{d},\"every\":{d},\"wide_from\":{d},\"wide_every\":{d},\"min_len\":{d},\"reuse\":{{\"slot\":{{\"hits\":{d},\"tokens\":{d}}},\"shared\":{{\"hits\":{d},\"tokens\":{d}}},\"disk\":{{\"hits\":{d},\"tokens\":{d}}}}}}}", .{ c.entries.items.len, c.held, c.budget, c.hits, c.puts, c.evictions, c.rejected, c.spilled, c.misses, c.every, c.wide_from, c.wide_every, c.min_len, r[0], t[0], r[1], t[1], r[2], t[2] });
     }
 
     /// A request reused `tokens` of its prompt from `src` (0 tokens: it reused nothing).
@@ -444,6 +452,27 @@ fn bytesOf(s: *const Snapshot) usize {
 const testing = std.testing;
 const testdata = @import("testdata.zig");
 const model_zig = @import("model.zig");
+
+test "prefix cache: periodic marks every `every` up to wide_from, every `wide_every` past it, absolute" {
+    var c = Cache.init(std.testing.allocator, 1 << 20);
+    defer c.deinit();
+    c.min_len = 1;
+    c.every = 4;
+    c.wide_from = 16;
+    c.wide_every = 8;
+    const want = [_][2]usize{ .{ 0, 4 }, .{ 4, 8 }, .{ 12, 16 }, .{ 15, 16 }, .{ 16, 24 }, .{ 17, 24 }, .{ 24, 32 }, .{ 31, 32 } };
+    for (want) |w| try std.testing.expectEqual(w[1], c.nextPeriodic(w[0], 100, null));
+    try std.testing.expectEqual(@as(usize, 0), c.nextPeriodic(24, 32, null)); // short of end
+    try std.testing.expectEqual(@as(usize, 0), c.nextPeriodic(16, 100, 20)); // past the first image
+    c.wide_from = 18; // not a multiple of `every`: still a function of the position alone
+    try std.testing.expectEqual(@as(usize, 16), c.nextPeriodic(12, 100, null));
+    try std.testing.expectEqual(@as(usize, 24), c.nextPeriodic(16, 100, null));
+    c.wide_from = 0; // off: `every` throughout
+    try std.testing.expectEqual(@as(usize, 20), c.nextPeriodic(16, 100, null));
+    c.wide_from = 16;
+    c.every = 8; // ZINC_PREFIX_EVERY at or past wide_every: plain `every`
+    try std.testing.expectEqual(@as(usize, 24), c.nextPeriodic(17, 100, null));
+}
 
 test "prefix cache: a longest proper prefix restores; past the budget unrestored entries go first" {
     const gpa = testing.allocator;

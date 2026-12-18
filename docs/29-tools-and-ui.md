@@ -422,12 +422,12 @@ a newer one, an emptied box, a send or a client that leaves ends the old. Serial
 serving answers `skipped`. `/health` has `read_ahead` {runs, cut, tokens, skipped}.
 
 Checkpoints are the general prefix cache's (main): prefill files entries every 1024 tokens
-(periodic), at turn marks and where conversations part (marked), and a draft files the end of
+(periodic; every 4096 past 8192 tokens), at turn marks and where conversations part (marked), and a draft files the end of
 the history when it starts (marked, the way back) and its cut point at its end (marked). There is
 no draft-specific checkpoint bookkeeping. When the text is deleted or replaced, only exact-prefix
 tokens are reused: the send restores the longest entry that is a prefix of its prompt. An edit in
-the middle of a long paste re-reads from the last periodic entry before it (at most 1024 tokens
-plus the tail); an edit before every entry, or a deleted draft, falls back to the end of the
+the middle of a long paste re-reads from the last periodic entry before it (at most 1024 tokens,
+4096 past the first 8192, plus the tail); an edit before every entry, or a deleted draft, falls back to the end of the
 history. The reply never depends on the draft: the state is exactly what prefilling those tokens
 gives, so replies are identical to a server without drafts (src/server/draft_test.zig).
 
