@@ -469,6 +469,10 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
         if (made >= 5) break;
     } else return error.Timeout;
     _ = clock.fetchAdd(5000, .monotonic);
+    // let lane.run see the new time before any more ticks: else the ticks can make all
+    // 200 tokens before the connection thread checks the cap (CI test-windows ReleaseFast:
+    // finish_reason length at max_tokens, no cut). The scheduler holds t (no tick runs).
+    try polled(t.?);
     // The ticket is cut only when a tick runs lane.run's limit check, which the
     // connection thread polls between tokens: tick until it is cancelled.
     {
