@@ -9,6 +9,7 @@ const Fake = struct {
     io: std.Io,
     runs: std.StringHashMap(usize),
     fail: ?[]const u8 = null,
+    mtime: ?std.Io.Timestamp = null, // a coarse file clock: outputs keep this mtime
     fn run(ctx: *anyopaque, argv: []const []const u8) bool {
         const f: *Fake = @ptrCast(@alignCast(ctx));
         const name = argv[0];
@@ -18,7 +19,10 @@ const Fake = struct {
         if (f.fail) |x| if (std.mem.eql(u8, x, name)) return false;
         for (argv[0 .. argv.len - 1], argv[1..]) |a, v| {
             for ([_][]const u8{ "--out", "--errors", "--save", "--json", "--xsens" }) |flag| {
-                if (std.mem.eql(u8, a, flag)) std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = v, .data = name }) catch return false;
+                if (std.mem.eql(u8, a, flag)) {
+                    std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = v, .data = name }) catch return false;
+                    if (f.mtime) |t| std.Io.Dir.cwd().setTimestamps(f.io, v, .{ .modify_timestamp = .{ .new = t } }) catch return false;
+                }
             }
         }
         return true;
@@ -27,6 +31,14 @@ const Fake = struct {
         return f.runs.get(name) orelse 0;
     }
 };
+
+/// "one" reads t and writes m (its --budget b an argument); "two" reads m and writes e.
+fn twoSteps(al: std.mem.Allocator, t: []const u8, m: []const u8, e: []const u8, b: []const u8) ![]const steps.Step {
+    return al.dupe(steps.Step, &.{
+        .{ .name = "one", .argv = try al.dupe([]const u8, &.{ "one", "--budget", b, "--out", m }), .inputs = try al.dupe([]const u8, &.{t}), .outputs = try al.dupe([]const u8, &.{m}) },
+        .{ .name = "two", .argv = try al.dupe([]const u8, &.{ "two", "--out", e }), .inputs = try al.dupe([]const u8, &.{m}), .outputs = try al.dupe([]const u8, &.{e}) },
+    });
+}
 
 test "compile steps: stamps skip done work, changes redo what depends on them, failures resume" {
     const io = testing.io;
@@ -46,14 +58,7 @@ test "compile steps: stamps skip done work, changes redo what depends on them, f
     var log: std.Io.Writer.Allocating = .init(a);
     var st: steps.Status = .{ .io = io, .out = &log.writer, .t0 = std.Io.Timestamp.now(io, .awake) };
     const r: steps.Runner = .{ .ctx = &fake, .run = Fake.run };
-    const list = struct {
-        fn f(al: std.mem.Allocator, t: []const u8, m: []const u8, e: []const u8, b: []const u8) ![]const steps.Step {
-            return al.dupe(steps.Step, &.{
-                .{ .name = "one", .argv = try al.dupe([]const u8, &.{ "one", "--budget", b, "--out", m }), .inputs = try al.dupe([]const u8, &.{t}), .outputs = try al.dupe([]const u8, &.{m}) },
-                .{ .name = "two", .argv = try al.dupe([]const u8, &.{ "two", "--out", e }), .inputs = try al.dupe([]const u8, &.{m}), .outputs = try al.dupe([]const u8, &.{e}) },
-            });
-        }
-    }.f;
+    const list = twoSteps;
     try testing.expect(try steps.runAll(io, a, dir, try list(a, text, mid, end, budget), r, &st));
     try testing.expectEqual(@as(usize, 1), fake.count("one"));
     try testing.expectEqual(@as(usize, 1), fake.count("two"));
@@ -80,6 +85,32 @@ test "compile steps: stamps skip done work, changes redo what depends on them, f
     try testing.expect(try steps.runAll(io, a, dir, try list(a, text, mid, end, budget), r, &st));
     try testing.expectEqual(@as(usize, 5), fake.count("two"));
     try testing.expect(std.mem.indexOf(u8, log.written(), "skip") != null);
+}
+
+test "compile steps: a rewrite the file clock cannot see (same size and mtime) still reruns what reads it" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    const text = try std.fmt.allocPrint(a, "{s}/text", .{dir});
+    const mid = try std.fmt.allocPrint(a, "{s}/mid", .{dir});
+    const end = try std.fmt.allocPrint(a, "{s}/end", .{dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = text, .data = "abc" });
+    var fake: Fake = .{ .io = io, .runs = .init(a) };
+    var log: std.Io.Writer.Allocating = .init(a);
+    var st: steps.Status = .{ .io = io, .out = &log.writer, .t0 = std.Io.Timestamp.now(io, .awake) };
+    const r: steps.Runner = .{ .ctx = &fake, .run = Fake.run };
+    try testing.expect(try steps.runAll(io, a, dir, try twoSteps(a, text, mid, end, "15"), r, &st));
+    // Windows' file clock ticks every few ms: one's rerun rewrites mid with the same size
+    // inside the tick, so mid's stamp key is unchanged, and two must run on anyway
+    fake.mtime = (try std.Io.Dir.cwd().statFile(io, mid, .{})).mtime;
+    try testing.expect(try steps.runAll(io, a, dir, try twoSteps(a, text, mid, end, "14"), r, &st));
+    try testing.expectEqual(@as(usize, 2), fake.count("one"));
+    try testing.expectEqual(@as(usize, 2), fake.count("two"));
 }
 
 test "compile plan: steps, the sensitivity branch, and the comparison" {

@@ -90,15 +90,25 @@ pub const Status = struct {
 };
 
 /// Run the steps in order, skipping finished ones. False at the first failure.
+fn readsAny(s: Step, paths: []const []const u8) bool {
+    for (s.inputs) |p| for (paths) |q| if (std.mem.eql(u8, p, q)) return true;
+    return false;
+}
+
 pub fn runAll(io: std.Io, a: std.mem.Allocator, dir: []const u8, steps: []const Step, r: Runner, st: *Status) !bool {
     var left: f64 = 0;
     for (steps) |s| left += s.minutes * 60;
     var scale: f64 = 1; // measured / expected time of the steps run so far
     var exp_run: f64 = 0;
     var got_run: f64 = 0;
+    // outputs written by this run: a step reading one runs again even if its stamp matches
+    // (a coarse file clock, as on Windows, can leave a rewritten file's size and mtime as
+    // they were, so the stamp alone cannot tell)
+    var fresh: std.ArrayList([]const u8) = .empty;
+    defer fresh.deinit(a);
     for (steps, 1..) |s, i| {
         left -= s.minutes * 60;
-        if (done(io, a, dir, s)) {
+        if (!readsAny(s, fresh.items) and done(io, a, dir, s)) {
             st.event(s.name, i, steps.len, "skip", left * scale, "already done");
             continue;
         }
@@ -112,6 +122,7 @@ pub fn runAll(io: std.Io, a: std.mem.Allocator, dir: []const u8, steps: []const 
             return false;
         }
         try mark(io, a, dir, s);
+        try fresh.appendSlice(a, s.outputs);
         exp_run += s.minutes * 60;
         got_run += st.elapsed() - t;
         scale = std.math.clamp(got_run / exp_run, 0.1, 10);
