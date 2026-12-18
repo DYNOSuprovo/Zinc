@@ -27,7 +27,7 @@ pub const usage =
     \\  held-back quarter of each expert's tokens; kept where lower).
     \\  --balance M: walk M x --tokens, each expert capped at twice its mean share of
     \\  --tokens (at least hidden_size), so rare experts see more tokens (walk time x M).
-    \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8|tcq3) for all
+    \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8|tcq3|q6|q8s) for all
     \\  (tcq3: the 3-bit trellis of docs/30, GPTQ only; --refine and --scale-tune skip it).
     \\  --layers A-B: only layers A..B (0-based, both included) of --out. The file is kept
     \\  between runs (a failed chunk does not delete it) and --out.progress records the plan

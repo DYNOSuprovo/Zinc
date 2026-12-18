@@ -15,7 +15,7 @@ const Stats = @import("xwrite.zig").Stats;
 
 pub const nk = Kind.measured.len;
 
-/// Kind.measured's index of k (the uniform grids, then tcq3).
+/// Kind.measured's index of k (the uniform grids, then tcq3, q6, q8s).
 pub fn index(k: Kind) usize {
     return std.mem.indexOfScalar(Kind, &Kind.measured, k).?;
 }
@@ -201,6 +201,12 @@ const Job = struct {
             if (!ok) diagImp(xtr.items, n, d, j.avg[k], j.o.prior, xtt, h, imp);
             for (Kind.measured, 0..) |kind, f| {
                 const fmt = kind.format();
+                if (kind == .tcq3 and std.c.getenv("ZINC_XERR_NO_TCQ3") != null) {
+                    // skipped (its trellis dominates the run): priced at bp3's, as a failed measurement is
+                    r.s[k][f][0] = r.s[k][index(.bp3)][0];
+                    r.s[k][f][1] = r.s[k][f][0];
+                    continue;
+                }
                 if (kind == .tcq3) {
                     const cb = @import("gptq_grid.zig");
                     // quantTcq3 rebuilds and damps its own H (with the diagonal fallback),
@@ -261,62 +267,81 @@ pub fn write(io: std.Io, path: []const u8, t: *const Table) !void {
     try file.replace(io);
 }
 
-pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Table {
-    // Legacy 4-column tables (pre-tcq3: Kind.all, no tcq3 column) must stay
-    // readable (item 8): they parse into [4]f64 rows and std.json refuses the
-    // length. Detect, pad tcq3 with bp3's error, and hand back a 5-col table.
-    if (looksLegacy4(bytes)) return parseLegacy4(a, bytes);
-    return std.json.parseFromSliceLeaky(Table, a, bytes, .{ .ignore_unknown_fields = true });
-}
-
-fn looksLegacy4(bytes: []const u8) bool {
-    return std.mem.indexOf(u8, bytes, "\"gate_up\":[") != null and std.mem.indexOf(u8, bytes, "\"gate_up\":[1,1,1,1]") == null and blk: {
-        // a 4-element first gate_up array: count commas before ']'
-        const at = std.mem.indexOf(u8, bytes, "\"gate_up\":[").? + "\"gate_up\":[".len;
-        const end = std.mem.indexOfScalarPos(u8, bytes, at, ']') orelse break :blk false;
-        var commas: usize = 0;
-        for (bytes[at..end]) |c| if (c == ',') {
-            commas += 1;
-        };
-        break :blk commas == 3;
-    };
-}
-
-const Row4 = struct {
-    gate_up: [4]f64 = @splat(0),
-    down: [4]f64 = @splat(0),
-    gate_up_rtn: [4]f64 = @splat(0),
-    down_rtn: [4]f64 = @splat(0),
+/// A table file as written: columns by the file's own `kinds` names (absent in files before
+/// tcq3 and before per-expert tables: 4 columns = Kind.all, 5 = Kind.all ++ tcq3).
+const RowJ = struct {
+    gate_up: []const f64 = &.{},
+    down: []const f64 = &.{},
+    gate_up_rtn: []const f64 = &.{},
+    down_rtn: []const f64 = &.{},
     held_tokens: usize = 0,
 };
-const Table4 = struct {
+const PerExpertJ = struct {
+    gate_up: []const f64 = &.{},
+    down: []const f64 = &.{},
+    count: usize = 0,
+    measured: bool = false,
+};
+const TableJ = struct {
     layers: usize,
     experts: usize,
     hidden: usize,
     inter: usize,
     rotated: bool,
     samples: usize,
-    rows: []Row4,
+    per_expert: ?[]PerExpertJ = null,
+    kinds: ?[]const []const u8 = null,
+    rows: []RowJ,
 };
 
-fn parseLegacy4(a: std.mem.Allocator, bytes: []const u8) !Table {
-    const t4 = try std.json.parseFromSliceLeaky(Table4, a, bytes, .{ .ignore_unknown_fields = true });
-    const rows = try a.alloc(Row, t4.rows.len);
-    for (t4.rows, 0..) |r, i| {
-        rows[i] = .{ .held_tokens = r.held_tokens };
-        for (0..4) |f| {
-            rows[i].gate_up[f] = r.gate_up[f];
-            rows[i].down[f] = r.down[f];
-            rows[i].gate_up_rtn[f] = r.gate_up_rtn[f];
-            rows[i].down_rtn[f] = r.down_rtn[f];
-        }
-        // Kind.measured order is all ++ tcq3, so tcq3 inherits bp3 (index 1)
-        rows[i].gate_up[4] = r.gate_up[index(.bp3)];
-        rows[i].down[4] = r.down[index(.bp3)];
-        rows[i].gate_up_rtn[4] = r.gate_up_rtn[index(.bp3)];
-        rows[i].down_rtn[4] = r.down_rtn[index(.bp3)];
+/// Kind k's value among `vals` (columns named by `names`). A kind the file never measured
+/// is priced as the nearest measured format that is no better, so no plan picks it for free:
+/// tcq3 as bp3, q6 as q4 (q6 has more levels, so its true error is lower), q8s as q8.
+fn column(names: []const Kind, vals: []const f64, k: Kind) !f64 {
+    if (vals.len != names.len) return error.BadTable;
+    if (std.mem.indexOfScalar(Kind, names, k)) |i| return vals[i];
+    const like: Kind = switch (k) {
+        .tcq3 => .bp3,
+        .q6 => .q4,
+        .q8s => .q8,
+        else => return error.BadTable,
+    };
+    const i = std.mem.indexOfScalar(Kind, names, like) orelse return error.BadTable;
+    return vals[i];
+}
+
+fn columns(names: []const Kind, vals: []const f64) ![nk]f64 {
+    var out: [nk]f64 = undefined;
+    for (Kind.measured, &out) |k, *o| o.* = try column(names, vals, k);
+    return out;
+}
+
+pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Table {
+    const tj = try std.json.parseFromSliceLeaky(TableJ, a, bytes, .{ .ignore_unknown_fields = true });
+    var names: []const Kind = undefined;
+    if (tj.kinds) |ks| {
+        const ns = try a.alloc(Kind, ks.len);
+        for (ks, ns) |n, *o| o.* = std.meta.stringToEnum(Kind, n) orelse return error.BadTable;
+        names = ns;
+    } else {
+        const w = if (tj.rows.len > 0) tj.rows[0].gate_up.len else Kind.all.len;
+        names = if (w == Kind.all.len) &Kind.all else if (w == Kind.all.len + 1) &(Kind.all ++ [_]Kind{.tcq3}) else return error.BadTable;
     }
-    return .{ .layers = t4.layers, .experts = t4.experts, .hidden = t4.hidden, .inter = t4.inter, .rotated = t4.rotated, .samples = t4.samples, .rows = rows };
+    const rows = try a.alloc(Row, tj.rows.len);
+    for (tj.rows, rows) |r, *o| o.* = .{
+        .gate_up = try columns(names, r.gate_up),
+        .down = try columns(names, r.down),
+        .gate_up_rtn = try columns(names, r.gate_up_rtn),
+        .down_rtn = try columns(names, r.down_rtn),
+        .held_tokens = r.held_tokens,
+    };
+    var pe: ?[]PerExpert = null;
+    if (tj.per_expert) |src| {
+        const out = try a.alloc(PerExpert, src.len);
+        for (src, out) |x, *o| o.* = .{ .gate_up = try columns(names, x.gate_up), .down = try columns(names, x.down), .count = x.count, .measured = x.measured };
+        pe = out;
+    }
+    return .{ .layers = tj.layers, .experts = tj.experts, .hidden = tj.hidden, .inter = tj.inter, .rotated = tj.rotated, .samples = tj.samples, .per_expert = pe, .rows = rows };
 }
 
 test "legacy 4-column error tables stay readable, tcq3 inherits bp3 (item 8)" {
@@ -327,7 +352,7 @@ test "legacy 4-column error tables stay readable, tcq3 inherits bp3 (item 8)" {
     const text = try std.fmt.allocPrint(a, "{{\"layers\":1,\"experts\":4,\"hidden\":128,\"inter\":128,\"rotated\":false,\"samples\":1,\"rows\":[{s}]}}", .{row});
     defer a.free(text);
     const t = try parse(a, text);
-    try std.testing.expectEqual(@as(usize, 5), nk);
+    try std.testing.expectEqual(@as(usize, 7), nk);
     try std.testing.expectApproxEqAbs(@as(f64, 0.3), t.rows[0].gate_up[index(.bp3)], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 0.3), t.rows[0].gate_up[index(.tcq3)], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 0.35), t.rows[0].down[index(.tcq3)], 1e-12);
@@ -337,4 +362,34 @@ test "legacy 4-column error tables stay readable, tcq3 inherits bp3 (item 8)" {
     defer a.free(text5);
     const t5 = try parse(a, text5);
     try std.testing.expectApproxEqAbs(@as(f64, 0.25), t5.rows[0].gate_up[index(.tcq3)], 1e-12);
+}
+
+test "tables written before q6 and q8s stay readable: columns by name, an unmeasured kind priced as the nearest no-better one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"layers\":1,\"experts\":4,\"hidden\":128,\"inter\":128,\"rotated\":false,\"samples\":1,";
+    // 5 columns, no kinds field (the tcq3 build's first files)
+    const row5 = "{\"gate_up\":[0.4,0.3,0.2,0.1,0.25],\"down\":[0.5,0.35,0.25,0.15,0.3],\"gate_up_rtn\":[0.45,0.32,0.22,0.12,0.27],\"down_rtn\":[0.55,0.4,0.3,0.2,0.33],\"held_tokens\":7}";
+    const t5 = try parse(a, try std.fmt.allocPrint(a, "{s}\"rows\":[{s}]}}", .{ head, row5 }));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), t5.rows[0].gate_up[index(.tcq3)], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), t5.rows[0].gate_up[index(.q6)], 1e-12); // as q4
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), t5.rows[0].gate_up[index(.q8s)], 1e-12); // as q8
+    try std.testing.expectApproxEqAbs(@as(f64, 0.15), t5.rows[0].down[index(.q8s)], 1e-12);
+    // the same with a kinds field naming five columns, per-expert rows included
+    const pe = "{\"gate_up\":[0.4,0.3,0.2,0.1,0.25],\"down\":[0.5,0.35,0.25,0.15,0.3],\"count\":9,\"measured\":true}";
+    const tk = try parse(a, try std.fmt.allocPrint(a, "{s}\"kinds\":[\"bp2\",\"bp3\",\"q4\",\"q8\",\"tcq3\"],\"per_expert\":[{s}],\"rows\":[{s}]}}", .{ head, pe, row5 }));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), tk.per_expert.?[0].gate_up[index(.q6)], 1e-12);
+    try std.testing.expectEqual(@as(usize, 9), tk.per_expert.?[0].count);
+    // a column count that names no known layout is refused, not misread
+    const bad = "{\"gate_up\":[1,2,3],\"down\":[1,2,3],\"gate_up_rtn\":[1,2,3],\"down_rtn\":[1,2,3],\"held_tokens\":1}";
+    try std.testing.expectError(error.BadTable, parse(a, try std.fmt.allocPrint(a, "{s}\"rows\":[{s}]}}", .{ head, bad })));
+    // a current table keeps its q6 and q8s columns through JSON
+    var rows = [_]Row{.{ .gate_up = .{ 0.4, 0.3, 0.2, 0.1, 0.25, 0.05, 0.01 } }};
+    const t: Table = .{ .layers = 1, .experts = 4, .hidden = 128, .inter = 128, .rotated = false, .samples = 1, .rows = &rows };
+    var w: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(t, .{}, &w.writer);
+    const back = try parse(a, w.written());
+    try std.testing.expectEqual(@as(f64, 0.05), back.rows[0].gate_up[index(.q6)]);
+    try std.testing.expectEqual(@as(f64, 0.01), back.rows[0].gate_up[index(.q8s)]);
 }

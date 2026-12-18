@@ -43,6 +43,7 @@ fn gemv(k: *const kern.Table, m: *const xmat.XMat, aq: [*]const i8, s: [*]const 
         .q4 => k.q4(&m.asQ4(), aq, s, c, y),
         .q8 => k.q8(&m.asQ8(), aq, s, c, y),
         .tcq3 => k.tcq3(&m.asTcq(), aq, s, c, y),
+        .q6, .q8s => @panic("kern_test: q6 and q8s have no table kernel (xmat.gemvSplit)"),
     }
 }
 
@@ -53,6 +54,7 @@ fn gemm(k: *const kern.Table, m: *const xmat.XMat, n: usize, aq: [*]const [*]con
         .q4 => (k.mm_q4 orelse return false)(&m.asQ4(), n, aq, s, c, y),
         .q8 => (k.mm_q8 orelse return false)(&m.asQ8(), n, aq, s, c, y),
         .tcq3 => (k.mm_tcq3 orelse return false)(&m.asTcq(), n, aq, s, c, y),
+        .q6, .q8s => @panic("kern_test: q6 and q8s have no table kernel (xmat.gemvSplit)"),
     }
     return true;
 }

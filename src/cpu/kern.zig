@@ -34,6 +34,8 @@ pub const Table = struct {
     mm_q4: Gemm(q4.Q4Matrix) = null,
     mm_q8: Gemm(Q8Matrix) = null,
     mm_tcq3: Gemm(xmat.TcqMatrix) = null,
+    // q6/q8s split tiles: (data, scales, rows, n_groups, n_row_tiles, q8s, n, aq, sum, scale, y)
+    mm_split: ?*const fn ([*]const u8, [*]const u16, usize, usize, usize, c_int, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) callconv(.c) void = null,
     act: Act = q4.zinc_quantize_act_g64,
 };
 
@@ -48,6 +50,7 @@ pub const x86 = struct {
     extern "c" fn zinc_gemm_tcq3(*const xmat.TcqMatrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     // Zen 5 .S (gemv_q4_zen5.S, gemm_zen5.S); the C above stays their oracle
     pub extern "c" fn zinc_gemv_q4_zen5(*const q4.Q4Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    pub extern "c" fn zinc_gemm_split_avx512([*]const u8, [*]const u16, usize, usize, usize, c_int, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     pub extern "c" fn zinc_gemm_q4_zen5(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     pub extern "c" fn zinc_gemm_bp2_zen5(*const bp2.Bp2Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     pub extern "c" fn zinc_gemm_bp3_zen5(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
@@ -119,6 +122,7 @@ pub const x86 = struct {
         .mm_q4 = if (zen5) zinc_gemm_q4_zen5 else if (gemm_ok) zinc_gemm_q4 else null,
         .mm_tcq3 = if (gemm_ok) zinc_gemm_tcq3 else null,
         .mm_q8 = zinc_gemm_q8,
+        .mm_split = if (gemm_ok) zinc_gemm_split_avx512 else null,
     };
     // the .S Q4 gemv and Q4/BP3/BP2 gemm (zen5 builds); the C above stays their oracle
     // the .S files are SysV asm and not built on Windows (build.zig): never name their symbols there
@@ -134,6 +138,7 @@ pub const x86 = struct {
         .tcq3 = xmat.zinc_gemv_tcq3_avx512,
         .mm_tcq3 = zinc_gemm_tcq3,
         .mm_q8 = zinc_gemm_q8,
+        .mm_split = zinc_gemm_split_avx512,
     };
 };
 

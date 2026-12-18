@@ -232,8 +232,7 @@ pub fn byteCapE(l: xl.Layout, budget: usize, per_expert: bool) !usize {
 /// The plan with the least predicted KL whose file fits in `budget` bytes.
 ///
 /// VRAM-aware by default (item 1): the per-layer allocator only offers
-/// cacheable pairs (gate_up bp2/bp3/q4 x down bp2/bp3/q4, both <= 4 bits, no
-/// q8/tcq3), and when the caller passes `slot_bits` (bpx.widest of the plan
+/// cacheable pairs (no q8/tcq3; q6 and q8s count as cacheable: CUDA runs them), and when the caller passes `slot_bits` (bpx.widest of the plan
 /// being sized, or of the file it replaces) no option may exceed the widest
 /// slot: a layer above the slot bits would shrink the whole VRAM cache to its
 /// size (devstep sizes slots by the widest cacheable layer), so the allocator
@@ -250,7 +249,7 @@ pub fn allocateSlot(a: std.mem.Allocator, p: *const Pred, l: xl.Layout, budget: 
         if (o.per_expert) {
             try opts.append(a, .{ g, d });
         } else {
-            // per-layer default: cacheable formats only (no q8/tcq3) unless the
+            // per-layer default: cacheable formats only (no q8/tcq3; q6 and q8s are CUDA-cacheable) unless the
             // caller explicitly asked for formats (cacheable_only=false), and
             // never wider than the widest slot the caller sized for.
             if (o.cacheable_only and (g == .q8 or d == .q8 or g == .tcq3 or d == .tcq3)) continue;

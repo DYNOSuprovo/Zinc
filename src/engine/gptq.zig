@@ -80,7 +80,7 @@ pub fn solve(fmt: Format, rows: usize, d: usize, w: []const f32, c: []const f32,
     const G: usize = fmt.group;
     const pc = fmt.paddedCols(d);
     const ng = pc / G;
-    const mid: u8 = (fmt.levels - 1) / 2;
+    const mid: u8 = @intCast((fmt.levels - 1) / 2);
     var err: f64 = 0;
     var b0: usize = 0;
     var g: usize = 0;

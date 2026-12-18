@@ -42,20 +42,20 @@ pub fn row(fmt: Format, opts: Options, w: []const f32, out: []u8) f64 {
 const Fit = struct { d: f16, err: f64 };
 
 /// q = 2c - (levels - 1), nearest to v / d.
-pub fn code(v: f32, d: f32, levels: u8) u8 {
+pub fn code(v: f32, d: f32, levels: u16) u8 {
     const lm1: f32 = @floatFromInt(levels - 1);
     const c = @round((v / d + lm1) / 2.0);
     return @intFromFloat(std.math.clamp(c, 0.0, lm1));
 }
 
-pub fn qval(c: u8, levels: u8) f32 {
+pub fn qval(c: u8, levels: u16) f32 {
     return 2.0 * @as(f32, @floatFromInt(c)) - @as(f32, @floatFromInt(levels - 1));
 }
 
 fn group(fmt: Format, opts: Options, w: []const f32, imp: ?[]const f32, codes: []u8) Fit {
     if (w.len % 16 == 0) return groupVec(fmt, opts, w, imp, codes);
     const L = fmt.levels;
-    @memset(codes, (L - 1) / 2);
+    @memset(codes, @intCast((L - 1) / 2));
     var amax: f32 = 0;
     for (w) |v| amax = @max(amax, @abs(v));
     if (amax == 0) return .{ .d = 0, .err = 0 };
@@ -124,7 +124,7 @@ fn groupVec(fmt: Format, opts: Options, w: []const f32, imp: ?[]const f32, codes
     const half: V = @splat(0.5);
     const zero: V = @splat(0);
     const n = w.len;
-    @memset(codes, (L - 1) / 2);
+    @memset(codes, @intCast((L - 1) / 2));
     var vmax: V = zero;
     var i: usize = 0;
     while (i < n) : (i += 16) vmax = @max(vmax, @abs(@as(V, w[i..][0..16].*)));

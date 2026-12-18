@@ -93,9 +93,13 @@ test "the GPTQ walk measures every format's held-out error and writes a mixed pl
         _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .min_tokens = 4, .rot_seed = seed, .errors = &t, .err_samples = 8 }, .{ .bpx = l }, &sink, null);
         for (t.rows) |r| {
             try testing.expect(r.held_tokens > 0);
-            for (0..xerr.nk - 2) |k| {
+            for (0..bpx.Kind.all.len - 1) |k| {
                 try testing.expect(r.gate_up[k] > r.gate_up[k + 1] and r.down[k] > r.down[k + 1]);
                 try testing.expect(r.gate_up_rtn[k] > r.gate_up_rtn[k + 1]);
+            }
+            // the split formats: q4 > q6 > q8s (more levels, less error), for GPTQ and plain rounding
+            for ([_][]const f64{ &r.gate_up, &r.down, &r.gate_up_rtn, &r.down_rtn }) |col| {
+                try testing.expect(col[xerr.index(.q4)] > col[xerr.index(.q6)] and col[xerr.index(.q6)] > col[xerr.index(.q8s)]);
             }
             // tcq3 (last column) prices below bp3 at the same bytes, the trellis edge
             try testing.expect(r.gate_up[xerr.index(.tcq3)] < r.gate_up[xerr.index(.bp3)]);
@@ -264,4 +268,66 @@ test "per-expert plan: v4 round-trip, mixed GPTQ file with tcq3 experts, hot exp
     const e_total = pred.totalE(&base, L, E);
     const e_layer = pred.total(&base);
     try testing.expect(@abs(e_total - e_layer) < 0.05 * @abs(e_layer));
+}
+
+test "q6 and q8s experts: GPTQ writes v2 and v4 files that attach, decode and are close to the BF16 experts" {
+    const gpa = testing.allocator;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const L = f.model.layers.len;
+    const E = f.model.cfg.num_experts;
+    const truth = try f.logits(false, true);
+    var prng = std.Random.DefaultPrng.init(0x468);
+    const ids = try a.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(f.model.cfg.vocab_size));
+    var st = try qwen4.State.init(gpa, &f.model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    const seed = @import("rot.zig").default_seed;
+    // per layer (version 2): q6 and q8s alternate, gate_up and down swapped
+    var lay = bpx.Layout.forModel(&f.model);
+    for (0..L) |li| {
+        lay.plan.gu[li] = if (li % 2 == 0) .q6 else .q8s;
+        lay.plan.dn[li] = if (li % 2 == 0) .q8s else .q6;
+    }
+    var kls: [2]f64 = undefined;
+    for ([_]bool{ false, true }) |per_expert| {
+        if (per_expert) {
+            const gu_e = try a.alloc(bpx.Kind, L * E);
+            const dn_e = try a.alloc(bpx.Kind, L * E);
+            for (0..L) |li| for (0..E) |e| {
+                gu_e[li * E + e] = if (e % 2 == 0) lay.plan.gu[li] else .q4;
+                dn_e[li * E + e] = if (e % 2 == 0) lay.plan.dn[li] else .q6;
+            };
+            lay.plan.gu_e = gu_e;
+            lay.plan.dn_e = dn_e;
+        }
+        const bytes = try a.alignedAlloc(u8, .@"64", lay.fileBytes());
+        @memset(bytes, 0);
+        var sink: bpx.MemSink = .{ .bytes = bytes };
+        _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .min_tokens = 4, .rot_seed = seed }, .{ .bpx = lay }, &sink, null);
+        const h = std.mem.bytesToValue(bpx.Header, bytes[0..@sizeOf(bpx.Header)]);
+        try testing.expectEqual(@as(u32, if (per_expert) 4 else 2), h.version);
+        if (!per_expert) for (0..L) |li| {
+            try testing.expectEqual(lay.plan.gu[li].code(), h.kinds[li][0]);
+            try testing.expectEqual(lay.plan.dn[li].code(), h.kinds[li][1]);
+            try testing.expect(h.kinds[li][0] == 6 or h.kinds[li][0] == 0x88);
+        };
+        try bpx.attach(&f.model, bytes);
+        for (f.model.layers, 0..) |layer, li| for (0..E) |e| {
+            try testing.expectEqual(lay.guKind(li, e), layer.moe.bp.?.gu[e].kind);
+            try testing.expectEqual(lay.dnKind(li, e), layer.moe.bp.?.dn[e].kind);
+        };
+        const one = try f.logits(false, false);
+        const all = try f.logits(true, false);
+        try testing.expect(f.meanKl(one, all) < 1e-3);
+        kls[@intFromBool(per_expert)] = f.meanKl(truth, one);
+        try testing.expect(kls[@intFromBool(per_expert)] < 0.2);
+    }
+    // 6 and 8 bits everywhere beat 3 and 4 bits by a margin
+    _ = try f.file(&.uniform(.bp3, .q4), seed);
+    const kl_lo = f.meanKl(truth, try f.logits(false, false));
+    try testing.expect(kls[0] < kl_lo / 2);
 }

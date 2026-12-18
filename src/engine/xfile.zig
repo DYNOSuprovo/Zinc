@@ -15,7 +15,7 @@ const Fmt = extern struct {
     group: u16,
 
     fn of(f: Format) Fmt {
-        return .{ .bits = f.bits, .levels = f.levels, .group = f.group };
+        return .{ .bits = f.bits, .levels = @intCast(f.levels), .group = f.group }; // 2/3/4-bit only (Format.valid)
     }
     fn format(f: Fmt) Format {
         return .{ .bits = f.bits, .levels = f.levels, .group = f.group };
