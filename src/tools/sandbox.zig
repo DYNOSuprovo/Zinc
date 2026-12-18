@@ -229,6 +229,7 @@ var scope_mu: std.Io.Mutex = .init;
 const probe_timeout_ms = 5000;
 
 fn probeScope(a: std.mem.Allocator, io: std.Io) Probe {
+    if (win) return .no; // no systemd; probeArgv's waitpid does not exist there
     if (libc.getenv("XDG_RUNTIME_DIR") == null) return .no;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
