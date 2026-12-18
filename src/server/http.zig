@@ -2855,6 +2855,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
             // how much came, so a stalled client (or socket layer) can be told from a slow one
             var mb: [192]u8 = undefined;
             const msg = std.fmt.bufPrint(&mb, "{{\"error\":{{\"message\":\"request not received in time: {d} bytes of {d} in {d} ms\"}}}}", .{ req_buf.items.len, expected_total, cfg.read_timeout_ms }) catch "{\"error\":{\"message\":\"request not received in time\"}}";
+            std.debug.print("zn serve: a request was not received in time: {d} bytes of {d} in {d} ms\n", .{ req_buf.items.len, expected_total, cfg.read_timeout_ms });
             sendHttp(cfd, "408 Request Timeout", "application/json", msg);
             return;
         }
