@@ -21,7 +21,11 @@ const Fake = struct {
             for ([_][]const u8{ "--out", "--errors", "--save", "--json", "--xsens" }) |flag| {
                 if (std.mem.eql(u8, a, flag)) {
                     std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = v, .data = name }) catch return false;
-                    if (f.mtime) |t| std.Io.Dir.cwd().setTimestamps(f.io, v, .{ .modify_timestamp = .{ .new = t } }) catch return false;
+                    if (f.mtime) |t| { // through the file (std's Dir.setTimestamps is a TODO on Windows)
+                        const fh = std.Io.Dir.cwd().openFile(f.io, v, .{ .mode = .read_write }) catch return false;
+                        defer fh.close(f.io);
+                        fh.setTimestamps(f.io, .{ .modify_timestamp = .{ .new = t } }) catch return false;
+                    }
                 }
             }
         }
