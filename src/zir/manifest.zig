@@ -22,10 +22,11 @@ pub const max_dims = 8;
 
 /// Capabilities a reader must have; any it does not know rejects the package.
 /// experts.rot1: Hadamard-rotated inputs (rot_seed); experts.plan1: per-layer formats (plan);
-/// ple.hot1: PLE row tables with BF16 hot rows beside them (rowq.markHot).
+/// ple.hot1: PLE row tables with BF16 hot rows beside them (rowq.markHot);
+/// experts.q6, experts.q8s: a layer in the 6- or 8-bit split format (zir build adds them from the plan).
 pub const known_caps = [_][]const u8{
     "arch.qwen4_moe", "codec.raw",    "codec.q8r64",   "codec.q8g128", "codec.q4g32", "codec.q8g32",
-    "experts.q4zb1",  "experts.rot1", "experts.plan1", "ple.hot1",
+    "experts.q4zb1",  "experts.rot1", "experts.plan1", "ple.hot1",     "experts.q6",  "experts.q8s",
 };
 
 pub const Kind = enum { file, tensor, q4zb };
@@ -214,6 +215,10 @@ pub fn kindCap(k: bpx.Kind) ?[]const u8 {
         .bp2, .bp3, .q4, .q8 => null,
         // not in known_caps yet: zir build takes v1/v2 Q4ZB files only, so no package has it
         .tcq3 => "experts.tcq3",
+        // split-layout formats (xexact.cuh on CUDA, the CPU's gemvSplit elsewhere): a build
+        // that lacks them (earlier ones) refuses the package as UnknownCapability
+        .q6 => "experts.q6",
+        .q8s => "experts.q8s",
     };
 }
 

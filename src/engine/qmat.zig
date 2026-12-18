@@ -8,9 +8,11 @@ pub const max_cols = 8192;
 
 pub const Format = struct {
     bits: u8, // 2, 3 or 4
-    levels: u8, // 2^bits, or 3 for ternary in 2 bits
+    levels: u16, // 2^bits, or 3 for ternary in 2 bits (256 for q8s)
     group: u16 = 64, // weights per scale: 64, 128 or 256
 
+    /// The legacy expert files' formats only (2, 3 or 4 bits): q6 and q8s are Kind formats of
+    /// the bitplane files and never pass here.
     pub fn valid(f: Format) bool {
         const lv_ok = switch (f.bits) {
             2 => f.levels == 3 or f.levels == 4,
@@ -120,7 +122,7 @@ fn rows(comptime bits: u8, q: QMat, x: []const f32, y: []f32, r0: usize, r1: usi
     const rb = q.fmt.rowBytes(q.cols);
     const bb = q.fmt.blockBytes();
     const blocks = q.fmt.group / block;
-    const off: @Vector(16, i16) = @splat(@as(i16, q.fmt.levels) - 1);
+    const off: @Vector(16, i16) = @splat(@as(i16, @intCast(q.fmt.levels)) - 1);
     for (r0..r1) |r| {
         var p = q.data.ptr + r * rb;
         var acc: V16f = @splat(0.0);
@@ -187,7 +189,7 @@ fn dequantFast(comptime bits: u8, q: QMat, r: usize, out: []f32) void {
     std.debug.assert(out.len >= pc);
     const bb = q.fmt.blockBytes();
     const blocks = q.fmt.group / block;
-    const off: @Vector(16, i16) = @splat(@as(i16, q.fmt.levels) - 1);
+    const off: @Vector(16, i16) = @splat(@as(i16, @intCast(q.fmt.levels)) - 1);
     var p = q.data.ptr + r * q.fmt.rowBytes(q.cols);
     var col: usize = 0;
     while (col < pc) {

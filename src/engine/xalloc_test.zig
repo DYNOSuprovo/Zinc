@@ -321,3 +321,44 @@ test "per-expert allocation spends on the hot expert; the plan file round-trips"
     const p2 = try xa.predictor(a, &t2, null, null);
     try testing.expectError(error.NoPerExpertData, xa.allocate(a, &p2, l, budget, .{ .per_expert = true }));
 }
+
+test "q6 and q8s: plans parse, round-trip and are priced and picked like any measured format" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // "GU,DN" and a plan file name them (header codes 6 and 0x88 behind the names)
+    const uni = try xa.parsePlan(a, "q6,q8s", 3, 4);
+    for (0..3) |li| {
+        try testing.expectEqual(Kind.q6, uni.gu[li]);
+        try testing.expectEqual(Kind.q8s, uni.dn[li]);
+    }
+    const pl = try xa.parsePlan(a, "{\"gate_up\":[\"q8s\",\"q6\",\"q4\"],\"down\":[\"q8s\",\"q8s\",\"q6\"]}", 3, 4);
+    try testing.expectEqual(Kind.q8s, pl.gu[0]);
+    try testing.expectEqual(Kind.q6, pl.dn[2]);
+    // "8" stays the legacy q8; q8s only by name
+    try testing.expectEqual(Kind.q8, Kind.parse("8").?);
+    try testing.expectEqual(Kind.q6, Kind.parse("6").?);
+    const per_e = try xa.parsePlan(a, "{\"gate_up\":[\"q6\",\"q6\"],\"down\":[\"q8s\",\"q8s\"],\"gate_up_e\":[[\"q6\",\"q4\"],[\"q6\",\"q8s\"]],\"down_e\":[[\"q8s\",\"q6\"],[\"q8s\",\"q4\"]],\"experts\":2}", 2, 2);
+    try testing.expectEqual(Kind.q8s, per_e.guKindE(1, 1, 2));
+    try testing.expectEqual(Kind.q4, per_e.dnKindE(1, 1, 2));
+    // allocation: cheapest-error picks when the budget is large; the byte cost follows bits()
+    const t = try toyTable(a);
+    const p = try xa.predictor(a, &t, null, null);
+    const l: xl.Layout = .{ .layers = 3, .experts = 4, .hidden = 128, .inter = 128 };
+    try testing.expectEqual(@as(usize, 2 * 6 + 8), xa.units(.q6, .q8s));
+    const big = try xa.allocate(a, &p, l, 1 << 30, .{ .gate_up = &.{ .q4, .q6 }, .down = &.{ .q6, .q8s } });
+    for (0..3) |li| {
+        try testing.expectEqual(Kind.q6, big.gu[li]);
+        try testing.expectEqual(Kind.q8s, big.dn[li]);
+    }
+    var lay = l;
+    lay.plan = big;
+    try testing.expect(lay.fileBytes() <= 1 << 30);
+    // down_above: q8s gate_up has no wider down, so no pair; any order allows it
+    try testing.expectError(error.NoOptions, xa.allocate(a, &p, l, 1 << 30, .{ .gate_up = &.{.q8s}, .down = &.{ .q6, .q8s } }));
+    const any = try xa.allocate(a, &p, l, 1 << 30, .{ .gate_up = &.{.q8s}, .down = &.{.q8s}, .down_above = false });
+    try testing.expectEqual(Kind.q8s, any.gu[0]);
+    // a small budget falls back to the narrower format of the options
+    const small = try xa.allocate(a, &p, l, xa.fixedBytes(l) + (3 * (2 * 4 + 6) + 3) * xa.unitBytes(l), .{ .gate_up = &.{ .q4, .q6 }, .down = &.{ .q6, .q8s } });
+    for (0..3) |li| try testing.expect(small.gu[li] == .q4 or small.gu[li] == .q6);
+}
