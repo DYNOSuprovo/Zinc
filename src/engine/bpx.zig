@@ -44,8 +44,11 @@ pub const Layer = struct {
     cacheable_: ?bool = null,
 };
 
-/// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
-pub fn attach(model: *Model, bytes: []const u8) !void {
+/// A checked bitplane file: its layout (its own expert plan) and rotation seed, if rotated.
+pub const Checked = struct { l: Layout, seed: ?u64 };
+
+/// Validate a bitplane file against `model` and return its layout and rotation seed.
+pub fn check(model: *Model, bytes: []const u8) !Checked {
     var l = Layout.forModel(model);
     if (!l.ok()) return bad("the model's shape is not whole 128-weight groups");
     if (bytes.len < @sizeOf(Header)) return bad("too short");
@@ -64,8 +67,52 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
     if (bytes.len != l.fileBytes()) return bad("wrong size (damaged or truncated)");
+    return .{ .l = l, .seed = if (h.rot == 1) h.rot_seed else null };
+}
+
+/// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
+pub fn attach(model: *Model, bytes: []const u8) !void {
+    const c = try check(model, bytes);
     const a = model.arena.allocator();
-    for (model.layers, 0..) |*layer, li| layer.moe.bp = try layerAt(a, bytes, l, li, if (h.rot == 1) h.rot_seed else null);
+    for (model.layers, 0..) |*layer, li| layer.moe.bp = try layerAt(a, bytes, c.l, li, c.seed);
+}
+
+/// Several bitplane files at once, `want` giving each layer's and half's format per expert:
+/// a half takes its matrices from the first file whose layout has that format for every
+/// expert of the layer. The files must share the model, the rotation and the expert shape.
+pub fn attachMix(model: *Model, files: []const []const u8, want: Plan) !void {
+    if (files.len == 0) return bad("no experts files");
+    const a = model.arena.allocator();
+    const cs = try a.alloc(Checked, files.len);
+    for (files, cs) |f, *c| c.* = try check(model, f);
+    for (cs[1..]) |c| if (c.seed != cs[0].seed) return bad("the files differ in rotation");
+    const E = cs[0].l.experts;
+    const mats = try a.alloc([2][]XMat, files.len);
+    for (model.layers, 0..) |*layer, li| {
+        for (files, cs, mats) |f, c, *m| m.* = try layerMats(a, c.l, li, f);
+        const gu = try a.alloc(XMat, E);
+        const dn = try a.alloc(XMat, E);
+        for (0..E) |e| {
+            const kg = mixSource(cs, want, li, e, true) orelse return bad("no file has an expert's gate_up format");
+            const kd = mixSource(cs, want, li, e, false) orelse return bad("no file has an expert's down format");
+            gu[e] = mats[kg][0][e];
+            dn[e] = mats[kd][1][e];
+        }
+        var lay: Layer = .{ .gu = gu, .dn = dn, .rot = if (cs[0].seed) |sd| try rot.Rot.init(a, sd, li, cs[0].l.hidden, cs[0].l.inter) else null };
+        lay.cacheable_ = computeCacheable(lay);
+        layer.moe.bp = lay;
+    }
+}
+
+/// The first file whose layout gives expert e of layer li, one half, the format `want` asks.
+fn mixSource(cs: []const Checked, want: Plan, li: usize, e: usize, gate_up: bool) ?usize {
+    const E = cs[0].l.experts;
+    const need = if (gate_up) want.guKindE(li, e, E) else want.dnKindE(li, e, E);
+    for (cs, 0..) |c, k| {
+        const have = if (gate_up) c.l.guKind(li, e) else c.l.dnKind(li, e);
+        if (have == need) return k;
+    }
+    return null;
 }
 
 /// Layer li's experts in a file's bytes (laid out as `l`), inputs rotated by `seed` if given.

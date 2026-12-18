@@ -255,6 +255,39 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
     return bytes;
 }
 
+/// Map several bitplane experts files (`list`, comma-separated) and build every layer's
+/// experts in memory from the formats `plan_spec` asks for (engine.bpx.attachMix). No file
+/// is written. Mapped only: no lock, RAM copy, tier or correction head. Returns the first
+/// file's bytes (its header identifies the mix's base).
+pub fn mixExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, list: []const u8, plan_spec: []const u8, out: *std.Io.Writer) ![]const u8 {
+    var files: std.ArrayList([]const u8) = .empty;
+    var total: usize = 0;
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |path| {
+        const mapped = ckpt.mapFileExperts(io, path) catch |e| {
+            try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+            return e;
+        };
+        try files.append(arena, mapped);
+        total += mapped.len;
+    }
+    const want = try plan(io, arena, plan_spec, m.layers.len, m.cfg.num_experts, out);
+    engine.bpx.attachMix(m, files.items, want) catch |e| {
+        try out.print("zn: cannot mix experts from '{s}': {s}\n", .{ list, engine.diag.last });
+        return e;
+    };
+    m.qch = null;
+    engine.placement.experts_file = total;
+    experts_mode = "mapped";
+    experts_bytes = &.{};
+    engine.warm.fully_resident = false;
+    @import("../mem/mem.zig").probe.set(.experts, expertsHeld);
+    try out.print("zn: experts mixed from {d} files ({s}), {d:.2} GiB mapped in all\n", .{ files.items.len, list, @as(f64, @floatFromInt(total)) / (1 << 30) });
+    try out.print("zn: experts residency: {s}\n", .{experts_mode});
+    try out.print("\n{s}\n\n", .{engine.placement.not_resident});
+    return files.items[0];
+}
+
 /// qch-train sets it: the experts' own outputs, without a correction head.
 pub var qch_off = false;
 

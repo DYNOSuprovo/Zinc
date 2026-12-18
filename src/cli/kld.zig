@@ -11,6 +11,10 @@ const usage =
     \\       zn kld --model DIR --experts FILE --ref REF [--json OUT] [--batch N] [--threads N] [--gpu auto|off|N] [--prefill N]
     \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model DIR --experts FILE.q4zb --ref REF --xsens OUT [--xsens-layers A-B] [--batch N] [--threads N]
+    \\       zn kld --model DIR --experts-from A,B,... --alloc PLAN --ref REF [--json OUT]
+    \\  --experts-from: bitplane experts files mixed in memory (no file written). PLAN (a JSON
+    \\  per-layer gate_up/down list, or GU,DN) picks each layer's and half's format; the first
+    \\  file with that format supplies it. Mapped only; not with --experts, paired or --xsens.
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
     \\  The first runs the original weights (or --experts) over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
@@ -572,7 +576,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         engine.placement.mtp_pending = sm;
         @import("../engine/attn_dev.zig").max_cap = sa;
     }
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null, route_bias: ?f32 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null, bf16_layer: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null, route_bias: ?f32 = null, experts_a: ?[]const u8 = null, experts_b: ?[]const u8 = null, env_a: ?[]const u8 = null, env_b: ?[]const u8 = null, bf16_layer: ?[]const u8 = null, experts_from: ?[]const u8 = null, alloc: ?[]const u8 = null } = .{};
     var rows_cap: usize = @import("kld_paired.zig").default_rows;
     var pairs_resamples: usize = @import("kld_paired.zig").default_resamples;
     var pairs_seed: u64 = @import("kld_paired.zig").default_seed;
@@ -614,6 +618,10 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             o.experts_b = v;
         } else if (std.mem.eql(u8, a, "--bf16-layer")) {
             o.bf16_layer = v;
+        } else if (std.mem.eql(u8, a, "--experts-from")) {
+            o.experts_from = v;
+        } else if (std.mem.eql(u8, a, "--alloc")) {
+            o.alloc = v;
         } else if (std.mem.eql(u8, a, "--env-a") or std.mem.eql(u8, a, "--kv-a")) {
             o.env_a = v;
         } else if (std.mem.eql(u8, a, "--env-b") or std.mem.eql(u8, a, "--kv-b")) {
@@ -685,8 +693,11 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (paired_mode and o.experts_a != null and o.env_a != null) return bad(out);
     if (paired_mode and o.ref_topk == null) return bad(out);
     if (paired_mode and o.experts_a == null and o.env_a == null) return bad(out);
+    // --experts-from FILES --alloc PLAN: experts mixed in memory; no --experts, paired or xsens, no package
+    if ((o.experts_from == null) != (o.alloc == null)) return bad(out);
+    if (o.experts_from != null and (o.experts != null or paired_mode or o.xsens != null or load.isPackage(&ckpt))) return bad(out);
     // a package brings its experts; reference logits need the original trunk weights
-    if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
+    if (comparing and o.experts == null and o.experts_from == null and !load.isPackage(&ckpt)) return bad(out);
     if (o.xsens != null and (!comparing or load.isPackage(&ckpt))) return bad(out); // needs the BF16 experts
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
     if (saving and !std.mem.eql(u8, @import("gate.zig").pleCodec(&model), "bf16")) {
@@ -708,7 +719,9 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     var positions: usize = 0;
     // saving takes experts only when named: never the default experts file
     var xbytes: ?[]const u8 = null;
-    if (comparing or o.experts != null or (paired_mode and o.env_a != null)) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
+    if (o.experts_from) |list| {
+        xbytes = load.mixExperts(io, arena, &ckpt, &model, list, o.alloc.?, out) catch return fail(out);
+    } else if (comparing or o.experts != null or (paired_mode and o.env_a != null)) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
     // Paired mode attaches both candidates up front (mapped, not copied/locked/tiered:
     // swapping tiers between passes is what attach() below cannot do safely).
     var paired_qchs: [2]?engine.qch_mod.Qch = .{ null, null };
