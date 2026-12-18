@@ -68,6 +68,7 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
                                        const float *as, float *out, unsigned rows, unsigned cols, float zp, unsigned row0,
                                        float *T) {
     constexpr unsigned L = 32 / P, R = P >= XE_RW ? 1 : XE_RW / P, TB = F * 128;
+    constexpr unsigned HB = (F >= 6 ? 512 : TB) / 2, HH = F >= 6 ? (TB - 512) / 2 : 0, WN = F == 4 ? R : F == 6 ? R + 2 : F == 8 ? 2 * R : F;
     unsigned lane = threadIdx.x & 31, s = lane % L, p = lane / L;
     bool act = p < XE_RW; // (P > 4: lanes past the half's rows idle, reading row 0)
     unsigned pr = act ? p : 0;
@@ -87,20 +88,34 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
         }
 #pragma unroll
         for (int j = 0; j < 16; j++) sx = __dp4a(0x01010101, (int)A[j], sx);
-        if constexpr (F == 4)
+        if constexpr (F == 4 || F == 8)
 #pragma unroll
             for (int j = 0; j < 8; j++) {
                 unsigned e = __byte_perm(A[2 * j], A[2 * j + 1], 0x6420), o = __byte_perm(A[2 * j], A[2 * j + 1], 0x7531);
                 A[2 * j] = e, A[2 * j + 1] = o;
             }
         float xsc = as[t], off = __fmul_rn(zp, __int2float_rn(sx));
-        // the half tile's words this lane's rows read, and their scales
-        const unsigned char *tp = tiles + ((size_t)rt * ng + g) * TB + h * (TB / 2);
+        // the half tile's words this lane's rows read, and their scales; F 6, 8: tp is the low
+        // nibbles (tile bytes 0..512), th the high part (512..), each its own half
+        const unsigned char *tp = tiles + ((size_t)rt * ng + g) * TB + h * HB;
+        const unsigned char *th = tiles + ((size_t)rt * ng + g) * TB + 512 + h * HH;
         const unsigned short *sp = scales + ((size_t)rt * ng + g) * 8 + hr * 4;
-        unsigned W[8][F == 4 ? R : F]; // step j: Q4 a word a row; BP2/BP3 the half's planes
+        unsigned W[8][WN]; // step j: Q4 a word a row; BP2/BP3 the half's planes; F 6/8: low words, then high
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-            if constexpr (F == 4) {
+            if constexpr (F == 6 || F == 8) {
+                const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
+#pragma unroll
+                for (unsigned k = 0; k < R; k++) W[j][k] = __ldcs(w + pr + k * P);
+                if constexpr (F == 8) {
+                    const unsigned *w2 = (const unsigned *)(th + 32 * j + 16 * hr);
+#pragma unroll
+                    for (unsigned k = 0; k < R; k++) W[j][R + k] = __ldcs(w2 + pr + k * P);
+                } else {
+                    uint2 v = __ldcs((const uint2 *)(th + 16 * j + 8 * hr));
+                    W[j][R] = v.x, W[j][R + 1] = v.y;
+                }
+            } else if constexpr (F == 4) {
                 const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
                 if constexpr (P == 1) {
                     uint4 v = __ldcs((const uint4 *)w);
@@ -136,10 +151,26 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
             unsigned r = pr + k * P; // the row in the half
             float term = 0.f;
             if (tv && row0 + r < rows) {
-                int d = 0;
+                int d = 0, dh = 0;
                 unsigned sh = 8 * r;
 #pragma unroll
                 for (int j = 0; j < 8; j++) { // step j: columns 8j..8j+7 of the half
+                    if constexpr (F == 6 || F == 8) { // low nibbles into d, high part into dh
+                        unsigned v = W[j][k], ea = F == 6 ? __byte_perm(A[2 * j], A[2 * j + 1], 0x6420) : A[2 * j];
+                        unsigned oa = F == 6 ? __byte_perm(A[2 * j], A[2 * j + 1], 0x7531) : A[2 * j + 1];
+                        d = __dp4a((int)(v & 0x0F0F0F0Fu), (int)ea, d);
+                        d = __dp4a((int)((v >> 4) & 0x0F0F0F0Fu), (int)oa, d);
+                        if constexpr (F == 6) { // bp2 planes: the unpermuted A
+                            unsigned b0 = W[j][R] >> sh, b1 = W[j][R + 1] >> sh;
+                            dh = __dp4a((int)(xeSpread(b0 & 15) | xeSpread1(b1 & 15)), (int)A[2 * j], dh);
+                            dh = __dp4a((int)(xeSpread((b0 >> 4) & 15) | xeSpread1((b1 >> 4) & 15)), (int)A[2 * j + 1], dh);
+                        } else { // q8s: nibbles, the permuted A
+                            unsigned uw = W[j][R + k];
+                            dh = __dp4a((int)(uw & 0x0F0F0F0Fu), (int)ea, dh);
+                            dh = __dp4a((int)((uw >> 4) & 0x0F0F0F0Fu), (int)oa, dh);
+                        }
+                        continue;
+                    }
                     unsigned lo, hi;
                     if constexpr (F == 4) {
                         unsigned v = W[j][k];
@@ -157,6 +188,7 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
                     d = __dp4a((int)lo, (int)A[2 * j], d);
                     d = __dp4a((int)hi, (int)A[2 * j + 1], d);
                 }
+                if constexpr (F == 6 || F == 8) d += 16 * dh; // d_lo + 16 d_hi, in integers
                 float gs = __fmul_rn(xsc, __half2float(__ushort_as_half(sp[r])));
                 term = __fmul_rn(gs, __fsub_rn(__int2float_rn(d), off));
             }
@@ -202,7 +234,10 @@ extern "C" __global__ void __launch_bounds__(256) k_xe_mv(const unsigned char *p
     float *o = out + (size_t)i * rows, *T = tm[threadIdx.x / 32];
     if (fmt == 2) xeRowsL<2>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
     else if (fmt == 3) xeRowsL<3>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
-    else xeRowsL<4>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 4) xeRowsL<4>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 6) xeRowsL<6>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 8) xeRowsL<8>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else __trap();
 }
 
 // k_xe_mv over k_xloop_route's entries (ent [count][4] addresses: gate_up tiles, scales,
@@ -224,7 +259,10 @@ extern "C" __global__ void __launch_bounds__(256) k_xloop_mv(const unsigned long
     float *o = out + (size_t)i * rows, *T = tm[threadIdx.x / 32];
     if (fmt == 2) xeRowsL<2>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
     else if (fmt == 3) xeRowsL<3>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
-    else xeRowsL<4>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 4) xeRowsL<4>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 6) xeRowsL<6>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 8) xeRowsL<8>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else __trap();
 }
 
 // Grouped rows (one launch for all rows of a layer): as xeRows, but a block is one expert
@@ -238,6 +276,7 @@ __device__ __forceinline__ void xeRowsG(const unsigned char *tiles, const unsign
                                         const float *xs_base, float *out_base, unsigned rows, unsigned cols, float zp, unsigned row0,
                                         float *T, const unsigned *occ, unsigned qcnt, unsigned in_stride, unsigned in_mode, unsigned mh) {
     constexpr unsigned L = 32 / P, R = P >= XE_RW ? 1 : XE_RW / P, TB = F * 128;
+    constexpr unsigned HB = (F >= 6 ? 512 : TB) / 2, HH = F >= 6 ? (TB - 512) / 2 : 0, WN = F == 4 ? R : F == 6 ? R + 2 : F == 8 ? 2 * R : F;
     unsigned lane = threadIdx.x & 31, s = lane % L, p = lane / L;
     bool act = p < XE_RW; // (P > 4: lanes past the half's rows idle, reading row 0)
     unsigned pr = act ? p : 0;
@@ -248,12 +287,25 @@ __device__ __forceinline__ void xeRowsG(const unsigned char *tiles, const unsign
         bool tv = act && t < nt; // (cols / 64 not a power of two)
         if (!tv) t = g = h = 0;
         // the half tile's words this lane's rows read, and their scales (once, for every row)
-        const unsigned char *tp = tiles + ((size_t)rt * ng + g) * TB + h * (TB / 2);
+        const unsigned char *tp = tiles + ((size_t)rt * ng + g) * TB + h * HB;
+        const unsigned char *th = tiles + ((size_t)rt * ng + g) * TB + 512 + h * HH; // F 6, 8: the high part
         const unsigned short *sp = scales + ((size_t)rt * ng + g) * 8 + hr * 4;
-        unsigned W[8][F == 4 ? R : F]; // step j: Q4 a word a row; BP2/BP3 the half's planes
+        unsigned W[8][WN]; // step j: Q4 a word a row; BP2/BP3 the half's planes; F 6/8: low words, then high
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-            if constexpr (F == 4) {
+            if constexpr (F == 6 || F == 8) {
+                const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
+#pragma unroll
+                for (unsigned k = 0; k < R; k++) W[j][k] = w[pr + k * P];
+                if constexpr (F == 8) {
+                    const unsigned *w2 = (const unsigned *)(th + 32 * j + 16 * hr);
+#pragma unroll
+                    for (unsigned k = 0; k < R; k++) W[j][R + k] = w2[pr + k * P];
+                } else {
+                    uint2 v = *(const uint2 *)(th + 16 * j + 8 * hr);
+                    W[j][R] = v.x, W[j][R + 1] = v.y;
+                }
+            } else if constexpr (F == 4) {
                 const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
                 if constexpr (P == 1) {
                     uint4 v = *(const uint4 *)w;
@@ -293,10 +345,10 @@ __device__ __forceinline__ void xeRowsG(const unsigned char *tiles, const unsign
             }
 #pragma unroll
             for (int j = 0; j < 16; j++) sx = __dp4a(0x01010101, (int)A[j], sx);
-            if constexpr (F == 4)
+            if constexpr (F == 4 || F == 8)
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
-                    unsigned ee = __byte_perm(A[2 * j], A[2 * j + 1], 0x6420), oo = __byte_perm(A[2 * j], A[2 * j + 1], 0x7531);
+                    unsigned ee =__byte_perm(A[2 * j], A[2 * j + 1], 0x6420), oo = __byte_perm(A[2 * j], A[2 * j + 1], 0x7531);
                     A[2 * j] = ee, A[2 * j + 1] = oo;
                 }
             float xsc = as[t], offv = __fmul_rn(zp, __int2float_rn(sx));
@@ -305,10 +357,26 @@ __device__ __forceinline__ void xeRowsG(const unsigned char *tiles, const unsign
                 unsigned r = pr + k * P; // the row in the half
                 float term = 0.f;
                 if (tv && row0 + r < rows) {
-                    int d = 0;
+                    int d = 0, dh = 0;
                     unsigned sh = 8 * r;
 #pragma unroll
                     for (int j = 0; j < 8; j++) { // step j: columns 8j..8j+7 of the half
+                        if constexpr (F == 6 || F == 8) { // low nibbles into d, high part into dh
+                            unsigned v = W[j][k], ea = F == 6 ? __byte_perm(A[2 * j], A[2 * j + 1], 0x6420) : A[2 * j];
+                            unsigned oa = F == 6 ? __byte_perm(A[2 * j], A[2 * j + 1], 0x7531) : A[2 * j + 1];
+                            d = __dp4a((int)(v & 0x0F0F0F0Fu), (int)ea, d);
+                            d = __dp4a((int)((v >> 4) & 0x0F0F0F0Fu), (int)oa, d);
+                            if constexpr (F == 6) { // bp2 planes: the unpermuted A
+                                unsigned b0 = W[j][R] >> sh, b1 = W[j][R + 1] >> sh;
+                                dh = __dp4a((int)(xeSpread(b0 & 15) | xeSpread1(b1 & 15)), (int)A[2 * j], dh);
+                                dh = __dp4a((int)(xeSpread((b0 >> 4) & 15) | xeSpread1((b1 >> 4) & 15)), (int)A[2 * j + 1], dh);
+                            } else { // q8s: nibbles, the permuted A
+                                unsigned uw = W[j][R + k];
+                                dh = __dp4a((int)(uw & 0x0F0F0F0Fu), (int)ea, dh);
+                                dh = __dp4a((int)((uw >> 4) & 0x0F0F0F0Fu), (int)oa, dh);
+                            }
+                            continue;
+                        }
                         unsigned lo, hi;
                         if constexpr (F == 4) {
                             unsigned v = W[j][k];
@@ -326,6 +394,7 @@ __device__ __forceinline__ void xeRowsG(const unsigned char *tiles, const unsign
                         d = __dp4a((int)lo, (int)A[2 * j], d);
                         d = __dp4a((int)hi, (int)A[2 * j + 1], d);
                     }
+                    if constexpr (F == 6 || F == 8) d += 16 * dh; // d_lo + 16 d_hi, in integers
                     float gs = __fmul_rn(xsc, __half2float(__ushort_as_half(sp[r])));
                     term = __fmul_rn(gs, __fsub_rn(__int2float_rn(d), offv));
                 }
@@ -410,7 +479,10 @@ extern "C" __global__ void __launch_bounds__(256) k_xe_g_mv(const unsigned char 
     float *T = tm[threadIdx.x / 32];
     if (fmt == 2) xeRowsGL<2>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
     else if (fmt == 3) xeRowsGL<3>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
-    else xeRowsGL<4>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
+    else if (fmt == 4) xeRowsGL<4>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
+    else if (fmt == 6) xeRowsGL<6>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
+    else if (fmt == 8) xeRowsGL<8>(m + moff, sc, xq, xs, out, rows, cols, zp, L, row0, T, oc, qcnt, in_stride, in_mode, mh);
+    else __trap();
 }
 
 // act = silu(gate) * up per hit, int8 per 64 (one warp per group of 64)
@@ -630,7 +702,7 @@ __device__ __forceinline__ void xePrepAGrp(const signed char *a8, const float *a
         sx += __shfl_xor_sync(0xffffffffu, sx, 4);
         sx += __shfl_xor_sync(0xffffffffu, sx, 2);
         sx += __shfl_xor_sync(0xffffffffu, sx, 1);
-        if constexpr (F == 4) {
+        if constexpr (F == 4 || F == 8) {
             unsigned e = __byte_perm(v.x, v.y, 0x6420), o = __byte_perm(v.x, v.y, 0x7531);
             v.x = e;
             v.y = o;
@@ -652,6 +724,7 @@ __device__ __forceinline__ void xeRowsGrp(const unsigned char *tiles, const unsi
                                           unsigned pc, unsigned rows, unsigned cols, unsigned row0, float *T,
                                           float *out_vals) {
     constexpr unsigned L = 32 / P, R = P >= XE_RW ? 1 : XE_RW / P, TB = F * 128;
+    constexpr unsigned HB = (F >= 6 ? 512 : TB) / 2, HH = F >= 6 ? (TB - 512) / 2 : 0, WN = F == 4 ? R : F == 6 ? R + 2 : F == 8 ? 2 * R : F;
     unsigned lane = threadIdx.x & 31, s = lane % L, p = lane / L;
     bool act = p < XE_RW;
     unsigned pr = act ? p : 0;
@@ -662,12 +735,25 @@ __device__ __forceinline__ void xeRowsGrp(const unsigned char *tiles, const unsi
         unsigned t = t0 + s, g = t / 2, h = t % 2;
         bool tv = act && t < nt;
         if (!tv) t = g = h = 0;
-        const unsigned char *tp = tiles + ((size_t)rt * ng + g) * TB + h * (TB / 2);
+        const unsigned char *tp = tiles + ((size_t)rt * ng + g) * TB + h * HB;
+        const unsigned char *th = tiles + ((size_t)rt * ng + g) * TB + 512 + h * HH; // F 6, 8: the high part
         const unsigned short *sp = scales + ((size_t)rt * ng + g) * 8 + hr * 4;
-        unsigned W[8][F == 4 ? R : F];
+        unsigned W[8][WN];
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-            if constexpr (F == 4) {
+            if constexpr (F == 6 || F == 8) {
+                const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
+#pragma unroll
+                for (unsigned k = 0; k < R; k++) W[j][k] = w[pr + k * P];
+                if constexpr (F == 8) {
+                    const unsigned *w2 = (const unsigned *)(th + 32 * j + 16 * hr);
+#pragma unroll
+                    for (unsigned k = 0; k < R; k++) W[j][R + k] = w2[pr + k * P];
+                } else {
+                    uint2 v = *(const uint2 *)(th + 16 * j + 8 * hr);
+                    W[j][R] = v.x, W[j][R + 1] = v.y;
+                }
+            } else if constexpr (F == 4) {
                 const unsigned *w = (const unsigned *)(tp + 32 * j + 16 * hr);
                 if constexpr (P == 1) {
                     uint4 v = *(const uint4 *)w;
@@ -712,10 +798,26 @@ __device__ __forceinline__ void xeRowsGrp(const unsigned char *tiles, const unsi
                 unsigned r = pr + k * P;
                 float term = 0.f;
                 if (tv && row0 + r < rows) {
-                    int d = 0;
+                    int d = 0, dh = 0;
                     unsigned sh = 8 * r;
 #pragma unroll
                     for (int j = 0; j < 8; j++) {
+                        if constexpr (F == 6 || F == 8) { // low nibbles into d, high part into dh
+                            unsigned v = W[j][k], ea = F == 6 ? __byte_perm(A[2 * j], A[2 * j + 1], 0x6420) : A[2 * j];
+                            unsigned oa = F == 6 ? __byte_perm(A[2 * j], A[2 * j + 1], 0x7531) : A[2 * j + 1];
+                            d = __dp4a((int)(v & 0x0F0F0F0Fu), (int)ea, d);
+                            d = __dp4a((int)((v >> 4) & 0x0F0F0F0Fu), (int)oa, d);
+                            if constexpr (F == 6) { // bp2 planes: the unpermuted A
+                                unsigned b0 = W[j][R] >> sh, b1 = W[j][R + 1] >> sh;
+                                dh = __dp4a((int)(xeSpread(b0 & 15) | xeSpread1(b1 & 15)), (int)A[2 * j], dh);
+                                dh = __dp4a((int)(xeSpread((b0 >> 4) & 15) | xeSpread1((b1 >> 4) & 15)), (int)A[2 * j + 1], dh);
+                            } else { // q8s: nibbles, the permuted A
+                                unsigned uw = W[j][R + k];
+                                dh = __dp4a((int)(uw & 0x0F0F0F0Fu), (int)ea, dh);
+                                dh = __dp4a((int)((uw >> 4) & 0x0F0F0F0Fu), (int)oa, dh);
+                            }
+                            continue;
+                        }
                         unsigned lo, hi;
                         if constexpr (F == 4) {
                             unsigned v = W[j][k];
@@ -733,6 +835,7 @@ __device__ __forceinline__ void xeRowsGrp(const unsigned char *tiles, const unsi
                         d = __dp4a((int)lo, (int)A[2 * j], d);
                         d = __dp4a((int)hi, (int)A[2 * j + 1], d);
                     }
+                    if constexpr (F == 6 || F == 8) d += 16 * dh; // d_lo + 16 d_hi, in integers
                     float gs = __fmul_rn(xsc, wsf[k]);
                     term = __fmul_rn(gs, __fsub_rn(__int2float_rn(d), off));
                 }
@@ -815,7 +918,10 @@ extern "C" __global__ void __launch_bounds__(256) k_xe_mv_grp(const unsigned cha
     float *T = tm[threadIdx.x / 32];
     if (fmt == 2) xeMvGrpRun<2>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp, L, row0, T, sA, sSc, sOff);
     else if (fmt == 3) xeMvGrpRun<3>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp, L, row0, T, sA, sSc, sOff);
-    else xeMvGrpRun<4>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp, L, row0, T, sA, sSc, sOff);
+    else if (fmt == 4) xeMvGrpRun<4>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp, L, row0, T, sA, sSc, sOff);
+    else if (fmt == 6) xeMvGrpRun<6>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp, L, row0, T, sA, sSc, sOff);
+    else if (fmt == 8) xeMvGrpRun<8>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp, L, row0, T, sA, sSc, sOff);
+    else __trap();
 }
 
 // Multi-row FWHT rotation + int8 quant of x (grid.x = rows, n <= ROT_MAX).

@@ -17,12 +17,15 @@ pub const Class = enum { lm_head, mixer, hyper_down, hyper_up, hyper_inj, gdn_ab
 pub const Prec = enum { q8, fine, bf16 };
 
 /// Defaults of ZINC_GPU_EXACT and ZINC_GPU_FINE ("none" for neither). The model amplifies
-/// errors in the GDN gates and the hyper-connections (real-model KL, 2026-12-07).
-pub const default_exact = "none";
+/// errors in the GDN gates and the hyper-connections (real-model KL, 2026-12-07), and
+/// long-context recall needs them exact: the hyper-connections, the GDN a/b gates and the
+/// HC mixer stay bf16 (they go up raw, so no trunk packing applies to them).
+pub const default_exact = "hyper,gdn_ab,mixer";
 pub const default_fine = "none";
-/// When VRAM allows (gpu_opt.setup decides): all hyper and GDN matrices bf16, which brings
-/// the int8 trunk's KL vs bf16 from ~0.027 to ~0.0015 on the real model for +1.25 GiB.
-pub const roomy_exact = "hyper,gdn";
+/// When VRAM allows (gpu_opt.setup decides): all hyper and GDN matrices and the mixer bf16, a
+/// superset of default_exact (it adds the GDN qkv/z/out); with the int8 trunk this brought the
+/// KL vs bf16 from ~0.027 to ~0.0015 on the real model for +1.25 GiB.
+pub const roomy_exact = "hyper,gdn,mixer";
 pub var auto_exact: []const u8 = default_exact;
 
 pub fn of(model: *const Model, m: Mat) Prec {
@@ -243,5 +246,5 @@ pub fn sizesForPack(m: Mat, pack: Pack) Sizes {
 test "class lists: names, groups and none" {
     try std.testing.expect(inList("gdn", .gdn_ab) and inList("gdn_rest", .gdn_z) and !inList("gdn_rest", .gdn_ab));
     try std.testing.expect(inList("attn,hyper", .hyper_inj) and !inList("none", .hyper_up) and !inList("", .attn));
-    try std.testing.expect(!inList(default_exact, .gdn_ab) and !inList(default_fine, .hyper_down));
+    try std.testing.expect(inList(default_exact, .gdn_ab) and inList(default_exact, .mixer) and inList(default_exact, .hyper_inj) and !inList(default_exact, .gdn_qkv) and !inList(default_exact, .attn) and inList(roomy_exact, .gdn_out) and !inList(default_fine, .hyper_down));
 }

@@ -143,7 +143,7 @@ def rows(ds, cfg, split, off, n):
 
 
 # chat: UltraChat 200k (MIT), 100 rows from far into the split, in blocks of 50
-chat_blocks = [(30000, 90000)] if SCALE < 2 else [(30000, 90000, 120000, 150000, 3000, 6000)]
+chat_blocks = (30000, 90000) if SCALE < 2 else (30000, 90000, 120000, 150000, 3000, 6000)
 for off in chat_blocks:
     save(f"chat/ultrachat-{off}.json", json.dumps(rows("HuggingFaceH4/ultrachat_200k", "default", "train_sft", off, 50)),
          "MIT", "https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k", f"train_sft rows {off}-{off + 49}")

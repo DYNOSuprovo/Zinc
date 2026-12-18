@@ -437,7 +437,7 @@ pub fn parseFormat(s: []const u8) ?Format {
 pub fn plan(io: std.Io, arena: std.mem.Allocator, spec: []const u8, layers: usize, n_experts: usize, out: *std.Io.Writer) !engine.bpx.Plan {
     const text = std.Io.Dir.cwd().readFileAlloc(io, spec, arena, .limited(1 << 20)) catch spec;
     return engine.xalloc.parsePlan(arena, text, layers, n_experts) catch |e| {
-        try out.print("zn: '{s}' is neither a plan for {d} layers nor GU,DN (bp2|bp3|q4|q8)\n", .{ spec, layers });
+        try out.print("zn: '{s}' is neither a plan for {d} layers nor GU,DN (bp2|bp3|q4|q8|tcq3|q6|q8s)\n", .{ spec, layers });
         return e;
     };
 }

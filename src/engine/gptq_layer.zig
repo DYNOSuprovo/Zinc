@@ -1126,10 +1126,10 @@ fn ckptSeed(m: *const Model, ids: []const u32, o: Options, target: Target) u64 {
         .xfile => |l| {
             h.update("xfile");
             h.update(std.mem.asBytes(&@as(u8, l.gate_up.bits)));
-            h.update(std.mem.asBytes(&@as(u8, l.gate_up.levels)));
+            h.update(std.mem.asBytes(&@as(u16, l.gate_up.levels)));
             h.update(std.mem.asBytes(&@as(u16, l.gate_up.group)));
             h.update(std.mem.asBytes(&@as(u8, l.down.bits)));
-            h.update(std.mem.asBytes(&@as(u8, l.down.levels)));
+            h.update(std.mem.asBytes(&@as(u16, l.down.levels)));
             h.update(std.mem.asBytes(&@as(u16, l.down.group)));
         },
     }

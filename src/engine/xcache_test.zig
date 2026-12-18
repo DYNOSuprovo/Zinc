@@ -248,7 +248,7 @@ test "two fills into a layer's only slot in one token leave one expert mapped" {
     try testing.expectEqual(@as(?u32, 0), x.lookup(0, 1));
 }
 
-test "cached experts in every format (BP2, BP3, Q4 gate_up and down) are the CPU's bit for bit" {
+test "cached experts in every format (BP2, BP3, Q4, and on CUDA q6, q8s; gate_up and down) are the CPU's bit for bit" {
     try everyFormat(H, I);
     try everyFormat(640, 384); // terms a row not a power of two: 10 and 6
     try everyFormat(128, 128); // the wide tiny shape: lanes 2, P 16
@@ -273,19 +273,20 @@ fn everyFormat(comptime hh: usize, comptime ii: usize) !void {
     for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
     const dx = try gpu.allocF32(hh);
     defer gpu.freeDev(dx);
-    for ([_][2]K{ .{ .bp2, .bp3 }, .{ .bp3, .q4 }, .{ .q4, .bp2 }, .{ .bp2, .q4 }, .{ .q4, .q4 } }, 0..) |f, round| {
+    for ([_][2]K{ .{ .bp2, .bp3 }, .{ .bp3, .q4 }, .{ .q4, .bp2 }, .{ .bp2, .q4 }, .{ .q4, .q4 }, .{ .q6, .q6 }, .{ .q8s, .q8s }, .{ .q6, .q8s }, .{ .q8s, .q4 }, .{ .q4, .q6 } }, 0..) |f, round| {
         const gd = try a.alignedAlloc(u8, .@"64", 2 * ii / 8 * (hh / 128) * f[0].tileBytes() + 64);
         const gs = try a.alloc(u16, 2 * ii * (hh / 128));
-        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * ii, .cols = hh, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * ii, f[0].bits(), null, gd, gs);
+        _ = bpx.quantExpertKind(null, Mat{ .enc = .f32, .rows = 2 * ii, .cols = hh, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * ii, f[0], null, null, gd, gs);
         const dd = try a.alignedAlloc(u8, .@"64", hh / 8 * (ii / 128) * f[1].tileBytes() + 64);
         const ds = try a.alloc(u16, hh * (ii / 128));
-        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = hh, .cols = ii, .data = std.mem.sliceAsBytes(wd) }, 0, hh, f[1].bits(), null, dd, ds);
+        _ = bpx.quantExpertKind(null, Mat{ .enc = .f32, .rows = hh, .cols = ii, .data = std.mem.sliceAsBytes(wd) }, 0, hh, f[1], null, null, dd, ds);
         const gu = [_]X{.init(f[0], 2 * ii, hh, gd.ptr, gs.ptr)};
         const dn = [_]X{.init(f[1], hh, ii, dd.ptr, ds.ptr)};
         const bp: bpx.Layer = .{ .gu = &gu, .dn = &dn };
         try testing.expect(bpx.cacheable(bp));
         // slots sized for Q4 (any layer of a mixed file) and to the formats exactly
-        for ([_][2]u8{ .{ 4, 4 }, .{ f[0].bits(), f[1].bits() } }) |bits| {
+        for ([_][2]u8{ .{ 8, 8 }, .{ 4, 4 }, .{ f[0].bits(), f[1].bits() } }) |bits| {
+            if (f[0].bits() > bits[0] or f[1].bits() > bits[1]) continue; // a Q4-sized slot takes no q6/q8s
             const x = (try xcache.XCache.init(gpa, gpu, 1, 1, hh, ii, 8 << 20, 2, .{ .bits = bits })).?;
             defer x.deinit();
             try x.missed(0, 0, bp);

@@ -89,7 +89,7 @@ fn setupOnce(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         if (gpu.spec.model == null and !test_q4) {
             if (engine.gpu_prec.mix != null) {
                 std.debug.print("zn: ZINC_TRUNK_MIX ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{});
-            } else if (engine.gpu_prec.trunk_q6 or engine.Gpu.trunkQ4Asked()) std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
+            } else if (engine.Gpu.trunkQ4Asked() or engine.Gpu.trunkQ6Asked()) std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
             engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
             engine.gpu_prec.mix = null;
