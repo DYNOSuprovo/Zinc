@@ -23,7 +23,7 @@ Compare: unquantized KV would be 21.5 GB, FP8 would be 10.5 GB. We are at 5.7 GB
 
 ## The KV scheme
 
-*Not built as written; `src/kv/kv4.zig` is unit-tested but unused. The 4-bit KV that exists is NVFP4, opt-in, with no rotation, sinks or window (status above).*
+*Not built as written (a sketch, `src/kv/kv4.zig`, was never wired in and was removed 2026-12-18). The 4-bit KV that exists is NVFP4, opt-in, with no rotation, sinks or window (status above).*
 
 ### Keys: 4-bit, rotated, per-channel
 
