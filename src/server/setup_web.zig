@@ -409,7 +409,9 @@ test "status without setup mode, start refused" {
     defer a.free(t);
     try std.testing.expect(std.mem.indexOf(u8, t, "\"set_up\":true") != null);
     try std.testing.expectEqualStrings("409 Conflict", start("{}", false).status);
-    try std.testing.expectEqualStrings("409 Conflict", finish("{}", true).status);
+    // finish has no restart on Windows (501 before any other check)
+    const refused = if (@import("builtin").os.tag == .windows) "501 Not Implemented" else "409 Conflict";
+    try std.testing.expectEqualStrings(refused, finish("{}", true).status);
     // setup mode in an empty data directory: nothing to finish, a start fails fast
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -418,7 +420,7 @@ test "status without setup mode, start refused" {
     const dir = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}", .{tmp.sub_path});
     try configure(arena.allocator(), std.testing.io, dir, 1);
     defer config = null;
-    try std.testing.expectEqualStrings("409 Conflict", finish("{}", false).status);
+    try std.testing.expectEqualStrings(refused, finish("{}", false).status);
     try std.testing.expectEqualStrings("202 Accepted", start("{\"download\":false,\"experts\":false}", false).status);
     var i: usize = 0;
     while (i < 200) : (i += 1) {
