@@ -69,6 +69,16 @@ pub fn peerProgressing(s: *Scheduler, t: *const Ticket) bool {
     return false;
 }
 
+/// Whether a request admitted before t is paused for room: t then takes no new window
+/// (Scheduler.recheck, resumeOne), so the older goes first whichever checks first in a step.
+pub fn olderPaused(s: *Scheduler, t: *const Ticket) bool {
+    for (s.active.items) |x| {
+        if (x == t) return false;
+        if (!x.spec and !x.slot_released and !x.cancel.load(.acquire) and x.mem_paused) return true;
+    }
+    return false;
+}
+
 /// Whether an older request (admitted before t) still holds its slot: t may pause for it
 /// even while it is itself paused, so the oldest is never cut beside a paused younger one.
 pub fn older(s: *Scheduler, t: *const Ticket) bool {

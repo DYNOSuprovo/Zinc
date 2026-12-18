@@ -872,6 +872,15 @@ pub const Scheduler = struct {
     /// ending. It resumes in resumePaused; the cut in setWindow's `.held` is only the
     /// fallback when nothing else can progress (lane e-pause-2).
     fn recheck(s: *Scheduler, t: *Ticket) void {
+        // an older request paused for room goes first: t takes no new window meanwhile, and
+        // its forward window drops (charge skips paused), so the older looks again now.
+        // Else the recheck order inside a step decided it: the older paused, the younger ran
+        // ahead, and the last resort cut the younger (e-pause-2 at 17 of 24).
+        if (kv_share.olderPaused(s, t)) {
+            s.pauseFor(t);
+            s.ended +%= 1;
+            return;
+        }
         s.makeRoomFor(t);
         const n = kv_share.next(s, t, s.windowEnd(t));
         if (n == .reach and rShrinks(s, t, n)) return s.pauseFor(t);
@@ -966,6 +975,7 @@ pub const Scheduler = struct {
             s.finish(t);
             return true;
         }
+        if (kv_share.olderPaused(s, t)) return false; // the older resumes first (recheck)
         if (t.mem_epoch == s.ended and at -| t.mem_tried < std.time.ns_per_s) return false;
         t.mem_epoch = s.ended;
         t.mem_tried = at;
