@@ -50,13 +50,13 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     var gpu_live = true; // the auto fallback below frees it itself: an error after that must not again
     errdefer if (gpu_live) gpu.deinit();
     engine.startup.mark("cuda");
-    // the 4-bit trunk (default on CUDA) / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
+    // the 6-bit trunk (default on CUDA) / ZINC_TRUNK_Q4=1 (4-bit) / ZINC_TRUNK_Q6=1: packed trunk matrices, before the plan sizes them
     engine.gpu_prec.trunk_q4 = engine.Gpu.trunkQ4Usable();
     engine.gpu_prec.trunk_q6 = !engine.gpu_prec.trunk_q4 and engine.Gpu.trunkQ6Usable();
     if (engine.gpu_prec.trunk_q4 or engine.gpu_prec.trunk_q6) {
         gpu.spec.model = engine.descr.match(&model.cfg);
         if (gpu.spec.model == null) {
-            if (engine.gpu_prec.trunk_q6 or engine.Gpu.trunkQ4Asked()) std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
+            if (engine.Gpu.trunkQ4Asked() or engine.Gpu.trunkQ6Asked()) std.debug.print("zn: ZINC_TRUNK_{s}=1 ignored: this checkpoint has no specialized kernels (descr.zig)\n", .{if (engine.gpu_prec.trunk_q4) "Q4" else "Q6"});
             engine.gpu_prec.trunk_q4 = false;
             engine.gpu_prec.trunk_q6 = false;
         }

@@ -12,10 +12,12 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_EARLY_200` | `1`: a slow buffered (non-stream) reply sends its 200 headers early (after 15 s) plus whitespace keep-alives, so a proxy's idle timeout does not abort it. Trade-off: a failure after that point arrives as a 200 with an error body, which SDKs like openai-python return as an empty reply instead of raising/retrying. Default off (unset/`0`): real status codes. Once admitted only; a request queued for memory keeps its 503/529 + Retry-After either way. |
 | `ZINC_NO_MLOCK` | Do not try to lock the experts in RAM. |
 | `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8. `q8` keeps hyper+GDN bf16 when they fit. |
-| `ZINC_GPU_EXACT` | With int8 weights, classes kept bf16 (default `none`). Classes: `lm_head mixer hyper_down hyper_up hyper_inj gdn_ab gdn_qkv gdn_z gdn_out attn shared ple`, groups `hyper gdn gdn_rest`. |
+| `ZINC_GPU_EXACT` | With int8 weights, classes kept bf16 (default `hyper,gdn_ab,mixer`: the hyper-connections, the GDN a/b gates and the HC mixer, for long-context recall; `none` turns it off; the tiered plan adds `gdn` and keeps `mixer`). These classes go up raw, so the 6-bit/4-bit trunk packing does not apply to them. Classes: `lm_head mixer hyper_down hyper_up hyper_inj gdn_ab gdn_qkv gdn_z gdn_out attn shared ple`, groups `hyper gdn gdn_rest`. |
 | `ZINC_GPU_FINE` | Classes as int8 with a scale per `ZINC_GPU_FINE_GROUP` (16, 32 default, 64) and float activations (default `none`). |
 | `ZINC_GPU_SIZES` | Print each class's VRAM bytes as int8, fine int8 and bf16. |
 | `ZINC_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
+| `ZINC_TRUNK_Q6` | Packed 6-bit trunk (q6g64: 6-bit codes, f16 scale per 64). On by default on CUDA (KL vs BF16 about +0.007); `0` turns it off (the trunk goes up as int8, or as the `ZINC_GPU_WEIGHTS` tier says). Opt-in elsewhere with `1`. If KL is an issue, see whether this default can change (8-bit is about +0.000, 4-bit about +0.083). |
+| `ZINC_TRUNK_Q4` | `1`: 4-bit trunk (q4g64) instead of the 6-bit default (KL about +0.083). Hyper-connections, GDN gates and `mixer.up` stay int8 unless `ZINC_TRUNK_Q4_HYP=1` packs them as q6. |
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
@@ -53,7 +55,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_GPU_ATTN` | `0`: decode attention on the CPU. Default: on the GPU. |
 | `ZINC_ATTN_ROWS` | `1`: a speculative round's rows go through attention in one set of launches a layer (`layerRows`), each row's result bit-identical to `layerAt`. Default off: the round takes `layerRange`. CUDA only, NVFP4/BF16 KV; int8 KV and two-level selection fall back to the per-row loop. |
 | `ZINC_NO_FUSE` | A/B switch: no fused decode kernels. |
-| `ZINC_MLP_FORK` | On by default (`0` turns it off): in plain single-token decode on resident layers, run the MoE block's independent chains (shared expert, experts' input) on two side streams while the base stream routes, joined before the routed experts read their outputs. Same kernels, inputs and outputs: bit-identical. CUDA only. RTX 4070 Ti SUPER, 4-bit trunk: decode 175.9 -> 183.0 tok/s (+4.0%). |
+| `ZINC_MLP_FORK` | On by default (`0` turns it off): in plain single-token decode on resident layers, run the MoE block's independent chains (shared expert, experts' input) on two side streams while the base stream routes, joined before the routed experts read their outputs. Same kernels, inputs and outputs: bit-identical. CUDA only. RTX 4070 Ti SUPER, 4-bit trunk (`ZINC_TRUNK_Q4=1`): decode 175.9 -> 183.0 tok/s (+4.0%). |
 | `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
 | `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
 | `ZINC_DRAFT_VOCAB` | MTP draft vocabulary size (default 32768; `0`: the whole vocabulary). |

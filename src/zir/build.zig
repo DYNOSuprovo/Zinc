@@ -49,14 +49,15 @@ pub const notice = "Derived from the upstream model named above, licensed under 
     "Modified: quantized by zinc (see 'modified'). Not endorsed by the original publisher.";
 
 const lm = "model.language_model.";
-// matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw
+// matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw. The
+// hyper-connections and the mixer (input_mix_weight_*, block_inject_weight) and the GDN a/b gates
+// (in_proj_a/b) are not here: gpu_prec.default_exact runs them bf16, which a q8r64 entry cannot.
 const q8_suffixes = [_][]const u8{
-    ".input_mix_weight_down.weight",   ".input_mix_weight_up.weight",   ".block_inject_weight.weight",
-    ".in_proj_qkv.weight",             ".in_proj_z.weight",             ".in_proj_a.weight",
-    ".in_proj_b.weight",               ".out_proj.weight",              ".q_proj.weight",
-    ".k_proj.weight",                  ".v_proj.weight",                ".o_proj.weight",
-    ".index_qk_proj.weight",           ".key_proj.weight",              ".value_proj.weight",
-    ".shared_expert.gate_proj.weight", ".shared_expert.up_proj.weight", ".shared_expert.down_proj.weight",
+    ".in_proj_qkv.weight",             ".in_proj_z.weight",               ".out_proj.weight",
+    ".q_proj.weight",                  ".k_proj.weight",                  ".v_proj.weight",
+    ".o_proj.weight",                  ".index_qk_proj.weight",           ".key_proj.weight",
+    ".value_proj.weight",              ".shared_expert.gate_proj.weight", ".shared_expert.up_proj.weight",
+    ".shared_expert.down_proj.weight",
 };
 // offload.zig's exact(): the router and the shared-expert gate scalar
 const exact_suffixes = [_][]const u8{ ".mlp.gate.weight", ".shared_expert_gate.weight" };
