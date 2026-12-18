@@ -1522,17 +1522,22 @@ test "telemetry: off leaves a marker that wins over a config saying on; on remov
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expect(!offMarker(io, home));
+    const dn = config.dataDirName(io, home); // "zinc" on Windows (home is %LOCALAPPDATA%)
+    var cb: [64]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cb, "{s}/config.json", .{dn});
+    var tb: [64]u8 = undefined;
+    const tdir = try std.fmt.bufPrint(&tb, "{s}/telemetry", .{dn});
     // a newer-version config cannot be saved: off still succeeds, through the marker
     try testing.expectEqual(@as(u8, 0), try run(io, testing.allocator, home, &.{"off"}, &out.writer));
     try testing.expect(offMarker(io, home) and state(io, home).hard_off);
     // the config says on (fixed by hand, or its version understood after an upgrade): still off
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 2, \"telemetry\": \"on\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = cfg, .data = "{\"version\": 2, \"telemetry\": \"on\"}" });
     try testing.expect(state(io, home).on and state(io, home).hard_off);
     try clearMarker(io, home);
     try testing.expect(!offMarker(io, home));
     // both stores impossible (config unreadable, data dir not writable for the marker): non-zero, says so
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{,}" });
-    try tmp.dir.deleteTree(io, ".zinc/telemetry");
+    try tmp.dir.writeFile(io, .{ .sub_path = cfg, .data = "{,}" });
+    try tmp.dir.deleteTree(io, tdir);
     if (builtin.os.tag != .windows) {
         try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/telemetry.off", .data = "" });
         try tmp.dir.deleteFile(io, ".zinc/telemetry.off");

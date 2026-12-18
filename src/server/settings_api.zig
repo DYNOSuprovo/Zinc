@@ -606,12 +606,14 @@ test "admin: a config zn cannot read makes the PUT a 409 naming the file; an exi
     defer arena.deinit();
     const a = arena.allocator();
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    try tmp.dir.createDirPath(io, ".zinc");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 99, \"api_key\": \"k\"}" });
+    const dn = @import("../config.zig").dataDirName(io, home); // "zinc" on Windows (home is %LOCALAPPDATA%)
+    const cfg = try std.fmt.allocPrint(a, "{s}/config.json", .{dn});
+    try tmp.dir.createDirPath(io, dn);
+    try tmp.dir.writeFile(io, .{ .sub_path = cfg, .data = "{\"version\": 99, \"api_key\": \"k\"}" });
     const r = (try handle(a, io, home, "PUT", "/zinc/admin", "{\"ram\":5}", null, .{ .peer = .loopback, .keyed = true })).?;
     try std.testing.expectEqualStrings("409 Conflict", r.status);
     try std.testing.expect(std.mem.indexOf(u8, r.body, "config.json") != null and std.mem.indexOf(u8, r.body, "newer zn") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFileAlloc(io, ".zinc/config.json", a, .unlimited), "\"api_key\": \"k\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFileAlloc(io, cfg, a, .unlimited), "\"api_key\": \"k\"") != null);
     if (win) return;
     const d = try std.fmt.allocPrint(a, "{s}/.zinc", .{home});
     _ = std.c.chmod(try a.dupeSentinel(u8, d, 0), 0o755);

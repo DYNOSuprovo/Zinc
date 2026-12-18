@@ -467,13 +467,16 @@ test "configProblem names the path and is null for a good or missing config" {
     const home = hb[0..try tmp.dir.realPath(io, &hb)];
     var mb: [1024]u8 = undefined;
     try std.testing.expect(configProblem(io, home, &mb) == null);
-    try tmp.dir.createDirPath(io, ".zinc");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 2}" });
+    const dir = config.dataDirName(io, home); // "zinc" on Windows (home is %LOCALAPPDATA%)
+    var fb: [64]u8 = undefined;
+    const file = try std.fmt.bufPrint(&fb, "{s}/config.json", .{dir});
+    try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "{\"version\": 2}" });
     try std.testing.expect(configProblem(io, home, &mb) == null);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{\"version\": 99}" });
-    const m = configProblem(io, home, &mb).?;
-    try std.testing.expect(std.mem.indexOf(u8, m, ".zinc/config.json") != null and std.mem.indexOf(u8, m, "newer zn") != null);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zinc/config.json", .data = "{,}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "{\"version\": 99}" });
+    const m = configProblem(io, home, &mb) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, m, file) != null and std.mem.indexOf(u8, m, "newer zn") != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "{,}" });
     try std.testing.expect(configProblem(io, home, &mb) != null);
 }
 
