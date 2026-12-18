@@ -2852,7 +2852,10 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: libc.fd_t) v
         }
         if (ready == 0) {
             if (deadline - nowMs() > 0) continue;
-            sendHttp(cfd, "408 Request Timeout", "application/json", "{\"error\":{\"message\":\"request not received in time\"}}");
+            // how much came, so a stalled client (or socket layer) can be told from a slow one
+            var mb: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "{{\"error\":{{\"message\":\"request not received in time: {d} bytes of {d} in {d} ms\"}}}}", .{ req_buf.items.len, expected_total, cfg.read_timeout_ms }) catch "{\"error\":{\"message\":\"request not received in time\"}}";
+            sendHttp(cfd, "408 Request Timeout", "application/json", msg);
             return;
         }
         const n = libc.read(cfd, &tmp, tmp.len);
