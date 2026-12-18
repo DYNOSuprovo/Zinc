@@ -542,6 +542,37 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
         try testing.expectEqual(lm == 0, xpf.XPf.carves > c0);
     }
     try testing.expectEqualSlices(f32, lend_outs[0], lend_outs[1]);
+    // the prompt in one chunk (no lend planned), once with the ring from the driver and once
+    // with a planner that refuses the ring's size and grants less (attention took the VRAM):
+    // refused, the lm_head lent after all, the ring asks again and fits there. The same floats
+    const Short = struct {
+        var ring: u64 = 0; // the first ask: the ring and its buffers
+        fn grant(min: u64, ask: u64) u64 {
+            if (ring == 0) ring = min;
+            return if (min >= ring) 0 else ask;
+        }
+    };
+    defer xpf.planner = null;
+    pd.pin = 16;
+    pd.lend_min = 0;
+    var one: [2][]f32 = undefined;
+    for (&one, 0..) |*out, i| {
+        Short.ring = 0;
+        xpf.planner = if (i == 0) null else Short.grant;
+        if (dev.xpf) |x| x.deinit();
+        dev.xpf = null;
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = 16;
+        const f0 = pd.lends_after_refusal;
+        const c0 = xpf.XPf.carves;
+        out.* = try a.dupe(f32, (try model.prefill(&g, &toks, true, null)).?);
+        try testing.expectEqual(f0 + i, pd.lends_after_refusal);
+        try testing.expectEqual(i == 1, xpf.XPf.carves > c0);
+    }
+    try testing.expectEqualSlices(f32, one[0], one[1]);
     try testing.expect(!gpu.failed);
 }
 

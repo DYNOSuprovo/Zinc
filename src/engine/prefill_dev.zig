@@ -478,7 +478,18 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
     const psel = stage orelse try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
     const tab = try arena.allocator().alloc(f32, @min(tokens.len, per) * c.rotary_dim); // qprep's rope
-    const xp = if (plan.stream) streamer(m, st, d, @min(tokens.len, per)) else null;
+    var xp = if (plan.stream) streamer(m, st, d, @min(tokens.len, per)) else null;
+    // the ring refused for VRAM once attention took its share (sized by an estimate): the
+    // lm_head lends its VRAM and the ring asks again, rather than the prompt's experts on the
+    // CPU (12-18: 85 MB short at 16K tokens in zn serve, ~550 tok/s against ~3,600)
+    if (xp == null and plan.stream and lent == null and xpf.XPf.short and lendAfterRefusal(tokens.len)) {
+        if (gpu.lend(m.lm_head) catch null) |l| {
+            lent = l; // (restored below before the logits, the ring released first)
+            xpf.lent = .{ .dev = l.dev, .bytes = l.host.len };
+            xp = streamer(m, st, d, @min(tokens.len, per));
+            lends_after_refusal += 1;
+        }
+    }
     defer if (xp) |x| x.release(); // its VRAM back to decode
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
@@ -896,6 +907,15 @@ fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize,
 pub var pin: ?usize = null;
 /// Prompts shorter than this keep the lm_head where it is (tests lower it).
 pub var lend_min: usize = 1024;
+/// Prompts whose ring was refused and then fit in the lent lm_head (tests read it).
+pub var lends_after_refusal: usize = 0;
+
+/// After a refused ring: lend the lm_head and ask again, from lend_min tokens, unless
+/// ZINC_PF_LEND=0.
+fn lendAfterRefusal(n_tok: usize) bool {
+    if (std.c.getenv("ZINC_PF_LEND")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return false;
+    return n_tok >= lend_min;
+}
 /// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
 var split_off = false;
 /// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
