@@ -189,18 +189,15 @@ test "stats: generating under the scheduler while a ticket is admitted" {
         if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
         std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
-    s.hold.store(false, .release); // ticks now: admit and work, until the reply ends
-    while (@atomicLoad(u64, &s.steps, .acquire) == 0) {
+    // stepped by hand up to the first token, the loop still held: a poll's sleep can outlast
+    // the whole reply (Windows: up to 16 ms). /zinc/stats takes neither lock
+    while (s.steps == 0) {
         if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
-        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+        s.pause();
+        _ = s.tick();
+        s.unpause();
     }
-    // pin it mid-reply: a 40-token reply on the tiny model can end before a free-running
-    // read. hold stops new ticks; pause waits out the one in progress (/zinc/stats takes
-    // neither lock)
-    s.hold.store(true, .release);
-    s.pause();
     const during = statsGenerating(cfg);
-    s.unpause();
     s.hold.store(false, .release);
     try testing.expect(try during);
     th.join(); // the request runs to its end on the scheduler thread
