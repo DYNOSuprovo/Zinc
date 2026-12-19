@@ -11,7 +11,7 @@ labelled as such.
 LookAtMyQuant ships a 52 MB 4-bit Eagle-3-style drafter (no licence, so it cannot
 be used) reported at 1.87 tokens per verify step (acceptance 60/38/22 % at steps
 1/2/3) with no MoE experts to run. Our MTP head (`src/engine/mtp.zig`) is a full
-extra decoder layer with routed experts — about 1.6 GB in BF16, read into RAM a
+extra decoder layer with routed experts — about 1.6 GiB (1.72 GB) in BF16, read into RAM a
 few experts a draft. A ~50 M-parameter *dense* drafter that reads the target's
 final hidden states would make drafting nearly free on an 8 GB card: the draft
 weights are tens of MB, read once a proposal from RAM (or kept resident in VRAM),
@@ -87,7 +87,7 @@ ZDD1 file: magic, JSON header `{w,h,hc,vocab,eps,n}`, then per record
 `u32 position, u32 token_t, u32 target_t1, f32 hidden[w]`. At `w = 8192` one
 record is ~32 KB; 2M records ≈ 64 GB — so dump *subsampled* runs or strip
 positions (the trainer reads whole records; a coordinator-side stride is a
-one-line filter, and §6 budgets disk for ~1M records ≈ 32 GB, or ~4 GB at
+one-line filter, and §6 budgets disk for ~1M records ≈ 32 GB, or ~16 GB at
 fp16 — not yet supported, see §7).
 
 **Objective.** Cross-entropy at every chain step k = 0..K−1 (K = 4 training
@@ -132,10 +132,10 @@ Target: `h = 2048, hc = 4 (w = 8192), vocab = 248320`. Drafter `d = 512, L = 2`:
 | **total (target mode)** | | **~7.3M** | **~4 MB** |
 
 That is well under the ~50 MB budget — the budget buys width/depth headroom:
-`d = 1024, L = 3` is ~26M params ≈ 14 MB; `d = 1536, L = 3` ≈ 50M ≈ 27 MB;
+`d = 1024, L = 3` is ~19M params ≈ 10 MB; `d = 1536, L = 3` ≈ 33M ≈ 18 MB;
 `mode=own` adds a 32K×d head (16M params at d=512 ≈ 8 MB; at d=1024 ≈ 17 MB).
 The brief's reference point (52 MB, 60/38/22 %) suggests the upper end of this
-range; §6 trains `d = 1024, L = 2, mode=target` first (~14 MB) and reserves
+range; §6 trains `d = 1024, L = 2, mode=target` first (~9 MB) and reserves
 headroom to widen. Packed bytes = params/2 + one f16 scale per 64 weights
 (params/64 × 2 B) + norms/subset.
 
