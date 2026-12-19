@@ -112,11 +112,12 @@ test "q6q: a mixed trunk gives each class its bits in the plan and the upload" {
     var f: dt.Wide = undefined;
     try f.init();
     defer f.deinit();
-    const saved = .{ prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any };
+    const saved = .{ prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any, prec.auto_exact };
     defer {
-        prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any = saved;
+        prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any, prec.auto_exact = saved;
     }
     prec.q6_test_any = true; // (the model has no descriptor; hidden 128 has whole 64-groups)
+    prec.auto_exact = "none"; // every class is packed here (the default keeps gdn_ab and the mixer bf16)
     prec.mix = try prec.parseMix("attn=8,shared=8,gdn=6,lm_head=6,ple=4,mixer=4");
     prec.trunk_q4 = true;
     prec.trunk_q6 = true;

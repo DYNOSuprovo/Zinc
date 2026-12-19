@@ -49,9 +49,10 @@ pub const notice = "Derived from the upstream model named above, licensed under 
     "Modified: quantized by zinc (see 'modified'). Not endorsed by the original publisher.";
 
 const lm = "model.language_model.";
-// matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw. The
-// hyper-connections and the mixer (input_mix_weight_*, block_inject_weight) and the GDN a/b gates
-// (in_proj_a/b) are not here: gpu_prec.default_exact runs them bf16, which a q8r64 entry cannot.
+// matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw. Not here: the
+// mixer and the GDN a/b gates (in_proj_a/b), which gpu_prec.default_exact runs bf16 (a q8r64 entry
+// cannot), and the hyper-connections (input_mix_weight_*, block_inject_weight), which are made int8
+// at upload by default and stay raw so that ZINC_GPU_EXACT=hyper can still run them bf16.
 const q8_suffixes = [_][]const u8{
     ".in_proj_qkv.weight",             ".in_proj_z.weight",               ".out_proj.weight",
     ".q_proj.weight",                  ".k_proj.weight",                  ".v_proj.weight",
