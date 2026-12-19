@@ -9,7 +9,7 @@ Six levels is 2.585 bits *only as an information-theoretic limit*. To store it y
 | Levels | Symbols/byte | Packing waste | Real bpw | Lookup table size | Kernel |
 |---|---|---|---|---|---|
 | 4 | 4 (2 bits) | none | **2.000** | 16 entries | `pshufb`, 1 shuffle |
-| 5 | 3 (5³=125 ≤ 256) | 49% of codes unused | 2.667 | 125 entries | 1 shuffle if split sign/magnitude |
+| 5 | 3 (5³=125 ≤ 256) | 51% of codes unused | 2.667 | 125 entries | 1 shuffle if split sign/magnitude |
 | **6** | **3 (6³=216 ≤ 256)** | 16% unused | **2.667** | 216 entries | **2 shuffles** |
 | 8 | 8 per 3 bytes (3 bitplanes) | none | **3.000** | none (bitplane) | 3 bitplanes / 3 `vpdpbusd` |
 | 16 | 2 (4 bits) | none | **4.000** | 256 entries | nibble, 1 shuffle |
@@ -36,7 +36,7 @@ w = s · (c − (L−1)/2)          s = per-group scale
 So the inner product with an activation vector `a` is:
 
 ```
-a·w = s · [ (a·p0) + 2(a·p1) + 4(a·p2) ]  +  s·m·Σa
+a·w = s · [ (a·p0) + 2(a·p1) + 4(a·p2) ]  −  s·m·Σa
 ```
 
 where `p0,p1,p2` are the bit planes (0/1 bytes) and `m` is the zero-point offset.
@@ -96,7 +96,7 @@ checksums (xxh3 per tensor, blake3 over the file)
 
 One layout is stored per tensor — **never** duplicate copies of the same expert weights (`10` C25):
 
-- **bitplane** — for 2-bit and 3-bit experts (`gate_proj`, `up_proj`). Three packed 1-bit planes per 128 weights = **48 bytes** = exact 3.000 bpw. That is identical in size over DRAM and PCIe to interleaved 3-bit bundled codes, so GPU prefill and GPU expert-cache uploads read the exact same bytes and unpack bits directly in registers (`(p0 >> lane) & 1 | ...`) with zero extra RAM or disk cost.
+- **bitplane** — for 3-bit experts (`gate_proj`, `up_proj`; BP2 uses two planes, 32 bytes, 2.000 bpw). Three packed 1-bit planes per 128 weights = **48 bytes** = exact 3.000 bpw. That is identical in size over DRAM and PCIe to interleaved 3-bit bundled codes, so GPU prefill and GPU expert-cache uploads read the exact same bytes and unpack bits directly in registers (`(p0 >> lane) & 1 | ...`) with zero extra RAM or disk cost.
 - **nibble** — for 4-bit `down_proj` and MTP.
 - **bundled** — for 6-bit GPU-resident tensors (trunk, embeddings, `lm_head`).
 
