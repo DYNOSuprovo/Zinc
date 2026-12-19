@@ -390,6 +390,65 @@ test "kv share: a subagent-sized request beside a long main turn finishes whole 
     try testing.expectEqual(@as(u64, 0), s.mem_cuts);
 }
 
+/// Two requests ticked by hand, the second submitted once the first has `lead` tokens out:
+/// every interleaving of their checks without riding on thread timing. Both replies whole.
+fn staggered(share_tokens: usize, first: Client, second: Client, lead: usize) !void {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const env = Env.set(&rig.model, share_tokens);
+    defer env.restore();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release);
+    s.pause(); // a tick under way ends first
+    s.unpause();
+    var cs = [_]Client{ first, second };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    var ts: [2]std.Thread = undefined;
+    ts[0] = try std.Thread.spawn(.{}, Client.run, .{ &cs[0], s, &rig.model });
+    while (s.waiting() < 1) std.Thread.yield() catch {};
+    for (0..10_000) |_| {
+        _ = s.tick();
+        if (s.active.items.len > 0 and s.active.items[0].produced >= lead) break;
+    }
+    ts[1] = try std.Thread.spawn(.{}, Client.run, .{ &cs[1], s, &rig.model });
+    while (s.waiting() < 1) std.Thread.yield() catch {};
+    for (0..10_000) |_| {
+        _ = s.tick();
+        if (s.active.items.len == 0 and s.waiting() == 0) break;
+    }
+    s.hold.store(false, .release);
+    for (ts) |t| t.join();
+    errdefer std.debug.print("lead {d}: {d} and {d} tokens, pauses {d} overruns {d} cuts {d}\n", .{ lead, cs[0].got.items.len, cs[1].got.items.len, s.mem_pauses, s.mem_overruns, s.mem_cuts });
+    try expectAlone(&rig, &cs);
+    try testing.expectEqual(@as(u64, 0), s.mem_cuts);
+}
+
+test "kv share: a subagent that fits beside a paused main turn finishes whole, whenever it arrives" {
+    var pm: [50]u32 = undefined;
+    var ps: [20]u32 = undefined;
+    var bad: usize = 0;
+    for (0..7) |i| staggered(100, greedy(ids(&pm, 4), 40), greedy(ids(&ps, 5), 8), i * 4) catch {
+        bad += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "kv share: two replies that fit one after the other both finish whole, whenever the second arrives" {
+    var pa: [20]u32 = undefined;
+    var pb: [20]u32 = undefined;
+    var bad: usize = 0;
+    for (0..7) |i| staggered(68, greedy(ids(&pa, 31), 24), greedy(ids(&pb, 32), 24), i * 3) catch {
+        bad += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
 // Review r-pause-12: the .reach-shrink defer in resumeOne ran before the
 // e-pause-2 overrun grant, so when free RAM (not the share) made reach shrink
 // while every reply was paused, the oldest deferred forever. The e-pause-2
