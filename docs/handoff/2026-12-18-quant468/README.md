@@ -59,7 +59,7 @@ Goal: a good quant first (mean assistant-only KL vs BF16 < 0.05, aim ≤ 0.03), 
 
 ## 3. Reproduce without re-quantizing
 
-Files (Ava can share them; NOT in git): `uni_q4-q6.q4zb` (18 GiB, gate_up q4/down q6), `uni_q6-q4.q4zb` (21 GiB, gate_up q6/down q4), `exp_q8s-q8s_rtn.q4zb` (31 GiB, q8s plain rounding). With these three, any per-layer or per-expert plan over q4/q6/q8s is exact by mixing (GPTQ solves gate_up and down independently; `--gptaq` was off).
+Files (NOT in git, NOT uploaded: rebuild them, ~20 min each for the two GPTQ files on a 7800X3D, see `scripts/uni.sh`): `uni_q4-q6.q4zb` (18 GiB, gate_up q4/down q6), `uni_q6-q4.q4zb` (21 GiB, gate_up q6/down q4), `exp_q8s-q8s_rtn.q4zb` (31 GiB, q8s plain rounding). With these three, any per-layer or per-expert plan over q4/q6/q8s is exact by mixing (GPTQ solves gate_up and down independently; `--gptaq` was off).
 
 ```
 zig build --release=fast -p zig-out-rel        # plain `zig build` is Debug, ~10x slower
@@ -74,7 +74,7 @@ python3 $H/scripts/masked.py out.log      # last line: assistant-only mean
 About 2.5 min per plan on a 4070 Ti SUPER with nothing else running.
 New plans: `zn alloc --errors $H/plans/quant468-errors.json --base-kl 0.117 --budget-gib B --gate-up q4,q6,q8s --down q4,q6,q8s --any-order [--per-expert] --out PLAN.json` (under a second).
 
-To rebuild the uniform files instead (~20 min each, `scripts/uni.sh`): `zn quant --threads 16 --gptq --bitplane --rotate --model BASE --tokens 16384 --text $H/calib-mix/*.txt (each as --text) --alloc q4,q6 --out uni_q4-q6.q4zb`, same with `q6,q4`. The walk must run with the 8-bit trunk env above.
+To rebuild the uniform files (~20 min each on a 7800X3D; untimed on other CPUs, `scripts/uni.sh`): `zn quant --threads 16 --gptq --bitplane --rotate --model BASE --tokens 16384 --text $H/calib-mix/*.txt (each as --text) --alloc q4,q6 --out uni_q4-q6.q4zb`, same with `q6,q4`. The walk must run with the 8-bit trunk env above. The 8-bit file: the same command with `--alloc q8s,q8s --out exp_q8s-q8s.q4zb` (GPTQ instead of our plain rounding; at 8 bits the two differ by ~4e-5 relative error, so KL results should match within noise, unverified).
 
 Folder contents: `kl-ref/` (top-64 reference of the BF16 model over `kl-texts/`; tools at 3,072 tokens, the rest 512), `kl-texts/` (from `zn eval fetch`), `calib-mix/` (public calibration mix, licences in `MANIFEST.md`/`manifest.tsv`), `plans/`, `scripts/` (absolute paths are Ava's; edit the variables at the top), `results/` (masked summaries and speed logs), `DECISIONS.md` (D11-D16).
 
