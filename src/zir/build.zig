@@ -51,7 +51,8 @@ pub const notice = "Derived from the upstream model named above, licensed under 
 const lm = "model.language_model.";
 // matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw. The
 // hyper-connections and the mixer (input_mix_weight_*, block_inject_weight) and the GDN a/b gates
-// (in_proj_a/b) are not here: gpu_prec.default_exact runs them bf16, which a q8r64 entry cannot.
+// (in_proj_a/b) are not here: packages store the hyper matrices raw (the GPU quantises them to int8 at
+// upload); only the mixer and gdn_ab stay raw on the GPU (gpu_prec.default_exact = gdn_ab,mixer).
 const q8_suffixes = [_][]const u8{
     ".in_proj_qkv.weight",             ".in_proj_z.weight",               ".out_proj.weight",
     ".q_proj.weight",                  ".k_proj.weight",                  ".v_proj.weight",

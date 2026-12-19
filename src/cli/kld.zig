@@ -84,10 +84,10 @@ pub fn setEnvPair(spec: ?[]const u8) void {
 }
 
 test "setEnvPair sets NAME (not NAME=value) and removes it" {
-    setEnvPair("ZINC_KLD_PAIR_TEST=nvfp4");
-    try std.testing.expectEqualStrings("nvfp4", std.mem.span(std.c.getenv("ZINC_KLD_PAIR_TEST").?));
-    setEnvPair("ZINC_KLD_PAIR_TEST=<unset>");
-    try std.testing.expect(std.c.getenv("ZINC_KLD_PAIR_TEST") == null);
+    setEnvPair("ZN_TEST_SETENVPAIR=nvfp4");
+    try std.testing.expectEqualStrings("nvfp4", std.mem.span(std.c.getenv("ZN_TEST_SETENVPAIR").?));
+    setEnvPair("ZN_TEST_SETENVPAIR=<unset>");
+    try std.testing.expect(std.c.getenv("ZN_TEST_SETENVPAIR") == null);
 }
 
 fn kvFromEnv() @import("../engine/state.zig").KvCodec {

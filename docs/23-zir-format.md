@@ -69,7 +69,7 @@ read it, because its chat format is built in (`src/tok/chat.zig`). `verify` igno
 | codec | bytes | used for |
 |---|---|---|
 | `raw` | the source dtype (`bf16 f16 f32 f64 i64 i32 u8`), row-major | embeddings, norms, conv, PLE tables (default), routers, vision, MTP |
-| `q8r64` | per row: `cols` int8, then `cols/64` f16 scales, zero-padded to 16 bytes: `Gpu.q8RowBytes`, `gpu.quantRowQ8`, byte for byte | trunk matrices and lm_head (what `offload.zig` sends to VRAM as int8), except the hyper-connection and mixer matrices (`input_mix_weight_*`, `block_inject_weight`) and the GDN `in_proj_a/b` gates, which stay `raw` so the GPU can run them bf16 (`gpu_prec.default_exact`); PLE with `--ple-q8` |
+| `q8r64` | per row: `cols` int8, then `cols/64` f16 scales, zero-padded to 16 bytes: `Gpu.q8RowBytes`, `gpu.quantRowQ8`, byte for byte | trunk matrices and lm_head (what `offload.zig` sends to VRAM as int8), except the hyper-connection and mixer matrices (`input_mix_weight_*`, `block_inject_weight`) and the GDN `in_proj_a/b` gates, which stay `raw` in the package. The hyper matrices are quantised to int8 at upload; only the mixer and `in_proj_a/b` stay raw on the GPU (`gpu_prec.default_exact` = `gdn_ab,mixer`); PLE with `--ple-q8` |
 | `q8g128` | per row: `cols` int8, then one f16 scale per 128 (last group may be short), unpadded: `rowq.zig` | PLE with `--ple-codec q8g128` |
 | `q4g32` | per row: `ceil(cols/2)` bytes of nibbles (value i in byte i/2, even i low), then one f16 scale per 32; value = (nibble - 8) * scale: `rowq.zig` | PLE with `--ple-codec q4g32` |
 | `q8g32` | as `q8g128` in groups of 32 (0.47% row error): `rowq.zig` | PLE, the build default, with hot rows |
