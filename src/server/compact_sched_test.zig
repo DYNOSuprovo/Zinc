@@ -70,6 +70,29 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     try std.testing.expect(s2.get("cache_n").?.integer < second_prompt - 300);
 }
 
+test "a request just handed over is not a draft: it neither forbids nor stops the swap" {
+    const gpa = std.testing.allocator;
+    var r: ct.Rig = undefined;
+    try r.init(8192, .{ .tail = 150, .keep_turns = 2 });
+    defer r.deinit();
+    var sl = try Slots.init(gpa, &r.model, .{ .max_context = 8192 }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const sched = try Scheduler.create(gpa, std.testing.io, &sl, .{ .chunk = 64 });
+    defer sched.destroy();
+    try r.fill(18);
+    var c = try r.load();
+    defer c.deinit();
+    const a = r.arena.allocator();
+    r.cfg.compact.at = (try ct.ids(a, &r, &c)).len * 8 / 10;
+    r.cfg.scheduler = sched;
+    // any conversation's submit sets it until the next tick; never started, nothing clears it here
+    sched.preempt.store(true, .release);
+    var stub: ct.Stub = .{ .s = ct.good };
+    var env = r.env(stub.writer());
+    try std.testing.expect(!cr.aborted(&env));
+    try std.testing.expect(cr.swapIfNeeded(a, &env, &c, false) == .compacted);
+}
+
 const Block = struct {
     entered: std.atomic.Value(u32) = .init(0),
     fn f(ctx: *anyopaque, _: std.mem.Allocator, _: []const Value, _: u8) anyerror!compact.Sections {
