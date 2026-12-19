@@ -18,7 +18,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_GPU_SIZES` | Print each class's VRAM bytes as int8, fine int8 and bf16. |
 | `ZINC_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
 | `ZINC_TRUNK_Q6` | Packed 6-bit trunk (q6g64: 6-bit codes, f16 scale per 64). `1` turns it on (CUDA and Vulkan); by default the trunk goes up as int8, or as the `ZINC_GPU_WEIGHTS` tier says. Off by default for its KL: 0.0521 against 0.0393 with int8, same experts (2026-12-18, [handoff](handoff/2026-12-18-quant468/README.md)). |
-| `ZINC_TRUNK_Q4` | `1`: 4-bit trunk (q4g64) instead of the int8 default (KL about +0.083). Hyper-connections, GDN gates and `mixer.up` stay int8 unless `ZINC_TRUNK_Q4_HYP=1` packs them as q6. |
+| `ZINC_TRUNK_Q4` | `1`: 4-bit trunk (q4g64) instead of the int8 default (KL 0.1180 against 0.0393 for int8, 18 GiB experts, assistant tokens). Hyper-connections, GDN gates and `mixer.up` stay int8 unless `ZINC_TRUNK_Q4_HYP=1` packs them as q6. |
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
