@@ -65,7 +65,7 @@ Ways to raise it, in order of evidence:
 | Active parameters per token | ~2.2B routed+trunk, up to 3.8B per the release material |
 | Compute for 1M tokens | 4.4–7.6 PFLOP |
 | At 20–25 TFLOPS | 176–380 s |
-| Weight traffic (64 passes × 16.1 GB) | 1.0 TB → 41 s, overlapped |
+| Weight traffic (64 passes × 16.1 GB) | 1.0 TB → 41 s at 25 GB/s PCIe, overlapped |
 | **Time to first token at 1M** | **4–6 minutes** |
 | At 256K | ~60 s |
 | At 32K | ~8 s |
@@ -77,7 +77,7 @@ The range is honest: the active-parameter count in the release material includes
 
 ## The floor
 
-With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s is the hard ceiling**. The cache breaks that ceiling by serving part of the traffic from VRAM, which is why hit rate — not kernel quality — is the variable worth optimising.
+With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: the bus alone gives a 6.3 ms floor (~158 tok/s); with the rest of the serial budget, **93 tok/s is the ceiling**. The cache breaks that ceiling by serving part of the traffic from VRAM, which is why hit rate — not kernel quality — is the variable worth optimising.
 
 ## MTP drafts (2026-12-07)
 
