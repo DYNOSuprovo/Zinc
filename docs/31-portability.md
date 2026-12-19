@@ -2,7 +2,7 @@
 
 The owner, 2026-12-07: "we need to work on supporting non nvidia, and even pascal", then ARM.
 This revisits `13` (which rejected Vulkan and Metal for a single-box design). The target is
-now other people's machines, so audience counts as well as peak speed. Pascal is built (§1).
+now other people's machines, so audience counts as well as peak speed. Pascal (§1) and the Vulkan backend (§4) are built.
 The rest is design: what each port needs, what it costs, and the order to do them in (§8).
 
 ## 1. Pascal (GTX 10-series, sm_61): built
@@ -51,7 +51,7 @@ The rest is design: what each port needs, what it costs, and the order to do the
   | 1070 | 8 GB, 256 | ~26 | ~38-42 | ~80-100 |
   | 1060 6 GB | 6 GB, 192 | ~16 | ~30-35 | ~50-60 |
 
-  - Decode: the int8 trunk takes 3.6 ms at 608 GB/s and 11.5 ms at 192 GB/s, against a
+  - Decode: the int8 trunk takes 3.9 ms at 608 GB/s and 12.3 ms at 192 GB/s, against a
     ~19 ms token.
   - PCIe 3.0 halves upload speed, which matters only for the expert cache and vision uploads.
   - Vision without tensor cores is several times slower per image.
@@ -302,7 +302,7 @@ The plan it followed:
 It already works: no CUDA means the whole model runs on the CPU. What it needs is to be good:
 - The planner's no-GPU branch: experts in RAM, sessions, and threads split between trunk and
   experts.
-- The trunk's matvecs on the int8 CPU kernels, not f32: it is 2.2 GB a token, so int8 halves
+- The trunk's matvecs on the int8 CPU kernels, not f32: it is 2.2 GiB a token, so int8 halves
   its DRAM time against bf16.
 - `13`'s estimate stands: ~25 tok/s decode on this box. It scales with DRAM bandwidth, so
   ~40+ on 8-channel servers.
@@ -333,7 +333,7 @@ It already works: no CUDA means the whole model runs on the CPU. What it needs i
 
 | # | Work | Effort | Who it reaches |
 |---|---|---|---|
-| 1 | Pascal sm_61 module | done | GTX 10-series; Turing+ on pre-13.5 drivers |
+| 1 | Pascal sm_61 module | done | GTX 10-series; Turing+ only on drivers that reject the sm_75 module |
 | 2 | CPU runtime dispatch + AVX2/AVX-VNNI expert kernels | 1.5-2 wk | every x86 PC without AVX-512 (most of them) |
 | 3 | CPU-only polish (int8 trunk on the CPU, planner) | 1 wk | machines with no usable GPU; the reference |
 | 4 | ARM: probe/sys layer + NEON (+i8mm) kernels | 2 wk | Linux ARM servers, Snapdragon laptops, Mac CPU path |
