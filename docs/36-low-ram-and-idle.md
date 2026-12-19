@@ -38,7 +38,7 @@ is the churn and two syscalls a row, not gigabytes.
 
 ## 2. Expert residency tiers (`xtier.zig`, `xtier_plan.zig`, `xtier_model.zig`)
 
-When the experts (12.97 GiB) do not fit with 2 GiB to spare, the plan keeps the hottest
+When the experts (12.97 GiB) do not fit with 4 GiB to spare, the plan keeps the hottest
 part in RAM: free - 4 GiB (the governor ladder's target, 2026-12-08: it was 2 GiB, so the governor sat at tight for good; a ladder rung now halves the tier under pressure) - one 32K conversation - 0.5 GiB for PLE. Experts start
 file-mapped; `bpx.experts` and `bpx.expertTokens` (prefill) count each use; every 2 s a
 helper thread moves at most 256 MB toward the hottest set (counts halved each round), in
