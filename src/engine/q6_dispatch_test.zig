@@ -400,7 +400,7 @@ test "q6 upload: the switch's matrices go up as q6 at q6's size, excluded roles 
     defer model.deinit();
     prec.q6_test_any = true; // (the tiny model has no descriptor)
     defer prec.q6_test_any = false;
-    // this test packs every role: the bf16 default (hyper, gdn_ab, mixer) is off here
+    // this test packs every role: the bf16 default (gdn_ab, mixer) is off here
     const was_exact = prec.auto_exact;
     prec.auto_exact = "none";
     defer prec.auto_exact = was_exact;
