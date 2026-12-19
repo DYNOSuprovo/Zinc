@@ -661,7 +661,7 @@ pub const XPf = struct {
         };
         lo = std.mem.alignBackward(usize, lo, std.heap.pageSize());
         const r = @as([*]const u8, @ptrFromInt(lo))[0 .. hi - lo];
-        if (B.hostRegister(r)) x.reg = r;
+        if (@import("xhost.zig").acquire(r)) x.reg = r;
     }
 
     pub fn deinit(x: *XPf) void {
@@ -671,7 +671,7 @@ pub const XPf = struct {
             B.syncStream(x.copy) catch {};
             B.destroyStream(x.copy);
         }
-        if (x.reg) |r| B.hostUnregister(r);
+        if (x.reg) |r| @import("xhost.zig").release(r);
         for (x.ev_free, x.ev_copied) |a, b| {
             if (a != null) B.destroyEvent(a);
             if (b != null) B.destroyEvent(b);

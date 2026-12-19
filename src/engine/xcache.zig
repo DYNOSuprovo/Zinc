@@ -13,6 +13,7 @@ const xrot = @import("xrot.zig");
 const xslots = @import("xslots.zig");
 const xshares = @import("xshares.zig");
 const xslab = @import("xslab.zig");
+const xhost = @import("xhost.zig");
 const mem = @import("../mem/mem.zig");
 
 const Ptr = hal.DevPtr;
@@ -144,6 +145,7 @@ pub const XCache = struct {
     putbuf: []f32 = &.{}, // runEach's table [1 + max_hits]; putHits stays on the stack (looped callers rewrite it per row within a segment)
     rowbuf: []u8, // [fills a token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
+    hreg: ?[]const u8 = null, // the experts' RAM, page-locked (xhost): fills upload from it, no staging copy
     n_staged: usize = 0, // pending fills copied into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     fstream: hal.Stream = null, // fills upload here (D3): they overlap the next token's compute
@@ -305,11 +307,74 @@ pub const XCache = struct {
         if (x.fdone != null) hal.Backend.destroyEvent(x.fdone);
         if (x.fmain != null) hal.Backend.destroyEvent(x.fmain);
         if (x.fstream != null) hal.Backend.destroyStream(x.fstream);
+        if (x.hreg) |r| xhost.release(r);
         if (x.pin.host_ptr != null) {
             hal.Backend.syncStream(x.gpu.stream) catch {}; // (the main stream may still read the pool; fstream synced above, before its destroy)
             hal.Backend.freeHostRing(&x.pin);
         } else x.gpa.free(x.rowbuf);
         x.gpa.destroy(x);
+    }
+
+    /// Page-lock the RAM the layers' experts lie in, once, so fills copy from it as they are
+    /// (four uploads a slot) instead of through the pinned rowbuf. Any reason it cannot be
+    /// done keeps the staging path; ZINC_NO_XREG=1 keeps it too.
+    pub fn registerExperts(x: *XCache, bps: []const ?bpx.Layer) void {
+        if (x.hreg != null or hal.metal or hal.vulkan() or hal.hip or libc.getenv("ZINC_NO_XREG") != null) return;
+        var lo: usize = std.math.maxInt(usize);
+        var hi: usize = 0;
+        var sum: usize = 0;
+        for (bps) |ob| {
+            const bp = ob orelse continue;
+            if (!bpx.cacheable(bp)) continue;
+            for ([_][]const bpx.XMat{ bp.gu, bp.dn }) |ms| for (ms) |*m| {
+                const tb = m.n_row_tiles * m.n_groups * m.kind.tileBytes();
+                const sb = m.rows * m.n_groups * 2;
+                for ([2][2]usize{ .{ @intFromPtr(m.data), tb }, .{ @intFromPtr(m.scales), sb } }) |a| {
+                    lo = @min(lo, a[0]);
+                    hi = @max(hi, a[0] + a[1]);
+                    sum += a[1];
+                }
+            };
+        }
+        if (hi <= lo) return;
+        const pg = std.heap.pageSize();
+        lo = std.mem.alignBackward(usize, lo, pg);
+        hi = std.mem.alignForward(usize, hi, pg);
+        const why: ?[]const u8 = if (@import("warm.zig").pinUnsafe()) "the experts are being moved in RAM" else if (hi - lo > sum + sum / 8 + (64 << 20)) "the experts do not lie in one block" else null;
+        if (why) |w| {
+            std.debug.print("zn: experts not registered for fills ({s}); fills use the staging copy\n", .{w});
+            return;
+        }
+        const r = @as([*]const u8, @ptrFromInt(lo))[0 .. hi - lo];
+        const t0 = Gpu.now();
+        if (xhost.acquire(r)) {
+            x.hreg = r;
+            if (!@import("builtin").is_test) std.debug.print("zn: experts registered for fills ({d:.2} GiB in {d:.2}s)\n", .{ @as(f64, @floatFromInt(r.len)) / (1 << 30), @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e9 });
+        } else std.debug.print("zn: experts not registered for fills (the GPU driver refused the page-lock; memlock or RAM limit); fills use the staging copy\n", .{});
+    }
+
+    const Piece = struct { src: []const u8, off: usize };
+
+    /// The expert's four pieces (gate_up tiles, scales, down tiles, scales) as they sit in the
+    /// registered RAM, when they fill their slot's spans exactly (a narrower format's zero
+    /// padding needs the staging copy); else null.
+    fn pieces(x: *const XCache, gu: *const bpx.XMat, dn: *const bpx.XMat) ?[4]Piece {
+        const r = x.hreg orelse return null;
+        const ends = [4]usize{ x.off[1], x.off[2], x.off[3], x.slot_bytes };
+        var out: [4]Piece = undefined;
+        for ([2]*const bpx.XMat{ gu, dn }, 0..) |m, k| {
+            const tb = m.n_row_tiles * m.n_groups * m.kind.tileBytes();
+            const sb = m.rows * m.n_groups * 2;
+            if (tb != ends[2 * k] - x.off[2 * k] or sb != ends[2 * k + 1] - x.off[2 * k + 1]) return null;
+            out[2 * k] = .{ .src = m.data[0..tb], .off = x.off[2 * k] };
+            out[2 * k + 1] = .{ .src = std.mem.sliceAsBytes(m.scales[0 .. sb / 2]), .off = x.off[2 * k + 1] };
+        }
+        const a = @intFromPtr(r.ptr);
+        for (out) |p| {
+            const q = @intFromPtr(p.src.ptr);
+            if (q < a or q + p.src.len > a + r.len) return null;
+        }
+        return out;
     }
 
     /// Every expert of layer li in VRAM, indexed by expert: no lookups, fills or CPU work.
@@ -505,11 +570,21 @@ pub const XCache = struct {
         x.s.endToken();
         const s = &x.s;
         if (x.n_staged >= s.n_pending) return;
-        // sent names the fill stream since D3: host work, so sync it (a stream wait would still queue behind this token's main-stream launches)
-        if (x.sent != null) try hal.Backend.syncEvent(x.sent);
         const start = x.n_staged;
         const count = s.n_pending - start;
-        if (pool != null and count >= 2) {
+        // fills that upload from the registered RAM need no staging
+        var need: usize = 0;
+        for (s.pending[start..s.n_pending]) |p| {
+            const bp = x.lbp[p.li];
+            if (x.pieces(&bp.gu[p.e], &bp.dn[p.e]) == null) need += 1;
+        }
+        if (need == 0) {
+            x.n_staged = s.n_pending;
+            return;
+        }
+        // sent names the fill stream since D3: host work, so sync it (a stream wait would still queue behind this token's main-stream launches)
+        if (x.sent != null) try hal.Backend.syncEvent(x.sent);
+        if (pool != null and need >= 2) {
             const Job = struct {
                 x: *const XCache,
                 start: usize,
@@ -518,6 +593,7 @@ pub const XCache = struct {
                     const i = j.start + ti;
                     const p = j.x.s.pending[i];
                     const bp = j.x.lbp[p.li];
+                    if (j.x.pieces(&bp.gu[p.e], &bp.dn[p.e]) != null) return;
                     j.x.stage(&bp.gu[p.e], &bp.dn[p.e], j.x.rowbuf[i * j.x.slot_bytes ..][0..j.x.slot_bytes]);
                 }
             };
@@ -526,6 +602,7 @@ pub const XCache = struct {
         } else {
             for (s.pending[start..s.n_pending], start..) |p, i| {
                 const bp = x.lbp[p.li];
+                if (x.pieces(&bp.gu[p.e], &bp.dn[p.e]) != null) continue;
                 x.stage(&bp.gu[p.e], &bp.dn[p.e], x.buf(i));
             }
         }
@@ -574,7 +651,13 @@ pub const XCache = struct {
         // sent now names the copy stream: prepFills syncs it before rowbuf is rewritten.
         errdefer hal.Backend.recordEvent(x.sent, x.fstream) catch {};
         errdefer hal.Backend.recordEvent(x.fdone, x.fstream) catch {};
-        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + x.phys[p.slot] * x.stride, x.buf(i), x.fstream);
+        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| {
+            const dst = x.pool + x.phys[p.slot] * x.stride;
+            const bp = x.lbp[p.li];
+            if (x.pieces(&bp.gu[p.e], &bp.dn[p.e])) |ps| {
+                for (ps) |pc| try hal.Backend.upload(dst + pc.off, pc.src, x.fstream);
+            } else try hal.Backend.upload(dst, x.buf(i), x.fstream);
+        }
         // (recorded before land: slots must not become hits with no event naming their uploads)
         try hal.Backend.recordEvent(x.sent, x.fstream);
         try hal.Backend.recordEvent(x.fdone, x.fstream);
