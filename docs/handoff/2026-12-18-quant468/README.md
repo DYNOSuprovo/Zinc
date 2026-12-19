@@ -51,7 +51,7 @@ Goal: a good quant first (mean assistant-only KL vs BF16 < 0.05, aim ≤ 0.03), 
 ## 2. What is in the code (`wip/1219-handoff`)
 
 - `q6` (q4 lo + bp2 hi, 768 B/tile) and `q8s` (q4 lo + q4 hi, 1024 B/tile) expert formats: GPU kernels, AVX-512 VNNI CPU kernel (`src/cpu/gemv_split_avx512.c`, ~46x the reference), alloc + GPTQ support.
-- Trunk: `default_exact = "hyper,gdn_ab,mixer"` (BF16). NOTE: the merged default trunk is still 6-bit (`trunkQ6Usable`). Our runs set `ZINC_TRUNK_Q6=0 ZINC_TRUNK_Q4=0` for the 8-bit trunk (D15). Changing the default is open.
+- Trunk: `default_exact = "hyper,gdn_ab,mixer"` (BF16). NOTE: the merged default trunk is still 6-bit (`trunkQ6Usable`). Our runs set `ZINC_TRUNK_Q6=0 ZINC_TRUNK_Q4=0` for the 8-bit trunk (D15). (2026-12-19: int8 is the default again; 6-bit needs `ZINC_TRUNK_Q6=1`.)
 - `zn kld --experts-from A,B,C --alloc PLAN|GU,DN`: builds the experts in memory from uniform files, per layer or per expert, no file written. Checked exact: byte-identical KL JSON to the direct file.
 - `ZINC_KLD_POS=1` on `zn kld` prints per-position `kpos` lines for `masked.py`.
 - `ZINC_XERR_NO_TCQ3=1`: the errors stage skips tcq3 (88% of its time).
@@ -83,7 +83,7 @@ Folder contents: `kl-ref/` (top-64 reference of the BF16 model over `kl-texts/`;
 1. Merge the perf bundle (`wip/1218-review`) into this branch and make it default; then the next verify costs (keep: argmax only instead of a full logits row; fused HC/norms on the multi-row path).
 2. Regression: GPU test "q6q: a mixed trunk gives each class its bits in the plan and the upload" fails on this branch (expected 3264, found 0), passes on upstream 910da3cb. Cause not found.
 3. Q6NeedsAct8 (`gpu.zig:2375,2706`): the 6-bit trunk falls back to the CPU in `zn gen` (act8 off). Not hit with the 8-bit trunk.
-4. Decide the default trunk (8-bit per D15) and whether BF16 hyper/gdn_ab/mixer stays (+0.0028 KL for -10% speed).
+4. (The default trunk is 8-bit since 2026-12-19, per D15.) Decide whether BF16 hyper/gdn_ab/mixer stays (+0.0028 KL for -10% speed).
 5. Pick a budget: 20 GiB per-layer (0.025, runs on GPU) vs 18 GiB per-expert (0.029, needs a mixed-size GPU expert cache).
 6. Unit tier on this branch was not rerun cleanly after the merge (1945 pass / 17 skip / 1 fail before; the fail, tools.diagnose_test absolute include, also fails upstream).
 7. GPTQ walk is partly serial (~43% of build time at low CPU use); walking layer N+1 while solving layer N would cut builds from ~19 to ~12 min.

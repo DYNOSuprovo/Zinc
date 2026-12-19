@@ -58,6 +58,14 @@ fn rowBytes(m: Mat, bits: u8) u64 {
     };
 }
 
+test "q6q: the 6-bit trunk is off unless ZINC_TRUNK_Q6=1 asks for it" {
+    if (std.c.getenv("ZINC_TRUNK_Q6") != null) return error.SkipZigTest;
+    const saved = hal.api;
+    defer hal.api = saved;
+    hal.api = .cuda; // where it was once the default
+    try testing.expect(!Gpu.trunkQ6Usable());
+}
+
 test "q6q: the presets are mixes: ZINC_TRUNK_Q6 = all 6, ZINC_TRUNK_Q4 = all 4 but the sensitive ones" {
     var f: Fixture = undefined;
     try f.init();
