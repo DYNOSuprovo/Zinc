@@ -1,0 +1,6 @@
+chat   all: mean 0.0378 p99 0.643 | assistant-only (426 pos): mean 0.0188 p99 0.214
+code   all: mean 0.0389 p99 0.763 | assistant-only (511 pos): mean 0.0389 p99 0.763
+math   all: mean 0.0215 p99 0.811 | assistant-only (511 pos): mean 0.0215 p99 0.811
+tools  all: mean 0.5157 p99 7.167 | assistant-only (606 pos): mean 0.0255 p99 0.942
+wiki   all: mean 0.0478 p99 0.548 | assistant-only (511 pos): mean 0.0478 p99 0.548
+ALL    all: mean 0.3242 p99 6.035 | assistant-only (2565 pos): mean 0.0307 p99 0.716

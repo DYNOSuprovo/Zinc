@@ -1,0 +1,2868 @@
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_stock_price", "description": "Get the current stock price", "parameters": {"type": "object", "properties": {"company": {"type": "string", "description": "The name of the company"}}, "required": ["company"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, can you tell me the current stock price of Apple Inc.?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_stock_price>
+<parameter=company>
+Apple Inc.
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"stock_price": "$150.75"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The current stock price of Apple Inc. is $150.75.<|im_end|>
+<|im_start|>user
+That's great! Can you also tell me the stock price of Microsoft?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_stock_price>
+<parameter=company>
+Microsoft
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"stock_price": "$210.22"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The current stock price of Microsoft is $210.22.<|im_end|>
+<|im_start|>user
+Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_qr_code", "description": "Generate a QR code for a given text or URL", "parameters": {"type": "object", "properties": {"content": {"type": "string", "description": "The text or URL for which the QR code is to be generated"}, "size": {"type": "integer", "description": "The size of the QR code"}, "format": {"type": "string", "description": "The format of the QR code (e.g. PNG, SVG)"}}, "required": ["content"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a QR code for my website.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Could you please provide me with the URL of your website?<|im_end|>
+<|im_start|>user
+Yes, it's www.mywebsite.com.<|im_end|>
+<|im_start|>assistant
+<think></think>Great! What size and format would you like for your QR code?<|im_end|>
+<|im_start|>user
+I would like it to be 500 pixels and in PNG format.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_qr_code>
+<parameter=content>
+www.mywebsite.com
+</parameter>
+<parameter=size>
+500
+</parameter>
+<parameter=format>
+PNG
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "QR code generated successfully", "data": {"qr_code": "www.qr-code.com/mywebsite"}}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Your QR code has been generated successfully. You can access it at www.qr-code.com/mywebsite.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_distance", "description": "Calculate the distance between two locations", "parameters": {"type": "object", "properties": {"origin": {"type": "string", "description": "The origin location"}, "destination": {"type": "string", "description": "The destination location"}}, "required": ["origin", "destination"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to know the distance between New York and Los Angeles.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+New York
+</parameter>
+<parameter=destination>
+Los Angeles
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 2448.2, "units": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Los Angeles is approximately 2448.2 miles.<|im_end|>
+<|im_start|>user
+That's quite far. What about the distance from New York to Chicago?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+New York
+</parameter>
+<parameter=destination>
+Chicago
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 791.8, "units": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Chicago is approximately 791.8 miles.<|im_end|>
+<|im_start|>user
+Thanks for the information!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_calendar_event", "description": "Create a new event in the calendar", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "The title of the event"}, "date": {"type": "string", "description": "The date of the event"}, "start_time": {"type": "string", "description": "The start time of the event"}, "end_time": {"type": "string", "description": "The end time of the event"}}, "required": ["title", "date", "start_time", "end_time"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to create a new event in my calendar.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Could you please provide me with the title, date, start time, and end time of the event?<|im_end|>
+<|im_start|>user
+The title is "Project Meeting", the date is 15th March, the start time is 10:00 AM and the end time is 11:30 AM.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=create_calendar_event>
+<parameter=title>
+Project Meeting
+</parameter>
+<parameter=date>
+15th March
+</parameter>
+<parameter=start_time>
+10:00 AM
+</parameter>
+<parameter=end_time>
+11:30 AM
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "The event 'Project Meeting' has been successfully created for 15th March from 10:00 AM to 11:30 AM."}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The event 'Project Meeting' has been successfully created for 15th March from 10:00 AM to 11:30 AM. Is there anything else you need help with?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_movie", "description": "Search for a movie based on title or genre", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "The title of the movie"}, "genre": {"type": "string", "description": "The genre of the movie"}, "release_year": {"type": "integer", "description": "The release year of the movie"}}}}}
+{"type": "function", "function": {"name": "calculate_gpa", "description": "Calculate the Grade Point Average (GPA) based on grades and credits", "parameters": {"type": "object", "properties": {"grades": {"type": "array", "items": {"type": "string"}, "description": "The grades obtained in each course"}, "credits": {"type": "array", "items": {"type": "number"}, "description": "The credit hours for each course"}}, "required": ["grades", "credits"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you find a movie for me?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course! Could you please provide me with the title, genre, or release year of the movie you're looking for?<|im_end|>
+<|im_start|>user
+I am looking for a comedy movie released in 2019.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_movie>
+<parameter=genre>
+comedy
+</parameter>
+<parameter=release_year>
+2019
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Jumanji: The Next Level", "genre": "Comedy", "release_year": 2019}, {"title": "Zombieland: Double Tap", "genre": "Comedy", "release_year": 2019}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found two comedy movies released in 2019 for you. They are "Jumanji: The Next Level" and "Zombieland: Double Tap". Would you like more information on these movies?<|im_end|>
+<|im_start|>user
+Yes, tell me more about "Jumanji: The Next Level".<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_movie>
+<parameter=title>
+Jumanji: The Next Level
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Jumanji: The Next Level", "genre": "Comedy", "release_year": 2019, "director": "Jake Kasdan", "cast": ["Dwayne Johnson", "Kevin Hart", "Jack Black", "Karen Gillan"], "plot": "The gang is back but the game has changed. As they return to rescue one of their own, the players will have to brave parts unknown from arid deserts to snowy mountains, to escape the world's most dangerous game."}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>"Jumanji: The Next Level" is a comedy movie released in 2019. It was directed by Jake Kasdan and stars Dwayne Johnson, Kevin Hart, Jack Black, and Karen Gillan. The plot is as follows: The gang is back but the game has changed. As they return to rescue one of their own, the players will have to brave parts unknown from arid deserts to snowy mountains, to escape the world's most dangerous game.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_current_time", "description": "Get the current time", "parameters": {}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+What is the current time?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_current_time>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"time": "10:30 AM"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The current time is 10:30 AM.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "analyze_sentiment", "description": "Analyze the sentiment of a given text", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "The text to be analyzed"}}, "required": ["text"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you analyze the sentiment of this text for me? "I am feeling really happy today because I got a promotion at work."<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=analyze_sentiment>
+<parameter=text>
+I am feeling really happy today because I got a promotion at work.
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"sentiment": "positive", "confidence": 0.98}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The sentiment of the text is positive with a confidence of 98%. It seems like you're having a great day!<|im_end|>
+<|im_start|>user
+That's correct! How about this one? "I am really upset because I lost my wallet."<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=analyze_sentiment>
+<parameter=text>
+I am really upset because I lost my wallet.
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"sentiment": "negative", "confidence": 0.95}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The sentiment of the text is negative with a confidence of 95%. It seems like you're having a tough day. I'm sorry to hear about your wallet.<|im_end|>
+<|im_start|>user
+Yeah, it's been a rough day. Thanks for your help.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you need anything else, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_tip", "description": "Calculate the tip amount", "parameters": {"type": "object", "properties": {"bill_amount": {"type": "number", "description": "The total bill amount"}, "tip_percentage": {"type": "number", "description": "The percentage of tip to give"}}, "required": ["bill_amount", "tip_percentage"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating a tip. My bill amount is $50 and I want to leave a 15% tip.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_tip>
+<parameter=bill_amount>
+50
+</parameter>
+<parameter=tip_percentage>
+15
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"tip_amount": 7.5}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the bill amount of $50 and a tip percentage of 15%, the tip amount you should leave is $7.5.<|im_end|>
+<|im_start|>user
+Great, thank you! What if I want to leave a 20% tip instead?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_tip>
+<parameter=bill_amount>
+50
+</parameter>
+<parameter=tip_percentage>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"tip_amount": 10}
+<|im_end|>
+<|im_start|>assistant
+<think></think>If you want to leave a 20% tip on a $50 bill, the tip amount would be $10.<|im_end|>
+<|im_start|>user
+Perfect, thanks for your help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_books", "description": "Search for books based on title or author", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "The title or author to search for"}}, "required": ["query"]}}}
+{"type": "function", "function": {"name": "create_todo", "description": "Create a new todo item", "parameters": {"type": "object", "properties": {"task": {"type": "string", "description": "The task description"}, "due_date": {"type": "string", "format": "date", "description": "The due date of the task"}}, "required": ["task", "due_date"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I am looking for books by J.K. Rowling. Can you help me find them?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=query>
+J.K. Rowling
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"books": ["Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", "Harry Potter and the Prisoner of Azkaban", "Harry Potter and the Goblet of Fire", "Harry Potter and the Order of the Phoenix", "Harry Potter and the Half-Blood Prince", "Harry Potter and the Deathly Hallows", "The Casual Vacancy", "The Cuckoo's Calling", "The Silkworm", "Career of Evil", "Lethal White", "Troubled Blood"]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found several books by J.K. Rowling. Here they are: "Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", "Harry Potter and the Prisoner of Azkaban", "Harry Potter and the Goblet of Fire", "Harry Potter and the Order of the Phoenix", "Harry Potter and the Half-Blood Prince", "Harry Potter and the Deathly Hallows", "The Casual Vacancy", "The Cuckoo's Calling", "The Silkworm", "Career of Evil", "Lethal White", "Troubled Blood".<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_calendar_event", "description": "Create a calendar event with specified details", "parameters": {"type": "object", "properties": {"event_title": {"type": "string", "description": "The title of the event"}, "start_time": {"type": "string", "description": "The start time of the event in YYYY-MM-DD HH:MM format"}, "end_time": {"type": "string", "description": "The end time of the event in YYYY-MM-DD HH:MM format"}}, "required": ["event_title", "start_time", "end_time"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to create a calendar event for my meeting with the marketing team.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Could you please provide me with the title of the event, and the start and end times?<|im_end|>
+<|im_start|>user
+The title is "Marketing Team Meeting". It starts on 2022-04-15 at 10:00 and ends at 12:00 on the same day.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=create_calendar_event>
+<parameter=event_title>
+Marketing Team Meeting
+</parameter>
+<parameter=start_time>
+2022-04-15 10:00
+</parameter>
+<parameter=end_time>
+2022-04-15 12:00
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "Event 'Marketing Team Meeting' has been successfully created for 2022-04-15 from 10:00 to 12:00"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The event "Marketing Team Meeting" has been successfully created for April 15, 2022, from 10:00 to 12:00. Is there anything else you need assistance with?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_barcode", "description": "Generate a barcode for the given data", "parameters": {"type": "object", "properties": {"data": {"type": "string", "description": "The data to be encoded in the barcode"}}, "required": ["data"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a barcode for my new product. The product code is "ABC123".<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Let me generate the barcode for you.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_barcode>
+<parameter=data>
+ABC123
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"barcode": "|||:::|||:::|:|::|:::||::|:|::|:::||"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here is the barcode for your product code "ABC123": |||:::|||:::|:|::|:::||::|:|::|:::||<|im_end|>
+<|im_start|>user
+That's great! Now, can you also arrange a courier to deliver this product to my customer?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to arrange physical tasks such as courier services. I recommend contacting a courier service directly for this task.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_news_headlines", "description": "Get the latest news headlines", "parameters": {"type": "object", "properties": {"country": {"type": "string", "description": "The country for which news headlines are required"}}, "required": ["country"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you tell me the latest news headlines for the United States?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_news_headlines>
+<parameter=country>
+United States
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"headlines": ["US President signs new bill into law", "Major earthquake hits California", "NASA announces new Mars mission", "Tech giant releases new smartphone", "US economy shows signs of recovery"]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here are the latest news headlines for the United States:
+1. US President signs new bill into law
+2. Major earthquake hits California
+3. NASA announces new Mars mission
+4. Tech giant releases new smartphone
+5. US economy shows signs of recovery<|im_end|>
+<|im_start|>user
+That's interesting. What about the news in France?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_news_headlines>
+<parameter=country>
+France
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"headlines": ["French President announces new economic reforms", "Paris Fashion Week concludes with a bang", "France wins the World Cup", "New archaeological discovery in Southern France", "French tech startup raises millions in funding"]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here are the latest news headlines for France:
+1. French President announces new economic reforms
+2. Paris Fashion Week concludes with a bang
+3. France wins the World Cup
+4. New archaeological discovery in Southern France
+5. French tech startup raises millions in funding<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_books", "description": "Search for books based on author or title", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "The author or title to search for"}}, "required": ["query"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I am looking for books by J.K. Rowling. Can you help me find them?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=query>
+J.K. Rowling
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Harry Potter and the Philosopher's Stone", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Chamber of Secrets", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Prisoner of Azkaban", "author": "J.K. Rowling"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found several books by J.K. Rowling for you. Here are a few: "Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", and "Harry Potter and the Prisoner of Azkaban".<|im_end|>
+<|im_start|>user
+That's great! Can you also find books with the title "Harry Potter"?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=query>
+Harry Potter
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Harry Potter and the Philosopher's Stone", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Chamber of Secrets", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Prisoner of Azkaban", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Goblet of Fire", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Order of the Phoenix", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Half-Blood Prince", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Deathly Hallows", "author": "J.K. Rowling"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found several books with the title "Harry Potter". Here they are: "Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", "Harry Potter and the Prisoner of Azkaban", "Harry Potter and the Goblet of Fire", "Harry Potter and the Order of the Phoenix", "Harry Potter and the Half-Blood Prince", and "Harry Potter and the Deathly Hallows".<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_restaurants", "description": "Search for restaurants based on specified criteria", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "The location to search for restaurants"}, "cuisine": {"type": "string", "description": "The cuisine type of the restaurants"}, "price_range": {"type": "string", "description": "The price range of the restaurants"}}, "required": ["location"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I am looking for a good Italian restaurant in New York. Can you help me find one?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help you with that. Let me find the information for you.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_restaurants>
+<parameter=location>
+New York
+</parameter>
+<parameter=cuisine>
+Italian
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"restaurants": [{"name": "Carbone", "address": "181 Thompson St, New York, NY 10012", "price_range": "$$$", "rating": 4.7}, {"name": "L'Artusi", "address": "228 W 10th St, New York, NY 10014", "price_range": "$$$", "rating": 4.6}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found two highly-rated Italian restaurants in New York for you. The first one is Carbone, located at 181 Thompson St, New York, NY 10012. It has a rating of 4.7. The second one is L'Artusi, located at 228 W 10th St, New York, NY 10014. It has a rating of 4.6. Both are in the higher price range.<|im_end|>
+<|im_start|>user
+That's great! Can you also book a table for me at Carbone for tomorrow evening?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to perform external tasks such as booking a table at a restaurant. I recommend contacting the restaurant directly to make a reservation.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_area", "description": "Calculate the area of a geometric shape", "parameters": {"type": "object", "properties": {"shape": {"type": "string", "description": "The shape type (e.g. circle, rectangle, triangle)"}, "dimensions": {"type": "object", "properties": {"radius": {"type": "number", "description": "The radius of the circle"}, "length": {"type": "number", "description": "The length of the rectangle"}, "width": {"type": "number", "description": "The width of the rectangle"}, "base": {"type": "number", "description": "The base of the triangle"}, "height": {"type": "number", "description": "The height of the triangle"}}}}, "required": ["shape", "dimensions"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you calculate the area of a rectangle with a length of 5 and width of 3?<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Let me do the calculations for you.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_area>
+<parameter=shape>
+rectangle
+</parameter>
+<parameter=dimensions>
+{"length": 5, "width": 3}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"area": 15}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The area of the rectangle with a length of 5 and width of 3 is 15 square units.<|im_end|>
+<|im_start|>user
+Can you also book a flight for me from New York to Paris?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but I don't have the capability to book flights. My current functions only allow me to calculate the area of geometric shapes. I recommend using a trusted travel booking website or app for your flight booking needs.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_age", "description": "Calculate the age based on birthdate", "parameters": {"type": "object", "properties": {"birthdate": {"type": "string", "description": "The birthdate in format YYYY-MM-DD"}}, "required": ["birthdate"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I was born on 1990-05-15. Can you tell me how old I am today?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_age>
+<parameter=birthdate>
+1990-05-15
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"age": 31}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the birthdate you provided, you are 31 years old today.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_bmi", "description": "Calculate the Body Mass Index (BMI)", "parameters": {"type": "object", "properties": {"weight": {"type": "number", "description": "The weight in kilograms"}, "height": {"type": "number", "description": "The height in meters"}}, "required": ["weight", "height"]}}}
+{"type": "function", "function": {"name": "calculate_shipping_cost", "description": "Calculate the cost of shipping a package", "parameters": {"type": "object", "properties": {"weight": {"type": "number", "description": "The weight of the package in kilograms"}, "destination": {"type": "string", "description": "The destination of the package"}}, "required": ["weight", "destination"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I would like to calculate my BMI. I weigh 70 kilograms and my height is 1.75 meters.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_bmi>
+<parameter=weight>
+70
+</parameter>
+<parameter=height>
+1.75
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"bmi": 22.86}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Your Body Mass Index (BMI) is 22.86. This is considered to be within the healthy weight range.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "encrypt_text", "description": "Encrypt a piece of text", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "The text to be encrypted"}, "encryption_key": {"type": "string", "description": "The encryption key"}}, "required": ["text", "encryption_key"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to encrypt a piece of text. Can you help me with that?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help you with that. Could you please provide me with the text you want to encrypt and the encryption key?<|im_end|>
+<|im_start|>user
+The text is "Hello World" and the encryption key is "12345".<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=encrypt_text>
+<parameter=text>
+Hello World
+</parameter>
+<parameter=encryption_key>
+12345
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"encrypted_text": "Uryyb Jbeyq"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The encrypted version of your text "Hello World" using the key "12345" is "Uryyb Jbeyq".<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "check_spelling", "description": "Check the spelling of a word", "parameters": {"type": "object", "properties": {"word": {"type": "string", "description": "The word to check the spelling"}}, "required": ["word"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you check the spelling of the word 'accomodate' for me?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=check_spelling>
+<parameter=word>
+accomodate
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"correct_spelling": "accommodate", "is_correct": false}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The correct spelling of 'accomodate' is 'accommodate'.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_discount", "description": "Calculate the discount percentage based on original price and sale price", "parameters": {"type": "object", "properties": {"original_price": {"type": "number", "description": "The original price of the product"}, "sale_price": {"type": "number", "description": "The sale price of the product"}}, "required": ["original_price", "sale_price"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I bought a dress originally priced at $100 but I got it for $70. Can you tell me what discount I got?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_discount>
+<parameter=original_price>
+100
+</parameter>
+<parameter=sale_price>
+70
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"discount_percentage": 30}
+<|im_end|>
+<|im_start|>assistant
+<think></think>You received a discount of 30%. That's a great deal!<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_area", "description": "Calculate the area of a shape", "parameters": {"type": "object", "properties": {"shape": {"type": "string", "description": "The type of shape (e.g. triangle, rectangle)"}, "dimensions": {"type": "object", "properties": {"base": {"type": "number", "description": "The base of the shape"}, "height": {"type": "number", "description": "The height of the shape"}, "length": {"type": "number", "description": "The length of the shape"}, "width": {"type": "number", "description": "The width of the shape"}}, "required": ["base", "height", "length", "width"]}}, "required": ["shape", "dimensions"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to calculate the area of a rectangle. The length is 10 and the width is 5.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Let's use the calculate_area function for this.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_area>
+<parameter=shape>
+rectangle
+</parameter>
+<parameter=dimensions>
+{"length": 10, "width": 5}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"area": 50}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The area of the rectangle with length 10 and width 5 is 50 square units.<|im_end|>
+<|im_start|>user
+Great, thanks! Can you also book a table for two at my favourite restaurant tonight?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to book tables at restaurants. My current functions only allow me to calculate the area of shapes. You might want to use a different service or app for restaurant reservations.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_age", "description": "Calculate the age based on birthdate", "parameters": {"type": "object", "properties": {"birthdate": {"type": "string", "description": "The birthdate in the format 'YYYY-MM-DD'"}}, "required": ["birthdate"]}}}
+{"type": "function", "function": {"name": "calculate_triangl\te_area", "description": "Calculate the area of a triangle", "parameters": {"type": "object", "properties": {"base": {"type": "number", "description": "The length of the base of the triangle"}, "height": {"type": "number", "description": "The height of the triangle"}}, "required": ["base", "height"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I was born on 1990-05-15. Can you tell me how old I am?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_age>
+<parameter=birthdate>
+1990-05-15
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"age": 31}
+<|im_end|>
+<|im_start|>assistant
+<think></think>According to your birthdate, you are 31 years old.<|im_end|>
+<|im_start|>user
+Oh, time flies! Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_area", "description": "Calculate the area of a shape", "parameters": {"type": "object", "properties": {"shape": {"type": "string", "description": "The shape to calculate the area of"}, "dimensions": {"type": "object", "properties": {"length": {"type": "number", "description": "The length of the shape"}, "width": {"type": "number", "description": "The width of the shape"}, "radius": {"type": "number", "description": "The radius of the shape"}}, "required": ["length", "width", "radius"]}}, "required": ["shape"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to calculate the area of a rectangle. The length is 10 units and the width is 5 units.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_area>
+<parameter=shape>
+rectangle
+</parameter>
+<parameter=dimensions>
+{"length": 10, "width": 5}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"area": 50}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The area of the rectangle with length 10 units and width 5 units is 50 square units.<|im_end|>
+<|im_start|>user
+Now, I want to calculate the area of a circle with a radius of 7 units.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_area>
+<parameter=shape>
+circle
+</parameter>
+<parameter=dimensions>
+{"radius": 7}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"area": 153.94}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The area of the circle with a radius of 7 units is approximately 153.94 square units.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_discounted_price", "description": "Calculate the discounted price of a product", "parameters": {"type": "object", "properties": {"original_price": {"type": "number", "description": "The original price of the product"}, "discount_percentage": {"type": "number", "description": "The percentage of discount"}, "tax_rate": {"type": "number", "description": "The tax rate in percentage"}}, "required": ["original_price", "discount_percentage"]}}}
+{"type": "function", "function": {"name": "create_note", "description": "Create a new note", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "The title of the note"}, "content": {"type": "string", "description": "The content of the note"}}, "required": ["title", "content"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating the discounted price of a product. The original price is $100 and the discount is 20%. Can you help me with this?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_discounted_price>
+<parameter=original_price>
+100
+</parameter>
+<parameter=discount_percentage>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"discounted_price": 80}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The discounted price of the product is $80.<|im_end|>
+<|im_start|>user
+Great, thank you! Now, what if there's a 10% tax rate applied to the discounted price?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_discounted_price>
+<parameter=original_price>
+100
+</parameter>
+<parameter=discount_percentage>
+20
+</parameter>
+<parameter=tax_rate>
+10
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"discounted_price": 88}
+<|im_end|>
+<|im_start|>assistant
+<think></think>If a 10% tax rate is applied to the discounted price, the final price of the product would be $88.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_bmi", "description": "Calculate the Body Mass Index (BMI)", "parameters": {"type": "object", "properties": {"weight": {"type": "number", "description": "The weight in kilograms"}, "height": {"type": "number", "description": "The height in meters"}}, "required": ["weight", "height"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I would like to calculate my BMI. My weight is 70 kg and my height is 1.75 m.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_bmi>
+<parameter=weight>
+70
+</parameter>
+<parameter=height>
+1.75
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"bmi": 22.86}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Your Body Mass Index (BMI) is 22.86. This is considered to be within the healthy weight range.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_fibonacci_sequence", "description": "Generate a Fibonacci sequence", "parameters": {"type": "object", "properties": {"length": {"type": "integer", "description": "Length of the sequence"}}, "required": ["length"]}}}
+{"type": "function", "function": {"name": "calculate_age", "description": "Calculate the age based on a given birthdate", "parameters": {"type": "object", "properties": {"birthdate": {"type": "string", "format": "date", "description": "The birthdate of the person"}}, "required": ["birthdate"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a Fibonacci sequence of length 10.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_fibonacci_sequence>
+<parameter=length>
+10
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"sequence": [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here is the Fibonacci sequence of length 10: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34].<|im_end|>
+<|im_start|>user
+Great, now I need a Fibonacci sequence of length 5.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_fibonacci_sequence>
+<parameter=length>
+5
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"sequence": [0, 1, 1, 2, 3]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here is the Fibonacci sequence of length 5: [0, 1, 1, 2, 3].<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "translate_text", "description": "Translate text from one language to another", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "The text to translate"}, "source_language": {"type": "string", "description": "The source language"}, "target_language": {"type": "string", "description": "The target language"}}, "required": ["text", "source_language", "target_language"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to translate a sentence from English to French. The sentence is "Hello, how are you?"<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=translate_text>
+<parameter=text>
+Hello, how are you?
+</parameter>
+<parameter=source_language>
+English
+</parameter>
+<parameter=target_language>
+French
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"translated_text": "Bonjour, comment ça va?"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The translation of "Hello, how are you?" from English to French is "Bonjour, comment ça va?".<|im_end|>
+<|im_start|>user
+Great! Now, can you translate "I am fine, thank you" from English to Spanish?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=translate_text>
+<parameter=text>
+I am fine, thank you
+</parameter>
+<parameter=source_language>
+English
+</parameter>
+<parameter=target_language>
+Spanish
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"translated_text": "Estoy bien, gracias"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The translation of "I am fine, thank you" from English to Spanish is "Estoy bien, gracias".<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "find_median", "description": "Find the median value in an array of numbers", "parameters": {"type": "object", "properties": {"numbers": {"type": "array", "items": {"type": "number"}, "description": "The array of numbers"}}, "required": ["numbers"]}}}
+{"type": "function", "function": {"name": "calculate_age", "description": "Calculate the age based on the date of birth", "parameters": {"type": "object", "properties": {"date_of_birth": {"type": "string", "description": "The date of birth in format yyyy-mm-dd"}}, "required": ["date_of_birth"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I have a list of numbers and I need to find the median. The numbers are 5, 2, 9, 1, 7, 4, 6, 3, 8.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=find_median>
+<parameter=numbers>
+[5, 2, 9, 1, 7, 4, 6, 3, 8]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"median": 5}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The median of your list of numbers is 5.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_books", "description": "Search for books based on given criteria", "parameters": {"type": "object", "properties": {"keyword": {"type": "string", "description": "The keyword to search for in book titles and authors"}, "genre": {"type": "string", "description": "The genre of the books"}, "year": {"type": "integer", "description": "The publication year of the books"}}}}}
+{"type": "function", "function": {"name": "get_stock_price", "description": "Get the current price of a stock", "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "The stock symbol"}}, "required": ["symbol"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I'm looking for a science fiction book published in 2015. Can you help me find one?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=keyword>
+
+</parameter>
+<parameter=genre>
+science fiction
+</parameter>
+<parameter=year>
+2015
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "The Water Will Come: Rising Seas, Sinking Cities, and the Remaking of the Civilized World", "author": "Jeff Goodell", "year": 2015, "genre": "science fiction"}, {"title": "Seveneves", "author": "Neal Stephenson", "year": 2015, "genre": "science fiction"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found two science fiction books published in 2015. The first one is "The Water Will Come: Rising Seas, Sinking Cities, and the Remaking of the Civilized World" by Jeff Goodell. The second one is "Seveneves" by Neal Stephenson. Would you like more information on any of these?<|im_end|>
+<|im_start|>user
+Can you tell me more about "Seveneves"?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=keyword>
+Seveneves
+</parameter>
+<parameter=genre>
+
+</parameter>
+<parameter=year>
+
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"title": "Seveneves", "author": "Neal Stephenson", "year": 2015, "genre": "science fiction", "description": "A catastrophic event renders the earth a ticking time bomb. In a feverish race against the inevitable, nations around the globe band together to devise an ambitious plan to ensure the survival of humanity far beyond our atmosphere, in outer space."}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>"Seveneves" is a science fiction book by Neal Stephenson, published in 2015. The story is about a catastrophic event that renders the earth a ticking time bomb. In a feverish race against the inevitable, nations around the globe band together to devise an ambitious plan to ensure the survival of humanity far beyond our atmosphere, in outer space.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_books", "description": "Search for books based on author or title", "parameters": {"type": "object", "properties": {"search_query": {"type": "string", "description": "The author or title to search for"}}, "required": ["search_query"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you find books written by J.K. Rowling?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=search_query>
+J.K. Rowling
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"books": [{"title": "Harry Potter and the Philosopher's Stone", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Chamber of Secrets", "author": "J.K. Rowling"}, {"title": "Harry Potter and the Prisoner of Azkaban", "author": "J.K. Rowling"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found several books written by J.K. Rowling. Here are a few: "Harry Potter and the Philosopher's Stone", "Harry Potter and the Chamber of Secrets", and "Harry Potter and the Prisoner of Azkaban".<|im_end|>
+<|im_start|>user
+That's great! Can you also find books with the title "To Kill a Mockingbird"?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_books>
+<parameter=search_query>
+To Kill a Mockingbird
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"books": [{"title": "To Kill a Mockingbird", "author": "Harper Lee"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found the book "To Kill a Mockingbird" by Harper Lee.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "convert_currency", "description": "Convert one currency to another", "parameters": {"type": "object", "properties": {"amount": {"type": "number", "description": "The amount to be converted"}, "from_currency": {"type": "string", "description": "The currency to convert from"}, "to_currency": {"type": "string", "description": "The currency to convert to"}}, "required": ["amount", "from_currency", "to_currency"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to convert 1000 USD to EUR. Can you help me with that?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=convert_currency>
+<parameter=amount>
+1000
+</parameter>
+<parameter=from_currency>
+USD
+</parameter>
+<parameter=to_currency>
+EUR
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"converted_amount": 850.00, "from_currency": "USD", "to_currency": "EUR"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, 1000 USD is approximately 850 EUR.<|im_end|>
+<|im_start|>user
+Great, now I need to convert 500 GBP to USD.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=convert_currency>
+<parameter=amount>
+500
+</parameter>
+<parameter=from_currency>
+GBP
+</parameter>
+<parameter=to_currency>
+USD
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"converted_amount": 650.00, "from_currency": "GBP", "to_currency": "USD"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>500 GBP is approximately 650 USD.<|im_end|>
+<|im_start|>user
+Thank you for your help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_age_difference", "description": "Calculate the age difference between two people", "parameters": {"type": "object", "properties": {"person1_age": {"type": "integer", "description": "The age of person 1"}, "person2_age": {"type": "integer", "description": "The age of person 2"}}, "required": ["person1_age", "person2_age"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to find out the age difference between my brother and me. I am 28 years old and my brother is 32 years old.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_age_difference>
+<parameter=person1_age>
+28
+</parameter>
+<parameter=person2_age>
+32
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"age_difference": 4}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The age difference between you and your brother is 4 years.<|im_end|>
+<|im_start|>user
+Thank you, that's what I thought. Can you also tell me the age difference between my sister and me? She is 25 years old.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_age_difference>
+<parameter=person1_age>
+28
+</parameter>
+<parameter=person2_age>
+25
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"age_difference": 3}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The age difference between you and your sister is 3 years.<|im_end|>
+<|im_start|>user
+Great, thanks for the help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_gross_salary", "description": "Calculate the gross salary based on the hourly pay rate and the number of hours worked", "parameters": {"type": "object", "properties": {"hourly_pay_rate": {"type": "number", "description": "The hourly pay rate"}, "hours_worked": {"type": "number", "description": "The number of hours worked"}}, "required": ["hourly_pay_rate", "hours_worked"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you calculate my gross salary? I worked 40 hours this week and my hourly pay rate is $15.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Let me calculate it for you.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_gross_salary>
+<parameter=hourly_pay_rate>
+15
+</parameter>
+<parameter=hours_worked>
+40
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"gross_salary": 600}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the information you provided, your gross salary for this week is $600.<|im_end|>
+<|im_start|>user
+That's great! Can you also book a table for me at my favorite restaurant for dinner tonight?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to book tables at restaurants. My current functions are limited to calculating gross salaries. I recommend using a restaurant reservation app or website for your request.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "convertTemperature", "description": "Convert temperature from one unit to another", "parameters": {"type": "object", "properties": {"temperature": {"type": "number", "description": "The temperature value"}, "from_unit": {"type": "string", "description": "The unit to convert from"}, "to_unit": {"type": "string", "description": "The unit to convert to"}}, "required": ["temperature", "from_unit", "to_unit"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to convert a temperature from Fahrenheit to Celsius. The temperature is 98.6 degrees Fahrenheit.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=convertTemperature>
+<parameter=temperature>
+98.6
+</parameter>
+<parameter=from_unit>
+Fahrenheit
+</parameter>
+<parameter=to_unit>
+Celsius
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"convertedTemperature": 37}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The converted temperature from 98.6 degrees Fahrenheit to Celsius is 37 degrees.<|im_end|>
+<|im_start|>user
+Great, now I need to convert 0 degrees Celsius to Kelvin.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=convertTemperature>
+<parameter=temperature>
+0
+</parameter>
+<parameter=from_unit>
+Celsius
+</parameter>
+<parameter=to_unit>
+Kelvin
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"convertedTemperature": 273.15}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The converted temperature from 0 degrees Celsius to Kelvin is 273.15.<|im_end|>
+<|im_start|>user
+Thank you for your help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_loan_payment", "description": "Calculate monthly loan payment", "parameters": {"type": "object", "properties": {"loan_amount": {"type": "number", "description": "The loan amount"}, "interest_rate": {"type": "number", "description": "The interest rate"}, "loan_term": {"type": "integer", "description": "The loan term in months"}}, "required": ["loan_amount", "interest_rate", "loan_term"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating my loan payment.<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help with that. Could you please provide me with the loan amount, the interest rate, and the loan term in months?<|im_end|>
+<|im_start|>user
+Sure, the loan amount is $50000, the interest rate is 5% and the loan term is 60 months.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_loan_payment>
+<parameter=loan_amount>
+50000
+</parameter>
+<parameter=interest_rate>
+5
+</parameter>
+<parameter=loan_term>
+60
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"monthly_payment": 944.31}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the information you provided, your monthly loan payment would be approximately $944.31.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_password", "description": "Generate a random password", "parameters": {"type": "object", "properties": {"length": {"type": "integer", "description": "The length of the password"}, "include_numbers": {"type": "boolean", "description": "Include numbers in the password"}, "include_symbols": {"type": "boolean", "description": "Include symbols in the password"}}, "required": ["length"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need a new password. Can you generate one for me?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course. How long would you like your password to be? And would you like it to include numbers and symbols?<|im_end|>
+<|im_start|>user
+I want it to be 12 characters long and it should include both numbers and symbols.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_password>
+<parameter=length>
+12
+</parameter>
+<parameter=include_numbers>
+true
+</parameter>
+<parameter=include_symbols>
+true
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"password": "4#7g9$2k6&1@"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here is your new password: 4#7g9$2k6&1@. Please make sure to save it in a secure place.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_random_color", "description": "Generate a random color", "parameters": {"type": "object", "properties": {"format": {"type": "string", "enum": ["hex", "rgb", "hsl"], "description": "The format of the color representation"}}, "required": ["format"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a random color in RGB format.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Let me generate a random color for you in RGB format.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_random_color>
+<parameter=format>
+rgb
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"color": "rgb(123, 45, 67)"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here is a random color in RGB format for you: rgb(123, 45, 67).<|im_end|>
+<|im_start|>user
+That's great! Now, can you order a pizza for me?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to perform external tasks like ordering a pizza. I can assist you with tasks related to the functions I have been provided with. Is there anything else you need help with?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_mortgage_payment", "description": "Calculate the monthly mortgage payment", "parameters": {"type": "object", "properties": {"principal_amount": {"type": "number", "description": "The principal loan amount"}, "interest_rate": {"type": "number", "description": "The annual interest rate"}, "loan_term": {"type": "integer", "description": "The loan term in years"}}, "required": ["principal_amount", "interest_rate", "loan_term"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating my mortgage payment.<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help with that. Could you please provide me with the principal loan amount, the annual interest rate, and the loan term in years?<|im_end|>
+<|im_start|>user
+Sure, the principal loan amount is $200,000, the annual interest rate is 3.5%, and the loan term is 30 years.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_mortgage_payment>
+<parameter=principal_amount>
+200000
+</parameter>
+<parameter=interest_rate>
+3.5
+</parameter>
+<parameter=loan_term>
+30
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"monthly_payment": 898.09}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the information you provided, your monthly mortgage payment would be approximately $898.09.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_loan_payment", "description": "Calculate the monthly loan payment", "parameters": {"type": "object", "properties": {"principal": {"type": "number", "description": "The loan principal"}, "interest_rate": {"type": "number", "description": "The annual interest rate"}, "loan_term": {"type": "integer", "description": "The loan term in months"}}, "required": ["principal", "interest_rate", "loan_term"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need some help with calculating my loan payment.<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help with that. Could you please provide me with the principal amount, the annual interest rate, and the loan term in months?<|im_end|>
+<|im_start|>user
+Sure, the principal is $50000, the annual interest rate is 5%, and the loan term is 60 months.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_loan_payment>
+<parameter=principal>
+50000
+</parameter>
+<parameter=interest_rate>
+5
+</parameter>
+<parameter=loan_term>
+60
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"monthly_payment": 944.31}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the information you provided, your monthly loan payment would be approximately $944.31.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "convert_currency", "description": "Convert currency from one type to another", "parameters": {"type": "object", "properties": {"amount": {"type": "number", "description": "The amount to be converted"}, "from_currency": {"type": "string", "description": "The currency to convert from"}, "to_currency": {"type": "string", "description": "The currency to convert to"}}, "required": ["amount", "from_currency", "to_currency"]}}}
+{"type": "function", "function": {"name": "calculate_rectangle_area", "description": "Calculate the area of a rectangle", "parameters": {"type": "object", "properties": {"length": {"type": "number", "description": "The length of the rectangle"}, "width": {"type": "number", "description": "The width of the rectangle"}}, "required": ["length", "width"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to convert 500 USD to Euros. Can you help me with that?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=convert_currency>
+<parameter=amount>
+500
+</parameter>
+<parameter=from_currency>
+USD
+</parameter>
+<parameter=to_currency>
+EUR
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"converted_amount": 425.50, "from_currency": "USD", "to_currency": "EUR"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, 500 USD is approximately 425.50 Euros.<|im_end|>
+<|im_start|>user
+That's great! Now, I also need to know how much 1000 Euros would be in Japanese Yen.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=convert_currency>
+<parameter=amount>
+1000
+</parameter>
+<parameter=from_currency>
+EUR
+</parameter>
+<parameter=to_currency>
+JPY
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"converted_amount": 130000, "from_currency": "EUR", "to_currency": "JPY"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>1000 Euros is approximately 130,000 Japanese Yen.<|im_end|>
+<|im_start|>user
+Thank you for your help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "identify_language", "description": "Identify the language of a given text", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "The text to identify the language of"}}, "required": ["text"]}}}
+{"type": "function", "function": {"name": "calculate_age", "description": "Calculate the age based on birthdate", "parameters": {"type": "object", "properties": {"birthdate": {"type": "string", "format": "date", "description": "The birthdate"}}, "required": ["birthdate"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I have a piece of text here, but I'm not sure what language it's in. Can you help me identify it?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help with that. Please provide the text you want me to identify.<|im_end|>
+<|im_start|>user
+The text is "Je suis très heureux de vous rencontrer".<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=identify_language>
+<parameter=text>
+Je suis très heureux de vous rencontrer
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"language": "French"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The text you provided is in French.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_discounted_price", "description": "Calculate the discounted price after applying a discount", "parameters": {"type": "object", "properties": {"original_price": {"type": "number", "description": "The original price of the item"}, "discount": {"type": "number", "description": "The discount percentage"}}, "required": ["original_price", "discount"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I saw a dress that I liked. It was originally priced at $200 but it's on a 20% discount. How much will it cost now?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_discounted_price>
+<parameter=original_price>
+200
+</parameter>
+<parameter=discount>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"discounted_price": 160}
+<|im_end|>
+<|im_start|>assistant
+<think></think>After applying the 20% discount, the dress will now cost you $160.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "send_email", "description": "Send an email to a recipient", "parameters": {"type": "object", "properties": {"recipient": {"type": "string", "description": "The email address of the recipient"}, "subject": {"type": "string", "description": "The subject of the email"}, "message": {"type": "string", "description": "The content of the email"}}, "required": ["recipient", "subject", "message"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to send an email to my boss. Can you help me with that?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help you with that. Could you please provide me with the recipient's email address, the subject of the email, and the content you wish to send?<|im_end|>
+<|im_start|>user
+The recipient's email is boss@company.com. The subject is "Project Update". And the message is "Dear Boss, The project is on track and we are expecting to complete it by the end of this week. Regards, [User's Name]".<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=send_email>
+<parameter=recipient>
+boss@company.com
+</parameter>
+<parameter=subject>
+Project Update
+</parameter>
+<parameter=message>
+Dear Boss, The project is on track and we are expecting to complete it by the end of this week. Regards, [User's Name]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "Email has been sent successfully."}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The email has been sent successfully to your boss. Is there anything else you need help with?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_discount", "description": "Calculate the discounted price", "parameters": {"type": "object", "properties": {"original_price": {"type": "number", "description": "The original price"}, "discount_percentage": {"type": "number", "description": "The percentage of discount"}}, "required": ["original_price", "discount_percentage"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I saw a dress that I liked. It was originally priced at $200 but it's on a 20% discount. Can you tell me how much it will cost now?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_discount>
+<parameter=original_price>
+200
+</parameter>
+<parameter=discount_percentage>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"discounted_price": 160}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The dress you liked is now priced at $160 after the 20% discount.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_distance", "description": "Calculate the distance between two locations", "parameters": {"type": "object", "properties": {"origin": {"type": "string", "description": "The origin location"}, "destination": {"type": "string", "description": "The destination location"}}, "required": ["origin", "destination"]}}}
+{"type": "function", "function": {"name": "calculate_distance", "description": "Calculate the distance between two locations", "parameters": {"type": "object", "properties": {"source": {"type": "string", "description": "The source location"}, "destination": {"type": "string", "description": "The destination location"}}, "required": ["source", "destination"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to know the distance between New York and Los Angeles.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+New York
+</parameter>
+<parameter=destination>
+Los Angeles
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 2448.2, "units": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Los Angeles is approximately 2448.2 miles.<|im_end|>
+<|im_start|>user
+That's quite a distance. What about the distance from London to Paris?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+London
+</parameter>
+<parameter=destination>
+Paris
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 214.3, "units": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between London and Paris is approximately 214.3 miles.<|im_end|>
+<|im_start|>user
+Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "check_website_availability", "description": "Check if a website is available", "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "The website URL"}}, "required": ["url"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hey, can you check if www.google.com is available?<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can do that. Let me check it for you.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=check_website_availability>
+<parameter=url>
+www.google.com
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "message": "The website www.google.com is available."}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The website www.google.com is available.<|im_end|>
+<|im_start|>user
+Great! Can you also order a pizza for me from Domino's?<|im_end|>
+<|im_start|>assistant
+<think></think>I'm sorry, but as an AI, I don't have the capability to perform external tasks such as ordering a pizza. My current functions are limited to the ones provided to me.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "analyze_social_media_sentiment", "description": "Analyze the sentiment of social media posts", "parameters": {"type": "object", "properties": {"posts": {"type": "array", "items": {"type": "string"}, "description": "The social media posts to analyze"}}, "required": ["posts"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I have a list of social media posts that I would like to analyze for sentiment. Can you help me with that?<|im_end|>
+<|im_start|>assistant
+<think></think>Of course, I can help you with that. Please provide me with the social media posts that you would like to analyze.<|im_end|>
+<|im_start|>user
+Here are the posts: ["I love this product!", "This is the worst thing I've ever bought", "I'm so happy with this purchase", "I'm not satisfied with this product", "This product is amazing"]<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=analyze_social_media_sentiment>
+<parameter=posts>
+["I love this product!", "This is the worst thing I've ever bought", "I'm so happy with this purchase", "I'm not satisfied with this product", "This product is amazing"]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"post": "I love this product!", "sentiment": "positive"}, {"post": "This is the worst thing I've ever bought", "sentiment": "negative"}, {"post": "I'm so happy with this purchase", "sentiment": "positive"}, {"post": "I'm not satisfied with this product", "sentiment": "negative"}, {"post": "This product is amazing", "sentiment": "positive"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here are the sentiment analysis results for the posts you provided:
+1. "I love this product!" - Positive sentiment
+2. "This is the worst thing I've ever bought" - Negative sentiment
+3. "I'm so happy with this purchase" - Positive sentiment
+4. "I'm not satisfied with this product" - Negative sentiment
+5. "This product is amazing" - Positive sentiment
+
+Would you like to analyze more posts?<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "find_hotels", "description": "Find hotels in a specific location", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "The location to search for hotels"}, "check_in_date": {"type": "string", "format": "date", "description": "The check-in date for the hotel"}, "check_out_date": {"type": "string", "format": "date", "description": "The check-out date for the hotel"}, "guests": {"type": "integer", "description": "The number of guests"}}, "required": ["location", "check_in_date", "check_out_date", "guests"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I need to find a hotel in New York for 2 guests. We will be checking in on 2022-05-01 and checking out on 2022-05-10.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=find_hotels>
+<parameter=location>
+New York
+</parameter>
+<parameter=check_in_date>
+2022-05-01
+</parameter>
+<parameter=check_out_date>
+2022-05-10
+</parameter>
+<parameter=guests>
+2
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"hotels": [{"name": "Hotel A", "price": "$200 per night", "rating": "4.5/5", "availability": "Available"}, {"name": "Hotel B", "price": "$150 per night", "rating": "4.2/5", "availability": "Available"}, {"name": "Hotel C", "price": "$180 per night", "rating": "4.3/5", "availability": "Available"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found some hotels for you in New York. Hotel A is available at $200 per night with a rating of 4.5/5. Hotel B is available at $150 per night with a rating of 4.2/5. Hotel C is available at $180 per night with a rating of 4.3/5.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_distance", "description": "Calculate the distance between two locations", "parameters": {"type": "object", "properties": {"source": {"type": "string", "description": "The source location"}, "destination": {"type": "string", "description": "The destination location"}}}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to know the distance between New York and Los Angeles.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=source>
+New York
+</parameter>
+<parameter=destination>
+Los Angeles
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 2448.2, "unit": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Los Angeles is approximately 2448.2 miles.<|im_end|>
+<|im_start|>user
+That's quite a distance. What about the distance between London and Paris?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=source>
+London
+</parameter>
+<parameter=destination>
+Paris
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 214.3, "unit": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between London and Paris is approximately 214.3 miles.<|im_end|>
+<|im_start|>user
+Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_news", "description": "Get the latest news headlines", "parameters": {"type": "object", "properties": {"category": {"type": "string", "description": "The news category to filter by"}, "country": {"type": "string", "description": "The country to get news from"}}, "required": []}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Can you get me the latest news from the United States?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_news>
+<parameter=country>
+United States
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"news": [{"headline": "New COVID-19 variant detected in the US", "source": "CNN"}, {"headline": "US economy shows signs of recovery", "source": "BBC"}, {"headline": "NASA launches new Mars Rover", "source": "The Guardian"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here are some of the latest news headlines from the United States:
+1. "New COVID-19 variant detected in the US" - CNN
+2. "US economy shows signs of recovery" - BBC
+3. "NASA launches new Mars Rover" - The Guardian<|im_end|>
+<|im_start|>user
+That's interesting. Can you get me the latest sports news now?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_news>
+<parameter=category>
+sports
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"news": [{"headline": "Lakers win against the Celtics", "source": "ESPN"}, {"headline": "Serena Williams advances to the next round in Wimbledon", "source": "Sports Illustrated"}, {"headline": "Tom Brady announces retirement", "source": "NFL.com"}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Here are some of the latest sports news:
+1. "Lakers win against the Celtics" - ESPN
+2. "Serena Williams advances to the next round in Wimbledon" - Sports Illustrated
+3. "Tom Brady announces retirement" - NFL.com<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_tip", "description": "Calculate the tip amount based on the bill total", "parameters": {"type": "object", "properties": {"bill_total": {"type": "number", "description": "The total amount of the bill"}, "tip_percentage": {"type": "number", "description": "The percentage of the tip to be added"}}, "required": ["bill_total", "tip_percentage"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating a tip. My bill total is $50 and I want to leave a 20% tip.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_tip>
+<parameter=bill_total>
+50
+</parameter>
+<parameter=tip_percentage>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"tip_amount": 10}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on your bill total and the tip percentage you want to leave, your tip amount should be $10.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_discount", "description": "Calculate the discount on a product", "parameters": {"type": "object", "properties": {"product_price": {"type": "number", "description": "The price of the product"}, "discount_percentage": {"type": "number", "description": "The percentage of discount"}}, "required": ["product_price", "discount_percentage"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I want to buy a product which costs $500. There is a 20% discount on it. Can you tell me how much I will have to pay after the discount?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_discount>
+<parameter=product_price>
+500
+</parameter>
+<parameter=discount_percentage>
+20
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"discounted_price": 400}
+<|im_end|>
+<|im_start|>assistant
+<think></think>After applying the 20% discount, you will have to pay $400 for the product.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_mortgage", "description": "Calculate the monthly mortgage payment", "parameters": {"type": "object", "properties": {"loan_amount": {"type": "number", "description": "The total loan amount"}, "interest_rate": {"type": "number", "description": "The annual interest rate"}, "loan_term": {"type": "integer", "description": "The loan term in years"}}, "required": ["loan_amount", "interest_rate", "loan_term"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help with calculating my mortgage payment. I have a loan amount of $300,000, an annual interest rate of 3.5%, and a loan term of 30 years.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_mortgage>
+<parameter=loan_amount>
+300000
+</parameter>
+<parameter=interest_rate>
+3.5
+</parameter>
+<parameter=loan_term>
+30
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"monthly_payment": 1342.05}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the details you provided, your monthly mortgage payment would be approximately $1342.05.<|im_end|>
+<|im_start|>user
+That's great. Can you help me calculate for a different loan amount? This time it's $500,000 with the same interest rate and loan term.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_mortgage>
+<parameter=loan_amount>
+500000
+</parameter>
+<parameter=interest_rate>
+3.5
+</parameter>
+<parameter=loan_term>
+30
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"monthly_payment": 2240.09}
+<|im_end|>
+<|im_start|>assistant
+<think></think>With a loan amount of $500,000, the same interest rate and loan term, your monthly mortgage payment would be approximately $2240.09.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_bmi", "description": "Calculate Body Mass Index (BMI)", "parameters": {"type": "object", "properties": {"weight": {"type": "number", "description": "The weight in kilograms"}, "height": {"type": "number", "description": "The height in meters"}}, "required": ["weight", "height"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to calculate my BMI. I weigh 70 kilograms and my height is 1.75 meters.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_bmi>
+<parameter=weight>
+70
+</parameter>
+<parameter=height>
+1.75
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"bmi": 22.86, "status": "Normal weight"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Your Body Mass Index (BMI) is 22.86, which falls within the 'Normal weight' category. It's important to maintain a healthy lifestyle to keep your BMI stable.<|im_end|>
+<|im_start|>user
+That's great to know. Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions or need further assistance, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_recipes", "description": "Search for recipes based on ingredients", "parameters": {"type": "object", "properties": {"ingredients": {"type": "array", "items": {"type": "string"}, "description": "The ingredients to search for"}, "diet": {"type": "string", "description": "The preferred diet type (e.g. vegetarian, vegan)"}}, "required": ["ingredients"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I have some tomatoes, onions and cheese. Can you find me a vegetarian recipe?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_recipes>
+<parameter=ingredients>
+["tomatoes", "onions", "cheese"]
+</parameter>
+<parameter=diet>
+vegetarian
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"recipes": [{"name": "Tomato and Onion Tart", "ingredients": ["tomatoes", "onions", "cheese", "puff pastry", "olive oil", "salt", "pepper"], "instructions": "Roll out the puff pastry and place on a baking sheet. Slice the tomatoes and onions and arrange on the pastry. Sprinkle with cheese, drizzle with olive oil, and season with salt and pepper. Bake at 200C for 20-25 minutes until golden and crisp."}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found a recipe for you. It's a Tomato and Onion Tart. You'll need tomatoes, onions, cheese, puff pastry, olive oil, salt, and pepper. Roll out the puff pastry and place it on a baking sheet. Slice the tomatoes and onions and arrange them on the pastry. Sprinkle with cheese, drizzle with olive oil, and season with salt and pepper. Bake at 200C for 20-25 minutes until golden and crisp. Enjoy your meal!<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_gpa", "description": "Calculate the Grade Point Average (GPA) based on grades and credits", "parameters": {"type": "object", "properties": {"grades": {"type": "array", "items": {"type": "string"}, "description": "The list of grades"}, "credits": {"type": "array", "items": {"type": "number"}, "description": "The list of credits for corresponding grades"}}, "required": ["grades", "credits"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need help calculating my GPA. I have the grades and corresponding credits.<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, I can help with that. Please provide me with your grades and the corresponding credits.<|im_end|>
+<|im_start|>user
+Here they are. My grades are A, B, A, C, B and the corresponding credits are 3, 4, 2, 3, 2.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_gpa>
+<parameter=grades>
+["A", "B", "A", "C", "B"]
+</parameter>
+<parameter=credits>
+[3, 4, 2, 3, 2]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"gpa": 3.14}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Based on the grades and credits you provided, your calculated GPA is 3.14.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "search_restaurants", "description": "Search for restaurants based on specific criteria", "parameters": {"type": "object", "properties": {"keywords": {"type": "array", "items": {"type": "string"}, "description": "Keywords for restaurant search"}, "location": {"type": "string", "description": "The location of the restaurant"}, "cuisine": {"type": "string", "description": "The cuisine type of the restaurant"}}, "required": ["keywords"]}}}
+{"type": "function", "function": {"name": "convert_currency", "description": "Convert an amount from one currency to another", "parameters": {"type": "object", "properties": {"amount": {"type": "number", "description": "The amount to convert"}, "from_currency": {"type": "string", "description": "The currency to convert from"}, "to_currency": {"type": "string", "description": "The currency to convert to"}}, "required": ["amount", "from_currency", "to_currency"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+I am looking for a restaurant in New York. I want to eat Italian food.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=search_restaurants>
+<parameter=keywords>
+["restaurant"]
+</parameter>
+<parameter=location>
+New York
+</parameter>
+<parameter=cuisine>
+Italian
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"results": [{"name": "Osteria Morini", "address": "218 Lafayette St, New York, NY 10012", "rating": 4.6}, {"name": "Carbone", "address": "181 Thompson St, New York, NY 10012", "rating": 4.7}, {"name": "L'Artusi", "address": "228 W 10th St, New York, NY 10014", "rating": 4.6}]}
+<|im_end|>
+<|im_start|>assistant
+<think></think>I found some Italian restaurants in New York for you. Here are a few options: 
+1. Osteria Morini at 218 Lafayette St, New York, NY 10012 with a rating of 4.6
+2. Carbone at 181 Thompson St, New York, NY 10012 with a rating of 4.7
+3. L'Artusi at 228 W 10th St, New York, NY 10014 with a rating of 4.6<|im_end|>
+<|im_start|>user
+Thanks for the help!<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you need any more assistance, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "generate_username", "description": "Generate a unique username based on a given name", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "The name to generate the username from"}}, "required": ["name"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need a unique username for my new account. My name is John Doe.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=generate_username>
+<parameter=name>
+John Doe
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"username": "JohnDoe_123"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Great! Here's a unique username for you: "JohnDoe_123". You can use this for your new account.<|im_end|>
+<|im_start|>user
+That's perfect! Thank you.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "calculate_distance", "description": "Calculate the distance between two locations", "parameters": {"type": "object", "properties": {"origin": {"type": "string", "description": "The starting location"}, "destination": {"type": "string", "description": "The destination location"}}, "required": ["origin", "destination"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hi, I need to know the distance between New York and Los Angeles.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+New York
+</parameter>
+<parameter=destination>
+Los Angeles
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 2448.5, "unit": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between New York and Los Angeles is approximately 2448.5 miles.<|im_end|>
+<|im_start|>user
+That's quite far. What about the distance between London and Paris?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=calculate_distance>
+<parameter=origin>
+London
+</parameter>
+<parameter=destination>
+Paris
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"distance": 214, "unit": "miles"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>The distance between London and Paris is approximately 214 miles.<|im_end|>
+<|im_start|>user
+Thank you for the information.<|im_end|>
+<|im_start|>assistant
+<think></think>You're welcome! If you have any other questions, feel free to ask.<|im_end|>
+<|im_start|>system
+You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_movie_showtimes", "description": "Get showtimes for movies in a particular location", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "The location for which showtimes should be fetched"}, "date": {"type": "string", "description": "The date for which showtimes should be fetched"}}, "required": ["location", "date"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Hey, I want to watch a movie tomorrow in New York. Can you help me with the showtimes?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_movie_showtimes>
+<parameter=location>
+New York
+</parameter>
+<parameter=date>
+tomorrow
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"status": "success", "data": {"showtimes": [{"movie": "Avengers: Endgame", "time": "3:00 PM"}, {"movie": "Joker", "time": "6:00 PM"}, {"movie": "Frozen II", "time": "9:00 PM"}]}}
+<|im_end|>
+<|im_start|>assistant
+<think></think>Sure, here are some showtimes for tomorrow in New York: 
+1. Avengers: Endgame at 3:00 PM
+2. Joker at 6:00 PM
+3. Frozen II at 9:00 PM<|im_end|>
+<|im_start|>user
+Thanks, that's helpful. I think I'll go for the Joker at 6:00 PM.<|im_end|>
+<|im_start|>assistant
+<think></think>Great choice! Enjoy the movie. If you need any more assistance, feel free to ask.<|im_end|>

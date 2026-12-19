@@ -1,0 +1,40 @@
+zn: experts not locked (NOMEM: memlock limit; raising it is optional, see `zn doctor`)
+zn: GPU 0 picked: NVIDIA GeForce RTX 4070 Ti SUPER (15.6 GiB, capable); first capable card
+zn: experts copied to RAM on 2 MB pages in 5.5s
+zn: experts residency: ram
+zn: experts from /mnt/AI_Drive/Models/ZInC/experts468/uni_q4-q6.q4zb: bitplane (per-layer formats, AVX-512 kernels), 17.97 GiB
+zn: plan: VRAM 14.6 GiB free: trunk int8 2.25 GiB, attention mirror 2K tokens 0.05 GiB (longer: index keys alone for more layers, up to 1024K; 0.05 GiB reserved), MTP 0.21 GiB (its experts on the host), experts of 15 layers resident 6.74 GiB, expert cache 4608 MB (102 slots/layer, 2550 total);
+zn: copying weights to GPU 0...
+zn: trunk read from the cache (2.55 GiB, 645 matrices)
+zn: NVIDIA GeForce RTX 4070 Ti SUPER: 645 matrices, 2.55 GiB in VRAM as int8 (0.00 GiB int8 per 32, 0.68 GiB float)
+kernels: Qwen4-35B-A3B
+expert cache: 3840 MB, 85 slots a layer; 15 layers' experts resident
+zn: decode runs the trunk on the GPU
+kernels: Qwen4-35B-A3B
+zn: MTP head: its own device step
+40 layers, 25 prompt tokens 248045 8678 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 5834 7509 0 248046 198 248045 74455 198 248068
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+hiya!<|im_end|>
+<|im_start|>assistant
+<think>The user just said "hiya!" — a casual greeting. I should respond warmly and naturally, matching the casual tone. Keep it brief and inviting without being over-the-top.</think>Hiya! What's on your mind today?
+prefill breakdown: MoE 0.1s (routed experts 0.1s), hyper-connections 0.0s, attention 0.0s, GDN 0.0s, PLE 0.1s
+speculative: 26 rounds, 35 drafted, 22 accepted, 1.77 tokens a round; drafter 0.17s, 122 GPU trips
+  depth: draft 1..4 accepted 0.73 / 0.66 / 0.72 / 0.58 (running), 1.11 ms a draft; a round of 1..5 rows 23.0 / 22.9 / 24.1 / 28.7 / 33.2 ms
+  verify cost, context < 4K: 1 rows 23.0 ms (137 experts) [modelled 18.9] 2 rows 22.9 ms (134 experts) [modelled 24.1] 3 rows 24.1 ms (136 experts) [modelled 28.6]; 0.057 ms a CPU expert (fit)
+  breakdown (ns, cumulative): draft 21 rounds, total 718213562, propose 155895971, sample 15100; no draft 5 rounds, total 144031922, propose 0, step + output copies 139944556, sample 0
+  device drafts: save + verify (combined) 528610298 ns (6480040 snapshot bytes saved), cutback (host elapsed) 4588888 ns (0 snapshot bytes restored)
+  rounds (ms a round, 21 rounds, 2.67 tokens each): wall 25.15, routed experts 10.00, in GPU calls 8.96, rest 6.20; 53.0 trips; CPU experts read 151, VRAM uses 666, of 853 slots a round
+zn: MTP head: its own device step, attention on the GPU, routed experts on the CPU (4-bit)
+  MTP head (ms an entry, 61 entries, 35 drafts): wall 2.70, host norms 0.02, routed experts 0.38, in GPU calls 0.50, rest 1.80; 2.0 trips; 6.33 ms a round
+
+
+prefill 25 tok in 0.3s (87.85 tok/s), generated 47 tok in 0.9s (54.18 tok/s)
+time in GPU calls: prefill 0.0s, generation 0.3s (34559 launches in 1705 round trips, 2032 graph replays, 81 re-recorded)
+expert cache: 76.3% of routed experts served from VRAM (15 resident layers, 85 slots a layer, 62.1% of slot lookups hit, 17.70 fills a token)
+page faults: 6016 from disk, 649840 in memory (expert pages evicted under memory pressure show up as the first)
+device step: 0.0s waiting for the GPU at the routers, 0.0s filling the expert cache
+generation breakdown: MoE 0.3s (routed experts 0.3s), attention/GDN (CPU part) 0.0s, hyper-connections 0.0s, PLE 0.0s
+decode breakdown (ms per token): device decode (combined) 14.224, device cutback (host elapsed) 0.098, sampling 0.000
+expert cache: 85 slots a layer, 76.3% of routed experts served from VRAM (62.1% of cached layers' lookups), 832 fills

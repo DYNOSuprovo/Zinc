@@ -1,0 +1,30 @@
+zn: experts not locked (NOMEM: memlock limit; raising it is optional, see `zn doctor`)
+zn: GPU 0 picked: NVIDIA GeForce RTX 4070 Ti SUPER (15.6 GiB, capable); first capable card
+zn: experts copied to RAM on 2 MB pages in 2.6s
+zn: experts residency: ram
+zn: experts from /mnt/AI_Drive/Models/ZInC/experts468/uni_q4-q6.q4zb: bitplane (per-layer formats, AVX-512 kernels), 17.97 GiB
+zn: plan: VRAM 14.6 GiB free: trunk int8 2.25 GiB, attention mirror 2K tokens 0.05 GiB (longer: index keys alone for more layers, up to 1024K; 0.05 GiB reserved), experts of 16 layers resident 7.19 GiB, expert cache 4352 MB (100 slots/layer, 2400 total);
+zn: copying weights to GPU 0...
+zn: trunk read from the cache (2.55 GiB, 645 matrices)
+zn: NVIDIA GeForce RTX 4070 Ti SUPER: 645 matrices, 2.55 GiB in VRAM as int8 (0.00 GiB int8 per 32, 0.68 GiB float)
+kernels: Qwen4-35B-A3B
+expert cache: 3584 MB, 83 slots a layer; 16 layers' experts resident
+zn: decode runs the trunk on the GPU
+40 layers, 25 prompt tokens 248045 8678 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 5834 7509 0 248046 198 248045 74455 198 248068
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+hiya!<|im_end|>
+<|im_start|>assistant
+<think>The user just said "hiya!" — a casual greeting. I should respond warmly and naturally, matching the casual tone. Keep it brief and inviting without being over-the-top.</think>Hiya! What's on your mind today?
+prefill breakdown: MoE 0.1s (routed experts 0.1s), hyper-connections 0.0s, attention 0.0s, GDN 0.0s, PLE 0.0s
+
+
+prefill 25 tok in 0.3s (89.75 tok/s), generated 47 tok in 1.0s (47.41 tok/s)
+time in GPU calls: prefill 0.0s, generation 0.3s (50053 launches in 1514 round trips, 3496 graph replays, 0 re-recorded)
+expert cache: 82.5% of routed experts served from VRAM (16 resident layers, 83 slots a layer, 70.9% of slot lookups hit, 26.43 fills a token)
+page faults: 1647 from disk, 512928 in memory (expert pages evicted under memory pressure show up as the first)
+device step: 0.3s waiting for the GPU at the routers, 0.1s filling the expert cache
+generation breakdown: MoE 0.4s (routed experts 0.4s), attention/GDN (CPU part) 0.0s, hyper-connections 0.0s, PLE 0.0s
+decode breakdown (ms per token): device decode (combined) 20.962, sampling 0.000
+expert cache: 83 slots a layer, 82.5% of routed experts served from VRAM (70.9% of cached layers' lookups), 1242 fills
