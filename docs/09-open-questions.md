@@ -1,6 +1,6 @@
 # 09 — Open questions
 
-Things that are decided enough to build on are in `01-decisions.md`. Updated **2026-12-06** against the built engine, and again **2026-12-07** (gate, MTP drafting, image input, NVFP4 and paged KV; `22` has the item-by-item audit status): answered questions are closed with the answer, the rest are ordered by how much they change the build. Real-model runs paused on 2026-12-07; everything added that day is tested on the tiny model or in benchmarks only.
+Things that are decided enough to build on are in `01-decisions.md`. Updated **2026-12-06** against the built engine, and again **2026-12-09** (gate, MTP drafting, image input, NVFP4 and paged KV; `22` has the item-by-item audit status): answered questions are closed with the answer, the rest are ordered by how much they change the build. Real-model runs paused on 2026-12-07; everything added that day is tested on the tiny model or in benchmarks only.
 
 ## Open
 
@@ -30,10 +30,10 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 - ~~**Name (was 2).**~~ `zn` (was `zinc`), project ZInC.
 - ~~**Domain LoRA (was 3).**~~ Out of scope.
 - ~~**VRAM expert-cache hit rate (was 3).**~~ *2026-12-09: with 3-bit gate_up rows in the cache (PR #35) and the planner's VRAM, 97% of expert uses on the story prompt were served from VRAM (32 layers fully resident, 8 cached); Seppia on the same card: 97.9%.* *Measured 2026-12-06 (`ZINC_ROUTE_HIST=1 zn kld`, 511 tokens of docs/04): the busiest 10% of a layer's experts take 53% of its routing choices, the busiest 25% take 81%, and 72 of 256 experts go unused. Locality within a request is high, so a cache of ~10-12% of experts should serve about half the expert work.* *Built (`xcache.zig`): with the VRAM this desktop leaves it holds 3-4 experts a layer and serves 14-22% of expert uses, no speedup above the noise (`21`).* Earlier note: Never measured on Qwen4 (`sched/expert_cache.zig` exists, unused). The 50–60% estimate is still borrowed from TurboQwenFare. Moot while the desktop holds ~2.7–3.3 GB of VRAM and the per-token trunk already needs int8 to fit (`21`); measure the router histogram before building anything.
-- ~~**MTP at 4 or 3 bits (was 4).**~~ Moot: no MTP weights in the checkpoint; the base model's head is used in BF16 from its own file. See open item 4.
+- ~~**MTP at 4 or 3 bits (was 4).**~~ Moot: no MTP weights in the checkpoint; the base model's head is used in BF16 from its own file. See open item 3.
 - ~~**5-level option (was 5).**~~ Not built. 2-bit (KL 0.394) and 2/3 mixed (0.312) measured too lossy; 3-bit gate_up is the floor.
 - ~~**Engram/PLE at 4 or 8 bits (was 6).**~~ Neither: the PLE rows are read in BF16 from the checkpoint mmap, `MADV_RANDOM` plus a row prefetch at step start (27 -> ~1 ms a token).
-- ~~**2.7 GB spare VRAM for experts (was 7).**~~ There is no spare: the desktop holds ~2.7–3.3 GB and the trunk goes in as int8 (KL 0.114 vs 0.110). See open item 3.
+- ~~**2.7 GB spare VRAM for experts (was 7).**~~ There is no spare: the desktop holds ~2.7–3.3 GB and the trunk goes in as int8 (KL 0.114 vs 0.110). See the closed VRAM expert-cache hit rate entry above.
 - ~~**2-bit KV (was 8).**~~ KV is BF16 by default (20 KiB a token); 4-bit NVFP4 is opt-in (2026-12-07). No 2-bit.
 - ~~**Speculative depth (was 9).**~~ `--spec N` sets it. For `gen` and `serve`, indexed lookup defaults to 8 and MTP defaults to 2. Use `--spec 0` to disable speculation.
 - ~~**Display VRAM (was 10).**~~ Measured 3.31 GiB (2026-12-04), ~2.7 GB (2026-12-06).
@@ -43,4 +43,4 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 ## Known unknowns in the numbers
 
 - Measured night of 2026-12-08/09 (RTX 3070 Ti 8 GB + Ryzen 9700X + 30 GB DDR5, median of 3): short-context decode chat 84-88, code 82-85, prose 91-97 tok/s; agentic coding runs median 62-64 tok/s; prefill ~2,600 tok/s at 8K. (2026-12-06 then: decode best 30.9 tok/s, prefill 65 tok/s at 1,275 tokens; experts KL 0.108.) Still estimates: anything at long context, any GPU expert cache, DDR5 GB/s at 6000 MT/s.
-- ~~Expert-hit skew is still assumed, not measured.~~ Measured 2026-12-06: concentrated (open item 3). The cache hit rate at the planned size is still unmeasured; no VRAM for it here.
+- ~~Expert-hit skew is still assumed, not measured.~~ Measured 2026-12-06: concentrated (see the VRAM expert-cache hit rate entry above). The cache hit rate at the planned size is still unmeasured; no VRAM for it here.
