@@ -33,7 +33,7 @@ Published acceptance for this model's MTP head is 0.89 at depth 1, and the measu
 
 **So: speculation on this architecture is a compute and latency win, not a weight-traffic win.** Budget it at 1.3×, not 1.9×. Anything more requires a routing-aware batch (grouping requests whose router outputs agree), which is a serving-engine trick and pointless at batch 1.
 
-TurboQwenFare measured the real overlap on this model family: over 5,080 real consecutive (layer, step) pairs, an accepted boundary+draft pair needs **20.81% fewer expert bytes** than fetching each token's experts independently (`12`). That is the `o ≈ 0.42` row above. Use 20.81%, not the 50% guess.
+TurboQwenFare measured the real overlap on this model family: over 5,080 real consecutive (layer, step) pairs, an accepted boundary+draft pair needs **20.81% fewer expert bytes** than fetching each token's experts independently (`12`). That corresponds to `o ≈ 0.42`, between the 0.25 and 0.50 rows. Use 20.81%, not the 50% guess.
 
 Batching *independent* requests (several tool calls at once) would amortise weight reads the same way — and hit the same overlap wall, while adding queueing latency. Single user, latency first: rejected.
 
@@ -70,7 +70,7 @@ Three consequences:
 
 ### The hard rule
 
-**Zero-copy applies to activations only, never to weights.** Mapping the 16.1 GB pack into the GPU's address space and reading it over PCIe gives exactly the 17.7 ms/token disaster computed in `02`. The mapped region is a few kilobytes of ring buffer; the pack stays in host DRAM and is read by CPU cores at 70 GB/s.
+**Zero-copy applies to activations only, never to weights.** Reading the ~443 MB of expert weights a token touches over PCIe (25 GB/s) gives the 17.7 ms/token disaster computed in `02`. The mapped region is a few kilobytes of ring buffer; the pack stays in host DRAM and is read by CPU cores at 70 GB/s.
 
 ## 5. Kernel launch: graphs, not a spinning megakernel
 
@@ -100,7 +100,7 @@ Eight CPU threads × 40 layers = **320 fork-join points per token**. A naive `pt
 Design:
 
 - Fixed expert assignment per thread (round-robin by expert id), no work stealing.
-- Each thread accumulates into its **own** 512-float buffer, then a single atomic-add pass merges 8 buffers (4,096 atomic adds ≈ 1 µs).
+- Each thread accumulates into its **own** 512-float buffer; thread 0 merges the 8 buffers in fixed order after the barrier (deterministic, < 2 µs in L1; see `10`).
 - One sense-reversing spin barrier per layer, not two.
 - Threads pinned to physical cores; SMT siblings left for the indexer and the OS.
 
