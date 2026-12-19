@@ -46,7 +46,7 @@ Bitplane: three `vpdpbusd` per 64 weights, versus one for dense int8 → ~230 G-
 
 ## Minor
 
-### C7. Sync accounting was 5× too pessimistic
+### C7. Sync accounting was 2.5× too pessimistic
 
 The first draft assumed 30 µs per CPU↔GPU handoff, 40 layers, 1.2 ms. With pinned memory and one batched 4 KB transfer the round trip is ~12 µs, so ~0.5 ms total. This *raised* the predicted throughput.
 
