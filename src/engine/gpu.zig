@@ -1289,7 +1289,7 @@ pub const Gpu = struct {
         self.resident_bytes += buf.len;
     }
 
-    /// The 4-bit trunk: opt-in with ZINC_TRUNK_Q4=1 (the CUDA default is the 6-bit trunk),
+    /// The 4-bit trunk: opt-in with ZINC_TRUNK_Q4=1 (the default trunk is int8),
     /// and every path a q4 weight takes has its kernels.
     pub fn trunkQ4Usable() bool {
         if (!trunkQ4Asked()) return false;
