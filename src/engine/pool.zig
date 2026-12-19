@@ -448,18 +448,26 @@ test "runThen: f2 stops spinning past the time budget behind a slow f" {
     defer pool.destroy();
     const J = struct {
         io: std.Io,
+        pool: *Pool,
+        before: u64,
         ok: std.atomic.Value(u32) = .init(0),
+        /// Slow: 3 ms, and on until an f2 has yielded (a busy machine can wake the other
+        /// threads later than that), 10 s at most.
         fn f(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            if (i == 0) std.Io.sleep(j.io, .fromMilliseconds(3), .awake) catch {};
+            if (i != 0) return;
+            const t0 = os.monoNs();
+            std.Io.sleep(j.io, .fromMilliseconds(3), .awake) catch {};
+            while (j.pool.f2_gave_up.load(.monotonic) == j.before and os.monoNs() - t0 < 10 * std.time.ns_per_s)
+                std.Io.sleep(j.io, .fromMicroseconds(100), .awake) catch {};
         }
         fn f2(p: *anyopaque, _: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             _ = j.ok.fetchAdd(1, .monotonic);
         }
     };
-    var j: J = .{ .io = std.testing.io };
     const before = pool.f2_gave_up.load(.monotonic);
+    var j: J = .{ .io = std.testing.io, .pool = pool, .before = before };
     const t0 = os.monoNs();
     pool.runThen(4, 2, &j, J.f, J.f2);
     const elapsed = os.monoNs() - t0;
