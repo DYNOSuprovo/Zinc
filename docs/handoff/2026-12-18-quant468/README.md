@@ -51,7 +51,7 @@ Goal: a good quant first (mean assistant-only KL vs BF16 < 0.05, aim ≤ 0.03), 
 ## 2. What is in the code (`wip/1219-handoff`)
 
 - `q6` (q4 lo + bp2 hi, 768 B/tile) and `q8s` (q4 lo + q4 hi, 1024 B/tile) expert formats: GPU kernels, AVX-512 VNNI CPU kernel (`src/cpu/gemv_split_avx512.c`, ~46x the reference), alloc + GPTQ support.
-- Trunk: `default_exact = "hyper,gdn_ab,mixer"` (BF16). NOTE: the merged default trunk is still 6-bit (`trunkQ6Usable`). Our runs set `ZINC_TRUNK_Q6=0 ZINC_TRUNK_Q4=0` for the 8-bit trunk (D15). Changing the default is open.
+- Trunk: `default_exact = "hyper,gdn_ab,mixer"` (BF16). **Update 2026-12-19 (3e31b30b): the default is now `gdn_ab,mixer`; the hyper-connection matrices are int8 on the GPU. The commands and text below are historical.** NOTE: the merged default trunk is still 6-bit (`trunkQ6Usable`). Our runs set `ZINC_TRUNK_Q6=0 ZINC_TRUNK_Q4=0` for the 8-bit trunk (D15). Changing the default is open.
 - `zn kld --experts-from A,B,C --alloc PLAN|GU,DN`: builds the experts in memory from uniform files, per layer or per expert, no file written. Checked exact: byte-identical KL JSON to the direct file.
 - `ZINC_KLD_POS=1` on `zn kld` prints per-position `kpos` lines for `masked.py`.
 - `ZINC_XERR_NO_TCQ3=1`: the errors stage skips tcq3 (88% of its time).
