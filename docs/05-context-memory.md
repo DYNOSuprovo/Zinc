@@ -48,11 +48,11 @@ NeurIPS 2026, "Length, Not Bit Width": with affine KV quantization, Qwen retriev
 
 ## The GDN state: do not touch it
 
-The 30 Gated DeltaNet layers each keep a 128×128 matrix per value head. Total: 32 MiB, constant, forever — it does not grow with context.
+The 30 Gated DeltaNet layers each keep a 128×128 matrix per value head. Total: 30 MiB, constant, forever — it does not grow with context.
 
 The 2026 joint study measured what happens if you compress it: **4-bit state costs ~1 nat**, versus ≤0.03 nats for 4-bit KV. On an 8-bit state, GSM8K dropped 0.600 → 0.345 unless error feedback was added.
 
-So: **BF16, untouched, 32 MiB.** *(Built: f32, untouched, ~60 MB.)* There is no scenario where saving 16 MB is worth a nat. This is also the answer to "what if we optimize that too" — the state is already almost free; the KV cache is where the bytes are.
+So: **BF16, untouched, 30 MiB.** *(Built: f32, untouched, ~60 MB.)* There is no scenario where saving 16 MB is worth a nat. This is also the answer to "what if we optimize that too" — the state is already almost free; the KV cache is where the bytes are.
 
 If the state ever needs compressing (it will not), the correct method is LeapQuant: per-window quantization with high-precision compensator tokens, near-lossless at 8 bits.
 
@@ -72,7 +72,7 @@ Our job is to make that scoring cheap:
 
 The indexer key is stored per **4-token block** (128 dims per block, 10 layers), so 1M tokens is 262,144 blocks — not 1M keys. That is why the scan is cheap enough to run in VRAM every token.
 
-Prefill builds the superkeys once as tokens arrive: 262,144 blocks × 128 dims × 2 bits = 80 MB of writes per layer-set, a few seconds.
+Prefill builds the superkeys once as tokens arrive: 262,144 blocks × 128 dims × 2 bits = 8 MB of writes per layer, about 84 MB across the 10 indexer layers, a few seconds.
 
 ## PLE: on disk, with a row cache
 
