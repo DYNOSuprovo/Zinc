@@ -11,7 +11,7 @@ Every number below is quoted from its own qualification records, not from a pape
 | Finding | Number | Where | What it means for us |
 |---|---|---|---|
 | Prefix snapshot restore | **1,963×** (27 ms vs 53.5 s), byte-identical continuation | `phase-30-prefix-store.md` | The single biggest win available. Copy the design. |
-| TQKV-Q4 KV at 1M | **5.349 GiB** | `phase-49-1m-research.md` | Our 5.37 GB estimate was right. |
+| TQKV-Q4 KV at 1M | **5.349 GiB** | `phase-49-1m-research.md` | Our 5.37 GB estimate was close: 5.349 GiB is 5.74 GB. |
 | Selective attention at 1M | **649×** faster, 0.15% of tokens selected, important page still recalled | `phase-32-tqattn.md` | Validates the indexer-first design at the exact scale. |
 | Full attention at 1M | **80.5 s per step** (compute alone) | `phase-49` | Without selection, 1M is impossible. Non-negotiable. |
 | MTP expert-union savings | **20.81%** fewer expert bytes over 5,080 real consecutive pairs | `phase-33-mtp.md` | Replaces my 40–50% overlap guess. |
@@ -19,7 +19,7 @@ Every number below is quoted from its own qualification records, not from a pape
 | Decode time in expert I/O | **78%** of 2.34 s/token on a 139 MB/s drive | `phase-25` | The I/O wall is real when weights are on disk. |
 | LRU vs LFU eviction | LRU **~36% fewer bytes** | `phase-21` | Use LRU, not LFU. |
 | QSA geometry | 4-token key groups, ≤512 groups selected, ≤2,048 tokens | `qwen4-port-plan.md` | Matches our indexer model exactly. |
-| Active parameters | **~3.8B**, not 3B; **four residual streams** | `qwen4-port-plan.md` | Prefill FLOPs go up ~20%. Corrected in `07`. |
+| Active parameters | **~3.8B**, not 3B; **four residual streams** | `qwen4-port-plan.md` | Prefill FLOPs go up ~27%. Corrected in `07`. |
 | PLE size | **20.5B**, in decoder layer 2, **16 rows per token** | `qwen4-port-plan.md` | Our "engram". Row-granular, not expert-granular. |
 
 ## What we take
@@ -114,7 +114,7 @@ Their target is unified-memory Apple silicon with an SSD backing store. Ours is 
 
 1. **Expert cache hit rate on Qwen4.** Their 45–50% is Qwen3.6 on a 128-token trace with a 1 GiB cache. Ours is a different model and a 2.2 GB cache. Measure with the replay harness before quoting a throughput number.
 2. **GPU-resident expert speedup.** Their 0.96× is unified memory. Ours must be measured with the split dispatch in place.
-3. **Prefill FLOPs.** Their port plan says ~3.8B active parameters and four residual streams, which is ~20% more work than our 2.2B estimate. Prefill may be 5–6 min, not 3–4.
+3. **Prefill FLOPs.** Their port plan says ~3.8B active parameters and four residual streams, which is ~73% more work than our 2.2B estimate. Prefill may be 5–6 min, not 3–4.
 
 ## New ideas in the same family — with numbers
 
