@@ -148,7 +148,7 @@ const Spans = [4][]const u8;
 
 /// A layer's gate_up and down formats. BP3/Q4 always; with Opts.q46 (the default) also gate_up
 /// BP3, Q4 or Q6 with down Q4 or Q6 (the sm_80 kernels only, else the CPU: one pair a
-/// streamer, the first layer's). Prefill KL and greedy text match the CPU's (2026-12-19).
+/// streamer, the first layer's). Prefill KL gate was ambiguous (near-tie flips); text read coherently, not compared token by token.
 pub const Fmt = [2]bpx.Kind;
 const fmt_base: Fmt = .{ .bp3, .q4 };
 
