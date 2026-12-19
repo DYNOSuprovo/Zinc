@@ -48,9 +48,13 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     cfg.slots = &sl;
     cfg.scheduler = sched;
     try r.fill(18);
+    // it fails at times on CI, whose release builds give no line: say which turn and what the server sent
+    var stage: []const u8 = "turn 1";
+    var reply: []const u8 = "";
+    errdefer std.debug.print("swap test, {s}: trigger {d}, preempt {}, the server sent: {s}\n", .{ stage, cfg.compact.at, sched.preempt.load(.acquire), reply[0..@min(reply.len, 4000)] });
     // turn 1, no compaction: the whole prompt is prefilled and leaves a cache entry every 64 tokens
     cfg.compact.at = 1 << 20;
-    _ = try post(&r, cfg, "first");
+    reply = try post(&r, cfg, "first");
     const s1 = try lastStats(&r);
     const first_prompt = s1.get("prompt_n").?.integer + s1.get("cache_n").?.integer;
     try std.testing.expect(first_prompt > 2000);
@@ -60,8 +64,10 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     cr.test_writer = stub.writer();
     defer cr.test_writer = null;
     cfg.compact.at = @intCast(@divTrunc(first_prompt * 8, 10));
-    const reply = try post(&r, cfg, "second");
+    stage = "turn 2";
+    reply = try post(&r, cfg, "second");
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"type\":\"compacted\"") != null);
+    stage = "turn 2, compacted";
     const s2 = try lastStats(&r);
     const second_prompt = s2.get("prompt_n").?.integer + s2.get("cache_n").?.integer;
     try std.testing.expect(second_prompt < first_prompt);
