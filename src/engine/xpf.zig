@@ -170,10 +170,13 @@ fn q46On() bool {
     return if (Opts.fromEnv()) |o| o.q46 else false;
 }
 
-/// Bytes of one expert of the first layer GPU prefill takes (its formats), or null if none.
+/// Bytes of one expert of the first layer GPU prefill takes, if its formats are not BP3/Q4
+/// (ZINC_XPF_Q46); else null.
 pub fn expertBytesOf(layers: []const ?bpx.Layer, E: usize, H: usize, I: usize) ?usize {
     const q46 = q46On();
+    if (!q46) return null;
     for (layers) |l| if (layerEligibleAs(l, E, H, I, null, q46)) {
+        if (std.meta.eql(fmtOf(l.?, q46).?, fmt_base)) return null;
         var n: usize = 0;
         for (perOf(fmtOf(l.?, q46).?, H, I)) |p| n += p;
         return n;

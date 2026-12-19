@@ -1128,12 +1128,12 @@ fn streamPays(xs: ?*const xpf.XPf, c: anytype, n: usize) bool {
 }
 
 /// The model's streamed expert bytes when its formats are not BP3/Q4 (ZINC_XPF_Q46), set by
-/// chunkPlan; null: BP3/Q4.
-var plan_xb: ?usize = null;
+/// chunkPlan for its shape (hidden, inter, bytes); null: BP3/Q4.
+var plan_xb: ?[3]usize = null;
 
 /// Bytes of a routed expert in the streamed formats (BP3 gate_up, Q4 down, their scales).
 fn expertBytes(c: anytype) usize {
-    if (plan_xb) |b| return b;
+    if (plan_xb) |b| if (b[0] == c.hidden_size and b[1] == c.moe_inter) return b[2];
     const H = c.hidden_size;
     const I = c.moe_inter;
     return 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
@@ -1219,12 +1219,13 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     return best;
 }
 
-fn modelExpertBytes(m: *const Model) ?usize {
+fn modelExpertBytes(m: *const Model) ?[3]usize {
     const c = &m.cfg;
     var layers: [256]?@import("bpx.zig").Layer = undefined;
     if (m.layers.len > layers.len) return null;
     for (m.layers, layers[0..m.layers.len]) |*l, *o| o.* = l.moe.bp;
-    return xpf.expertBytesOf(layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter);
+    const b = xpf.expertBytesOf(layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter) orelse return null;
+    return .{ c.hidden_size, c.moe_inter, b };
 }
 
 /// VRAM the expert streamer asks the driver for, at chunks of n with `lent` bytes lent
