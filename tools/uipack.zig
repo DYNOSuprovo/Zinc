@@ -42,7 +42,8 @@ pub fn main(init: std.process.Init) !void {
         const name = try std.fmt.bufPrint(&name_buf, "{d}", .{i});
         try out.writeFile(io, .{ .sub_path = name, .data = if (packed_gz) gz else data });
         try zig.writer.print("    .{{ \"{f}\", @embedFile(\"{s}\"), {d}, {} }},\n", .{ std.zig.fmtString(path), name, data.len, packed_gz });
-        try dep.writer.print(" {s}/{s}", .{ args[1], path });
+        const dep_dir = try std.mem.replaceOwned(u8, gpa, args[1], " ", "\\ "); // a dep file splits on spaces
+        try dep.writer.print(" {s}/{s}", .{ dep_dir, path });
     }
     try zig.writer.writeAll("};\n");
     try out.writeFile(io, .{ .sub_path = "bundle.zig", .data = zig.written() });

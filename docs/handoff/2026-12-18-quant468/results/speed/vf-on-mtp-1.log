@@ -1,0 +1,64 @@
+zn: experts not locked (NOMEM: memlock limit; raising it is optional, see `zn doctor`)
+zn: GPU 0 picked: NVIDIA GeForce RTX 4070 Ti SUPER (15.6 GiB, capable); first capable card
+zn: experts copied to RAM on 2 MB pages in 5.0s
+zn: experts residency: ram
+zn: experts from /mnt/AI_Drive/Models/ZInC/experts/exp_q4-q4.q4zb: bitplane (per-layer formats, AVX-512 kernels), 15.47 GiB
+zn: plan: VRAM 14.6 GiB free: trunk int8 2.25 GiB, attention mirror 2K tokens 0.05 GiB (longer: index keys alone for more layers, up to 1024K; 0.05 GiB reserved), MTP 0.21 GiB (its experts on the host), experts of 23 layers resident 8.89 GiB, expert cache 2560 MB (97 slots/layer, 1649 total);
+zn: copying weights to GPU 0...
+zn: trunk read from the cache (2.55 GiB, 645 matrices)
+zn: NVIDIA GeForce RTX 4070 Ti SUPER: 645 matrices, 2.55 GiB in VRAM as int8 (0.00 GiB int8 per 32, 0.68 GiB float)
+kernels: Qwen4-35B-A3B
+expert cache: split again on 11857 MiB free (plan: 23 layers, 2560 MB on 14951 MiB free)
+expert cache: 3328 MB, 102 slots a layer; 19 layers' experts resident
+zn: decode runs the trunk on the GPU
+kernels: Qwen4-35B-A3B
+zn: MTP head: its own device step
+40 layers, 43 prompt tokens 248045 8678 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 4660 488 6707 264 2716 3255 30 488 4992 1092 1141 883 11 1066 2414 2716 321 9922 11 15394 77892 248046 198 248045 74455 198 248068
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+can you generate a short story? you choose what its about, just something short and sweet, involving butterflies<|im_end|>
+<|im_start|>assistant
+<think>The user wants a short story involving butterflies. Something short and sweet. Let me write something original and warm. I'll pick a topic — maybe a story about a girl and monarch butterflies, or something more unexpected. Let me think of something with a little surprise or emotional resonance.
+
+Ideas:
+- An old man who paints monarchs on everything in his town
+- A girl who keeps a chrysalis in her room over winter
+- A butterfly that visits a window
+- A story about a woman who releases monarchs and a child who asks questions
+
+Let me do something quiet and specific: a story about a grandmother and milkweed, or maybe something with a small twist. Let me try: a boy who is afraid of caterpillars, and his grandfather. Or: a story about a woman who plants a milkweed garden in a parking lot
+
+Considering the limited time by the user, I have to give the solution based on the thinking directly now.
+</think>**The Milkweed Line**
+
+For three summers, nobody in Marisol's building knew what the window boxes were for.
+
+They appeared one April: long troughs of cheap pine, dragged up the fire escape by a woman in a housecoat. She filled them with soil from the hardware store, then set them along the railing like she was laying out plates for dinner. By May the boxes were green and lumpy and nobody could name the plant, and Mr. Kowalski from 4C complained that it made the building look like a compost heap.
+
+"It's milkweed," Marisol told him. "It's the only thing monarchs lay eggs on. Without it, there's nothing for the babies."
+
+Mr. Kowalski looked at the boxes. "They'll be back next year," he said, and went inside.
+
+That August the boxes were full of caterpillars — fat, striped, ridiculous things that Marisol counted every morning with
+[thinking capped at 1024 tokens]
+prefill breakdown: MoE 0.2s (routed experts 0.1s), hyper-connections 0.0s, attention 0.0s, GDN 0.0s, PLE 0.1s
+speculative: 205 rounds, 392 drafted, 170 accepted, 1.82 tokens a round; drafter 0.70s, 1140 GPU trips
+  expert-priced rounds: 4 trimmed
+  depth: draft 1..4 accepted 0.46 / 0.45 / 0.70 / 0.58 (running), 1.16 ms a draft; a round of 1..5 rows 13.7 / 14.2 / 11.6 / 15.9 / 18.5 ms
+  verify cost, context < 4K: 1 rows 13.7 ms (58 experts) [modelled 18.9] 2 rows 14.2 ms (37 experts) [modelled 24.1] 3 rows 11.6 ms (7 experts) [modelled 28.6] 4 rows 15.9 ms (36 experts) [modelled 32.7]; 0.059 ms a CPU expert (fit)
+  breakdown (ns, cumulative): draft 197 rounds, total 3243119109, propose 543719977, sample 85060; no draft 8 rounds, total 138409571, propose 0, step + output copies 132614284, sample 0
+  device drafts: save + verify (combined) 2515578625 ns (61094440 snapshot bytes saved), cutback (host elapsed) 15960287 ns (0 snapshot bytes restored)
+  rounds (ms a round, 197 rounds, 2.97 tokens each): wall 12.76, routed experts 2.00, in GPU calls 9.28, rest 1.47; 45.0 trips; CPU experts read 24, VRAM uses 922, of 950 slots a round
+zn: MTP head: its own device step, attention on the GPU, routed experts on the CPU (4-bit)
+  MTP head (ms an entry, 571 entries, 392 drafts): wall 1.06, host norms 0.03, routed experts 0.35, in GPU calls 0.46, rest 0.22; 2.0 trips; 2.96 ms a round
+
+
+prefill 43 tok in 0.3s (149.78 tok/s), generated 400 tok in 3.6s (112.42 tok/s)
+time in GPU calls: prefill 0.1s, generation 2.2s (269524 launches in 10851 round trips, 16152 graph replays, 135 re-recorded)
+expert cache: 96.8% of routed experts served from VRAM (19 resident layers, 102 slots a layer, 93.9% of slot lookups hit, 6.18 fills a token)
+page faults: 14263 from disk, 619027 in memory (expert pages evicted under memory pressure show up as the first)
+device step: 0.1s waiting for the GPU at the routers, 0.0s filling the expert cache
+generation breakdown: MoE 0.4s (routed experts 0.4s), attention/GDN (CPU part) 0.0s, hyper-connections 0.0s, PLE 0.0s
+decode breakdown (ms per token): device decode (combined) 7.062, device cutback (host elapsed) 0.043, sampling 0.000
+expert cache: 102 slots a layer, 96.8% of routed experts served from VRAM (93.9% of cached layers' lookups), 2472 fills

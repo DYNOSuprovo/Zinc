@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemm_bpx_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_q8_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_tcq_avx512.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_split_avx512.c"), .flags = native_flags });
     // AVX2 expert kernels (x86-64 v3): only functions that still run without AVX-512
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_avx2.c"), .flags = native_flags });
     // aarch64 kernels (empty elsewhere); kern.zig picks one at run time

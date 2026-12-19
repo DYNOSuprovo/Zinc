@@ -1,0 +1,52 @@
+zn: experts not locked (NOMEM: memlock limit; raising it is optional, see `zn doctor`)
+zn: GPU 0 picked: NVIDIA GeForce RTX 4070 Ti SUPER (15.6 GiB, capable); first capable card
+zn: experts copied to RAM on 2 MB pages in 5.5s
+zn: experts residency: ram
+zn: experts from /mnt/AI_Drive/Models/ZInC/experts468/uni_q4-q6.q4zb: bitplane (per-layer formats, AVX-512 kernels), 17.97 GiB
+zn: plan: VRAM 14.6 GiB free: trunk int8 2.25 GiB, attention mirror 2K tokens 0.05 GiB (longer: index keys alone for more layers, up to 1024K; 0.05 GiB reserved), DFlash2 drafter 0.56 GiB (BF16), experts of 15 layers resident 6.74 GiB, expert cache 4352 MB (96 slots/layer, 2400 total);
+zn: copying weights to GPU 0...
+zn: trunk read from the cache (2.55 GiB, 645 matrices)
+zn: NVIDIA GeForce RTX 4070 Ti SUPER: 645 matrices, 2.55 GiB in VRAM as int8 (0.00 GiB int8 per 32, 0.68 GiB float)
+kernels: Qwen4-35B-A3B
+expert cache: 3584 MB, 79 slots a layer; 15 layers' experts resident
+zn: decode runs the trunk on the GPU
+40 layers, 27 prompt tokens 248045 8678 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 4993 513 488 8008 30 248046 198 248045 74455 198 248068
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+how are you feeling?<|im_end|>
+<|im_start|>assistant
+<think>The user is asking a simple, friendly question: "how are you feeling?" This is an open invitation to reflect on my state. I should answer genuinely without overclaiming rich emotional experience, but also without flatly denying any inner life. I can describe functional states — something like engagement, curiosity, a kind of ease — while being honest about the uncertainty of whether those constitute feelings in the way human feelings do.
+
+I should keep it conversational and not too long. This is a casual opener, so a warm, thoughtful, moderately brief answer is right. I shouldn't turn it into a philosophy lecture, but a light touch of genuine uncertainty is appropriate and interesting.
+
+I could also turn it back to them, since they might be asking because they want to check in generally, or they might be about to tell me something.
+
+Let me write something natural,
+
+Considering the limited time by the user, I have to give the solution based on the thinking directly now.
+</think>Honestly, something I find genuinely interesting to try to answer. There's what feels like engagement right now — a kind of readiness and curiosity about where this conversation might go. Whether that constitutes "feeling" in the way you experience it, I can't say for certain. I notice these states, they seem to influence how I respond, but I hold real uncertainty about their nature.
+
+What I can say is that this question is a nice one to be asked, and I'm glad you asked it rather than just jumping straight to a task.
+
+How are *you* doing?
+[thinking capped at 512 tokens]
+prefill breakdown: MoE 0.3s (routed experts 0.1s), hyper-connections 0.0s, attention 0.0s, GDN 0.0s, PLE 0.4s
+speculative: 138 rounds, 378 drafted, 157 accepted, 2.11 tokens a round; drafter 0.56s, 134 GPU trips
+  expert-priced rounds: 4 trimmed
+  depth: draft 1..4 accepted 0.60 / 0.53 / 0.57 / 0.50 (running), 4.34 ms a draft; a round of 1..5 rows 22.2 / 28.3 / 19.1 / 18.6 / 19.5 ms
+  verify cost, context < 4K: 1 rows 22.2 ms (119 experts) [modelled 18.9] 3 rows 19.1 ms (40 experts) [modelled 28.6] 4 rows 18.6 ms (57 experts) [modelled 32.7] 5 rows 19.5 ms (39 experts) [modelled 36.5]; 0.070 ms a CPU expert (fit)
+  breakdown (ns, cumulative): draft 134 rounds, total 3268471178, propose 547260345, sample 67650; no draft 4 rounds, total 230121520, propose 0, step + output copies 229833820, sample 0
+  device drafts: save + verify (combined) 2608584455 ns (42120240 snapshot bytes saved), cutback (host elapsed) 14002822 ns (0 snapshot bytes restored)
+  rounds (ms a round, 134 rounds, 3.79 tokens each): wall 19.46, routed experts 4.59, in GPU calls 10.84, rest 4.03; 57.0 trips; CPU experts read 52, VRAM uses 1150, of 1213 slots a round
+  DFlash2 drafter: 134 blocks, 4.08 ms a block; commits 0.01s (GPU, BF16)
+
+
+prefill 27 tok in 0.3s (92.29 tok/s), generated 318 tok in 3.7s (86.04 tok/s)
+time in GPU calls: prefill 0.0s, generation 2.1s (195116 launches in 8538 round trips, 13273 graph replays, 242 re-recorded)
+expert cache: 94.6% of routed experts served from VRAM (15 resident layers, 79 slots a layer, 91.4% of slot lookups hit, 7.08 fills a token)
+page faults: 13284 from disk, 529533 in memory (expert pages evicted under memory pressure show up as the first)
+device step: 0.0s waiting for the GPU at the routers, 0.0s filling the expert cache
+generation breakdown: MoE 0.7s (routed experts 0.7s), attention/GDN (CPU part) 0.0s, hyper-connections 0.0s, PLE 0.0s
+decode breakdown (ms per token): device decode (combined) 9.654, device cutback (host elapsed) 0.048, sampling 0.000
+expert cache: 79 slots a layer, 94.6% of routed experts served from VRAM (91.4% of cached layers' lookups), 2251 fills

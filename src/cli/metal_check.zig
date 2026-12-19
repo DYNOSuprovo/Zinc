@@ -293,7 +293,7 @@ fn experts(c: *Ctx) !void {
             .bp3 => kern.scalar.bp3(&m.asBp3(), aq.ptr, &sum, &sc, &want),
             .q4 => kern.scalar.q4(&m.asQ4(), aq.ptr, &sum, &sc, &want),
             .q8 => kern.scalar.q8(&m.asQ8(), aq.ptr, &sum, &sc, &want),
-            .tcq3 => unreachable, // not in Kind.all; k_mx has no trellis kernel
+            .q6, .q8s, .tcq3 => @panic("metal_check: only Kind.all formats have k_mx kernels"),
         }
         const dd = try up(u8, data);
         const ds = try up(u16, s);

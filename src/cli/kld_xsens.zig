@@ -10,13 +10,15 @@ const bpx = engine.bpx;
 const xa = engine.xalloc;
 const Kind = bpx.Kind;
 
-/// The next lower format (null for BP2).
+/// The next lower format (null for BP2): q8s -> q6 -> q4 -> bp3 -> bp2; the legacy q8 -> q4.
 pub fn lower(k: Kind) ?Kind {
     return switch (k) {
         .bp2 => null,
         .bp3, .tcq3 => .bp2,
         .q4 => .bp3,
         .q8 => .q4,
+        .q6 => .q4,
+        .q8s => .q6,
     };
 }
 
@@ -87,7 +89,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
         const src = if (down) model.layers[li].moe.down else model.layers[li].moe.gate_up;
         const signs: ?[]const f32 = if (bp.rot) |r| (if (down) r.dn else r.gu) else null;
         for (0..E) |e| {
-            _ = bpx.quantExpertRot(st.pool, src, e * rows, rows, to.bits(), null, signs, data[e * pb ..][0..pb], scales[e * sc ..][0..sc]);
+            _ = bpx.quantExpertKind(st.pool, src, e * rows, rows, to, null, signs, data[e * pb ..][0..pb], scales[e * sc ..][0..sc]);
             mats[e] = .init(to, rows, cols, data[e * pb ..].ptr, scales[e * sc ..].ptr);
         }
         src.dontNeed(); // the BF16 experts stream through: keep the RAM for the file
@@ -108,7 +110,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
 /// One projection of every expert at the widest format lower() gives (both are 2IH weights).
 pub fn dataBytes(E: usize, H: usize, I: usize) usize {
     var tb: usize = 0;
-    for (Kind.all) |k| if (lower(k)) |t| {
+    for (Kind.measured) |k| if (lower(k)) |t| {
         tb = @max(tb, t.tileBytes());
     };
     return E * (2 * I / 8) * (H / 128) * tb;
@@ -119,11 +121,11 @@ test "dataBytes is the largest lowered projection, not twice it" {
     const H = 256;
     const I = 384;
     var most: usize = 0;
-    for (Kind.all) |k| if (lower(k)) |t| for ([_][2]usize{ .{ 2 * I, H }, .{ H, I } }) |rc| {
+    for (Kind.measured) |k| if (lower(k)) |t| for ([_][2]usize{ .{ 2 * I, H }, .{ H, I } }) |rc| {
         most = @max(most, E * rc[0] / 8 * (rc[1] / 128) * t.tileBytes());
     };
     try std.testing.expectEqual(most, dataBytes(E, H, I));
-    try std.testing.expectEqual(@as(usize, E * 2 * I * H / 2), most); // q4: half a byte a weight
+    try std.testing.expectEqual(@as(usize, E * 2 * I * H * 3 / 4), most); // q6 (from q8s): three quarters of a byte a weight
 }
 
 /// The header and 64 spans of 4 KiB spread over the file.

@@ -1,0 +1,52 @@
+zn: experts not locked (NOMEM: memlock limit; raising it is optional, see `zn doctor`)
+zn: GPU 0 picked: NVIDIA GeForce RTX 4070 Ti SUPER (15.6 GiB, capable); first capable card
+zn: experts copied to RAM on 2 MB pages in 5.0s
+zn: experts residency: ram
+zn: experts from /mnt/AI_Drive/Models/ZInC/experts/exp_q4-q4.q4zb: bitplane (per-layer formats, AVX-512 kernels), 15.47 GiB
+zn: plan: VRAM 14.6 GiB free: trunk int8 2.25 GiB, attention mirror 2K tokens 0.05 GiB (longer: index keys alone for more layers, up to 1024K; 0.05 GiB reserved), experts of 23 layers resident 8.89 GiB, expert cache 2560 MB (97 slots/layer, 1649 total);
+zn: copying weights to GPU 0...
+zn: trunk read from the cache (2.55 GiB, 645 matrices)
+zn: NVIDIA GeForce RTX 4070 Ti SUPER: 645 matrices, 2.55 GiB in VRAM as int8 (0.00 GiB int8 per 32, 0.68 GiB float)
+kernels: Qwen4-35B-A3B
+expert cache: 1792 MB, 68 slots a layer; 23 layers' experts resident
+zn: decode runs the trunk on the GPU
+40 layers, 43 prompt tokens 248045 8678 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 4660 488 6707 264 2716 3255 30 488 4992 1092 1141 883 11 1066 2414 2716 321 9922 11 15394 77892 248046 198 248045 74455 198 248068
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+can you generate a short story? you choose what its about, just something short and sweet, involving butterflies<|im_end|>
+<|im_start|>assistant
+<think>The user wants a short story involving butterflies. Something short and sweet. Let me write something original and warm. I'll pick a topic — maybe a story about a girl and monarch butterflies, or something more unexpected. Let me think of something with a little surprise.
+
+Idea: An old man who paints monarchs on... something. Or a story about a woman who releases butterflies. Or something quieter: a boy who keeps a chrysalis in his classroom.
+
+Let me try something with a gentle twist. Maybe: A woman inherits her grandmother's milkweed seeds. Or: a story about a town where a butterfly garden is planted in memory.
+
+Let me write something short — maybe 500-700 words — with a nice emotional beat. I'll go with a story about a grandfather and a granddaughter and swallowtail butterflies, or
+
+Considering the limited time by the user, I have to give the solution based on the thinking directly now.
+</think>**The Milkweed Line**
+
+For three summers, Ruth kept a shoebox of milkweed seeds on her windowsill and forgot about them.
+
+She was seven, and the seeds were a gift from her neighbor, Mrs. Okafor, who had handed them over like something dangerous. "You have to plant them *now*," she'd said. "They're in a hurry."
+
+Ruth planted them anyway, in a cracked plastic tub behind the garage, and then went inside to play, because seeds are slow and the world is full of faster things.
+
+Nothing happened for two months. Then one August morning she found the tub crowded with green shoots so dense they looked like a lawn of tiny bristles. She told Mrs. Okafor, who came out with her husband and stood on the gravel for a long time without saying anything.
+
+"They'll need room," Mr. Okafor said at last. "That's a hundred plants in there."
+
+So Ruth
+[thinking capped at 1024 tokens]
+prefill breakdown: MoE 0.2s (routed experts 0.1s), hyper-connections 0.0s, attention 0.0s, GDN 0.0s, PLE 0.0s
+
+
+prefill 43 tok in 0.3s (149.65 tok/s), generated 400 tok in 4.4s (91.35 tok/s)
+time in GPU calls: prefill 0.0s, generation 2.9s (382544 launches in 7990 round trips, 20570 graph replays, 0 re-recorded)
+expert cache: 96.6% of routed experts served from VRAM (23 resident layers, 68 slots a layer, 92.0% of slot lookups hit, 4.76 fills a token)
+page faults: 10817 from disk, 463790 in memory (expert pages evicted under memory pressure show up as the first)
+device step: 2.4s waiting for the GPU at the routers, 0.1s filling the expert cache
+generation breakdown: MoE 0.9s (routed experts 1.0s), attention/GDN (CPU part) 0.0s, hyper-connections 0.0s, PLE 0.2s
+decode breakdown (ms per token): device decode (combined) 11.248, sampling 0.000
+expert cache: 68 slots a layer, 96.6% of routed experts served from VRAM (92.0% of cached layers' lookups), 1902 fills

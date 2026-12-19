@@ -865,3 +865,64 @@ test "the probes refuse --rotate on sizes that are not powers of two (hidden 48 
     try testing.expectError(error.RotateNeedsPowerOfTwo, @import("gptq_probe.zig").run(a, null, &model, &st, &.{}, 0, o, false, 1, &.{}, &sink.writer));
     try testing.expectError(error.RotateNeedsPowerOfTwo, @import("xtune_probe.zig").run(a, null, &model, &st, &.{}, 0, o, &.{}, 1, &sink.writer));
 }
+
+test "GPTQ q6 and q8s: H = I gives quantExpertKind's bytes; every code survives pack and unpack; the gemv matches the float dot" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(468);
+    const rnd = prng.random();
+    const rows = 16;
+    const d = 256;
+    const ng = d / 128;
+    const w = try a.alloc(f32, rows * d);
+    defer a.free(w);
+    for (w) |*v| v.* = rnd.floatNorm(f32);
+    const e = try a.alloc(f32, rows * d);
+    defer a.free(e);
+    const codes = try a.alloc(u8, rows * d);
+    defer a.free(codes);
+    const scales = try a.alloc(f16, rows * ng);
+    defer a.free(scales);
+    const m: Mat = .{ .enc = .f32, .rows = rows, .cols = d, .data = std.mem.sliceAsBytes(w) };
+    const h = try a.alloc(f32, d * d + 128 * d + d + rows * 128);
+    defer a.free(h);
+    for ([_]bpx.Kind{ .q6, .q8s }) |kind| {
+        const f = kind.format();
+        try testing.expectEqual(kind.levels(), f.levels);
+        const nbytes = rows / 8 * ng * kind.tileBytes();
+        const data = try a.alloc(u8, 2 * nbytes);
+        defer a.free(data);
+        const sc = try a.alloc(u16, 2 * rows * ng);
+        defer a.free(sc);
+        @memset(h[0 .. d * d], 0);
+        for (0..d) |i| h[i * d + i] = 1;
+        const v = h[d * d + 128 * d ..][0..d];
+        try gptq.prepare(h[0 .. d * d], d, 0, h[d * d ..][0 .. 128 * d], v);
+        _ = gptq.solve(f, rows, d, w, h[0 .. d * d], v, e, h[d * d + 128 * d + d ..], codes, scales);
+        gl.packBpx(kind, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * ng]);
+        _ = bpx.quantExpertKind(null, m, 0, rows, kind, null, null, data[nbytes..], sc[rows * ng ..]);
+        try testing.expectEqualSlices(u8, data[nbytes..], data[0..nbytes]);
+        try testing.expectEqualSlices(u16, sc[rows * ng ..], sc[0 .. rows * ng]);
+        var top: u8 = 0;
+        for (codes) |c| top = @max(top, c);
+        try testing.expect(top >= 16 and top < kind.levels()); // the high part carries codes
+        const xm = bpx.XMat.init(kind, rows, d, data.ptr, sc.ptr);
+        var got: [d]u8 = undefined;
+        for (0..rows) |r| for (0..ng) |g| {
+            bpx.xmat.unpack(kind, data[((r / 8) * ng + g) * kind.tileBytes() ..][0..kind.tileBytes()], r % 8, got[0..128]);
+            try testing.expectEqualSlices(u8, codes[r * d + g * 128 ..][0..128], got[0..128]);
+        };
+        var xa: [d]f32 = undefined;
+        for (&xa) |*vv| vv.* = rnd.floatNorm(f32);
+        var aq: [d]i8 align(64) = undefined;
+        var sum: [2 * ng]i32 = undefined;
+        var s: [2 * ng]f32 = undefined;
+        bpx.quantAct(&xa, &aq, &sum, &s);
+        var y: [rows]f32 = undefined;
+        bpx.xmat.gemv(&xm, &aq, &sum, &s, &y);
+        for (0..rows) |r| {
+            var ref: f64 = 0;
+            for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s[j / bpx.ag]);
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), y[r], 2e-3 * (1 + @abs(y[r])));
+        }
+    }
+}

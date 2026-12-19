@@ -54,7 +54,7 @@ pub fn run(a: std.mem.Allocator, out: *std.Io.Writer) !void {
                     .bp3 => k.bp3(&m.asBp3(), ap[0], sp[0], cp[0], yp[0]),
                     .q4 => k.q4(&m.asQ4(), ap[0], sp[0], cp[0], yp[0]),
                     .q8 => k.q8(&m.asQ8(), ap[0], sp[0], cp[0], yp[0]),
-                    .tcq3 => unreachable, // not in Kind.all; every table's tcq3 is an oracle
+                    .q6, .q8s, .tcq3 => @panic("kern_bench: only Kind.all formats have table kernels"),
                 }
             }
             const g1 = gmac(rows * cols * reps, os.monoNs() - t0);
@@ -65,7 +65,7 @@ pub fn run(a: std.mem.Allocator, out: *std.Io.Writer) !void {
                 .bp3 => if (k.mm_bp3) |f| f(&m.asBp3(), T, &ap, &sp, &cp, &yp),
                 .q4 => if (k.mm_q4) |f| f(&m.asQ4(), T, &ap, &sp, &cp, &yp),
                 .q8 => if (k.mm_q8) |f| f(&m.asQ8(), T, &ap, &sp, &cp, &yp),
-                .tcq3 => unreachable, // not in Kind.all; every table's tcq3 is an oracle
+                .q6, .q8s, .tcq3 => @panic("kern_bench: only Kind.all formats have table kernels"),
             };
             if (k.mm_bp3 != null) g8 = gmac(rows * cols * reps, os.monoNs() - t1);
             try out.print("  {s} {d:.1} / {d:.1}", .{ @tagName(k.isa), g1, g8 });

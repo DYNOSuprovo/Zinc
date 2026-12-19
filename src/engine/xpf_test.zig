@@ -25,7 +25,12 @@ const Rig = struct {
 
 /// Three layers in the file layout, the middle one rotated.
 fn rig(a: std.mem.Allocator, rnd: std.Random) !Rig {
-    const l: bpx.Layout = .{ .layers = L, .experts = E, .hidden = H, .inter = I };
+    return rigOf(a, rnd, .bp3, .q4);
+}
+
+/// rig with every layer's gate_up and down in formats gu, dn.
+fn rigOf(a: std.mem.Allocator, rnd: std.Random, gu: bpx.Kind, dn: bpx.Kind) !Rig {
+    const l: bpx.Layout = .{ .layers = L, .experts = E, .hidden = H, .inter = I, .plan = .uniform(gu, dn) };
     const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
     @memset(bytes, 0);
     var r: Rig = .{ .bytes = bytes, .layers = undefined };
@@ -38,8 +43,8 @@ fn rig(a: std.mem.Allocator, rnd: std.Random) !Rig {
             for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.05;
             const gs: [*]u16 = @ptrCast(@alignCast(bytes.ptr + l.guScalesAt(li, e)));
             const ds: [*]u16 = @ptrCast(@alignCast(bytes.ptr + l.dnScalesAt(li, e)));
-            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, if (rt) |x| x.gu else null, bytes[l.guPlanesAt(li, e)..][0..l.guPlanes(li)], gs[0..l.guScales()]);
-            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, if (rt) |x| x.dn else null, bytes[l.dnDataAt(li, e)..][0..l.dnData(li)], ds[0..l.dnScales()]);
+            _ = bpx.quantExpertKind(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, gu, null, if (rt) |x| x.gu else null, bytes[l.guPlanesAt(li, e)..][0..l.guPlanes(li)], gs[0..l.guScales()]);
+            _ = bpx.quantExpertKind(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, dn, null, if (rt) |x| x.dn else null, bytes[l.dnDataAt(li, e)..][0..l.dnData(li)], ds[0..l.dnScales()]);
         }
         r.layers[li] = try bpx.layerAt(a, bytes, l, li, if (li == 1) seed else null);
     }
@@ -868,4 +873,59 @@ test "resident VRAM experts match streamed prefill experts bit for bit" {
     @import("../gpu/hal.zig").Backend.free(p0);
     try testing.expect(!xr.hasRes(0));
     try testing.expect(!xr.matchesRes(.{ .ptrs = xc.res, .stride = xc.slot_bytes, .off = xc.off }));
+}
+
+test "ZINC_XPF_Q46: Q4/Q6 gate_up and down stream as the CPU's, resident bit for bit; off, refused" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (!gpu.hasTc() or gpu.mod80 == null) return error.SkipZigTest; // the sm_80 kernels only
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(31);
+    const rnd = prng.random();
+    var worst: f64 = 0;
+    defer std.debug.print("q4/q6 streamed experts vs CPU: relative difference at most {d:.4}\n", .{worst});
+    const pairs = [_][2]bpx.Kind{ .{ .q4, .q6 }, .{ .q4, .q4 }, .{ .q6, .q4 }, .{ .q6, .q6 }, .{ .bp3, .q6 } };
+    for (pairs) |f| {
+        const r = try rigOf(a, rnd, f[0], f[1]);
+        try testing.expect((try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })) == null);
+        for ([_]f32{ 0, 0.25 }) |cpu| {
+            const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .cpu = cpu, .mb = 64, .q46 = true })).?;
+            defer x.deinit();
+            try testing.expect(try x.begin(N));
+            for (0..L) |li| {
+                const c = try chunk(a, rnd, N);
+                const want = try cpuRef(a, r.layers[li].?, c, N, null);
+                const e = relErr(want, try run(gpu, x, a, r, c, N, li));
+                worst = @max(worst, e);
+                if (e >= 0.03) std.debug.print("{s}/{s} cpu {d} layer {d}: relative difference {d:.4}\n", .{ @tagName(f[0]), @tagName(f[1]), cpu, li, e });
+                try testing.expect(e < 0.03);
+            }
+        }
+        // layer 0 resident in the decode cache: the same floats as streamed
+        const o: xpf.Opts = .{ .piece = 3, .q46 = true };
+        const plain = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, o)).?;
+        defer plain.deinit();
+        const xc = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 0, K, .{ .bits = .{ f[0].bits(), f[1].bits() } })).?;
+        defer xc.deinit();
+        try xc.makeResident(0, r.layers[0].?, .experts);
+        const xr = (try xpf.XPf.initRes(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, o, .{ .ptrs = xc.res, .stride = xc.slot_bytes, .off = xc.off }, true)).?;
+        defer xr.deinit();
+        try testing.expect(xr.hasRes(0) and xr.has(1));
+        try testing.expect(try xr.beginMode(N, true));
+        const c = try chunk(a, rnd, N);
+        const xd = try gpu.allocF32(N * H);
+        defer gpu.freeDev(xd);
+        const yd = try gpu.allocF32(N * H);
+        defer gpu.freeDev(yd);
+        try gpu.put(xd, c.x);
+        const want0 = try run(gpu, plain, a, r, c, N, 0);
+        try xr.launchRes(0, &c.b, N, xd);
+        try xr.finish(N, yd, false);
+        const got0 = try a.alloc(f32, N * H);
+        try gpu.get(got0, yd);
+        try testing.expectEqualSlices(f32, want0, got0);
+    }
 }

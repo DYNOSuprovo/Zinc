@@ -146,6 +146,7 @@ fn fillRows(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.Stat
             for (std.mem.bytesAsSlice(u32, r[8..][0 .. 4 * k])) |id| if (id >= V) return error.BadRef;
             const p = position(r, k, rows_f[i * V ..][0..V], ids[t + 1]);
             try acc.kls.append(gpa, p.kl);
+            if (std.c.getenv("ZINC_KLD_POS") != null) std.debug.print("kpos {d} {d} {d} {d:.5} {d:.3} {d:.3}\n", .{ t, ids[t], ids[t + 1], p.kl, p.nll_ref, p.nll });
             if (rows) |rw| {
                 try rw.kl.append(gpa, p.kl);
                 try rw.top1.append(gpa, if (p.top1) 1 else 0);

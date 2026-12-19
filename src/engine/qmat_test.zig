@@ -15,7 +15,7 @@ test "blocks unpack to the codes that were packed" {
     var prng = std.Random.DefaultPrng.init(1);
     for (formats) |f| {
         var codes: [qmat.block]u8 = undefined;
-        for (&codes) |*c| c.* = prng.random().uintLessThan(u8, f.levels);
+        for (&codes) |*c| c.* = prng.random().uintLessThan(u8, @intCast(f.levels));
         var buf: [32]u8 = undefined;
         qmat.packBlock(f.bits, &codes, &buf);
         try testing.expectEqualSlices(u8, &codes, &qmat.blockCodes(f.bits, &buf));

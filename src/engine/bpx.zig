@@ -11,6 +11,7 @@ const Model = @import("model.zig").Model;
 const Pool = @import("pool.zig").Pool;
 const quantize = @import("quantize.zig");
 const qmat = @import("qmat.zig");
+const hal = @import("../gpu/hal.zig");
 const xfile = @import("xfile.zig");
 const Calib = @import("calib.zig").Calib;
 const diag = @import("diag.zig");
@@ -43,8 +44,11 @@ pub const Layer = struct {
     cacheable_: ?bool = null,
 };
 
-/// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
-pub fn attach(model: *Model, bytes: []const u8) !void {
+/// A checked bitplane file: its layout (its own expert plan) and rotation seed, if rotated.
+pub const Checked = struct { l: Layout, seed: ?u64 };
+
+/// Validate a bitplane file against `model` and return its layout and rotation seed.
+pub fn check(model: *Model, bytes: []const u8) !Checked {
     var l = Layout.forModel(model);
     if (!l.ok()) return bad("the model's shape is not whole 128-weight groups");
     if (bytes.len < @sizeOf(Header)) return bad("too short");
@@ -63,8 +67,52 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
     if (bytes.len != l.fileBytes()) return bad("wrong size (damaged or truncated)");
+    return .{ .l = l, .seed = if (h.rot == 1) h.rot_seed else null };
+}
+
+/// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
+pub fn attach(model: *Model, bytes: []const u8) !void {
+    const c = try check(model, bytes);
     const a = model.arena.allocator();
-    for (model.layers, 0..) |*layer, li| layer.moe.bp = try layerAt(a, bytes, l, li, if (h.rot == 1) h.rot_seed else null);
+    for (model.layers, 0..) |*layer, li| layer.moe.bp = try layerAt(a, bytes, c.l, li, c.seed);
+}
+
+/// Several bitplane files at once, `want` giving each layer's and half's format per expert:
+/// a half takes its matrices from the first file whose layout has that format for every
+/// expert of the layer. The files must share the model, the rotation and the expert shape.
+pub fn attachMix(model: *Model, files: []const []const u8, want: Plan) !void {
+    if (files.len == 0) return bad("no experts files");
+    const a = model.arena.allocator();
+    const cs = try a.alloc(Checked, files.len);
+    for (files, cs) |f, *c| c.* = try check(model, f);
+    for (cs[1..]) |c| if (c.seed != cs[0].seed) return bad("the files differ in rotation");
+    const E = cs[0].l.experts;
+    const mats = try a.alloc([2][]XMat, files.len);
+    for (model.layers, 0..) |*layer, li| {
+        for (files, cs, mats) |f, c, *m| m.* = try layerMats(a, c.l, li, f);
+        const gu = try a.alloc(XMat, E);
+        const dn = try a.alloc(XMat, E);
+        for (0..E) |e| {
+            const kg = mixSource(cs, want, li, e, true) orelse return bad("no file has an expert's gate_up format");
+            const kd = mixSource(cs, want, li, e, false) orelse return bad("no file has an expert's down format");
+            gu[e] = mats[kg][0][e];
+            dn[e] = mats[kd][1][e];
+        }
+        var lay: Layer = .{ .gu = gu, .dn = dn, .rot = if (cs[0].seed) |sd| try rot.Rot.init(a, sd, li, cs[0].l.hidden, cs[0].l.inter) else null };
+        lay.cacheable_ = computeCacheable(lay);
+        layer.moe.bp = lay;
+    }
+}
+
+/// The first file whose layout gives expert e of layer li, one half, the format `want` asks.
+fn mixSource(cs: []const Checked, want: Plan, li: usize, e: usize, gate_up: bool) ?usize {
+    const E = cs[0].l.experts;
+    const need = if (gate_up) want.guKindE(li, e, E) else want.dnKindE(li, e, E);
+    for (cs, 0..) |c, k| {
+        const have = if (gate_up) c.l.guKind(li, e) else c.l.dnKind(li, e);
+        if (have == need) return k;
+    }
+    return null;
 }
 
 /// Layer li's experts in a file's bytes (laid out as `l`), inputs rotated by `seed` if given.
@@ -75,11 +123,30 @@ pub fn layerAt(a: std.mem.Allocator, bytes: []const u8, l: Layout, li: usize, se
     return lay;
 }
 
+/// Formats with no VRAM cache path on any backend (the CPU runs them).
+fn cpuOnly(k: Kind) bool {
+    return switch (k) {
+        .q8, .tcq3 => true,
+        .bp2, .bp3, .q4, .q6, .q8s => false,
+    };
+}
+
+/// Formats only the CUDA kernels (xexact.cuh) decode: Vulkan (moe.comp), HIP and Metal do not.
+fn cudaOnly(k: Kind) bool {
+    return k == .q6 or k == .q8s;
+}
+
+/// Whether the backend in use decodes q6 and q8s: CUDA, or not chosen yet (plan sizing runs
+/// before the device is up, and assumes CUDA until Vulkan is picked); never Vulkan, HIP, Metal.
+fn wideBackend() bool {
+    return !hal.metal and !hal.hip and hal.api != .vulkan;
+}
+
 fn computeCacheable(l: Layer) bool {
     if (l.gu.len == 0) return false;
     for (l.gu, l.dn) |g, d| {
         if (g.kind != l.gu[0].kind or d.kind != l.dn[0].kind) return false;
-        if (g.kind == .q8 or d.kind == .q8 or g.kind == .tcq3 or d.kind == .tcq3) return false;
+        if (cpuOnly(g.kind) or cpuOnly(d.kind)) return false;
     }
     return true;
 }
@@ -97,11 +164,14 @@ pub fn layerMats(a: std.mem.Allocator, l: Layout, li: usize, bytes: []const u8) 
     return .{ gu, dn };
 }
 
-/// Whether the VRAM cache can serve the layer exactly as stored. The GPU slots hold at
-/// most 4-bit codes and the cache's kernels run one layer's formats for every expert,
-/// so a layer mixing formats between experts (or carrying q8/tcq3) stays on the CPU.
+/// Whether the VRAM cache can serve the layer exactly as stored. The GPU slots hold the
+/// layer's widest codes and the cache's kernels run one layer's formats for every expert,
+/// so a layer mixing formats between experts (or carrying q8/tcq3) stays on the CPU;
+/// q6 and q8s are cached on CUDA only.
 pub fn cacheable(l: Layer) bool {
-    return l.cacheable_ orelse computeCacheable(l);
+    if (!(l.cacheable_ orelse computeCacheable(l))) return false;
+    // (a cacheable layer is uniform in kind) q6 and q8s only where the backend decodes them
+    return wideBackend() or !(cudaOnly(l.gu[0].kind) or cudaOnly(l.dn[0].kind));
 }
 
 /// The widest gate_up and down formats (bits) of the model's cacheable layers: the VRAM
@@ -136,17 +206,22 @@ pub fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
 }
 
 /// Quantize one expert matrix (rows x cols of `m`, from row r0) into tiles and scales.
-/// `bits` 2, 3, 4 or 8 (xmat.Kind). Returns the error stats.
+/// `bits` 2, 3, 4, 6 or 8 (xmat.Kind.ofBits: 8 is the legacy q8). Returns the error stats.
 pub fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, data: []u8, scales: []u16) Stats {
     return quantExpertRot(pool, m, r0, rows, bits, imp, null, data, scales);
 }
 
 /// quantExpert of W R^T: each row rotated by `signs` (rot.rotate) first.
 pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, signs: ?[]const f32, data: []u8, scales: []u16) Stats {
+    return quantExpertKind(pool, m, r0, rows, Kind.ofBits(bits).?, imp, signs, data, scales);
+}
+
+/// quantExpertRot for a Kind (bits 8 alone cannot tell q8 from q8s; q6 and q8s pack split tiles).
+pub fn quantExpertKind(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, kind: Kind, imp: ?[]const f32, signs: ?[]const f32, data: []u8, scales: []u16) Stats {
     const Job = struct {
         m: @import("mat.zig").Mat,
         r0: usize,
-        bits: u8,
+        kind: Kind,
         imp: ?[]const f32,
         signs: ?[]const f32,
         data: []u8,
@@ -157,8 +232,8 @@ pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: 
             const j: *@This() = @ptrCast(@alignCast(p));
             const cols = j.m.cols;
             const ng = cols / G;
-            const kind = Kind.ofBits(j.bits).?;
-            const fmt = kind.format();
+            const kd = j.kind;
+            const fmt = kd.format();
             var w: [qmat.max_cols]f32 = undefined;
             var codes: [8][qmat.max_cols]u8 = undefined;
             var d: [8][qmat.max_cols / G]f16 = undefined;
@@ -170,18 +245,18 @@ pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: 
                 for (row, 0..) |v, c| j.stats[slot].energy += (if (j.imp) |im| im[c] else 1) * v * v;
                 j.stats[slot].err += quantize.rowCodes(fmt, .{ .imp = j.imp }, row, codes[rr][0..cols], d[rr][0..ng]);
             }
-            const tb = kind.tileBytes();
+            const tb = kd.tileBytes();
             for (0..ng) |g| {
                 var tc: [8][G]u8 = undefined;
                 for (0..8) |rr| @memcpy(&tc[rr], codes[rr][g * G ..][0..G]);
                 const tile = j.data[(rt * ng + g) * tb ..][0..tb];
-                xmat.pack(kind, &tc, tile);
+                xmat.pack(kd, &tc, tile);
                 // kernel: w = ws (c - zp), ours: w = d (2c - (L-1)) = 2d (c - (L-1)/2)
                 for (0..8) |rr| j.scales[(rt * ng + g) * 8 + rr] = @bitCast(@as(f16, @floatCast(2.0 * @as(f32, d[rr][g]))));
             }
         }
     };
-    var job: Job = .{ .m = m, .r0 = r0, .bits = bits, .imp = imp, .signs = signs, .data = data, .scales = scales, .tiles = rows / 8 };
+    var job: Job = .{ .m = m, .r0 = r0, .kind = kind, .imp = imp, .signs = signs, .data = data, .scales = scales, .tiles = rows / 8 };
     std.debug.assert(job.tiles <= job.stats.len and m.cols <= qmat.max_cols);
     if (pool) |p| p.run(job.tiles, &job, Job.work) else for (0..job.tiles) |t| Job.work(&job, t);
     var s: Stats = .{};
@@ -244,8 +319,8 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
                 cb.importance(li, e, false, imp_gu);
                 cb.importance(li, e, true, imp_dn);
             }
-            lt.gate_up.add(quantExpertRot(pool, layer.moe.gate_up, e * I2, I2, gk.bits(), if (cal != null) imp_gu else null, if (r) |x| x.gu else null, gd, gu_s));
-            lt.down.add(quantExpertRot(pool, layer.moe.down, e * l.hidden, l.hidden, dk.bits(), if (cal != null) imp_dn else null, if (r) |x| x.dn else null, dd, dn_s));
+            lt.gate_up.add(quantExpertKind(pool, layer.moe.gate_up, e * I2, I2, gk, if (cal != null) imp_gu else null, if (r) |x| x.gu else null, gd, gu_s));
+            lt.down.add(quantExpertKind(pool, layer.moe.down, e * l.hidden, l.hidden, dk, if (cal != null) imp_dn else null, if (r) |x| x.dn else null, dd, dn_s));
             try aw.put(l.guPlanesAt(li, e), gd);
             try aw.put(l.guScalesAt(li, e), std.mem.sliceAsBytes(gu_s));
             try aw.put(l.dnDataAt(li, e), dd);
