@@ -1662,6 +1662,11 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
             return null;
         };
     }
+    if (gpa.alloc(?bpx.Layer, model.layers.len)) |bps| {
+        defer gpa.free(bps);
+        for (bps, model.layers) |*b, *l| b.* = l.moe.bp;
+        x.registerExperts(bps);
+    } else |_| {}
     for (model.layers[0..nres], 0..) |*l, li| {
         if (!bpx.cacheable(l.moe.bp.?)) continue; // the cache takes up to 4-bit formats
         x.makeResident(li, l.moe.bp.?, .experts) catch |e| {
