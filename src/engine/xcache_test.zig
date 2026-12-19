@@ -274,6 +274,8 @@ fn everyFormat(comptime hh: usize, comptime ii: usize) !void {
     const dx = try gpu.allocF32(hh);
     defer gpu.freeDev(dx);
     for ([_][2]K{ .{ .bp2, .bp3 }, .{ .bp3, .q4 }, .{ .q4, .bp2 }, .{ .bp2, .q4 }, .{ .q4, .q4 }, .{ .q6, .q6 }, .{ .q8s, .q8s }, .{ .q6, .q8s }, .{ .q8s, .q4 }, .{ .q4, .q6 } }, 0..) |f, round| {
+        const hal = @import("../gpu/hal.zig");
+        if (@max(f[0].bits(), f[1].bits()) > 4 and (hal.hip or hal.api == .vulkan)) continue; // q6 and q8s: CUDA only (bpx.cudaOnly)
         const gd = try a.alignedAlloc(u8, .@"64", 2 * ii / 8 * (hh / 128) * f[0].tileBytes() + 64);
         const gs = try a.alloc(u16, 2 * ii * (hh / 128));
         _ = bpx.quantExpertKind(null, Mat{ .enc = .f32, .rows = 2 * ii, .cols = hh, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * ii, f[0], null, null, gd, gs);
