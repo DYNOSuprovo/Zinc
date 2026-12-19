@@ -112,6 +112,10 @@ test "q6q: a mixed trunk gives each class its bits in the plan and the upload" {
     prec.mix = try prec.parseMix("attn=8,shared=8,gdn=6,lm_head=6,ple=4,mixer=4");
     prec.trunk_q4 = true;
     prec.trunk_q6 = true;
+    // this test packs every class: the bf16 default (gdn_ab, mixer) would upload mixer.down raw
+    const was_exact = prec.auto_exact;
+    prec.auto_exact = "none";
+    defer prec.auto_exact = was_exact;
     const model = &f.model;
     const l = &model.layers[0];
     try testing.expectEqual(if (Gpu.q8Ok(model.lm_head)) @as(u8, 6) else 8, prec.packBits(model, model.lm_head));
