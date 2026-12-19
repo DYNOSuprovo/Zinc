@@ -158,7 +158,7 @@ pub const XCache = struct {
     kg_bad: bool = false, // a grouped kernel is missing: groupedFor says no
     kg: [5]hal.Func = .{ null, null, null, null, null }, // grouped kernels, fetched on first grouped use (CUDA only)
     kl: hal.Func = null, // k_xloop_mv (CUDA only, made on first use: runEntries)
-    kb: [6]hal.Func = .{ null, null, null, null, null, null }, // k_xe_group_rows, k_xe_mv_grp, k_xe_act_rows, k_xe_sum_routed_rows, k_xe_rot_x_rows, k_xe_act_rot_rows
+    kb: [8]hal.Func = .{ null, null, null, null, null, null, null, null }, // k_xe_group_rows, k_xe_mv_grp, k_xe_act_rows, k_xe_sum_routed_rows, k_xe_rot_x_rows, k_xe_act_rot_rows, k_xe_tp4, k_xe_tp6
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
@@ -281,6 +281,8 @@ pub const XCache = struct {
                 gpu.func("k_xe_sum_routed_rows") catch null,
                 gpu.func("k_xe_rot_x_rows") catch null,
                 gpu.func("k_xe_act_rot_rows") catch null,
+                gpu.func("k_xe_tp4") catch null,
+                gpu.func("k_xe_tp6") catch null,
             };
         }
         return x;
@@ -1060,7 +1062,10 @@ pub const XCache = struct {
         var L1 = lanes(H);
         var f1: u32 = x.kinds[0].bits();
         var p1 = [_]?*anyopaque{ &pool, &pg, &sb, &moff, &soff, &pxq, &pxs, &xr1, &xh1, &gu, &ors1, &nrow, &cols, &zp, &L1, &f1 };
-        try x.gpu.launch(x.kb[1].?, .{ blocks(2 * I), max_g, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        if (x.tpFor(f1, 2 * I, H)) |ktp| {
+            var p1t = [_]?*anyopaque{ &pool, &pg, &sb, &moff, &soff, &pxq, &pxs, &xr1, &xh1, &gu, &ors1, &nrow, &cols, &zp };
+            try x.gpu.launch(ktp, .{ blocks(2 * I), max_g, 1 }, .{ 128, 1, 1 }, 0, &p1t);
+        } else try x.gpu.launch(x.kb[1].?, .{ blocks(2 * I), max_g, 1 }, .{ 256, 1, 1 }, 0, &p1);
         if (side) |sc| try sc.after(x.gpu);
         if (dn_rot_seed) |s| {
             var pt = table;
@@ -1098,7 +1103,10 @@ pub const XCache = struct {
         var L2 = lanes(I);
         var f2: u32 = x.kinds[1].bits();
         var p3 = [_]?*anyopaque{ &pool, &pg, &sb, &moff2, &soff2, &aq, &as, &xr2, &xh2, &pyk, &ors2, &rows2, &cols2, &zp2, &L2, &f2 };
-        try x.gpu.launch(x.kb[1].?, .{ blocks(H), max_g, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        if (x.tpFor(f2, H, I)) |ktp| {
+            var p3t = [_]?*anyopaque{ &pool, &pg, &sb, &moff2, &soff2, &aq, &as, &xr2, &xh2, &pyk, &ors2, &rows2, &cols2, &zp2 };
+            try x.gpu.launch(ktp, .{ blocks(H), max_g, 1 }, .{ 128, 1, 1 }, 0, &p3t);
+        } else try x.gpu.launch(x.kb[1].?, .{ blocks(H), max_g, 1 }, .{ 256, 1, 1 }, 0, &p3);
         if (side) |sc| try sc.after(x.gpu);
     }
 
@@ -1222,6 +1230,16 @@ pub const XCache = struct {
         var f2: u32 = x.kinds[1].bits();
         var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &soff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2, &L2, &f2 };
         try x.gpu.launch(x.k[0], .{ blocks(H), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
+    }
+
+    /// The tile-per-warp grouped kernel (k_xe_tp4 / k_xe_tp6) for a Q4 / Q6 matrix, or null: k_xe_mv_grp then.
+    fn tpFor(x: *XCache, fmt: u32, rows: usize, cols: usize) hal.Func {
+        if (rows % 8 != 0 or (cols != 256 and cols != 512 and cols != 1024 and cols != 2048)) return null;
+        return switch (fmt) {
+            4 => x.kb[6],
+            6 => if (cols <= 512) x.kb[7] else null,
+            else => null,
+        };
     }
 
     /// k_xe_mv's lanes a row: cols / 64 terms over a power of two up to a warp.

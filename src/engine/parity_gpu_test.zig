@@ -227,6 +227,125 @@ test "k_xe_mv_grp equals per-row k_xe_mv bit for bit across all formats and L" {
     try testing.expect(!gpu.failed);
 }
 
+test "k_xe_tp4 and k_xe_tp6 equal k_xe_mv_grp bit for bit (q4, q6; cols 256..2048; 1..16 rows on shared experts)" {
+    if (hal.metal) return error.SkipZigTest;
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const f_grp = try gpu.func("k_xe_group_rows");
+    const f_mvg = try gpu.func("k_xe_mv_grp");
+    const f_tp = [_]@TypeOf(f_mvg){ try gpu.func("k_xe_tp4"), try gpu.func("k_xe_tp6") };
+
+    const n_slots: u32 = 5;
+    const mh: u32 = 8;
+    const tstride: u32 = 1 + mh;
+    var prng = std.Random.DefaultPrng.init(0x7e43);
+    const rnd = prng.random();
+    const a = testing.allocator;
+
+    for ([_]u32{ 1, 3, 5, 16 }) |n_rows| {
+        for ([_]u32{ 256, 512, 1024, 2048 }) |cols| {
+            for ([_]u32{ 32, 64, 2048 }) |rows| {
+                const ng_c: u32 = cols / 128;
+                const xq = try a.alloc(i8, n_rows * cols);
+                defer a.free(xq);
+                const xs = try a.alloc(f32, n_rows * (cols / 64));
+                defer a.free(xs);
+                for (xq) |*v| v.* = rnd.intRangeAtMost(i8, -127, 127);
+                for (xs) |*v| v.* = rnd.float(f32) * 0.25 + 0.01;
+                const tab = try a.alloc(u32, n_rows * tstride);
+                defer a.free(tab);
+                for (0..n_rows) |r| {
+                    tab[r * tstride] = mh;
+                    for (0..mh) |i| tab[r * tstride + 1 + i] = rnd.uintLessThan(u32, n_slots);
+                }
+                const d_xq = try B.allocFor(.scratch, xq.len);
+                defer B.free(d_xq);
+                const d_xs = try B.allocFor(.scratch, xs.len * 4);
+                defer B.free(d_xs);
+                const d_tab = try B.allocFor(.scratch, tab.len * 4);
+                defer B.free(d_tab);
+                const d_grp = try B.allocFor(.scratch, (1 + 128 * 18) * 4);
+                defer B.free(d_grp);
+                const out_n = n_rows * mh * rows;
+                const d_ref = try B.allocFor(.scratch, out_n * 4);
+                defer B.free(d_ref);
+                const d_new = try B.allocFor(.scratch, out_n * 4);
+                defer B.free(d_new);
+                try B.upload(d_xq, std.mem.sliceAsBytes(xq), gpu.stream);
+                try B.upload(d_xs, std.mem.sliceAsBytes(xs), gpu.stream);
+                try B.upload(d_tab, std.mem.sliceAsBytes(tab), gpu.stream);
+                {
+                    var pt = d_tab;
+                    var nu: u32 = n_rows;
+                    var ts: u32 = tstride;
+                    var pg = d_grp;
+                    var pa = [_]?*anyopaque{ &pt, &nu, &ts, &pg };
+                    try gpu.launch(f_grp, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &pa);
+                }
+                var ng_host: u32 = 0;
+                try B.download(std.mem.asBytes(&ng_host), d_grp, gpu.stream);
+                try B.syncStream(gpu.stream);
+                const out_ref = try a.alloc(f32, out_n);
+                defer a.free(out_ref);
+                const out_new = try a.alloc(f32, out_n);
+                defer a.free(out_new);
+
+                for ([_]u32{ 4, 6 }, 0..) |fmt, fi| {
+                    if (fmt == 6 and cols > 512) continue;
+                    const tb: u64 = fmt * 128;
+                    const mbytes: u64 = @as(u64, rows / 8) * ng_c * tb;
+                    const sbytes: u64 = @as(u64, rows) * ng_c * 2;
+                    const soff: u64 = std.mem.alignForward(u64, mbytes, 16);
+                    const slot_bytes: u64 = std.mem.alignForward(u64, soff + sbytes, 16);
+                    const pool_h = try a.alloc(u8, n_slots * slot_bytes);
+                    defer a.free(pool_h);
+                    for (0..n_slots) |sl| {
+                        const base = sl * slot_bytes;
+                        rnd.bytes(pool_h[base .. base + mbytes]);
+                        const sc: []u16 = @alignCast(std.mem.bytesAsSlice(u16, pool_h[base + soff .. base + soff + sbytes]));
+                        for (sc) |*v| v.* = @bitCast(@as(f16, @floatCast(rnd.float(f32) * 0.5 + 0.01)));
+                    }
+                    const d_pool = try B.allocFor(.scratch, pool_h.len);
+                    defer B.free(d_pool);
+                    try B.upload(d_pool, pool_h, gpu.stream);
+                    const zp: f32 = if (fmt == 6) 31.5 else 7.5;
+                    for (0..2) |which| {
+                        var p_pool = d_pool;
+                        var p_grp = d_grp;
+                        var sb = slot_bytes;
+                        var mo: u64 = 0;
+                        var so = soff;
+                        var pxq = d_xq;
+                        var pxs = d_xs;
+                        var xrs: u64 = cols;
+                        var xhs: u64 = 0;
+                        var pout = if (which == 0) d_ref else d_new;
+                        var ors: u32 = mh * rows;
+                        var ru = rows;
+                        var cu = cols;
+                        var zpu = zp;
+                        var lu: u32 = @min(32, std.math.ceilPowerOfTwoAssert(u32, cols / 64));
+                        var fu = fmt;
+                        const grid = [3]u32{ (rows + 31) / 32, ng_host, 1 };
+                        if (which == 0) {
+                            var pa = [_]?*anyopaque{ &p_pool, &p_grp, &sb, &mo, &so, &pxq, &pxs, &xrs, &xhs, &pout, &ors, &ru, &cu, &zpu, &lu, &fu };
+                            try gpu.launch(f_mvg, grid, .{ 256, 1, 1 }, 0, &pa);
+                        } else {
+                            var pa = [_]?*anyopaque{ &p_pool, &p_grp, &sb, &mo, &so, &pxq, &pxs, &xrs, &xhs, &pout, &ors, &ru, &cu, &zpu };
+                            try gpu.launch(f_tp[fi], grid, .{ 128, 1, 1 }, 0, &pa);
+                        }
+                    }
+                    try B.download(std.mem.sliceAsBytes(out_ref), d_ref, gpu.stream);
+                    try B.download(std.mem.sliceAsBytes(out_new), d_new, gpu.stream);
+                    try B.syncStream(gpu.stream);
+                    try testing.expectEqualSlices(u32, @ptrCast(out_ref), @ptrCast(out_new));
+                }
+            }
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "k_xe_mv and k_xe_mv_grp equal xmat.gemvSplit bit for bit for q6 and q8s" {
     if (hal.metal) return error.SkipZigTest;
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;

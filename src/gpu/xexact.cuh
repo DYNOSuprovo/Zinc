@@ -924,6 +924,169 @@ extern "C" __global__ void __launch_bounds__(256) k_xe_mv_grp(const unsigned cha
     else __trap();
 }
 
+// Tile-per-warp grouped expert matvec (Q4 / Q6 tiles): bit for bit k_xe_mv_grp, same grid (blocks(rows) x groups),
+// 128 threads. A warp takes one whole 8-row tile of the expert (all cols: NG tiles of 128 columns, contiguous in the
+// file) and loads it with whole-sector uint4 loads, all up front: lane l reads bytes 16 l..16 l + 15 of every tile
+// (l = 16 h + 2 j + hr: half h, step j, rows 4 hr..4 hr + 3; Q6's high planes: bytes 8 l of the tile's last 256). The
+// lane's four int32 dots (one per row, 8 columns) are summed over the 8 j lanes with a reduce-scatter (4 shuffles),
+// so lane (h, hr, b3, b2) ends with row 4 hr + 2 b3 + b2 of term 2 m + h; its float terms fold into acc in term
+// order, the h = 0 lanes even terms, the h = 1 lanes odd ones, as the CPU's acc[h]; the final sum is acc0 + acc1.
+#define XE_TP_CH 4
+template <int F>
+struct XeTpTile {
+    uint4 w;
+    uint2 h;
+    unsigned short ws;
+};
+
+template <int F>
+__device__ __forceinline__ void xeTpLoad(XeTpTile<F> &t, const unsigned char *tb, const unsigned short *sc, size_t rtm, unsigned lane, unsigned R) {
+    constexpr unsigned TB = F * 128;
+    t.w = __ldcs((const uint4 *)(tb + 16 * lane));
+    if constexpr (F == 6) t.h = __ldcs((const uint2 *)(tb + 512 + 8 * lane));
+    t.ws = sc[rtm * 8 + R];
+    (void)TB;
+}
+
+template <int F, int NG>
+__device__ __forceinline__ void xeTpRun(const unsigned char *tiles, const unsigned short *sc, const unsigned *gd, unsigned cnt,
+                                        const signed char *xq, const float *xs, unsigned long long xrow_stride,
+                                        unsigned long long xhit_stride, float *out, unsigned out_row_stride, unsigned rows,
+                                        float zp, unsigned (*sA)[512], float (*sSc)[32], float (*sOff)[32]) {
+    constexpr unsigned TB = F * 128;
+    constexpr int CH = NG < XE_TP_CH ? NG : XE_TP_CH, NC = NG / CH;
+    unsigned lane = threadIdx.x & 31, rt = blockIdx.x * 4 + threadIdx.x / 32;
+    bool live = rt * 8 < rows;
+    unsigned hh = lane >> 4, jj = (lane >> 1) & 7, hr = lane & 1, b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+    unsigned R = 4 * hr + 2 * b3 + b2;
+    const unsigned char *tb = tiles + (size_t)(live ? rt : 0) * NG * TB;
+    XeTpTile<F> cur[CH], nxt[CH];
+    for (unsigned p0 = 0; p0 < cnt; p0 += 4) {
+        unsigned pc = min(4u, cnt - p0);
+        if (live) {
+#pragma unroll
+            for (int i = 0; i < CH; i++) xeTpLoad<F>(cur[i], tb + (size_t)i * TB, sc, (size_t)(live ? rt : 0) * NG + i, lane, R);
+        }
+        for (unsigned u = 0; u < pc; u++) {
+            unsigned pair = gd[2 + p0 + u], r = pair >> 4, hi = pair & 15u;
+            size_t xoff = (size_t)r * xrow_stride + (size_t)hi * xhit_stride;
+            xePrepAGrp<F>(xq + xoff, xs + xoff / 64, NG * 128, zp, sA[u], sSc[u], sOff[u]);
+        }
+        __syncthreads();
+        if (live) {
+            float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                if (c + 1 < NC) {
+#pragma unroll
+                    for (int i = 0; i < CH; i++) xeTpLoad<F>(nxt[i], tb + (size_t)((c + 1) * CH + i) * TB, sc, (size_t)rt * NG + (c + 1) * CH + i, lane, R);
+                }
+#pragma unroll
+                for (int i = 0; i < CH; i++) {
+                    const int m = c * CH + i;
+                    unsigned lo[4], hi[4], hl[4], hh2[4];
+                    unsigned w4[4] = { cur[i].w.x, cur[i].w.y, cur[i].w.z, cur[i].w.w };
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        lo[k] = w4[k] & 0x0F0F0F0Fu;
+                        hi[k] = (w4[k] >> 4) & 0x0F0F0F0Fu;
+                        if constexpr (F == 6) {
+                            unsigned b0 = cur[i].h.x >> (8 * k), b1 = cur[i].h.y >> (8 * k);
+                            hl[k] = xeSpread(b0 & 15) | xeSpread1(b1 & 15);
+                            hh2[k] = xeSpread((b0 >> 4) & 15) | xeSpread1((b1 >> 4) & 15);
+                        }
+                    }
+                    float wsf = __half2float(__ushort_as_half(cur[i].ws));
+                    unsigned t = 2 * m + hh;
+#pragma unroll
+                    for (int u = 0; u < 4; u++) {
+                        if ((unsigned)u >= pc) continue;
+                        uint2 a = *(const uint2 *)&sA[u][16 * t + 2 * jj];
+                        int d[4];
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            if constexpr (F == 6) {
+                                unsigned ea = __byte_perm(a.x, a.y, 0x6420), oa = __byte_perm(a.x, a.y, 0x7531);
+                                int dl = __dp4a((int)lo[k], (int)ea, 0);
+                                dl = __dp4a((int)hi[k], (int)oa, dl);
+                                int dh = __dp4a((int)hl[k], (int)a.x, 0);
+                                dh = __dp4a((int)hh2[k], (int)a.y, dh);
+                                d[k] = dl + 16 * dh;
+                            } else {
+                                int dl = __dp4a((int)lo[k], (int)a.x, 0);
+                                d[k] = __dp4a((int)hi[k], (int)a.y, dl);
+                            }
+                        }
+                        int s0 = b3 ? d[0] : d[2], s1 = b3 ? d[1] : d[3], k0 = b3 ? d[2] : d[0], k1 = b3 ? d[3] : d[1];
+                        k0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+                        k1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+                        int s = b2 ? k0 : k1, kk = b2 ? k1 : k0;
+                        kk += __shfl_xor_sync(0xffffffffu, s, 4);
+                        kk += __shfl_xor_sync(0xffffffffu, kk, 2);
+                        float gs = __fmul_rn(sSc[u][t], wsf);
+                        float term = __fmul_rn(gs, __fsub_rn(__int2float_rn(kk), sOff[u][t]));
+                        acc[u] = __fadd_rn(acc[u], term);
+                    }
+                }
+                if (c + 1 < NC) {
+#pragma unroll
+                    for (int i = 0; i < CH; i++) cur[i] = nxt[i];
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                if ((unsigned)u >= pc) continue;
+                float o = __shfl_xor_sync(0xffffffffu, acc[u], 16);
+                float v = hh == 0 ? __fadd_rn(acc[u], o) : __fadd_rn(o, acc[u]);
+                if (hh == 0 && ((lane >> 1) & 1) == 0) {
+                    unsigned pair = gd[2 + p0 + u], r = pair >> 4, hi = pair & 15u;
+                    out[(size_t)r * out_row_stride + (size_t)hi * rows + rt * 8 + R] = v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int F>
+__device__ __forceinline__ void xeTpEntry(const unsigned char *pool, const unsigned *grp, unsigned long long slot_bytes,
+                                          unsigned long long moff, unsigned long long soff, const signed char *xq, const float *xs,
+                                          unsigned long long xrow_stride, unsigned long long xhit_stride, float *out,
+                                          unsigned out_row_stride, unsigned rows, unsigned cols, float zp) {
+    __shared__ __align__(16) unsigned sA[4][512];
+    __shared__ float sSc[4][32], sOff[4][32];
+    unsigned g = blockIdx.y;
+    if (g >= grp[0]) return;
+    const unsigned *gd = grp + 1 + g * 18;
+    unsigned sl = gd[0], cnt = gd[1];
+    const unsigned char *m = pool + (size_t)sl * slot_bytes;
+    const unsigned short *sc = (const unsigned short *)(m + soff);
+    if (cols == 2048) {
+        if constexpr (F == 4) xeTpRun<F, 16>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, zp, sA, sSc, sOff);
+        else __trap();
+    } else if (cols == 1024) {
+        if constexpr (F == 4) xeTpRun<F, 8>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, zp, sA, sSc, sOff);
+        else __trap();
+    }
+    else if (cols == 512) xeTpRun<F, 4>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, zp, sA, sSc, sOff);
+    else if (cols == 256) xeTpRun<F, 2>(m + moff, sc, gd, cnt, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, zp, sA, sSc, sOff);
+    else __trap();
+}
+
+// rows % 8 == 0 and cols in {256, 512, 1024, 2048} (the host falls back to k_xe_mv_grp otherwise)
+extern "C" __global__ void __launch_bounds__(128) k_xe_tp4(const unsigned char *pool, const unsigned *grp, unsigned long long slot_bytes,
+                                                           unsigned long long moff, unsigned long long soff, const signed char *xq,
+                                                           const float *xs, unsigned long long xrow_stride, unsigned long long xhit_stride,
+                                                           float *out, unsigned out_row_stride, unsigned rows, unsigned cols, float zp) {
+    xeTpEntry<4>(pool, grp, slot_bytes, moff, soff, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp);
+}
+extern "C" __global__ void __launch_bounds__(128) k_xe_tp6(const unsigned char *pool, const unsigned *grp, unsigned long long slot_bytes,
+                                                           unsigned long long moff, unsigned long long soff, const signed char *xq,
+                                                           const float *xs, unsigned long long xrow_stride, unsigned long long xhit_stride,
+                                                           float *out, unsigned out_row_stride, unsigned rows, unsigned cols, float zp) {
+    xeTpEntry<6>(pool, grp, slot_bytes, moff, soff, xq, xs, xrow_stride, xhit_stride, out, out_row_stride, rows, cols, zp);
+}
+
 // Multi-row FWHT rotation + int8 quant of x (grid.x = rows, n <= ROT_MAX).
 extern "C" __global__ void __launch_bounds__(1024) k_xe_rot_x_rows(const float *x, signed char *xq, float *xs, unsigned n, unsigned seed) {
     __shared__ float s[ROT_MAX];
