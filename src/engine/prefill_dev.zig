@@ -1127,8 +1127,13 @@ fn streamPays(xs: ?*const xpf.XPf, c: anytype, n: usize) bool {
     return layerMs(xs, c, n, true) < layerMs(xs, c, n, false);
 }
 
+/// The model's streamed expert bytes when its formats are not BP3/Q4 (ZINC_XPF_Q46), set by
+/// chunkPlan; null: BP3/Q4.
+var plan_xb: ?usize = null;
+
 /// Bytes of a routed expert in the streamed formats (BP3 gate_up, Q4 down, their scales).
 fn expertBytes(c: anytype) usize {
+    if (plan_xb) |b| return b;
     const H = c.hidden_size;
     const I = c.moe_inter;
     return 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
@@ -1155,6 +1160,7 @@ fn resCount(m: *const Model, d: *const Dev) usize {
 }
 
 fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize, head: usize) Plan {
+    plan_xb = modelExpertBytes(m);
     const lend_env: ?bool = if (std.c.getenv("ZINC_PF_LEND")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else null;
     const can_lend = head > 0 and (lend_env orelse true) and n_tok >= lend_min;
     const pinned: ?usize = if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per) else pin;
@@ -1211,6 +1217,14 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     }
     if (lend_env) |v| best.lend = v and best.stream and can_lend;
     return best;
+}
+
+fn modelExpertBytes(m: *const Model) ?usize {
+    const c = &m.cfg;
+    var layers: [256]?@import("bpx.zig").Layer = undefined;
+    if (m.layers.len > layers.len) return null;
+    for (m.layers, layers[0..m.layers.len]) |*l, *o| o.* = l.moe.bp;
+    return xpf.expertBytesOf(layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter);
 }
 
 /// VRAM the expert streamer asks the driver for, at chunks of n with `lent` bytes lent

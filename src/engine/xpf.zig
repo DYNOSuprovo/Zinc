@@ -114,6 +114,7 @@ pub const Opts = struct {
     order: xcost.Order = .auto, // coldest to the CPU (hot), highest ids (id), by layer (auto); ZINC_XPF_ORDER
     skip: bool = false, // late pieces copy only routed experts; ZINC_XPF_SKIP=1
     early: ?u16 = null, // skip: pieces a layer copied before routing; ZINC_XPF_EARLY (null: by the gap)
+    q46: bool = false, // also Q4/Q6 gate_up and Q6 down (the sm_80 kernels); ZINC_XPF_Q46=1
 
     /// Tests set this in place of the environment.
     pub var override: ?Opts = null;
@@ -133,6 +134,7 @@ pub const Opts = struct {
         if (env("ZINC_XPF_ORDER")) |v| o.order = std.meta.stringToEnum(xcost.Order, v) orelse .auto;
         if (env("ZINC_XPF_SKIP")) |v| o.skip = std.mem.eql(u8, v, "1");
         if (env("ZINC_XPF_EARLY")) |v| o.early = std.fmt.parseInt(u16, v, 10) catch null;
+        if (env("ZINC_XPF_Q46")) |v| o.q46 = std.mem.eql(u8, v, "1");
         return o;
     }
     fn env(name: [*:0]const u8) ?[]const u8 {
@@ -143,6 +145,41 @@ pub const Opts = struct {
 /// A layer's experts as four spans, each every expert's back to back: gate_up planes and
 /// scales, down nibbles and scales (the file's layout). Other formats run on the CPU.
 const Spans = [4][]const u8;
+
+/// A layer's gate_up and down formats. BP3/Q4 always; with Opts.q46 also gate_up BP3, Q4 or
+/// Q6 with down Q4 or Q6 (the sm_80 kernels only: one pair a streamer, the first layer's).
+pub const Fmt = [2]bpx.Kind;
+const fmt_base: Fmt = .{ .bp3, .q4 };
+
+fn fmtOf(l: bpx.Layer, q46: bool) ?Fmt {
+    if (l.gu.len == 0 or l.dn.len == 0) return null;
+    const f: Fmt = .{ l.gu[0].kind, l.dn[0].kind };
+    if (std.meta.eql(f, fmt_base)) return f;
+    if (!q46) return null;
+    const gu_ok = f[0] == .bp3 or f[0] == .q4 or f[0] == .q6;
+    const dn_ok = f[1] == .q4 or f[1] == .q6;
+    return if (gu_ok and dn_ok) f else null;
+}
+
+/// Bytes an expert in each span: gate_up tiles and scales, down tiles and scales.
+fn perOf(f: Fmt, H: usize, I: usize) [4]usize {
+    return .{ 2 * I / 8 * (H / 128) * f[0].tileBytes(), 2 * I * (H / 128) * 2, H / 8 * (I / 128) * f[1].tileBytes(), H * (I / 128) * 2 };
+}
+
+fn q46On() bool {
+    return if (Opts.fromEnv()) |o| o.q46 else false;
+}
+
+/// Bytes of one expert of the first layer GPU prefill takes (its formats), or null if none.
+pub fn expertBytesOf(layers: []const ?bpx.Layer, E: usize, H: usize, I: usize) ?usize {
+    const q46 = q46On();
+    for (layers) |l| if (layerEligibleAs(l, E, H, I, null, q46)) {
+        var n: usize = 0;
+        for (perOf(fmtOf(l.?, q46).?, H, I)) |p| n += p;
+        return n;
+    };
+    return null;
+}
 
 /// The VRAM expert cache as the streamer sees it (xcache.zig adapts XCache to this):
 /// `held` is the device pointer of (model layer, expert) if already in VRAM, null if
@@ -289,7 +326,14 @@ pub const XPf = struct {
         if (E > xl.max_experts) return refuse("experts past the stack buffers");
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
-        const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
+        // the streamer's formats: the first eligible layer's; layers in others stay on the CPU
+        const fmt: Fmt = for (layers) |l| {
+            if (layerEligibleAs(l, E, H, I, null, o.q46)) break fmtOf(l.?, o.q46).?;
+        } else fmt_base;
+        const base_fmt = std.meta.eql(fmt, fmt_base);
+        if (!base_fmt and !(gpu.hasTc() and !@import("gpu.zig").tc_off and gpu.mod80 != null))
+            return refuse("Q4/Q6 experts need the sm_80 tensor-core kernels (ZINC_XPF_Q46)");
+        const per = perOf(fmt, H, I);
         const eg = E - @as(usize, @intFromFloat(@round((o.cpu orelse 0) * @as(f32, @floatFromInt(E)))));
         if (eg == 0 and res == null) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
         const pe = @max(1, @min(o.piece, @max(1, eg)));
@@ -317,7 +361,7 @@ pub const XPf = struct {
         var n: usize = 0;
         for (layers, x.lix, 0..) |l, *ix, li| {
             ix.* = -1;
-            if (layerEligible(l, E, H, I)) {
+            if (layerEligibleAs(l, E, H, I, fmt, o.q46)) {
                 x.res_elig[li] = true;
                 if (can_res and li < res.?.ptrs.len and res.?.ptrs[li] != 0) {
                     x.res[li] = res.?.ptrs[li];
@@ -334,7 +378,7 @@ pub const XPf = struct {
             return refuse("no layer's experts in the streamable formats");
         }
         const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
-        var use_tc120 = use_tc and gpu.mod120 != null;
+        var use_tc120 = use_tc and gpu.mod120 != null and base_fmt;
         if (use_tc120) { // the 120 tiles need tn=64 (below); commit only when both streamed and resident pairs load
             const gu = try gpu.func120("k_xpf_gu_tc120");
             const dn = try gpu.func120("k_xpf_dn_tc120");
@@ -354,6 +398,8 @@ pub const XPf = struct {
             x.res_off = res.?.off;
             if (use_tc120) {
                 x.k_res = x.res_tc120_pair.?;
+            } else if (!base_fmt) {
+                x.k_res = .{ (try gpu.func80(fmtName(fmt, 0, true))).?, (try gpu.func80(fmtName(fmt, 1, true))).? };
             } else if (use_tc) {
                 x.k_res[0] = (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
                 x.k_res[1] = (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
@@ -369,7 +415,7 @@ pub const XPf = struct {
         x.spans = try gpa.alloc(Spans, n);
         x.seeds = try gpa.alloc(?[2]u32, n);
         for (layers, x.lix) |l, ix| if (ix >= 0) {
-            x.spans[@intCast(ix)] = spansOf(l.?, E, H, I).?;
+            x.spans[@intCast(ix)] = spansOf(l.?, E, H, I, fmt).?;
             x.seeds[@intCast(ix)] = if (l.?.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
         };
         x.rank = try gpa.alloc(u16, n * E);
@@ -421,6 +467,9 @@ pub const XPf = struct {
             x.k_[5] = x.tc120_pair.?[1];
             x.tn = 64;
             x.xpf_smem = 47616;
+        } else if (!base_fmt) {
+            x.k_[2] = (try gpu.func80(fmtName(fmt, 0, false))).?;
+            x.k_[5] = (try gpu.func80(fmtName(fmt, 1, false))).?;
         } else if (use_tc) { // the tensor cores, same floats
             x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
             x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
@@ -1303,19 +1352,38 @@ fn refuse(why: []const u8) ?*XPf {
 
 /// Whether a model layer's experts can run on GPU prefill (streamed or resident).
 pub fn layerEligible(l: ?bpx.Layer, E: usize, H: usize, I: usize) bool {
-    const ly = l orelse return false;
-    return spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max));
+    return layerEligibleAs(l, E, H, I, null, q46On());
 }
 
-/// The four spans of a layer in the file's formats (BP3 gate_up, Q4 down, no zeros), or null.
-fn spansOf(l: bpx.Layer, E: usize, H: usize, I: usize) ?Spans {
+/// layerEligible in formats `want` (null: any GPU prefill takes, `q46` as Opts.q46).
+fn layerEligibleAs(l: ?bpx.Layer, E: usize, H: usize, I: usize, want: ?Fmt, q46: bool) bool {
+    const ly = l orelse return false;
+    const f = fmtOf(ly, q46) orelse return false;
+    if (want) |w| if (!std.meta.eql(f, w)) return false;
+    return spansOf(ly, E, H, I, f) != null and (ly.rot == null or (H <= rot_max and I <= rot_max));
+}
+
+/// The sm_80 kernel of a non-BP3/Q4 pair: gate_up (i 0) or down (1), resident or streamed.
+fn fmtName(f: Fmt, i: usize, res: bool) [*:0]const u8 {
+    const k = f[i];
+    if (i == 0) return switch (k) {
+        .bp3 => if (res) "k_xpf_gu_res_tc80" else "k_xpf_gu_tc80",
+        .q4 => if (res) "k_xpf_gu4_res_tc80" else "k_xpf_gu4_tc80",
+        else => if (res) "k_xpf_gu6_res_tc80" else "k_xpf_gu6_tc80",
+    };
+    return switch (k) {
+        .q4 => if (res) "k_xpf_dn_res_tc80" else "k_xpf_dn_tc80",
+        else => if (res) "k_xpf_dn6_res_tc80" else "k_xpf_dn6_tc80",
+    };
+}
+
+/// The four spans of a layer in formats f (every expert alike, no zeros), or null.
+fn spansOf(l: bpx.Layer, E: usize, H: usize, I: usize, f: Fmt) ?Spans {
     if (l.gu.len != E or l.dn.len != E) return null;
-    const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
-    // per-layer formats: only BP3 gate_up with Q4 down runs here; other layers stay on the CPU
-    if (l.gu[0].kind != .bp3 or l.dn[0].kind != .q4) return null;
+    const per = perOf(f, H, I);
     const base = [4][*]const u8{ l.gu[0].data, @ptrCast(l.gu[0].scales), l.dn[0].data, @ptrCast(l.dn[0].scales) };
     for (l.gu, l.dn, 0..) |g, d, e| {
-        if (g.kind != .bp3 or d.kind != .q4) return null;
+        if (g.kind != f[0] or d.kind != f[1]) return null;
         if (g.rows != 2 * I or g.cols != H or g.n_groups != H / 128 or g.n_row_tiles != 2 * I / 8) return null;
         if (d.rows != H or d.cols != I or d.n_groups != I / 128 or d.n_row_tiles != H / 8) return null;
         const at = [4][*]const u8{ g.data, @ptrCast(g.scales), d.data, @ptrCast(d.scales) };
