@@ -114,7 +114,7 @@ pub const Opts = struct {
     order: xcost.Order = .auto, // coldest to the CPU (hot), highest ids (id), by layer (auto); ZINC_XPF_ORDER
     skip: bool = false, // late pieces copy only routed experts; ZINC_XPF_SKIP=1
     early: ?u16 = null, // skip: pieces a layer copied before routing; ZINC_XPF_EARLY (null: by the gap)
-    q46: bool = false, // also Q4/Q6 gate_up and Q6 down (the sm_80 kernels); ZINC_XPF_Q46=1
+    q46: bool = true, // also Q4/Q6 gate_up and Q6 down (the sm_80 kernels); ZINC_XPF_Q46=0 turns it off
 
     /// Tests set this in place of the environment.
     pub var override: ?Opts = null;
@@ -134,7 +134,7 @@ pub const Opts = struct {
         if (env("ZINC_XPF_ORDER")) |v| o.order = std.meta.stringToEnum(xcost.Order, v) orelse .auto;
         if (env("ZINC_XPF_SKIP")) |v| o.skip = std.mem.eql(u8, v, "1");
         if (env("ZINC_XPF_EARLY")) |v| o.early = std.fmt.parseInt(u16, v, 10) catch null;
-        if (env("ZINC_XPF_Q46")) |v| o.q46 = std.mem.eql(u8, v, "1");
+        if (env("ZINC_XPF_Q46")) |v| o.q46 = !std.mem.eql(u8, v, "0");
         return o;
     }
     fn env(name: [*:0]const u8) ?[]const u8 {
@@ -146,8 +146,9 @@ pub const Opts = struct {
 /// scales, down nibbles and scales (the file's layout). Other formats run on the CPU.
 const Spans = [4][]const u8;
 
-/// A layer's gate_up and down formats. BP3/Q4 always; with Opts.q46 also gate_up BP3, Q4 or
-/// Q6 with down Q4 or Q6 (the sm_80 kernels only: one pair a streamer, the first layer's).
+/// A layer's gate_up and down formats. BP3/Q4 always; with Opts.q46 (the default) also gate_up
+/// BP3, Q4 or Q6 with down Q4 or Q6 (the sm_80 kernels only, else the CPU: one pair a
+/// streamer, the first layer's). Prefill KL and greedy text match the CPU's (2026-12-19).
 pub const Fmt = [2]bpx.Kind;
 const fmt_base: Fmt = .{ .bp3, .q4 };
 
@@ -171,7 +172,7 @@ fn q46On() bool {
 }
 
 /// Bytes of one expert of the first layer GPU prefill takes, if its formats are not BP3/Q4
-/// (ZINC_XPF_Q46); else null.
+/// (Opts.q46); else null.
 pub fn expertBytesOf(layers: []const ?bpx.Layer, E: usize, H: usize, I: usize) ?usize {
     const q46 = q46On();
     if (!q46) return null;
@@ -335,7 +336,7 @@ pub const XPf = struct {
         } else fmt_base;
         const base_fmt = std.meta.eql(fmt, fmt_base);
         if (!base_fmt and !(gpu.hasTc() and !@import("gpu.zig").tc_off and gpu.mod80 != null))
-            return refuse("Q4/Q6 experts need the sm_80 tensor-core kernels (ZINC_XPF_Q46)");
+            return refuse("Q4/Q6 experts need the sm_80 tensor-core kernels (this GPU has none)");
         const per = perOf(fmt, H, I);
         const eg = E - @as(usize, @intFromFloat(@round((o.cpu orelse 0) * @as(f32, @floatFromInt(E)))));
         if (eg == 0 and res == null) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
@@ -378,7 +379,7 @@ pub const XPf = struct {
         }
         if ((n == 0 and x.n_res == 0) or (n > 0 and !o.pin and io == null)) {
             x.deinit();
-            return refuse("no layer's experts in the streamable formats");
+            return refuse(if (o.q46) "no layer's experts in the streamable formats" else "no layer's experts in the streamable formats (ZINC_XPF_Q46=0: only BP3/Q4)");
         }
         const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
         var use_tc120 = use_tc and gpu.mod120 != null and base_fmt;

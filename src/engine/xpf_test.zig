@@ -875,7 +875,7 @@ test "resident VRAM experts match streamed prefill experts bit for bit" {
     try testing.expect(!xr.matchesRes(.{ .ptrs = xc.res, .stride = xc.slot_bytes, .off = xc.off }));
 }
 
-test "ZINC_XPF_Q46: Q4/Q6 gate_up and down stream as the CPU's, resident bit for bit; off, refused" {
+test "Q4/Q6 gate_up and down stream by default as the CPU's, resident bit for bit; ZINC_XPF_Q46=0 refuses" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -890,9 +890,9 @@ test "ZINC_XPF_Q46: Q4/Q6 gate_up and down stream as the CPU's, resident bit for
     const pairs = [_][2]bpx.Kind{ .{ .q4, .q6 }, .{ .q4, .q4 }, .{ .q6, .q4 }, .{ .q6, .q6 }, .{ .bp3, .q6 } };
     for (pairs) |f| {
         const r = try rigOf(a, rnd, f[0], f[1]);
-        try testing.expect((try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })) == null);
+        try testing.expect((try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .q46 = false })) == null);
         for ([_]f32{ 0, 0.25 }) |cpu| {
-            const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .cpu = cpu, .mb = 64, .q46 = true })).?;
+            const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .cpu = cpu, .mb = 64 })).?;
             defer x.deinit();
             try testing.expect(try x.begin(N));
             for (0..L) |li| {
@@ -905,7 +905,7 @@ test "ZINC_XPF_Q46: Q4/Q6 gate_up and down stream as the CPU's, resident bit for
             }
         }
         // layer 0 resident in the decode cache: the same floats as streamed
-        const o: xpf.Opts = .{ .piece = 3, .q46 = true };
+        const o: xpf.Opts = .{ .piece = 3 };
         const plain = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, o)).?;
         defer plain.deinit();
         const xc = (try xcache.XCache.init(gpa, gpu, L, E, H, I, 0, K, .{ .bits = .{ f[0].bits(), f[1].bits() } })).?;
