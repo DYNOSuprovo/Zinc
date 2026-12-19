@@ -1235,15 +1235,13 @@ pub const Gpu = struct {
         self.resident_bytes += buf.len;
     }
 
-    /// The 6-bit trunk: on by default on CUDA (unless ZINC_TRUNK_Q6=0 or ZINC_TRUNK_Q4=1),
-    /// opt-in elsewhere with ZINC_TRUNK_Q6=1, and every path a q6 weight takes has its kernels:
+    /// The 6-bit trunk: opt-in with ZINC_TRUNK_Q6=1 (the default trunk is int8; 6-bit costs KL
+    /// about +0.013 over int8), and every path a q6 weight takes has its kernels:
     /// CUDA's (not Vulkan, Metal or HIP), the specialized matvecs on (ZINC_SPEC), int8 activations
     /// (ZINC_GPU_ACT8) and the device step (ZINC_NO_DEVSTEP unset: the per-matvec path reads int8 rows).
     /// Read once, by gpu_opt.setup; says why in one line when the switch is set to 1 and ignored.
     pub fn trunkQ6Usable() bool {
-        const asked = trunkQ6Asked();
-        if (std.c.getenv("ZINC_TRUNK_Q6") != null and !asked) return false;
-        if (!asked and (envIs("ZINC_TRUNK_Q4", "1") or hal.api != .cuda or hal.hip)) return false;
+        if (!trunkQ6Asked()) return false;
         const why: ?[]const u8 = blk: {
             if (hal.metal or hal.hip) break :blk "only the CUDA and Vulkan backends have q6 kernels";
             if (!hal.vulkan() and envIs("ZINC_SPEC", "0")) break :blk "it needs the specialized kernels (ZINC_SPEC=0)";
@@ -1252,13 +1250,13 @@ pub const Gpu = struct {
             break :blk null;
         };
         if (why) |w| {
-            if (asked) std.debug.print("zn: ZINC_TRUNK_Q6=1 ignored: {s}\n", .{w});
+            std.debug.print("zn: ZINC_TRUNK_Q6=1 ignored: {s}\n", .{w});
             return false;
         }
         return true;
     }
 
-    /// ZINC_TRUNK_Q6=1 set explicitly (a fallback from the default is silent).
+    /// ZINC_TRUNK_Q6=1 set explicitly.
     pub fn trunkQ6Asked() bool {
         return envIs("ZINC_TRUNK_Q6", "1");
     }
@@ -1294,7 +1292,7 @@ pub const Gpu = struct {
         self.resident_bytes += buf.len;
     }
 
-    /// The 4-bit trunk: opt-in with ZINC_TRUNK_Q4=1 (the CUDA default is the 6-bit trunk),
+    /// The 4-bit trunk: opt-in with ZINC_TRUNK_Q4=1 (the default trunk is int8),
     /// and every path a q4 weight takes has its kernels.
     pub fn trunkQ4Usable() bool {
         if (!trunkQ4Asked()) return false;
