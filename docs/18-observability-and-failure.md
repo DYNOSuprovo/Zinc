@@ -40,7 +40,7 @@ Every five seconds, a summary:
 
 ## 3. Histograms
 
-Latency percentiles come from a fixed 1 µs-resolution log-linear histogram per phase, 2,048 buckets, ~16 KiB total. `p50` matters for throughput; `p99` matters more, because one 200 µs outlier per token is 2% of the total and it is always the same cause — a page fault, a scheduler preemption, or a mistimed barrier.
+Latency percentiles come from a fixed 1 µs-resolution log-linear histogram per phase, 2,048 buckets (u64), ~16 KiB per phase. `p50` matters for throughput; `p99` matters more, because one 200 µs outlier per token is 2% of the total and it is always the same cause — a page fault, a scheduler preemption, or a mistimed barrier.
 
 ## 4. Run log
 
@@ -51,7 +51,7 @@ One file per run in `$QUARRY_HOME/log/`, plain text, 20 kept. Header records pac
 | # | Condition | Detection | Behaviour | Exit |
 |---|---|---|---|---|
 | 1 | RAM short at startup | preflight vs `Sizing` | refuse, print shortfall and the tier that would fit | 2 |
-| 2 | Swap already in use > 256 MB | `swapon --show` equivalent | refuse — paging a 16 GiB pack is not a degraded mode, it is a hang | 2 |
+| 2 | Swap already in use > 256 MB | `swapon --show` equivalent | warn and continue; preflight prints `!` (`src/preflight.zig`) | 0 |
 | 3 | `MADV_COLLAPSE` fails | return code | continue with 4 KB pages, log once, expect −6% | 0 |
 | 4 | VRAM free drops (display, browser) | periodic query every 256 tokens | shrink cache by coldest slots to the 1.5 GiB floor; below floor disable and re-plan | 0 |
 | 5 | GPU reset / driver loss | CUDA error on next launch | seal and flush KV pages, write manifest, stop | 7 |
@@ -60,13 +60,13 @@ One file per run in `$QUARRY_HOME/log/`, plain text, 20 kept. Header records pac
 | 8 | Snapshot manifest corrupt | parse or hash | drop that snapshot, log, continue cold — never partially restore | 0 |
 | 9 | Disk full during snapshot | `ENOSPC` | abort that snapshot, keep the previous one, log | 0 |
 | 10 | Engram row read fails after 2 retries | NVMe error | stop. A missing row is a wrong embedding, not a slow one | 8 |
-| 11 | Router oracle divergence | periodic top-8 diff | stop the token, dump both routes | 9 |
+| 11 | Router oracle divergence | periodic top-8 diff | stop the process, dump both routes | 9 |
 | 12 | NaN or Inf in hidden state | cheap check per layer | stop; report layer and counter set | 10 |
 | 13 | Trace ring wraps mid-session | write pointer | drop oldest 128 MB, continue | 0 |
 
 ### The rule behind the table
 
-**Only performance may degrade. Correctness may not.** Conditions 1, 2, 5, 6, 7, 10, 11 and 12 stop the process. Conditions 3, 4, 8, 9 and 13 degrade a measurable amount and say so in one line.
+**Only performance may degrade. Correctness may not.** Conditions 1, 5, 6, 7, 10, 11 and 12 stop the process. Conditions 2, 3, 4, 8, 9 and 13 degrade a measurable amount and say so in one line.
 
 The asymmetry is deliberate: a cache that shrinks costs 10 tok/s and you notice. A router that silently picks a different expert, or an embedding row that reads as zeros, produces plausible text that is subtly wrong — the one failure mode this whole project exists to avoid.
 
