@@ -17,8 +17,8 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_GPU_FINE` | Classes as int8 with a scale per `ZINC_GPU_FINE_GROUP` (16, 32 default, 64) and float activations (default `none`). |
 | `ZINC_GPU_SIZES` | Print each class's VRAM bytes as int8, fine int8 and bf16. |
 | `ZINC_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
-| `ZINC_TRUNK_Q6` | `1`: packed 6-bit trunk (q6g64: 6-bit codes, f16 scale per 64) instead of the int8 default; 1.72 GiB against 2.25 GiB. KL (18 GiB experts, assistant tokens): int8 trunk 0.0393, 6-bit trunk 0.0521 (over the 0.05 limit). CUDA and Vulkan only. `0` is the same as unset: the trunk goes up as int8, or as the `ZINC_GPU_WEIGHTS` tier says. |
-| `ZINC_TRUNK_Q4` | `1`: 4-bit trunk (q4g64) instead of the int8 default (KL 0.1180 against 0.0393 for int8). Hyper-connections, GDN gates and `mixer.up` stay int8 unless `ZINC_TRUNK_Q4_HYP=1` packs them as q6. |
+| `ZINC_TRUNK_Q6` | Packed 6-bit trunk (q6g64: 6-bit codes, f16 scale per 64). `1` turns it on (CUDA and Vulkan); by default the trunk goes up as int8, or as the `ZINC_GPU_WEIGHTS` tier says. Off by default for its KL: 0.0521 against 0.0393 with int8, same experts (2026-12-18, [handoff](handoff/2026-12-18-quant468/README.md)). |
+| `ZINC_TRUNK_Q4` | `1`: 4-bit trunk (q4g64) instead of the int8 default (KL about +0.083). Hyper-connections, GDN gates and `mixer.up` stay int8 unless `ZINC_TRUNK_Q4_HYP=1` packs them as q6. |
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |

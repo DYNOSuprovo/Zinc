@@ -151,6 +151,7 @@ test "k_xe_mv_grp equals per-row k_xe_mv bit for bit across all formats and L" {
     defer a.free(out_grp);
 
     for ([_]u32{ 2, 3, 4, 6, 8 }) |fmt| {
+        if (fmt > 4 and (hal.hip or hal.api == .vulkan)) continue; // q6 and q8s: CUDA's kernels only (bpx.cudaOnly)
         const tb: u64 = fmt * 128;
         const mbytes: u64 = @as(u64, rows / 8) * ng_c * tb;
         const sbytes: u64 = @as(u64, rows) * ng_c * 2;
@@ -230,6 +231,7 @@ test "k_xe_mv and k_xe_mv_grp equal xmat.gemvSplit bit for bit for q6 and q8s" {
     if (hal.metal) return error.SkipZigTest;
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    if (hal.hip or hal.api == .vulkan) return error.SkipZigTest; // q6 and q8s: CUDA's kernels only (bpx.cudaOnly)
     const f_mv = try gpu.func("k_xe_mv");
     const f_mvg = try gpu.func("k_xe_mv_grp");
 

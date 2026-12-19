@@ -288,10 +288,10 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
     var rm = try engine.Model.init(gpa, &raw, f.cfg);
     defer rm.deinit();
     try engine.bpx.attach(&rm, f.q4zb);
-    // (classes on: gpu_prec.default_exact keeps raw what build.zig's q8_suffixes leave raw, and
-    // the rest is int8 per 64 as the package's)
+    // (int8 on both sides: the package keeps the hyper-connections raw, and gpu_prec.default_exact
+    // has them made int8 at upload; gdn_ab and the mixer stay bf16 in both)
     const want_dev = (try gpuLogits(a, &rm, true, true)).?;
-    const got_dev = (try gpuLogits(a, &model, false, true)).?;
+    const got_dev = (try gpuLogits(a, &model, true, true)).?;
     try testing.expectEqualSlices(f32, want_dev, got_dev);
 }
 

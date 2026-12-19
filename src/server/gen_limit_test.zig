@@ -468,6 +468,16 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
         sched.unpause();
         if (made >= 5) break;
     } else return error.Timeout;
+    // the cap counts from the first token lane.run takes: have it take one before the clock
+    // jumps, or it counts from after the jump and never cuts (CI test-windows, coarse sleeps)
+    try until(t.?, struct {
+        fn ok(x: *lane.Ticket) bool {
+            x.take();
+            defer x.lock.unlock();
+            return x.out.items.len == 0;
+        }
+    }.ok);
+    try polled(t.?);
     _ = clock.fetchAdd(5000, .monotonic);
     // let lane.run see the new time before any more ticks: else the ticks can make all
     // 200 tokens before the connection thread checks the cap (CI test-windows ReleaseFast:

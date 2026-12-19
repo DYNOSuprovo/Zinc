@@ -121,6 +121,24 @@ test "an attached list that cannot be read is not rewritten with one id (tools1 
     try testing.expectEqual(big.len, (try tmp.dir.statFile(testing.io, "attached/c3", .{})).size);
 }
 
+test "an edit of the same size within a clock tick is told from the attached copy" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try tmpStore(a, &tmp);
+    const doc = try s.save(a, "n.md", "old");
+    _ = try s.attachBlock(a, null, "c1", doc.id);
+    try testing.expect(s.isUnedited(a, "c1", doc.id, "n.md"));
+    // the copy's time lies well before any write that follows it, however coarse the file clock
+    try s.writeWorkspace(a, "c1", "next.md", "x");
+    const next = try tmp.dir.statFile(testing.io, "workspaces/c1/next.md", .{});
+    try testing.expect(next.mtime.nanoseconds - s.recordedSig(a, "c1", doc.id).?.mtime >= std.time.ns_per_s / 2);
+    try s.writeWorkspace(a, "c1", "n.md", "new");
+    try testing.expect(!s.isUnedited(a, "c1", doc.id, "n.md"));
+}
+
 test "attachBlock again keeps the agent's edit, rewrites only a missing copy" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -58,6 +58,14 @@ fn rowBytes(m: Mat, bits: u8) u64 {
     };
 }
 
+test "q6q: the 6-bit trunk is off unless ZINC_TRUNK_Q6=1 asks for it" {
+    if (std.c.getenv("ZINC_TRUNK_Q6") != null) return error.SkipZigTest;
+    const saved = hal.api;
+    defer hal.api = saved;
+    hal.api = .cuda; // where it was once the default
+    try testing.expect(!Gpu.trunkQ6Usable());
+}
+
 test "q6q: the presets are mixes: ZINC_TRUNK_Q6 = all 6, ZINC_TRUNK_Q4 = all 4 but the sensitive ones" {
     var f: Fixture = undefined;
     try f.init();
@@ -104,18 +112,15 @@ test "q6q: a mixed trunk gives each class its bits in the plan and the upload" {
     var f: dt.Wide = undefined;
     try f.init();
     defer f.deinit();
-    const saved = .{ prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any };
+    const saved = .{ prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any, prec.auto_exact };
     defer {
-        prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any = saved;
+        prec.mix, prec.trunk_q4, prec.trunk_q6, prec.q6_test_any, prec.auto_exact = saved;
     }
     prec.q6_test_any = true; // (the model has no descriptor; hidden 128 has whole 64-groups)
+    prec.auto_exact = "none"; // every class is packed here (the default keeps gdn_ab and the mixer bf16)
     prec.mix = try prec.parseMix("attn=8,shared=8,gdn=6,lm_head=6,ple=4,mixer=4");
     prec.trunk_q4 = true;
     prec.trunk_q6 = true;
-    // this test packs every class: the bf16 default (gdn_ab, mixer) would upload mixer.down raw
-    const was_exact = prec.auto_exact;
-    prec.auto_exact = "none";
-    defer prec.auto_exact = was_exact;
     const model = &f.model;
     const l = &model.layers[0];
     try testing.expectEqual(if (Gpu.q8Ok(model.lm_head)) @as(u8, 6) else 8, prec.packBits(model, model.lm_head));

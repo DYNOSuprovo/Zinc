@@ -110,6 +110,13 @@ pub const Store = struct {
     }
 
     pub fn writeWorkspace(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8, data: []const u8) !void {
+        return s.writeFile(a, conv, rel, data, false);
+    }
+
+    /// `copy`: an upload's own copy, its mtime set a second back. A file clock can be coarse
+    /// (Windows: up to 16 ms), so an edit of the same size right after would else carry the
+    /// same signature, and the old text would be served for it.
+    fn writeFile(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8, data: []const u8, copy: bool) !void {
         const clean = try cleanPath(a, rel);
         var dir = try cwd().openDir(s.io, try s.workspace(a, conv), .{});
         defer dir.close(s.io);
@@ -117,6 +124,7 @@ pub const Store = struct {
         const f = try beneath.create(s.io, dir, clean);
         defer f.close(s.io);
         try f.writeStreamingAll(s.io, data);
+        if (copy) f.setTimestamps(s.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = std.Io.Clock.real.now(s.io).nanoseconds - std.time.ns_per_s } } }) catch {};
     }
 
     /// Copy upload `id` to the workspace as `rel` when it was never copied under this id or the
@@ -124,7 +132,7 @@ pub const Store = struct {
     /// re-upload under the same name (new id) replaces the old file.
     pub fn writeWorkspaceIfNew(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8, rel: []const u8, data: []const u8) !void {
         if (s.recordedSig(a, conv, id) != null and !std.meta.isError(s.workspaceSig(a, conv, rel))) return;
-        try s.writeWorkspace(a, conv, rel, data);
+        try s.writeFile(a, conv, rel, data, true);
         s.recordSig(a, conv, id, rel) catch {};
     }
 
@@ -246,7 +254,7 @@ pub const Store = struct {
             .document, .code => {
                 // copy (and re-record its signature) only when new or gone: an edit stays
                 if (s.recordedSig(a, conv, id) == null or std.meta.isError(s.workspaceSig(a, conv, f.name))) {
-                    try s.writeWorkspace(a, conv, f.name, try s.read(a, id));
+                    try s.writeFile(a, conv, f.name, try s.read(a, id), true);
                     try s.addAttached(a, conv, id);
                     s.recordSig(a, conv, id, f.name) catch {};
                 }

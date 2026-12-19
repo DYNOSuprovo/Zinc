@@ -74,11 +74,11 @@ fn abortedHard(e: *const Env) bool {
 /// A draft prefill is running for this conversation (read-ahead): compaction must
 /// stop now — it would swap under the draft's tokens and strand its marked entry.
 /// With no scheduler there are no drafts, and an empty conv id means the tests'
-/// bare renders. The preempt flag is the race-free signal both sides share.
+/// bare renders. Not the scheduler's preempt: any conversation's request sets it, and
+/// a draft is registered from before its submit until it has ended.
 fn draftRace(e: *const Env) bool {
-    if (e.conv_id.len == 0) return false;
-    const sched = e.cfg.scheduler orelse return false;
-    return @import("draft.zig").running(e.conv_id) or sched.preempt.load(.acquire);
+    if (e.conv_id.len == 0 or e.cfg.scheduler == null) return false;
+    return @import("draft.zig").running(e.conv_id);
 }
 
 fn clientGone(fd: libc.fd_t) bool {

@@ -20,6 +20,11 @@ const kv_room = engine.kv_room;
 /// kv_room counts its tokens) and the MTP heads' (never charged), plus each other request's
 /// KV to come before its next check (`checked`: Scheduler.recheck; at least one window).
 pub fn charge(s: *Scheduler, slot: usize, own: ?*const Ticket) u64 {
+    return chargeBut(s, slot, own, null);
+}
+
+/// charge, with `paused` counted as paused: no forward window.
+fn chargeBut(s: *Scheduler, slot: usize, own: ?*const Ticket, paused: ?*const Ticket) u64 {
     var held: u64 = pages.live_bytes.load(.monotonic);
     if (s.slots.sessions[slot]) |*ss| held -|= ownPages(ss, if (own) |t| t.stash else null);
     if (s.drafts.base) |b| held -|= statePages(&b.state);
@@ -28,7 +33,7 @@ pub fn charge(s: *Scheduler, slot: usize, own: ?*const Ticket) u64 {
     };
     var res: u64 = 0;
     for (s.active.items) |t| {
-        if (t.spec or t.slot_released or t.slot == slot or t.mem_paused) continue; // own, or paused: it holds no forward window
+        if (t.spec or t.slot_released or t.slot == slot or t.mem_paused or t == paused) continue; // own, or paused: it holds no forward window
         const ss = &(s.slots.sessions[t.slot] orelse continue);
         // to its next check, at least the first window (it was admitted with; checked is 1
         // until its first token's recheck)
@@ -69,14 +74,29 @@ pub fn peerProgressing(s: *Scheduler, t: *const Ticket) bool {
     return false;
 }
 
-/// Whether a request admitted before t is paused for room: t then takes no new window
-/// (Scheduler.recheck, resumeOne), so the older goes first whichever checks first in a step.
-pub fn olderPaused(s: *Scheduler, t: *const Ticket) bool {
+/// Whether t leaves the room to an older paused request (Scheduler.recheck, resumeOne): only
+/// when that lets the older one finish whole and t's own reply does not fit beside it. Else t
+/// goes on, window by window: it may end and free room, while a t paused for nothing is the
+/// one the last resort cuts (12-19: a subagent cut at 1 of 8 beside a paused main turn).
+pub fn yields(s: *Scheduler, t: *const Ticket) bool {
     for (s.active.items) |x| {
         if (x == t) return false;
-        if (!x.spec and !x.slot_released and !x.cancel.load(.acquire) and x.mem_paused) return true;
+        if (x.spec or x.slot_released or x.cancel.load(.acquire) or !x.mem_paused) continue;
+        if (wholeFits(s, t, null, 0)) return false;
+        const floor = @max(1, kv_room.replyFloor());
+        if (wholeFits(s, x, t, floor -| x.mem_over)) return true; // its one window past the share counts
     }
     return false;
+}
+
+/// Whether all of t's reply, but the last `over` tokens, fits beside what the others hold and
+/// reserve now (`paused`: one counted as paused). Frees nothing.
+fn wholeFits(s: *Scheduler, t: *const Ticket, paused: ?*const Ticket, over: usize) bool {
+    const st = &s.sessionOf(t.slot).st;
+    st.charge = chargeBut(s, t.slot, t, paused);
+    defer st.charge = 0;
+    const total = (t.prompt.len +| t.mem_alone) -| over;
+    return kv_room.shareFits(s.model, st, total) and kv_room.reach(s.model, st, total, .keep) >= total;
 }
 
 /// Whether an older request (admitted before t) still holds its slot: t may pause for it

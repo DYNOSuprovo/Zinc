@@ -48,9 +48,13 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     cfg.slots = &sl;
     cfg.scheduler = sched;
     try r.fill(18);
+    // it fails at times on CI, whose release builds give no line: say which turn and what the server sent
+    var stage: []const u8 = "turn 1";
+    var reply: []const u8 = "";
+    errdefer std.debug.print("swap test, {s}: trigger {d}, preempt {}, the server sent: {s}\n", .{ stage, cfg.compact.at, sched.preempt.load(.acquire), reply[0..@min(reply.len, 4000)] });
     // turn 1, no compaction: the whole prompt is prefilled and leaves a cache entry every 64 tokens
     cfg.compact.at = 1 << 20;
-    _ = try post(&r, cfg, "first");
+    reply = try post(&r, cfg, "first");
     const s1 = try lastStats(&r);
     const first_prompt = s1.get("prompt_n").?.integer + s1.get("cache_n").?.integer;
     try std.testing.expect(first_prompt > 2000);
@@ -60,14 +64,39 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     cr.test_writer = stub.writer();
     defer cr.test_writer = null;
     cfg.compact.at = @intCast(@divTrunc(first_prompt * 8, 10));
-    const reply = try post(&r, cfg, "second");
+    stage = "turn 2";
+    reply = try post(&r, cfg, "second");
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"type\":\"compacted\"") != null);
+    stage = "turn 2, compacted";
     const s2 = try lastStats(&r);
     const second_prompt = s2.get("prompt_n").?.integer + s2.get("cache_n").?.integer;
     try std.testing.expect(second_prompt < first_prompt);
     // the start (system prompt, over 200 tokens) is unchanged: its checkpoints hit; the summary is new
     try std.testing.expect(s2.get("cache_n").?.integer >= 192);
     try std.testing.expect(s2.get("cache_n").?.integer < second_prompt - 300);
+}
+
+test "a request just handed over is not a draft: it neither forbids nor stops the swap" {
+    const gpa = std.testing.allocator;
+    var r: ct.Rig = undefined;
+    try r.init(8192, .{ .tail = 150, .keep_turns = 2 });
+    defer r.deinit();
+    var sl = try Slots.init(gpa, &r.model, .{ .max_context = 8192 }, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const sched = try Scheduler.create(gpa, std.testing.io, &sl, .{ .chunk = 64 });
+    defer sched.destroy();
+    try r.fill(18);
+    var c = try r.load();
+    defer c.deinit();
+    const a = r.arena.allocator();
+    r.cfg.compact.at = (try ct.ids(a, &r, &c)).len * 8 / 10;
+    r.cfg.scheduler = sched;
+    // any conversation's submit sets it until the next tick; never started, nothing clears it here
+    sched.preempt.store(true, .release);
+    var stub: ct.Stub = .{ .s = ct.good };
+    var env = r.env(stub.writer());
+    try std.testing.expect(!cr.aborted(&env));
+    try std.testing.expect(cr.swapIfNeeded(a, &env, &c, false) == .compacted);
 }
 
 const Block = struct {

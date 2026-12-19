@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const xmat = @import("xmat.zig");
 const bpx = @import("bpx.zig");
+const os = @import("../sys/os.zig");
 const Kind = xmat.Kind;
 const XMat = xmat.XMat;
 const G = xmat.G;
@@ -301,15 +302,11 @@ test "q8s: micro benchmark, gemvSplit reference vs the split kernel (printed, no
         const in = try randSplitInputs(a, rnd, cols, 1, cols / G);
         const y = try a.alloc(f32, rows);
         const iters = 20;
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &ts);
-        const t0 = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+        const t0 = os.monoNs();
         for (0..iters) |_| xmat.gemvSplit(&m, in.aq[0].ptr, in.sum[0].ptr, in.sc[0].ptr, y.ptr);
-        _ = std.c.clock_gettime(.MONOTONIC, &ts);
-        const t1 = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+        const t1 = os.monoNs();
         for (0..iters) |_| xmat.gemv(&m, in.aq[0].ptr, in.sum[0].ptr, in.sc[0].ptr, y.ptr);
-        _ = std.c.clock_gettime(.MONOTONIC, &ts);
-        const t2 = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+        const t2 = os.monoNs();
         std.debug.print("q8s {d}x{d}: reference {d} ns/gemv, split {d} ns/gemv\n", .{ rows, cols, @divTrunc(t1 - t0, iters), @divTrunc(t2 - t1, iters) });
     }
 }
