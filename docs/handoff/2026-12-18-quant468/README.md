@@ -45,7 +45,7 @@ Goal: a good quant first (mean assistant-only KL vs BF16 < 0.05, aim ≤ 0.03), 
 
 - No kernel regression from the new formats: old and new binaries both give ~96 tok/s on the same old file.
 - Decode is bandwidth-bound: the 8-bit trunk + BF16 parts read ~3.2 GiB/token vs ~1.3 GiB for the 4-bit trunk.
-- Verify rounds cost ~2x a plain step (MoE: each row adds experts; fixed round overhead, see `reports` cost map: keep's second GDN pass + 993 KB logits download, unfused HC/norm kernels on the multi-row path).
+- Verify rounds cost ~2x a plain step (MoE: each row adds experts; fixed round overhead, see `2026-12-18-18-mtp-verify.md`: keep's second GDN pass + 993 KB logits download, unfused HC/norm kernels on the multi-row path).
 - Your perf bundle `wip/1218-review` (`876da281`: TOKGAP, VFIX, PLACE_FIX, XEK_MV), NOT in main: on the old base with 8-bit trunk it takes MTP from ~98 to ~113 tok/s (+16%); 2-row rounds 15-19 ms → 10.6-14.2 ms. Plain decode unchanged.
 
 ## 2. What is in the code (`wip/1219-handoff`)
@@ -87,4 +87,4 @@ Folder contents: `kl-ref/` (top-64 reference of the BF16 model over `kl-texts/`;
 5. Pick a budget: 20 GiB per-layer (0.025, runs on GPU) vs 18 GiB per-expert (0.029, needs a mixed-size GPU expert cache).
 6. Unit tier on this branch was not rerun cleanly after the merge (1945 pass / 17 skip / 1 fail before; the fail, tools.diagnose_test absolute include, also fails upstream).
 7. GPTQ walk is partly serial (~43% of build time at low CPU use); walking layer N+1 while solving layer N would cut builds from ~19 to ~12 min.
-8. DFly2: not worth porting yet (shisuiki's own table: AL 3.67 vs MTP-1207 3.80); `reports/dfly2/accept.py` fixed to match AngelSpec but not run.
+8. DFly2: not worth porting yet (shisuiki's own table: AL 3.67 vs MTP-1207 3.80); `dfly2/accept.py` fixed to match AngelSpec but not run (its TARGET path must point at the BF16 model). Assessments in `dfly2/`.
