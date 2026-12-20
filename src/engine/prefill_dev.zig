@@ -1273,7 +1273,7 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     const io: ?std.Io = if (st.pool) |p| p.io else null;
     const want_ring = cap >= o.min_tokens;
     // before the streamer's own lock: the cache's range holds its, and a range is locked once
-    if (d.xc) |cache| if (cache.hreg_idle and !@import("warm.zig").pinUnsafe()) cache.registerExperts(layers[0..m.layers.len]);
+    if (d.xc) |cache| if (cache.hreg_again and !@import("warm.zig").pinUnsafe()) cache.registerExperts(layers[0..m.layers.len]);
     d.xpf = xpf.XPf.initRes(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o, res_opt, want_ring) catch |e| blk: {
         @import("diag.zig").set("{s}", .{@errorName(e)});
         break :blk null;

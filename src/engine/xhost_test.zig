@@ -1,7 +1,7 @@
 //! The experts' page-lock (xhost.zig) under the VRAM expert cache: fills that copy straight
 //! from the locked RAM give the staged fills' logits bit for bit, and the idle unpin
 //! (Dev.dropXpf) leaves nothing locked, or the release would free no RAM. The next
-//! streamed prefill takes the lock again.
+//! streamed prefill takes the lock again, also one refused while the experts moved.
 const std = @import("std");
 const testing = std.testing;
 const mz = @import("model.zig");
@@ -12,6 +12,7 @@ const xcache = @import("xcache.zig");
 const xhost = @import("xhost.zig");
 const bpx = @import("bpx.zig");
 const xpf = @import("xpf.zig");
+const warm = @import("warm.zig");
 const pfx = @import("pf_xcache.zig");
 const Wide = @import("determinism_test.zig").Wide;
 
@@ -36,9 +37,9 @@ test "page-locked experts: fills are the staged ones bit for bit, and the idle u
     defer gpa.free(bps);
     for (bps, m.layers) |*b, *l| b.* = l.moe.bp;
     const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
-    const want = try gpa.alloc(f32, 2 * toks.len * V);
+    const want = try gpa.alloc(f32, 3 * toks.len * V);
     defer gpa.free(want);
-    for (0..2) |pass| {
+    for (0..3) |pass| {
         if (dev.xc) |x| x.deinit();
         dev.xc = null;
         try testing.expectEqual(@as(usize, 0), xhost.count());
@@ -47,6 +48,12 @@ test "page-locked experts: fills are the staged ones bit for bit, and the idle u
         if (pass == 1) {
             x.registerExperts(bps);
             try testing.expect(x.hreg != null);
+        }
+        if (pass == 2) { // zn serve: the experts still go into RAM when the cache is made
+            _ = warm.moving.fetchAdd(1, .acq_rel);
+            defer _ = warm.moving.fetchSub(1, .acq_rel);
+            x.registerExperts(bps);
+            try testing.expect(x.hreg == null);
         }
         var st = try mz.State.init(gpa, m);
         defer st.deinit();
@@ -79,11 +86,13 @@ test "page-locked experts: fills are the staged ones bit for bit, and the idle u
         s2.trunk = dev;
         s2.prefill_chunk = 4096;
         _ = try m.prefill(&s2, &toks, false, null);
-        try testing.expectEqual(pass == 1, x.hreg != null);
+        try testing.expectEqual(pass > 0, x.hreg != null);
         dev.dropXpf();
         try testing.expectEqual(@as(usize, 0), xhost.count());
     }
     const bits: []const u32 = @ptrCast(want);
-    try testing.expectEqualSlices(u32, bits[0 .. toks.len * V], bits[toks.len * V ..]);
+    const n = toks.len * V;
+    try testing.expectEqualSlices(u32, bits[0..n], bits[n..][0..n]);
+    try testing.expectEqualSlices(u32, bits[0..n], bits[2 * n ..]);
     try testing.expect(!gpu.failed);
 }
