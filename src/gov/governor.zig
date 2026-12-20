@@ -321,7 +321,11 @@ pub const Governor = struct {
         switch (rung) {
             .ple_half => for (g.o.caches) |c| c.setWays(if (up) ways / 2 else ways),
             .ple_min => for (g.o.caches) |c| c.setWays(if (up) 1 else ways / 2),
-            .tier => g.o.set_tier.?(g.o.tier_ctx.?, if (up) g.o.tier_budget / 2 else g.o.tier_budget),
+            .tier => {
+                // page-locked, the dropped half would stay in RAM and be copied a second time later
+                if (g.o.idle) |i| if (i.unpin) |h| h.f(h.ctx);
+                g.o.set_tier.?(g.o.tier_ctx.?, if (up) g.o.tier_budget / 2 else g.o.tier_budget);
+            },
             .slots => g.o.set_budget.?(g.o.slots_ctx.?, if (up) 0 else g.o.budget),
         }
     }

@@ -209,9 +209,16 @@ test "governor: the VRAM hook decides every poll and applies only between reques
 
 const Tier = struct {
     b: u64 = 1000,
+    locked: bool = true, // page-locked, as a long prompt leaves the experts
+    moved_locked: u32 = 0,
     fn set(p: *anyopaque, b: u64) void {
         const x: *Tier = @ptrCast(@alignCast(p));
+        if (x.locked) x.moved_locked += 1;
         x.b = b;
+    }
+    fn unpin(p: *anyopaque) void {
+        const x: *Tier = @ptrCast(@alignCast(p));
+        x.locked = false;
     }
 };
 
@@ -234,21 +241,25 @@ test "governor: the trunk retry runs only between requests, under the gate" {
     try t.expectEqual(@as(u32, 0), g.gate.load(.monotonic)); // gate handed back
 }
 
-test "governor: a rung shrinks the experts' tier to half and gives it back" {
+test "governor: a rung shrinks the experts' tier to half and gives it back, unlocked before each" {
     var f: Fake = .{ .tmp = undefined };
     try f.init();
     defer f.tmp.cleanup();
     var tier: Tier = .{};
-    var g = gov.Governor.init(t.io, .{ .tier_ctx = &tier, .set_tier = Tier.set, .tier_budget = 1000, .root = f.root });
+    var idle: @import("idle.zig").Idle = .{ .unpin = .{ .ctx = &tier, .f = Tier.unpin } };
+    defer idle.deinit();
+    var g = gov.Governor.init(t.io, .{ .tier_ctx = &tier, .set_tier = Tier.set, .tier_budget = 1000, .root = f.root, .idle = &idle });
     defer g.deinit();
     try t.expectEqual(@as(u8, 1), g.lad.rungs);
     try f.set(3, 0); // tight: under the 4 GiB target
     g.tick(false, 10_000);
     try t.expectEqual(@as(u64, 500), tier.b);
+    tier.locked = true; // a long prompt ran in between
     try f.set(20, 0);
     var now: u64 = 12_000;
     while (now < 400_000) : (now += 2000) g.tick(false, now);
     try t.expectEqual(@as(u64, 1000), tier.b);
+    try t.expectEqual(@as(u32, 0), tier.moved_locked);
 }
 
 test "governor: pause while a request runs is busy, then pauses after it ends" {
