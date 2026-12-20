@@ -288,6 +288,7 @@ pub const Governor = struct {
             g.gate.store(0, .release);
         }
         if (g.xl) |*l| if (!unlocked and ladder.unlockIdle(g.cfg, g.lad.level, now -| g.idle_since.load(.monotonic)) and g.tryGate()) {
+            g.unpin(); // or the kernel cannot take a page of them
             _ = l.unlock();
             g.gate.store(0, .release);
         };
@@ -314,6 +315,11 @@ pub const Governor = struct {
         };
     }
 
+    /// The GPU driver's page-lock of the experts goes (the gate is held): what it holds stays in RAM.
+    fn unpin(g: *Governor) void {
+        if (g.o.idle) |i| if (i.unpin) |h| h.f(h.ctx);
+    }
+
     fn apply(g: *Governor, a: ladder.Action) void {
         const up = a == .shrink;
         const rung = g.rungs[if (up) g.lad.rung else g.lad.rung - 1];
@@ -322,8 +328,7 @@ pub const Governor = struct {
             .ple_half => for (g.o.caches) |c| c.setWays(if (up) ways / 2 else ways),
             .ple_min => for (g.o.caches) |c| c.setWays(if (up) 1 else ways / 2),
             .tier => {
-                // page-locked, the dropped half would stay in RAM and be copied a second time later
-                if (g.o.idle) |i| if (i.unpin) |h| h.f(h.ctx);
+                g.unpin(); // or the dropped half stays in RAM and is copied a second time later
                 g.o.set_tier.?(g.o.tier_ctx.?, if (up) g.o.tier_budget / 2 else g.o.tier_budget);
             },
             .slots => g.o.set_budget.?(g.o.slots_ctx.?, if (up) 0 else g.o.budget),

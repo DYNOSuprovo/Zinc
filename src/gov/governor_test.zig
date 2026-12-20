@@ -135,8 +135,22 @@ test "governor: idle experts unlock under pressure and lock again on a request" 
     defer vmem.munmap(m);
     if (!xlock.lockOnFault(m)) return error.SkipZigTest;
     defer _ = xlock.munlock(m);
-    var g = gov.Governor.init(t.io, .{ .experts = m, .root = f.root });
+    const Pin = struct {
+        x: ?*xlock.XLock = null,
+        calls: u32 = 0,
+        late: u32 = 0,
+        fn drop(p: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(p));
+            s.calls += 1;
+            if (!s.x.?.locked.load(.monotonic)) s.late += 1;
+        }
+    };
+    var pin: Pin = .{};
+    var idle: @import("idle.zig").Idle = .{ .unpin = .{ .ctx = &pin, .f = Pin.drop } };
+    defer idle.deinit();
+    var g = gov.Governor.init(t.io, .{ .experts = m, .root = f.root, .idle = &idle });
     defer g.deinit();
+    pin.x = &g.xl.?;
     g.cfg.idle_unlock_ms = 0;
     try f.set(20, 0); // plenty: stay locked
     g.tick(false, 1000);
@@ -144,6 +158,7 @@ test "governor: idle experts unlock under pressure and lock again on a request" 
     try f.set(3, 6);
     g.tick(false, 3000);
     try t.expect(!g.xl.?.locked.load(.monotonic));
+    try t.expect(pin.calls == 1 and pin.late == 0); // the GPU driver's lock went first
     g.enter();
     try t.expect(g.xl.?.locked.load(.monotonic));
     g.tick(false, 5000); // busy: no unlock mid-request
