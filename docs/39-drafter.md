@@ -132,10 +132,10 @@ Target: `h = 2048, hc = 4 (w = 8192), vocab = 248320`. Drafter `d = 512, L = 2`:
 | **total (target mode)** | | **~7.3M** | **~4 MB** |
 
 That is well under the ~50 MB budget — the budget buys width/depth headroom:
-`d = 1024, L = 3` is ~19M params ≈ 10 MB; `d = 1536, L = 3` ≈ 33M ≈ 18 MB;
+`d = 1024, L = 3` is ~26M params ≈ 14 MB; `d = 1536, L = 3` ≈ 50M ≈ 27 MB;
 `mode=own` adds a 32K×d head (16M params at d=512 ≈ 8 MB; at d=1024 ≈ 17 MB).
 The brief's reference point (52 MB, 60/38/22 %) suggests the upper end of this
-range; §6 trains `d = 1024, L = 2, mode=target` first (~9 MB) and reserves
+range; §6 trains `d = 1024, L = 2, mode=target` first (~14 MB) and reserves
 headroom to widen. Packed bytes = params/2 + one f16 scale per 64 weights
 (params/64 × 2 B) + norms/subset.
 

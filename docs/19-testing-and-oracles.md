@@ -99,7 +99,7 @@ The point of a design document is to say in advance what would prove it wrong. T
 |---|---|---|
 | M0 preflight | free RAM < 20 GiB with the real desktop | stop. L3 does not run this model. The project is a 24 GB machine or nothing. **← tripped by the 2026-12-04 measurement (`10` C21); resolve the swap before M0 can be closed.** |
 | M0 preflight | swap already in use > 256 MiB | refuse (`18` cond. 2). **← also tripped: 16 GiB.** |
-| M0 preflight | DDR5 < 50 GB/s | **Tripped at 4800 MT/s (`10` C32); now 6000, not re-measured.** stop and re-derive. Every throughput number assumes 70; at 50 the no-cache floor is ~36 tok/s and the split dispatch changes shape. |
+| M0 preflight | DDR5 < 50 GB/s | **Tripped at 4800 MT/s (`10` C32); now 6000, not re-measured.** stop and re-derive. Every throughput number assumes 70; at 50 the no-cache floor is 66 tok/s and the split dispatch changes shape. |
 | M2 | `gemv_bp3` < 100 G-MAC/s after tuning (**passed: 176–189**) | delete the assembly, keep C, and accept it — the kernel is 11× faster than the bus anyway. |
 | M3 | layer-0 KLD > 0.01 | stop. The quantizer or the rotation is wrong; do not proceed to a full model. |
 | M4 | PPL worse than BF16 by > 5% (**6.357 vs 6.340 on 511 positions**) | the format is wrong, not merely lossy. Re-open `03`. |

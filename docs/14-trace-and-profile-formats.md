@@ -44,8 +44,8 @@ Record A followed by `u8 draft[40][8]`. Only written when MTP is enabled. The re
 
 | Record | Bytes | In 500 MB |
 |---|---|---|
-| A | 328 | **1,598,439 tokens** |
-| B | 648 | 809,086 tokens |
+| A | 328 | **1,597,560 tokens** |
+| B | 648 | 808,641 tokens |
 
 500 MB of type-A trace covers ~1.6M tokens, which is more than one 1M session plus the warm-up corpus. Store it as a ring: when full, drop the oldest 128 MB, so the file always represents the most recent behaviour and the head is where the interesting locality is.
 

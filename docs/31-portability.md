@@ -333,7 +333,7 @@ It already works: no CUDA means the whole model runs on the CPU. What it needs i
 
 | # | Work | Effort | Who it reaches |
 |---|---|---|---|
-| 1 | Pascal sm_61 module | done | GTX 10-series; Turing+ only on drivers that reject the sm_75 module |
+| 1 | Pascal sm_61 module | done | GTX 10-series; Turing+ on pre-13.5 drivers |
 | 2 | CPU runtime dispatch + AVX2/AVX-VNNI expert kernels | 1.5-2 wk | every x86 PC without AVX-512 (most of them) |
 | 3 | CPU-only polish (int8 trunk on the CPU, planner) | 1 wk | machines with no usable GPU; the reference |
 | 4 | ARM: probe/sys layer + NEON (+i8mm) kernels | 2 wk | Linux ARM servers, Snapdragon laptops, Mac CPU path |
