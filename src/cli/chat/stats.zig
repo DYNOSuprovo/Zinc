@@ -34,7 +34,7 @@ pub fn line(buf: []u8, s: Stats, width: usize) []const u8 {
         std.fmt.bufPrint(&f2, "{s}{s}{s}", .{ head, mtp, tail }) catch "",
         std.fmt.bufPrint(&f3, "{s}{s}", .{ head, tail }) catch "",
     };
-    for (forms) |f| if (f.len > 0 and text.width(f) <= width) {
+    for (forms) |f| if (f.len > 0 and f.len <= buf.len and text.width(f) <= width) {
         @memcpy(buf[0..f.len], f);
         return buf[0..f.len];
     };
