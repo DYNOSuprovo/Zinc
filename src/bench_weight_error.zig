@@ -72,6 +72,10 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("missing tensor {s}\n", .{name});
             return 1;
         };
+        if (t.shape.len == 2 and name.len != spec.len) {
+            std.debug.print("{s}: an @expert index needs a rank-3 tensor\n", .{name});
+            return 1;
+        }
         if (t.dtype != .bf16) {
             std.debug.print("{s}: expected BF16, got {s}\n", .{ name, @tagName(t.dtype) });
             return 1;
@@ -104,6 +108,7 @@ pub fn main(init: std.process.Init) !u8 {
         for (std.enums.values(we.Format)) |f| {
             if (!selected(filter, f)) continue;
             we.fakeQuant(gpa, f, w, rows, cols, out, tensor_scale) catch |err| {
+                if (err == error.OutOfMemory) return err;
                 std.debug.print("  {s:<26} n/a ({s})\n", .{ f.label(), @errorName(err) });
                 continue;
             };

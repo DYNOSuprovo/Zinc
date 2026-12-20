@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
     const gsz = 4;
     const stride = (ih + 1) * D;
     const n = if (groups == 0) 1 else n_arg;
+    if (groups != 0 and groups * gsz < n) return error.TooFewGroups;
     const p0 = if (groups == 0) 0 else groups * gsz - n; // decode: one token, scoreGroups only
     const threads = if (threads_arg > 0) threads_arg else @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     const pool = try Pool.create(init.gpa, init.io, threads);

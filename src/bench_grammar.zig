@@ -1,6 +1,6 @@
 //! Constrained decoding costs: the vocab trie build and one mask per typical state on a real
 //! tokenizer, then a tool call's tokens/s on the tiny model with forced runs batched and
-//! stepped. Args: [tokenizer.json] (default ~/.q4z/models/tokenizer.json).
+//! stepped. Args: [tokenizer.json] (default <data dir>/models/tokenizer.json).
 const std = @import("std");
 const libc = @import("zinc").libc;
 const zinc = @import("zinc");
@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     _ = args.next();
     const home = @import("config.zig").homeDir();
-    const path = args.next() orelse try std.fmt.allocPrint(a, "{s}/.q4z/models/tokenizer.json", .{home});
+    const path = args.next() orelse try std.fmt.allocPrint(a, "{s}/{s}/models/tokenizer.json", .{ home, @import("config.zig").dataDirName(io, home) });
     const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20));
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(a, json);
     var t0 = now(io);
@@ -93,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
 /// On the real vocabulary: a typical call written token by token (the text's own tokens
 /// where the grammar leaves a choice), the share forced, and a full-row mask's cost.
 fn realShare(gpa: std.mem.Allocator, io: std.Io, v: *const Vocab, tok: *const bpe.Tokenizer, g: *const schema.Grammar) !void {
-    const im_end = tok.special_to_id.get("<|im_end|>").?;
+    const im_end = tok.special_to_id.get("<|im_end|>") orelse return error.NoImEndToken;
     var c = try gc.Constraint.init(gpa, v, tok, g, .tools_required, false, .{ im_end, im_end });
     defer c.deinit();
     const text = zinc.tok_ctl.marked("<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/engine/session.zig\n</parameter>\n" ++
@@ -117,6 +117,7 @@ fn realShare(gpa: std.mem.Allocator, io: std.Io, v: *const Vocab, tok: *const bp
             defer gpa.free(plain);
             const ids = try tok.encode(gpa, plain);
             defer gpa.free(ids);
+            if (ids.len == 0) return error.Diverged;
             break :blk ids[0];
         };
         if (!std.mem.startsWith(u8, text[at..], v.text[id])) return error.Diverged;
@@ -130,7 +131,7 @@ fn realShare(gpa: std.mem.Allocator, io: std.Io, v: *const Vocab, tok: *const bp
 }
 
 /// The tiny model writing tool calls (tool_choice required, greedy): forced runs batched
-/// against one decode step a token. The same tokens either way.
+/// against one decode step a token.
 fn forcedRuns(gpa: std.mem.Allocator, io: std.Io) !void {
     var ckpt = engine.Checkpoint.init(gpa);
     defer ckpt.deinit();
