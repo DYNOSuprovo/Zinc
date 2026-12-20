@@ -124,7 +124,12 @@ fn hangHook() void {
         break :blk (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return) *| 1000;
     };
     if (hung.swap(true, .acq_rel)) return;
-    io().sleep(.fromMilliseconds(@intCast(@min(ms, std.math.maxInt(i64)))), .awake) catch {};
+    const until = monoNs() +| ms *| std.time.ns_per_ms; // (a sleep can end early on Windows)
+    while (true) {
+        const left = until -| monoNs();
+        if (left == 0) return;
+        io().sleep(.fromNanoseconds(left), .awake) catch {};
+    }
 }
 
 fn resetForTest() void {
