@@ -27,7 +27,7 @@ pub fn expX(x0: f32) f32 {
     return y * @as(f32, @bitCast((k + 127) << 23));
 }
 
-/// silu of the routed experts (CPU and VRAM cache alike): x / (1 + expX(-x)).
+/// silu of the routed experts (CPU and VRAM cache alike): x * (1 / (1 + expX(-x))).
 pub inline fn siluX(x: f32) f32 {
     return x * (1.0 / (1.0 + expX(-x)));
 }

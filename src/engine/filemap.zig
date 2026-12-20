@@ -157,7 +157,8 @@ pub fn scanOnce(ptr: [*]const u8, len: usize) void {
     if (os == .linux or os.isDarwin()) {
         const page = std.heap.pageSize();
         const lo = @intFromPtr(ptr) & ~(page - 1);
-        std.posix.madvise(@ptrFromInt(lo), lo + len - @intFromPtr(ptr) + page, std.posix.MADV.RANDOM) catch {};
+        const end = std.mem.alignForward(usize, @intFromPtr(ptr) + len, page);
+        std.posix.madvise(@ptrFromInt(lo), end - lo, std.posix.MADV.RANDOM) catch {};
     }
     releasePages(ptr, len);
 }

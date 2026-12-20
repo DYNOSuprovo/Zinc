@@ -165,7 +165,7 @@ pub fn avgGram(gpa: std.mem.Allocator, pool: ?*Pool, parts: []const []const f32,
             const j: *@This() = @ptrCast(@alignCast(p));
             const x = j.parts[j.base + g];
             const n = x.len / j.d;
-            if (n == 0) return;
+            if (n == 0) return @memset(j.part[g], 0);
             @import("gptq.zig").gram(x, n, j.d, j.xt[g][0 .. j.d * n], j.part[g]);
         }
     };
@@ -229,10 +229,9 @@ pub fn buildH(x: []const f32, n: usize, d: usize, avg: ?[]const f32, prior: f32,
 
 pub const Mode = enum { gptq, rtn };
 
-/// Quantize w [rows x d] for inputs x [n x d]; e gets w - q. Returns in-sample
-/// [||W X^T||^2, ||E X^T||^2]. Falls back to diag-weighted RTN below min_tokens or when
-/// H stays indefinite after raising the damping.
-/// quantW from a ready Hessian (lower, blended): GPTQ, refine/stune, or diag RTN.
+/// Quantize w [rows x d] from the Hessian hsum (X^T X over n rows); e gets w - q. Falls
+/// back to diag-weighted RTN below min_tokens or when H stays indefinite after raising the
+/// damping. GPTQ, refine/stune, or diag RTN, from H (lower, blended).
 /// Returns in-sample [||W X^T||^2, ||E X^T||^2] via `hsum` (X^T X before blending).
 pub fn quantWH(gpa: std.mem.Allocator, fmt: Format, rows: usize, d: usize, w: []const f32, n: usize, avg: ?[]const f32, o: Options, hsum: []const f32, e: []f32, codes: []u8, scales: []f16) ![2]f64 {
     const h = try gpa.dupe(f32, hsum[0 .. d * d]);
@@ -287,7 +286,7 @@ pub fn quantWH(gpa: std.mem.Allocator, fmt: Format, rows: usize, d: usize, w: []
     return gptq.outErrH(rows, d, w, e, hsum, hsym, ybuf);
 }
 
-/// quantW from ready Hessians, taking over gptaq use below.
+/// Quantize w [rows x d] from the inputs x [n x d] (H is built here); GPTAQ when set.
 pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: usize, w: []const f32, x: []const f32, n: usize, avg: ?[]const f32, o: Options, e: []f32, codes: []u8, scales: []f16) ![2]f64 {
     const h = try gpa.alloc(f32, d * d);
     defer gpa.free(h);
@@ -618,8 +617,8 @@ pub const StreamH = struct {
 
 /// One layer's experts from streamed Hessians, into buf. The Grams are already in the
 /// rotated basis when o.rot_seed is set (StreamH rotates rows on arrival), so only the
-/// weights rotate here; the averages come from those same Grams. False: a mode that needs
-/// raw rows (whole-expert xtune, GPTAQ, tcq3) — the caller used the collector.
+/// weights rotate here; the averages come from those same Grams. Modes that need raw rows
+/// (whole-expert xtune, GPTAQ, tcq3) take the collector path instead.
 pub fn quantLayerH(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, sh: *StreamH, total: usize, o: Options, target: Target, buf: []u8) !Totals {
     const c = &m.cfg;
     const E = c.num_experts;
@@ -908,7 +907,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     const lo = if (o.layers) |r| r[0] else 0;
     const hi = if (o.layers) |r| r[1] else m.layers.len;
     if (lo > hi or hi > m.layers.len) return error.BadLayerRange;
-    // nothing of this chunk is left: only the header is written again, no walk
+    // nothing of this chunk is left: no walk, and no header (the caller writes it)
     for (0..if (lo == hi) 0 else hi) |li| {
         try shutdown.check();
         const mine = li >= lo;
@@ -1029,8 +1028,8 @@ fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *Stat
     while (li < m.layers.len) : (li += 1) {
         const lb = try layerCkpt(gpa, io, o.stream_dir.?, li, seed, target.layerBytes(li));
         if (lb == null) break;
+        defer gpa.free(lb.?);
         try sink.put(target.layerOffset(li), lb.?);
-        gpa.free(lb.?);
         st.collect = null;
         try walk.layer(li);
         if (log) |w| {

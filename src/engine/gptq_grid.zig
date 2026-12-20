@@ -171,6 +171,7 @@ pub var tcq_sf: f32 = 1.15;
 /// quantW for the prototypes (H built and damped as quantW does): `lut` is GPTQ on
 /// Lloyd-Max levels of `bits`, `tcq` the step-layout 3-bit trellis (scale factor `tcq_sf`). e = w - q.
 pub fn quantAlt(gpa: std.mem.Allocator, alt: Alt, cb: *const tcq.Codebook, bits: u8, rows: usize, d: usize, w: []const f32, x: []const f32, n: usize, avg: ?[]const f32, o: gl.Options, e: []f32) !void {
+    if (d % G != 0 or (alt == .tcq and rows % 8 != 0)) return error.UnsupportedShape;
     const h = try gpa.alloc(f32, d * d);
     defer gpa.free(h);
     const xt = try gpa.alloc(f32, d * @max(n, 1));
@@ -200,6 +201,7 @@ pub fn quantAlt(gpa: std.mem.Allocator, alt: Alt, cb: *const tcq.Codebook, bits:
 /// stands in for missing tokens). Tiles and f16 scales in the kernels' layout (sc: 8 a row tile
 /// and group). e = w - q. Returns in-sample [||W X^T||^2, ||E X^T||^2] as quantW.
 pub fn quantTcq3(gpa: std.mem.Allocator, rows: usize, d: usize, w: []const f32, x: []const f32, n: usize, avg: ?[]const f32, o: gl.Options, e: []f32, tiles: []u8, sc: []u16) ![2]f64 {
+    if (d % G != 0 or rows % 8 != 0) return error.UnsupportedShape;
     const cb = tcq.Codebook.of7(&tcq.cb7);
     const ng = d / G;
     const h = try gpa.alloc(f32, d * d);

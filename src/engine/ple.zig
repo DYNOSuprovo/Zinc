@@ -58,6 +58,7 @@ fn storedBytes(p: *const Ple) usize {
 /// tables are final (the cache is tied to them). Undo with release.
 pub fn attachCache(io: std.Io, c: *const Config, p: *Ple, budget: usize) !void {
     release(p);
+    errdefer release(p);
     if (storedBytes(p) > max_row_bytes) return;
     p.cache = try RowCache.create(budget, storedBytes(p), cacheSrc(p));
     if (p.cache != null and p.file != null and @import("ple_direct.zig").wanted())
@@ -199,7 +200,7 @@ fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
             fetchRaw(p, r, raw);
             cc.put(r, raw);
         }
-        if (p.tables.len != 0) return p.tables[0].decode(raw, out);
+        if (p.tables.len != 0) return p.tables[s].decode(raw, out);
         const one: Mat = .{ .enc = p.shards[s].enc, .rows = 1, .cols = p.row_dim, .data = raw };
         one.row(0, out);
         return recodeRow(p, out);
