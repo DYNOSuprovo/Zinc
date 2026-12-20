@@ -60,12 +60,90 @@ static inline int32_t dot64(const uint8_t *c, const int8_t *a) {
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__GFNI__) && defined(__F16C__)
+#include "act64.h"
+
+/* ---- q6 prototype: lo nibble sub-tile as q4's step, hi 2 bits bp2 plane step with the affine
+ * placing code<<4 (SHUF4 bytes 2,3), OR'd into one code byte, one dpbusd per step. ---- */
+static inline __m512i dec_step(const uint8_t *t, int s, __m512i mask_lo, __m512i shuf4, __m512i bsel) {
+    __m512i w16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(t + s * 32)));
+    __m512i hi = _mm512_slli_epi16(_mm512_srli_epi16(w16, 4), 8);
+    __m512i c = _mm512_or_si512(_mm512_and_si512(w16, mask_lo), hi);
+    __m512i v = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)(t + 512 + s * 16)));
+    __m512i q = _mm512_shuffle_epi8(v, shuf4);
+    return _mm512_or_si512(c, _mm512_gf2p8affine_epi64_epi8(bsel, q, 0));
+}
+static inline __attribute__((always_inline)) void q6run(int NR, int NT, const uint8_t *data, const uint16_t *scales, size_t ng, size_t rt, size_t t0,
+        const int8_t *const *aq, const int32_t *const *sum, const float *const *scale, float *const *y, __m512i mask_lo, __m512i shuf4, __m512i bsel) {
+    __m512 yv[4][4];
+    for (int k = 0; k < NR; k++) for (int t = 0; t < NT; t++) yv[k][t] = _mm512_setzero_ps();
+    const __m512 zp = _mm512_set1_ps(31.5f);
+    for (size_t g = 0; g < ng; g++) {
+        __m512i w[4][16];
+        for (int k = 0; k < NR; k++) {
+            const uint8_t *tl = data + ((rt + k) * ng + g) * 768;
+            for (int p = 0; p < 12; p++) _mm_prefetch((const char *)(tl + 6144 + p * 64), _MM_HINT_T0);
+            for (int s = 0; s < 16; s++) w[k][s] = dec_step(tl, s, mask_lo, shuf4, bsel);
+        }
+        __m512 ws[4];
+        for (int k = 0; k < NR; k++) ws[k] = ws16(scales + ((rt + k) * ng + g) * 8);
+        for (int t = 0; t < NT; t++) {
+            const int8_t *a = aq[t0 + t] + g * 128;
+            __m512i lo[4], hi[4];
+            for (int k = 0; k < NR; k++) lo[k] = hi[k] = _mm512_setzero_si512();
+            for (int s = 0; s < 8; s++) { __m512i a8 = _mm512_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(a + s * 8)));
+                for (int k = 0; k < NR; k++) lo[k] = _mm512_dpbusd_epi32(lo[k], w[k][s], a8); }
+            for (int s = 8; s < 16; s++) { __m512i a8 = _mm512_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(a + s * 8)));
+                for (int k = 0; k < NR; k++) hi[k] = _mm512_dpbusd_epi32(hi[k], w[k][s], a8); }
+            __m512 as = dup2f(scale[t0 + t] + 2 * g), s16 = dup2i(sum[t0 + t] + 2 * g), off = _mm512_mul_ps(zp, s16);
+            for (int k = 0; k < NR; k++) {
+                __m512 tf = _mm512_cvtepi32_ps(fold16(lo[k], hi[k], 0));
+                __m512 gs = _mm512_mul_ps(as, ws[k]);
+                yv[k][t] = _mm512_add_ps(yv[k][t], _mm512_mul_ps(gs, _mm512_sub_ps(tf, off)));
+            }
+        }
+    }
+    for (int k = 0; k < NR; k++) for (int t = 0; t < NT; t++) _mm256_storeu_ps(y[t0 + t] + (rt + k) * 8, halves(yv[k][t]));
+}
+static void q6_gemm(const uint8_t *data, const uint16_t *scales, size_t ng, size_t nrt, size_t n,
+        const int8_t *const *aq, const int32_t *const *sum, const float *const *scale, float *const *y) {
+    alignas(64) uint8_t SH[64] = {
+        0x80,0x80,4,0,0x80,0x80,0x80,0x80,  0x80,0x80,5,1,0x80,0x80,0x80,0x80,
+        0x80,0x80,6,2,0x80,0x80,0x80,0x80,  0x80,0x80,7,3,0x80,0x80,0x80,0x80,
+        0x80,0x80,12,8,0x80,0x80,0x80,0x80, 0x80,0x80,13,9,0x80,0x80,0x80,0x80,
+        0x80,0x80,14,10,0x80,0x80,0x80,0x80,0x80,0x80,15,11,0x80,0x80,0x80,0x80 };
+    const __m512i shuf4 = _mm512_load_si512(SH), mask_lo = _mm512_set1_epi16(0x000F), bsel = _mm512_set1_epi64((long long)0x8040201008040201ULL);
+    size_t t0 = 0;
+    if (n == 1) {
+        size_t rt = 0;
+        for (; rt + 4 <= nrt; rt += 4) q6run(4, 1, data, scales, ng, rt, 0, aq, sum, scale, y, mask_lo, shuf4, bsel);
+        for (; rt + 2 <= nrt; rt += 2) q6run(2, 1, data, scales, ng, rt, 0, aq, sum, scale, y, mask_lo, shuf4, bsel);
+        for (; rt < nrt; rt++) q6run(1, 1, data, scales, ng, rt, 0, aq, sum, scale, y, mask_lo, shuf4, bsel);
+        return;
+    }
+    while (t0 < n) {
+        size_t rem = n - t0, rt = 0;
+#define LOOP(NT) \
+        for (; rt + 2 <= nrt; rt += 2) q6run(2, NT, data, scales, ng, rt, t0, aq, sum, scale, y, mask_lo, shuf4, bsel); \
+        for (; rt < nrt; rt++) q6run(1, NT, data, scales, ng, rt, t0, aq, sum, scale, y, mask_lo, shuf4, bsel); \
+        t0 += NT;
+        if (rem >= 4) { LOOP(4) } else if (rem >= 2) { LOOP(2) } else { LOOP(1) }
+    }
+}
+#endif
+
 /* y[t][r] = sum over groups of the gemvSplit terms; n tokens, rows rows, ng groups, nrt row tiles.
  * zp = 31.5 (q6) or 127.5 (q8s): the same zero point gemvSplit takes from xmat.Kind.zp. */
 void zinc_gemm_split_avx512(const uint8_t *data, const uint16_t *scales, size_t rows, size_t ng, size_t nrt, int q8s,
                             size_t n, const int8_t *const *aq, const int32_t *const *sum, const float *const *scale, float *const *y) {
     const size_t tb = q8s ? 1024 : 768;
     const float zp = q8s ? 127.5f : 31.5f;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__GFNI__) && defined(__F16C__)
+    if (!q8s && rows == nrt * 8) {
+        q6_gemm(data, scales, ng, nrt, n, aq, sum, scale, y);
+        return;
+    }
+#endif
     for (size_t rt = 0; rt < nrt; rt++) {
         for (size_t t0 = 0; t0 < n; t0 += SPLIT_CHUNK) {
             const size_t nt = n - t0 < SPLIT_CHUNK ? n - t0 : SPLIT_CHUNK;
