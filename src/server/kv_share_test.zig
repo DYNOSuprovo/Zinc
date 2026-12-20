@@ -750,6 +750,9 @@ test "kv share: a paused reply gets keep-alives, honours the queue bound, and en
         std.Io.sleep(testing.io, .fromMilliseconds(150), .awake) catch {};
         step(s);
         step(s);
+        // its client's thread counts them when it next wakes (up to ~16 ms later on Windows)
+        const t0 = @import("../sys/os.zig").monoNs();
+        while (cs[paused_at].pings.load(.acquire) <= before and @import("../sys/os.zig").monoNs() - t0 < 10 * std.time.ns_per_s) std.Thread.yield() catch {};
         const pinged = cs[paused_at].pings.load(.acquire) > before;
         s.hold.store(false, .release);
         for (ts) |t| t.join();
