@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     });
     // the commit, for `zn bench model` records; "unknown" outside a git checkout
     const opts = b.addOptions();
-    const commit = switch (b.runFallible(&.{ "git", "-C", b.root.toString(b.allocator) catch @panic("oom"), "describe", "--always", "--dirty", "--abbrev=12" }, .{ .stderr_behavior = .ignore })) {
+    const commit = switch (b.runFallible(&.{ "git", "-C", b.root.toString(b.allocator) catch ".", "describe", "--always", "--dirty", "--abbrev=12" }, .{ .stderr_behavior = .ignore })) {
         .success => |s| std.mem.trim(u8, s, " \n"),
         else => "unknown",
     };
@@ -455,7 +455,7 @@ const Tests = struct {
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
         for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE", "ZINC_VK_PROF", "ZINC_VK_PROF_SKIP", "ZINC_VK_ISA", "ZINC_XE_GROUP" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
-        const root = b.root.toString(b.allocator) catch @panic("oom");
+        const root = b.root.toString(b.allocator) catch ".";
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});
         std.Io.Dir.cwd().createDirPath(b.graph.io, tmp) catch {};
         r.setEnvironmentVariable("TMPDIR", tmp);

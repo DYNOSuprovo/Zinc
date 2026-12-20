@@ -98,7 +98,7 @@ pub const Pool = struct {
         self.* = .{ .io = io, .gpa = gpa, .threads = threads[0..0] }; // grows as workers start
         var cores: [topo.max_cpus]topo.Mask = undefined;
         const n_cores = if (pin == .off) 0 else topo.cores(io, &cores);
-        const on = pin != .off and n_cores >= n_threads; // one core each, or none pinned
+        const on = n_cores >= n_threads; // one core each, or none pinned
         if (on) {
             // interleave cores across L3 caches (CCDs) so partial dispatches use both CCDs and double aggregate L3
             var l3g: [topo.max_cpus]topo.Mask = undefined;
