@@ -418,7 +418,7 @@ pub fn holdUntil(conv: *const cs.Conv) usize {
 
 // ---- what the server remembers between turns ---------------------------------------------
 
-const Slot = struct { conv: []u8, pending: ?[]u8 = null, retry_at: usize = 0 };
+const Slot = struct { conv: []u8, pending: ?[]u8 = null, retry_at: usize = 0, ahead_at: usize = 0 };
 var memo_flag: std.atomic.Value(bool) = .init(false);
 var memo: std.ArrayList(Slot) = .empty;
 const mem = std.heap.page_allocator;
@@ -497,6 +497,20 @@ fn retryAt(id: []const u8) usize {
     lockMemo();
     defer unlockMemo();
     return (slotOf(id) catch return 0).retry_at;
+}
+
+/// A summary written ahead failed: the next one waits for this count. Not retry_at, which
+/// would keep the swap at the trigger from trying its whole ladder too.
+fn aheadAt(id: []const u8) usize {
+    lockMemo();
+    defer unlockMemo();
+    return (slotOf(id) catch return 0).ahead_at;
+}
+
+fn setAheadAt(id: []const u8, n: usize) void {
+    lockMemo();
+    defer unlockMemo();
+    (slotOf(id) catch return).ahead_at = n;
 }
 
 fn setRetryAt(id: []const u8, n: usize) void {
@@ -717,12 +731,12 @@ pub fn idle(a: Alloc, env: *Env, conv: *cs.Conv) bool {
         primeWithAbort(a, env.cfg, view, env.s, env.conv_id, env.abort) catch {};
         return true;
     }
-    if (n < trig / 10 * 6 or hasPending(conv.id) or n < retryAt(conv.id) or userWaiting()) return false;
+    if (n < trig / 10 * 6 or hasPending(conv.id) or n < @max(retryAt(conv.id), aheadAt(conv.id)) or userWaiting()) return false;
     const from = compact.viewStart(conv.msgs.items, conv.compactions.items);
     const c = compact.chooseCut(conv.msgs.items, from, env.opts().tailFor(env.maxContext()), env.opts().keep_turns) orelse return false;
     const prep = prepareAt(a, env, conv, c) catch |e| {
         if (e != error.Aborted) {
-            setRetryAt(conv.id, n + n / 10);
+            setAheadAt(conv.id, n + n / 10);
             primeLive(a, env, conv);
         }
         return false;

@@ -32,6 +32,10 @@ fn lastStats(r: *ct.Rig) !std.json.ObjectMap {
     return (try @import("conv_io.zig").cloneValue(r.arena.allocator(), st)).object;
 }
 
+fn noSummary(_: *anyopaque, _: std.mem.Allocator, _: []const Value, _: u8) anyerror!compact.Sections {
+    return error.BadSummary;
+}
+
 test "after a swap the next turn reuses the unchanged start from the prefix cache" {
     const gpa = std.testing.allocator;
     var r: ct.Rig = undefined;
@@ -52,8 +56,13 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     var stage: []const u8 = "turn 1";
     var reply: []const u8 = "";
     errdefer std.debug.print("swap test, {s}: trigger {d}, preempt {}, the server sent: {s}\n", .{ stage, cfg.compact.at, sched.preempt.load(.acquire), reply[0..@min(reply.len, 4000)] });
-    // turn 1, no compaction: the whole prompt is prefilled and leaves a cache entry every 64 tokens
+    // turn 1, no compaction: the whole prompt is prefilled and leaves a cache entry every 64 tokens.
+    // It is past 60% of the trigger (80% of the context), so a summary is written ahead while idle;
+    // that one failing must not hold up turn 2's compaction (it did, at times, on CI)
     cfg.compact.at = 1 << 20;
+    var none: u8 = 0;
+    cr.test_writer = .{ .ctx = &none, .f = noSummary };
+    defer cr.test_writer = null;
     reply = try post(&r, cfg, "first");
     const s1 = try lastStats(&r);
     const first_prompt = s1.get("prompt_n").?.integer + s1.get("cache_n").?.integer;
@@ -62,7 +71,6 @@ test "after a swap the next turn reuses the unchanged start from the prefix cach
     // turn 2: over the trigger, so the conversation is compacted before it runs
     var stub: ct.Stub = .{ .s = ct.good };
     cr.test_writer = stub.writer();
-    defer cr.test_writer = null;
     cfg.compact.at = @intCast(@divTrunc(first_prompt * 8, 10));
     stage = "turn 2";
     reply = try post(&r, cfg, "second");
