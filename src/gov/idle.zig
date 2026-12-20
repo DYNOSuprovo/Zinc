@@ -28,8 +28,9 @@ pub const Idle = struct {
     resume_ms: f64 = 0, // until every expert was back (background)
     mu: std.atomic.Mutex = .unlocked,
     filler: ?std.Thread = null,
-    /// First in a release (gate held): drop what page-locks the experts copy (serve: the
-    /// prefill streamer, Dev.dropXpf), or the remap frees nothing and the refill doubles it.
+    /// First in a release (gate held): drop what page-locks the experts copy (serve:
+    /// Dev.dropXpf, the prefill streamer's lock and the cache's), or the remap frees
+    /// nothing and the refill doubles it.
     unpin: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) void } = null,
     cancel: std.atomic.Value(bool) = .init(false), // stops the filler between chunks
 

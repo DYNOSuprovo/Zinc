@@ -55,3 +55,12 @@ pub fn release(r: []const u8) void {
         }
     };
 }
+
+/// Ranges held now (tests).
+pub fn count() usize {
+    lock();
+    defer mu.unlock();
+    var n: usize = 0;
+    for (held) |h| n += @intFromBool(h != null);
+    return n;
+}

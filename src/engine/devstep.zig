@@ -480,7 +480,8 @@ pub const Dev = struct {
     /// GDN state host -> GPU (after a prefill on the CPU). The attention mirror is rebuilt
     /// from the host at the next step; the host KV is kept current, so pull leaves it be.
     /// Between requests: the prefill streamer goes (its VRAM ring and its page-lock of the
-    /// experts); the next long prefill makes it again (Idle.release, before the experts move).
+    /// experts), and the cache's lock of them; the next long prefill makes both again
+    /// (Idle.release, before the experts move).
     pub fn dropXpf(d: *Dev) void {
         if (d.tls) |s2| { // the idle unpin frees xpf's lock; the split's must go first
             s2.deinit(d.gpa, d.xc);
@@ -488,6 +489,7 @@ pub const Dev = struct {
         }
         if (d.xpf) |x| x.deinit();
         d.xpf = null;
+        if (d.xc) |x| x.unregisterExperts();
     }
 
     pub fn push(d: *Dev, st: *const State) !void {

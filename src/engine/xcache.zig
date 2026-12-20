@@ -146,6 +146,7 @@ pub const XCache = struct {
     rowbuf: []u8, // [fills a token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
     hreg: ?[]const u8 = null, // the experts' RAM, page-locked (xhost): fills upload from it, no staging copy
+    hreg_idle: bool = false, // the idle release took the lock away: the next streamed prefill takes it again
     n_staged: usize = 0, // pending fills copied into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     fstream: hal.Stream = null, // fills upload here (D3): they overlap the next token's compute
@@ -319,6 +320,7 @@ pub const XCache = struct {
     /// (four uploads a slot) instead of through the pinned rowbuf. Any reason it cannot be
     /// done keeps the staging path; ZINC_NO_XREG=1 keeps it too.
     pub fn registerExperts(x: *XCache, bps: []const ?bpx.Layer) void {
+        x.hreg_idle = false;
         if (x.hreg != null or hal.metal or hal.vulkan() or hal.hip or libc.getenv("ZINC_NO_XREG") != null) return;
         var lo: usize = std.math.maxInt(usize);
         var hi: usize = 0;
@@ -351,6 +353,17 @@ pub const XCache = struct {
             x.hreg = r;
             if (!@import("builtin").is_test) std.debug.print("zn: experts registered for fills ({d:.2} GiB in {d:.2}s)\n", .{ @as(f64, @floatFromInt(r.len)) / (1 << 30), @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e9 });
         } else std.debug.print("zn: experts not registered for fills (the GPU driver refused the page-lock; memlock or RAM limit); fills use the staging copy\n", .{});
+    }
+
+    /// Before the experts move in RAM (Dev.dropXpf): the lock goes once its uploads are done,
+    /// and fills use the staging copy. Held, the old pages stay and the refill doubles them.
+    pub fn unregisterExperts(x: *XCache) void {
+        const r = x.hreg orelse return;
+        if (x.fstream != null) hal.Backend.syncStream(x.fstream) catch {};
+        xhost.release(r);
+        x.hreg = null;
+        x.hreg_idle = true;
+        x.n_staged = 0; // (fills that needed no staging do now)
     }
 
     const Piece = struct { src: []const u8, off: usize };

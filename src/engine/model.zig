@@ -595,6 +595,7 @@ test {
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
+    _ = @import("xhost_test.zig");
     _ = @import("xroute_test.zig");
     _ = @import("route_test.zig");
     _ = @import("xslab.zig");
