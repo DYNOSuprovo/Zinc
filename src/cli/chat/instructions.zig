@@ -200,7 +200,6 @@ fn file(st: *State, path: []const u8, origin: Origin, depth: usize, exact: ?[]co
         truncated = true;
         included = try std.mem.concat(a, u8, &.{ text[0..cutAt(text, room)], "\n[... instructions cut at the size cap]" });
     }
-    if (included.len == 0) return;
     try st.blocks.append(a, included);
     try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated, .home = origin == .home });
     st.total += included.len;
@@ -237,7 +236,6 @@ fn imported(st: *State, path: []const u8, root: ?[]const u8, origin: Origin) !bo
         truncated = true;
         included = try std.mem.concat(a, u8, &.{ text[0..cutAt(text, room)], "\n[... instructions cut at the size cap]" });
     }
-    if (included.len == 0) return false;
     try st.blocks.append(a, included);
     try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated, .home = origin == .home });
     st.total += included.len;

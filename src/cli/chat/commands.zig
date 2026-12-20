@@ -7,7 +7,7 @@ pub const Think = union(enum) { show, hide, level: think_level.Level };
 pub const Cmd = union(enum) {
     help,
     clear,
-    system: []const u8, // empty: show it / drop it
+    system: []const u8, // empty: show it; `-`: drop it
     think: ?Think, // null: show the setting
     temp: f32,
     top_p: f32,

@@ -210,8 +210,7 @@ pub const Chat = struct {
         };
     }
 
-    /// Reply to the conversation as it stands (it ends with a user message), or with
-    /// `more` carry on with the last reply, cut at its budget.
+    /// Reply to the conversation as it stands (it ends with a user message).
     fn generate(c: *Chat) !void {
         return c.reply(false);
     }

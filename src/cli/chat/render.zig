@@ -1,6 +1,6 @@
 //! Streaming Markdown-ish rendering: headings, **bold**, `code`, fenced blocks, lists and
 //! quotes, word-wrapped at the terminal width. Works a codepoint at a time, so how the
-//! text is split into tokens never changes the output. Without color it passes text through.
+//! text is split into tokens never changes the output. Without color it drops control bytes and passes the rest through.
 const std = @import("std");
 const wrap = @import("wrap.zig");
 const text = @import("text.zig");
@@ -375,7 +375,7 @@ pub const Renderer = struct {
     }
 
     fn isKeyword(w: []const u8) bool {
-        const kws = [_][]const u8{ "const", "fn", "pub", "var", "let", "mut", "if", "else", "for", "while", "return", "struct", "enum", "union", "import", "from", "class", "def", "print", "try", "catch", "defer", "switch", "case", "break", "continue", "new", "function", "void", "int", "char", "unsigned", "static", "sizeof", "typedef", "namespace", "template", "auto", "ref", "this", "self", "impl", "match", "async", "await", "yield", "in", "of", "is", "not", "and", "or", "comptime", "test", "usingnamespace", "extern", "inline", "noinline", "export", "errdefer", "unreachable", "asm", "volatile", "do", "goto", "sizeof" };
+        const kws = [_][]const u8{ "const", "fn", "pub", "var", "let", "mut", "if", "else", "for", "while", "return", "struct", "enum", "union", "import", "from", "class", "def", "print", "try", "catch", "defer", "switch", "case", "break", "continue", "new", "function", "void", "int", "char", "unsigned", "static", "sizeof", "typedef", "namespace", "template", "auto", "ref", "this", "self", "impl", "match", "async", "await", "yield", "in", "of", "is", "not", "and", "or", "comptime", "test", "usingnamespace", "extern", "inline", "noinline", "export", "errdefer", "unreachable", "asm", "volatile", "do", "goto" };
         for (kws) |k| if (std.mem.eql(u8, w, k)) return true;
         return false;
     }

@@ -16,7 +16,7 @@ pub const State = struct {
     /// prompt position and length (total 0: unknown, as from a server)
     done: usize = 0,
     total: usize = 0,
-    /// tokens generated so far and when the phase's clock started (for tok/s)
+    /// tokens generated so far in this phase (for tok/s)
     gen_tokens: usize = 0,
     /// phase seconds at the last frame (for tok/s in meterSuffix)
     gen_secs: f64 = 0,
@@ -37,7 +37,7 @@ pub const State = struct {
         _ = st.hl.feed(bytes);
     }
 
-    /// The headline now: the newest one once the last has been up for `dwell`.
+    /// Copies a one-line tool summary into the live area and switches to the tool phase.
     pub fn setTool(st: *State, line: []const u8) void {
         const n = @min(line.len, st.tool_line.len);
         for (line[0..n], st.tool_line[0..n]) |b, *o| o.* = if (b < 0x20 or b == 0x7f) ' ' else b; // one line, no control bytes
@@ -45,6 +45,7 @@ pub const State = struct {
         st.phase = .tool;
     }
 
+    /// The headline now: the newest one once the last has been up for `dwell`.
     fn current(st: *State, secs: f64) []const u8 {
         if (st.hl.version != st.shown_ver and secs - st.shown_at >= dwell) {
             const c = st.hl.current();
@@ -92,7 +93,7 @@ pub fn frame(w: *std.Io.Writer, st: *State, tick: usize, secs: f64, width: usize
         .thinking => blk: { // the headline gives way, the timer and meters stay
             var t: [64]u8 = undefined;
             const meters = meterSuffix(&t, st);
-            var t2: [24]u8 = undefined;
+            var t2: [64]u8 = undefined;
             const timer = std.fmt.bufPrint(&t2, " · {d:.1}s{s}", .{ secs, meters }) catch meters;
             const h = st.current(secs);
             var hb: [160]u8 = undefined;
@@ -185,8 +186,7 @@ test "tok/s shows when tokens have flowed, hidden at zero" {
 }
 
 /// " · ctx {d}%" when the limit is known, plus " · {d} tok/s" once tokens flow
-/// (`secs` is the phase clock; called from `frame` with the phase's secs, so the
-/// rate needs secs: stored by the latest frame via `gen_secs`).
+/// (the rate uses `gen_tokens` and `gen_secs`, stored by the latest frame).
 fn meterSuffix(buf: []u8, st: *const State) []const u8 {
     var tmp: [96]u8 = undefined;
     var pos: usize = 0;

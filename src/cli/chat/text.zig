@@ -39,7 +39,7 @@ pub const Safe = struct {
                 n = @min(seqLen(b), s.len - i);
                 const cp = if (n > 1 and n == seqLen(b)) std.unicode.utf8Decode(s[i..][0..n]) catch null else null;
                 if (cp) |c| {
-                    if (c == 0x9b) { // C1 CSI / OSC: the sequence goes with its lead
+                    if (c == 0x9b) { // C1 CSI: the sequence goes with its lead
                         keep = false;
                         n += csiLen(s, i + n);
                     } else if (c == 0x9d) {
@@ -105,6 +105,7 @@ pub fn safe(s: []const u8) Safe {
 pub fn utf8Clean(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     if (std.unicode.utf8ValidateSlice(s)) return s;
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
     var i: usize = 0;
     while (i < s.len) {
         const n = @min(seqLen(s[i]), s.len - i);
@@ -126,7 +127,7 @@ pub fn utf8Clean(a: std.mem.Allocator, s: []const u8) ![]const u8 {
 pub fn cpWidth(cp: u21) usize {
     if (cp < 0x20 or cp == 0x7f) return 0;
     if (cp >= 0x300 and cp < 0x370) return 0;
-    if (cp == 0x200b or cp == 0x200d or (cp >= 0xfe00 and cp <= 0xfe0f)) return 0;
+    if (cp == 0x200b or cp == 0x200c or cp == 0x200d or (cp >= 0xfe00 and cp <= 0xfe0f)) return 0;
     const wide = (cp >= 0x1100 and cp <= 0x115f) or (cp >= 0x2e80 and cp <= 0xa4cf) or
         (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xf900 and cp <= 0xfaff) or
         (cp >= 0xfe30 and cp <= 0xfe4f) or (cp >= 0xff00 and cp <= 0xff60) or
@@ -186,7 +187,7 @@ pub fn completePrefix(s: []const u8) []const u8 {
 
 /// Byte index of the codepoint before `i`.
 pub fn prev(s: []const u8, i: usize) usize {
-    var j = i;
+    var j = @min(i, s.len);
     while (j > 0) {
         j -= 1;
         if (s[j] & 0xc0 != 0x80) break;

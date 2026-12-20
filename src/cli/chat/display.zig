@@ -143,11 +143,9 @@ pub const Display = struct {
         // output carries both an old and a new text; errors keep their first lines.
         if (ok and tools.isEdit(name, args)) {
             if (tools.editDiff(output)) |ed| {
-                var cb: [512]u8 = undefined;
                 const c = tools.diffCounts(ed.old, ed.new);
                 try d.out.print("\x1b[2m+{d} -{d}\x1b[0m\n", .{ c.add, c.del });
                 try tools.renderDiff(d.out, ed.old, ed.new, d.color);
-                _ = &cb;
             } else if (output.len > 0) {
                 try d.out.print("{f}", .{text.safe(output)});
                 if (!std.mem.endsWith(u8, output, "\n")) try d.out.writeAll("\n");
