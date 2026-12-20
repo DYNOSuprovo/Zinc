@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     });
     // the commit, for `zn bench model` records; "unknown" outside a git checkout
     const opts = b.addOptions();
-    const commit = switch (b.runFallible(&.{ "git", "-C", b.root.toString(b.allocator) catch ".", "describe", "--always", "--dirty", "--abbrev=12" }, .{ .stderr_behavior = .ignore })) {
+    const commit = switch (b.runFallible(&.{ "git", "-C", b.root.toString(b.allocator) catch @panic("oom"), "describe", "--always", "--dirty", "--abbrev=12" }, .{ .stderr_behavior = .ignore })) {
         .success => |s| std.mem.trim(u8, s, " \n"),
         else => "unknown",
     };
@@ -421,6 +421,7 @@ pub fn build(b: *std.Build) void {
 
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);
+    check.dependOn(&e2e.step);
     check.dependOn(&exe.step);
 }
 
@@ -437,16 +438,16 @@ const Tests = struct {
         const b = t.b;
         const rep = b.addRunArtifact(t.report);
         var prev: *std.Build.Step = t.ui;
-        for (tiers) |x| prev = t.run(t.lib, x, prev, rep);
-        if (with_e2e) prev = t.run(t.e2e, "all", prev, rep);
+        for (tiers) |x| prev = t.run(name, t.lib, x, prev, rep);
+        if (with_e2e) prev = t.run(name, t.e2e, "all", prev, rep);
         rep.step.dependOn(prev);
         b.step(name, desc).dependOn(&rep.step);
     }
 
-    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_METAL, ZINC_ISA,
-    /// ZINC_KERN_LIST, ZINC_GPU, ZINC_XE_GROUP and the ZINC_VK_* switches pass through (and key the cache);
+    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_TEST_VRAM_MIB, ZINC_TEST_RUN,
+    /// ZINC_METAL, ZINC_ISA, ZINC_KERN_LIST, ZINC_GPU, ZINC_XE_GROUP and the ZINC_VK_* switches pass through (and key the cache);
     /// temp files go under the zig cache (on disk: /tmp may be a ramdisk).
-    fn run(t: Tests, c: *std.Build.Step.Compile, x: []const u8, after: *std.Build.Step, rep: *std.Build.Step.Run) *std.Build.Step {
+    fn run(t: Tests, tier_name: []const u8, c: *std.Build.Step.Compile, x: []const u8, after: *std.Build.Step, rep: *std.Build.Step.Run) *std.Build.Step {
         const b = t.b;
         const r = b.addRunArtifact(c);
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
@@ -458,7 +459,7 @@ const Tests = struct {
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});
         std.Io.Dir.cwd().createDirPath(b.graph.io, tmp) catch {};
         r.setEnvironmentVariable("TMPDIR", tmp);
-        const tsv = b.fmt("{s}/test-{s}-{s}.tsv", .{ tmp, c.name, x });
+        const tsv = b.fmt("{s}/test-{s}-{s}-{s}.tsv", .{ tmp, tier_name, c.name, x });
         r.setEnvironmentVariable("ZINC_TEST_REPORT", tsv);
         rep.addArg(tsv);
         return &r.step;

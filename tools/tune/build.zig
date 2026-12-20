@@ -18,7 +18,7 @@ pub fn add(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    harness.root_module.linkSystemLibrary("dl", .{});
+    if (b.graph.host.result.os.tag != .windows) harness.root_module.linkSystemLibrary("dl", .{});
     const check = b.step("tune-check", "Build the tuner and generate its PTX without a device");
     check.dependOn(&harness.step);
     check.dependOn(&ptx.step);
