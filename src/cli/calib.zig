@@ -40,7 +40,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer ckpt.deinit();
     defer model.deinit();
     load.needRaw(&ckpt, "calib", out) catch return fail(out);
-    const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
+    const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+        try out.writeAll("zn calib: no tokenizer.json in the model dir\n");
+        return fail(out);
+    };
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
 
     const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens, "calib", out) orelse return fail(out);

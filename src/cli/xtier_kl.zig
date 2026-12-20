@@ -24,7 +24,6 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     // the 2-bit copy: whole-model BP2/BP2 (an upper bound for a cold-only copy: every
     // expert lowered, not just the coldest quarter)
     const cold = try a.alloc(f32, model.cfg.vocab_size * toks);
-    @memcpy(cold, logits[0 .. model.cfg.vocab_size * toks]);
     var l2 = bpx.Layout.forModel(&model);
     l2.plan = bpx.Plan.uniform(.bp2, .bp2);
     const bytes2 = try a.alignedAlloc(u8, .fromByteUnits(4096), l2.fileBytes());

@@ -82,7 +82,7 @@ pub const ServeSpawn = struct {
 
 /// `zn serve --port <port> [serve_args...]`, wrapped when possible:
 /// systemd-run --user --scope -p MemoryMax=22G -p MemorySwapMax=0.
-/// Linux only when `systemd_run` is on PATH; plain otherwise (macOS included).
+/// Linux only when `systemd-run` is on PATH; plain otherwise (macOS included).
 pub fn serveSpawnArgv(a: std.mem.Allocator, exe: []const u8, port: u16, serve_args: []const []const u8, use_systemd: bool) ![]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
     // --quiet: systemd-run's "Running as unit" line otherwise garbles the
@@ -152,7 +152,7 @@ fn logTail(io: std.Io, a: std.mem.Allocator, path: []const u8, max: usize) []con
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20)) catch return "";
     if (raw.len <= max) return raw;
     const from = raw.len - max;
-    const nl = std.mem.indexOfScalarPos(u8, raw, from, '\n') orelse from;
+    const nl = std.mem.indexOfScalarPos(u8, raw, from, '\n') orelse return raw[from..];
     return raw[nl + 1 ..];
 }
 
@@ -252,7 +252,7 @@ fn pollChild(d: Detached) ?ChildEnd {
 fn childEndText(end: ChildEnd) []const u8 {
     return switch (end) {
         .running => "still running",
-        .exited => |c| if (c == 127) "exited 127 (exec failed, see log)" else "exited nonzero (see log)",
+        .exited => |c| if (c == 127) "exited 127 (exec failed, see log)" else if (c == 0) "exited 0 without listening (see log)" else "exited nonzero (see log)",
         .signaled => |s| if (s == 9) "killed by SIGKILL (OOM?)" else "killed by a signal (see log)",
     };
 }
@@ -351,14 +351,14 @@ pub fn ensureServerOpts(io: std.Io, a: std.mem.Allocator, home: []const u8, port
                 return false;
             }
             if (elapsed_s >= o.timeout_s) {
-                _ = pollChild(detached); // reap state is final now either way
-                switch (detached) { // kill first: a failing write below must not leave it loading
+                const reaped = pollChild(detached) != null; // reap state is final now either way
+                if (!reaped) switch (detached) { // kill first: a failing write below must not leave it loading
                     // comptime: a Debug Windows build keeps the call, and its CRT has no kill
                     .pid => |p| if (!win) {
                         _ = kill(p, 15);
                     },
                     .child => |c| c.kill(io),
-                }
+                };
                 try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (killed it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, o.timeout_s, log_path, logTail(io, a, log_path, 2048), port });
                 try out.flush();
                 return false;
@@ -624,7 +624,6 @@ test "start lock excludes a second holder until released" {
     try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{root}));
     const fd1 = startLock(io, a, root);
     try std.testing.expect(fd1 >= 0);
-    defer startUnlock(fd1);
     // a non-blocking flock on a second fd must fail while fd1 holds it
     const raw = try std.fmt.allocPrint(a, "{s}/.zinc/serve-start.lock", .{root});
     defer a.free(raw);
