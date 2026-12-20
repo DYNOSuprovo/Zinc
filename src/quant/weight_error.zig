@@ -123,6 +123,7 @@ pub fn relError(w: []const f32, out: []const f32) f64 {
         num += d * d;
         den += @as(f64, a) * a;
     }
+    if (den == 0) return if (num == 0) 0 else std.math.inf(f64);
     return @sqrt(num / den);
 }
 

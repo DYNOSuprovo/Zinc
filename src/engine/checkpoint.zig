@@ -220,6 +220,7 @@ pub const Checkpoint = struct {
             return Error.ShapeMismatch;
         }
         const out = try alloc.alloc(u64, len);
+        errdefer alloc.free(out);
         for (out, 0..) |*o, i| {
             const v = std.mem.readInt(i64, t.data[i * 8 ..][0..8], .little);
             if (v < 0) return Error.InvalidCheckpoint;
@@ -229,7 +230,7 @@ pub const Checkpoint = struct {
     }
 };
 
-// A safetensors file in memory: an 8-byte length, the header, then `payload` zero bytes.
+// A 4-page experts file of byte 3, written and mapped; checks the view advice only.
 test "mapFileExperts: ZINC_EXPERTS_RANDOM advises the experts view itself (smaps rr)" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

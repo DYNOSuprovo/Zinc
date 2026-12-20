@@ -1,5 +1,5 @@
 //! One conversation's state in a file (conv_store.zig names and budgets them): a Snapshot's
-//! KV pages in its codec (BF16 or NVFP4), index keys, GDN and PLE state, and its tokens.
+//! KV pages in its codec (BF16, NVFP4 or INT8), index keys, GDN and PLE state, and its tokens.
 //! Read back straight into a fresh State; every length is checked before it is used.
 const std = @import("std");
 const state_zig = @import("state.zig");
@@ -159,8 +159,8 @@ pub const Source = struct {
     }
 };
 
-/// The state in the file at `path` into `st` (freshly reset) if its tokens start `prompt`
-/// and leave at least one to feed: how many tokens it covers. Null: no use; error: damaged.
+/// The state in the file at `path` into `st` (freshly reset) if `prompt` starts with its
+/// tokens and leaves at least one to feed: how many tokens it covers. Null: no use; error: damaged.
 pub fn load(io: std.Io, a: std.mem.Allocator, path: []const u8, st: *State, prompt: []const u32, variant: u64) !?usize {
     const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer f.close(io);

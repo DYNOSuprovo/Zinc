@@ -75,7 +75,7 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
         const t = ck.get(n).?;
         const ex = std.mem.indexOf(u8, n, ".mlp.experts.") != null;
         const shape = try a.dupe(usize, t.shape);
-        for (shape) |*d| d.* = switch (d.*) {
+        for (shape) |*d| d.* = if (t.dtype == .i64) d.* else switch (d.*) {
             48 => 128,
             192 => 512,
             20, 40 => if (ex) d.* * 128 / 20 else d.*,
@@ -162,10 +162,12 @@ pub fn runN(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64, n
         if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k, cache_opts);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         if (resident_mask != 0) {
+            if (d.xc) |x| x.deinit();
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
+            for (m.layers, 0..) |*l, li| if (li < 64 and resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
         if (all_resident) {
+            if (d.xc) |x| x.deinit();
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
             for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
@@ -348,8 +350,11 @@ test "with cached experts decode is no further from the original experts than wi
     _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
     var r: [3][]f32 = undefined;
     var g: [3][2]f64 = undefined;
+    var done: usize = 0;
+    errdefer for (r[0..done]) |o| gpa.free(o);
     for (&r, &g, [_]usize{ 0, 2, 8 }) |*o, *e, slots| {
         o.* = try run(&w, gpu, null, slots, null);
+        done += 1;
         e.* = gap(truth, o.*);
     }
     defer for (r) |o| gpa.free(o);

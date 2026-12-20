@@ -160,6 +160,7 @@ pub fn matvec(q: QMat, x: []const f32, y: []f32) void {
 }
 
 pub fn poolMatvec(pool: *Pool, q: QMat, x: []const f32, y: []f32) void {
+    if (q.rows == 0) return;
     const Job = struct {
         q: QMat,
         x: []const f32,

@@ -161,7 +161,7 @@ pub const Config = struct {
         const head_dim = try int(o, "head_dim");
 
         const gate_act: GateAct = blk: {
-            const s = (try str(o, "output_gate_type")) orelse break :blk .silu; // falls back to hidden_act
+            const s = (try str(o, "output_gate_type")) orelse break :blk .silu; // absent: silu (hidden_act is validated as silu)
             break :blk std.meta.stringToEnum(GateAct, s) orelse return Error.UnsupportedConfig;
         };
 
