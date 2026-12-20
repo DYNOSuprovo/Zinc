@@ -130,10 +130,7 @@ pub const Saved = struct { id: u32, logit: f32 };
 pub fn penaliseRow(alloc: std.mem.Allocator, logits: []f32, p: SampleParams, counts: ?*const Counts) ![]Saved {
     if (counts == null or !p.hasPenalties()) return &.{};
     const c = counts.?;
-    var valid: usize = 0;
-    var it0 = c.map.iterator();
-    while (it0.next()) |e| valid += @intFromBool(e.key_ptr.* < logits.len);
-    const saved = try alloc.alloc(Saved, valid);
+    const saved = try alloc.alloc(Saved, c.map.count());
     var n: usize = 0;
     var it = c.map.iterator();
     while (it.next()) |e| {
