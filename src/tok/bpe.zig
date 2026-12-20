@@ -73,11 +73,14 @@ pub const Tokenizer = struct {
     pub fn init(alloc: std.mem.Allocator, vocab: []const []const u8, merge_pairs: []const [3]u32, specials: []const struct { []const u8, u32 }) !Tokenizer {
         const id_to_bytes = try alloc.alloc([]u8, vocab.len);
         errdefer alloc.free(id_to_bytes);
+        var n_dup: usize = 0;
+        errdefer for (id_to_bytes[0..n_dup]) |s| alloc.free(s);
         var bytes_to_id = std.StringHashMap(u32).init(alloc);
         errdefer bytes_to_id.deinit();
 
         for (vocab, 0..) |tok, i| {
             id_to_bytes[i] = try alloc.dupe(u8, tok);
+            n_dup = i + 1;
             try bytes_to_id.put(id_to_bytes[i], @intCast(i));
         }
 
@@ -89,9 +92,14 @@ pub const Tokenizer = struct {
         }
 
         var special_to_id = std.StringHashMap(u32).init(alloc);
-        errdefer special_to_id.deinit();
+        errdefer {
+            var it = special_to_id.keyIterator();
+            while (it.next()) |k| alloc.free(k.*);
+            special_to_id.deinit();
+        }
         for (specials) |sp| {
             const k = try alloc.dupe(u8, sp[0]);
+            errdefer alloc.free(k);
             try special_to_id.put(k, sp[1]);
         }
 
@@ -282,7 +290,7 @@ pub const Tokenizer = struct {
 
     /// Ordinary text, stopped once `already + produced` passes `cap`: the returned
     /// ids are a prefix of the full encoding and `over` says the cap was hit, so a
-    /// multi-MB segment costs ~cap tokens of work, not its whole length.
+    /// multi-MB segment costs at most ~8 KiB of BPE work past the cap, not its whole length.
     pub fn encodeOrdinaryFrom(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8, already: usize, cap: usize) !struct { ids: []u32, over: bool } {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(alloc);

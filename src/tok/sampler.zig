@@ -41,9 +41,8 @@ pub fn modelDefaults(thinking: bool, tools_present: bool) SampleParams {
 }
 
 /// generation_config.json / server defaults, under the request's mode defaults:
-/// fields the checkpoint set keep their values, the rest follow thinking/tools.
-/// A client that sent ANY sampling field (given != 0) gets none of this injected,
-/// only its own fields over the neutral base — API callers set given bits in parseGenParams.
+/// every field the request did not set takes modelDefaults(thinking, tools_present).
+/// For a client request that must get no injected fields, use effectiveClient.
 pub fn effective(p: SampleParams, thinking: bool, tools_present: bool) SampleParams {
     return effectiveOver(p, modelDefaults(thinking, tools_present));
 }
@@ -131,7 +130,10 @@ pub const Saved = struct { id: u32, logit: f32 };
 pub fn penaliseRow(alloc: std.mem.Allocator, logits: []f32, p: SampleParams, counts: ?*const Counts) ![]Saved {
     if (counts == null or !p.hasPenalties()) return &.{};
     const c = counts.?;
-    const saved = try alloc.alloc(Saved, c.map.count());
+    var valid: usize = 0;
+    var it0 = c.map.iterator();
+    while (it0.next()) |e| valid += @intFromBool(e.key_ptr.* < logits.len);
+    const saved = try alloc.alloc(Saved, valid);
     var n: usize = 0;
     var it = c.map.iterator();
     while (it.next()) |e| {
@@ -261,7 +263,7 @@ fn wholeVocabHead(alloc: std.mem.Allocator, logits: []const f32, params: SampleP
     if (std.math.isInf(max_v) or !std.math.isFinite(inv_t)) return null;
     const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
     // Cheap exit for flat rows: the 1025th weight must be under half an ulp of a head sum of at
-    // most 1024, i.e. below 2^-14 = e^-9.70; more than 1024 logits within 9.7/t of the best
+    // most 1024, i.e. below 2^-14 = e^-9.70; more than 1024 logits within 9.7*t of the best
     // (e^-9.7 > 2^-14) cannot pass, so skip the selection.
     if (!try band(alloc, logits, @max(min_logit, max_v - 9.7 / inv_t), 1024, cands)) return null;
     cands.clearRetainingCapacity();
@@ -327,7 +329,7 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
                 if (v != -std.math.inf(f32) and v >= min_logit) total += @exp((v - max_v) * inv_t);
             }
             const want = params.top_p * total;
-            // first the tokens within 6/t, then 16/t of the best (each one below weighs < e^-6,
+            // first the tokens within 6*t, then 16*t of the best (each one below weighs < e^-6,
             // e^-16 of it): when the nucleus lies there it is the same prefix of the best 1024
             for ([_]f32{ 6, 16, 0 }) |w| {
                 if (w == 0) {

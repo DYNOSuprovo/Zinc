@@ -38,7 +38,8 @@ pub fn clean(out: []u8, s: []const u8) []const u8 {
     return out[0..n];
 }
 
-/// How much of `s` is letters, digits and spaces, by codepoint (percent).
+/// How much of `s` is text: letters, digits, spaces, ' , . and any non-ASCII codepoint,
+/// by codepoint (percent). Box-drawing and braille art do not count.
 fn texty(s: []const u8) usize {
     var good: usize = 0;
     var all: usize = 0;
@@ -162,7 +163,7 @@ pub const Headliner = struct {
         var body = std.mem.trimStart(u8, t, "#-*> ");
         var k: usize = 0;
         while (k < body.len and std.ascii.isDigit(body[k])) k += 1;
-        if (k > 0 and k < 3 and k + 1 < body.len and (body[k] == '.' or body[k] == ')')) body = std.mem.trimStart(u8, body[k + 1 ..], " ");
+        if (k > 0 and k < 3 and k + 1 < body.len and (body[k] == '.' or body[k] == ')') and body[k + 1] == ' ') body = std.mem.trimStart(u8, body[k + 1 ..], " ");
         var lo: [96]u8 = undefined;
         const lb = lower(&lo, body);
         if (startsWith(lb, "step ")) {
