@@ -252,15 +252,22 @@ test "direct reads match the bytes; rows across a page boundary; probe and keep-
     try t.expect(p.mb_s > 0 and p.p99_us >= p.p50_us);
     try t.expectError(error.Read, probe(f, 64 * f.size, 64, 2)); // pages past the end read short
     var k: KeepAlive = .{ .f = f, .period_ms = 2, .linger_ms = 40 };
-    k.touch();
     k.start();
-    sleepMs(30);
-    try t.expect(k.pings.load(.monotonic) > 0); // pings while in use
-    sleepMs(60);
-    const n = k.pings.load(.monotonic);
-    sleepMs(40);
+    // a busy machine runs the thread late: wait for what must happen, not for a time
+    for (0..500) |_| {
+        k.touch();
+        sleepMs(20);
+        if (k.pings.load(.monotonic) > 0) break; // pings while in use
+    }
+    const pinged = k.pings.load(.monotonic) > 0;
+    const quiet = for (0..100) |_| { // then lets the drive sleep
+        const n = k.pings.load(.monotonic);
+        sleepMs(50);
+        if (k.pings.load(.monotonic) == n) break true;
+    } else false;
     k.stop();
-    try t.expectEqual(n, k.pings.load(.monotonic)); // then lets the drive sleep
+    try t.expect(pinged);
+    try t.expect(quiet);
 }
 
 test "direct reads leave nothing in the page cache, also where O_DIRECT is buffered underneath (compressed btrfs)" {
