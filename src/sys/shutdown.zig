@@ -149,6 +149,10 @@ pub fn spawnWatchdog() !void {
 
 fn openPipe() !void {
     try openOne(&pipe_fds);
+    errdefer for (&pipe_fds) |*pfd| {
+        _ = c.close(pfd.*);
+        pfd.* = -1;
+    };
     try openOne(&wd_fds);
 }
 

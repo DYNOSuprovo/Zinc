@@ -41,6 +41,7 @@ pub fn main(init: std.process.Init) !void {
     for (q) |*v| v.* = r.floatNorm(f32);
     // k groups in order, one at random from each of k equal spans (all when k = n / gsz)
     const sel = try alloc.alloc(u32, k);
+    if (k == 0 or k > n / gsz) return error.BadGroupCount;
     const span = n / gsz / k;
     for (sel, 0..) |*s, i| s.* = @intCast(i * span + r.uintLessThan(usize, span));
     const n_vis = k * gsz;
@@ -90,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
         }
         // int8's out_c is its previous codec's: compare only where a contiguous twin ran.
         const same = codec[0] == 'i' or std.mem.eql(u8, std.mem.sliceAsBytes(out_c), std.mem.sliceAsBytes(out_p));
-        const fc: f64 = @floatFromInt(best_c);
+        const fc: f64 = if (codec[0] == 'i') @floatFromInt(best_p) else @floatFromInt(best_c);
         const fp: f64 = @floatFromInt(best_p);
         const c_desc = if (codec[0] == 'i') "paged only" else "contiguous";
         std.debug.print("{s}: {d} tokens, {d} attended, {d} threads: {s} {d:.3} ms, paged {d:.3} ms ({d:.1}%), {s}\n", .{ codec, n, n_vis, threads, c_desc, fc / 1e6, fp / 1e6, if (codec[0] == 'i') @as(f64, 0) else (fp / fc - 1) * 100, if (same) "same output" else "DIFFERENT OUTPUT" });

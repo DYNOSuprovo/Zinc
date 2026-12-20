@@ -77,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
         const cc = (try ple.RowCache.create(mb << 20, rb, 0)).?;
         defer cc.destroy();
         var h: [ple.max_hist]u32 = @splat(0);
-        var zero: [256]u8 = @splat(0);
+        var zero: [ple.max_row_bytes]u8 = @splat(0);
         var hits: usize = 0;
         var n: usize = 0;
         for (toks) |t| {
@@ -92,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
     try draftModel(a, c, p, toks, rb);
     if (chunks == 0) return;
 
-    const n_pre = @min(toks.len, chunks * 512);
+    const n_pre = @min(toks.len, chunks *| 512);
     const pre = toks[0..n_pre];
     const emb = try a.alloc(f32, 512 * c.ple_embed_dim);
     std.debug.print("prefill, {d} chunks of 512 (pages dropped first), ms a chunk:\n", .{n_pre / 512});
@@ -105,14 +105,14 @@ pub fn main(init: std.process.Init) !void {
     }) |md| {
         if (md.cache) try ple.attachCache(io, c, p, 512 << 20);
         defer ple.release(p);
-        const ms = try prefill(&m, &st, p, ps, pre, emb, if (md.ahead) gap * 40 else null);
+        const ms = try prefill(&m, &st, p, ps, pre, emb, if (md.ahead) gap *| 40 else null);
         std.debug.print("  {s}: {d:.1}{s}\n", .{ md.name, ms, hitNote(p) });
         if (!md.cache or !md.ahead) continue;
-        const again = try prefill(&m, &st, p, ps, pre, emb, gap * 40);
+        const again = try prefill(&m, &st, p, ps, pre, emb, gap *| 40);
         std.debug.print("  the same again, pages dropped, cache kept: {d:.1}{s}\n", .{ again, hitNote(p) });
     }
 
-    const dec = toks[n_pre..@min(toks.len, n_pre + n_dec)];
+    const dec = toks[n_pre..@min(toks.len, n_pre +| n_dec)];
     std.debug.print("decode, {d} tokens, {d} ms between prefetch and gather (layer 0), ms a token:\n", .{ dec.len, gap });
     for ([_][]const u8{ "madvise(WILLNEED)", "cache + helper threads" }, 0..) |name, mode| {
         if (mode == 1) try ple.attachCache(io, c, p, 512 << 20);
@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
             ple.gather(c, &st, p, ps, t, emb[0..c.ple_embed_dim]);
             gat += since(t1);
         }
-        const k: f64 = @floatFromInt(dec.len);
+        const k: f64 = @floatFromInt(@max(dec.len, 1));
         std.debug.print("  {s}: prefetch call {d:.2}, gather {d:.2}{s}\n", .{ name, pre_ms / k, gat / k, hitNote(p) });
     }
 
@@ -175,6 +175,7 @@ fn draftModel(a: std.mem.Allocator, c: *const engine.Config, p: *const ple.Ple, 
         for ([_]usize{ 1, 2, 4 }) |k| {
             if (acc > 0 and k > 1) continue;
             const n = toks.len / k;
+            if (n == 0) continue;
             const sums = try a.alloc(u16, n);
             for (sums, 0..) |*s, j| {
                 s.* = 0;
@@ -216,7 +217,7 @@ fn prefill(m: *const engine.Model, st: *engine.State, p: *ple.Ple, ps: *ple.PleS
         ple.gatherChunk(c, st, p, ps, ch, emb[0 .. ch.len * c.ple_embed_dim]);
         total += since(t0);
     }
-    return total / @as(f64, @floatFromInt(pre.len / 512));
+    return total / @as(f64, @floatFromInt(@max(1, (pre.len + 511) / 512)));
 }
 
 /// Random rows below `rows` from the checkpoint and from a partial extract, cold.

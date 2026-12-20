@@ -62,7 +62,10 @@ fn b64Text(a: std.mem.Allocator, s: []const u8) ?[]u8 {
     const dec = std.base64.standard.Decoder;
     const n = dec.calcSizeForSlice(clean.items) catch return null;
     const out = a.alloc(u8, n) catch return null;
-    dec.decode(out, clean.items) catch return null;
+    dec.decode(out, clean.items) catch {
+        a.free(out);
+        return null;
+    };
     return out;
 }
 

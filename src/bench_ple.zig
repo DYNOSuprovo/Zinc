@@ -68,7 +68,10 @@ pub fn main(init: std.process.Init) !void {
         var w: Warm = undefined;
         t0 = std.Io.Clock.awake.now(io);
         const on = w.begin(&m, &st, toks, n);
-        try std.Io.sleep(io, .fromMilliseconds(@intCast(gap)), .awake);
+        std.Io.sleep(io, .fromMilliseconds(@intCast(gap)), .awake) catch |e| {
+            if (on) w.stop();
+            return e;
+        };
         const t1 = std.Io.Clock.awake.now(io);
         ple.gatherChunk(c, &st, p, ps, toks, emb);
         const after = ms(io, t1);

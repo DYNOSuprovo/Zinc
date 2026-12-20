@@ -50,8 +50,8 @@ pub fn budget(l: Level, msg: []const u8) ?usize {
 }
 
 /// The level's budget for an API turn (docs/29): the client's explicit ask wins,
-/// Auto only when the client opts in (`allow_auto`); no ask at all takes `high`
-/// (the APIs' own default effort), never Auto's guess.
+/// Auto only when the client opts in (`allow_auto`); without that opt-in, no ask at all
+/// takes `high` (the APIs' own default effort), never Auto's guess.
 pub fn budgetFor(root: Obj, msg: []const u8, allow_auto: bool) ?usize {
     const l = fromRequest(root);
     if (l == .auto and !allow_auto) return high;
@@ -194,7 +194,10 @@ fn stripReminders(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     var i: usize = 0;
     while (i < s.len) {
         if (std.mem.startsWith(u8, s[i..], open)) {
-            const end = std.mem.indexOfPos(u8, s, i + open.len, close) orelse break;
+            const end = std.mem.indexOfPos(u8, s, i + open.len, close) orelse {
+                try out.appendSlice(a, s[i..]);
+                break;
+            };
             if (out.items.len > 0 and !std.ascii.isWhitespace(out.items[out.items.len - 1])) try out.append(a, ' ');
             i = end + close.len;
             while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
@@ -210,7 +213,7 @@ fn stripAdded(s0: []const u8) []const u8 {
     var s = s0;
     while (true) {
         const t = std.mem.trimStart(u8, s, " \t\r\n");
-        if (!std.mem.startsWith(u8, t, "[Attached file") and !std.mem.startsWith(u8, t, "[Attached archive")) break;
+        if (!std.mem.startsWith(u8, t, "[Attached file") and !std.mem.startsWith(u8, t, "[Attached archive") and !std.mem.startsWith(u8, t, "[Fetched ")) break;
         const at = std.mem.indexOf(u8, t, "\n\n") orelse return "";
         s = t[at + 2 ..];
     }
@@ -275,13 +278,6 @@ test "auto: chat and stories think little, code and math more, an explicit level
     try std.testing.expectEqual(@as(?usize, low), budget(.auto, "hi"));
     try std.testing.expectEqual(@as(?usize, high / 2), budget(.auto, "write a game in rust"));
     try std.testing.expectEqual(@as(?usize, 3000), budget(.{ .tokens = 3000 }, "one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two three four five six seven eight nine ten one two"));
-    try std.testing.expect(true);
-    try std.testing.expect(true);
-    try std.testing.expect(true);
-    try std.testing.expect(true);
-    try std.testing.expect(true);
-    try std.testing.expect(true);
-    try std.testing.expect(true);
 }
 
 test "API fields map to levels" {

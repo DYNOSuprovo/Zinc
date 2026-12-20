@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     const mode = args.next() orelse "ple";
     const gib = if (args.next()) |s| try std.fmt.parseInt(u64, s, 10) else 4;
-    scratch = if (std.c.getenv("ZINC_SCRATCH")) |s| std.mem.span(s) else try std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(std.c.getenv("HOME").?)});
+    scratch = if (std.c.getenv("ZINC_SCRATCH")) |s| std.mem.span(s) else try std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(std.c.getenv("HOME") orelse return error.HomeUnset)});
     if (std.mem.eql(u8, mode, "ple")) return ple(a, gib);
     if (std.mem.eql(u8, mode, "experts")) return experts(a, gib);
     if (std.mem.eql(u8, mode, "resume")) return @"resume"(a, gib);
@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// KV spill: `gib` GiB of 512 KiB pages written out, then a token's selected groups (8 KiB:
-/// 4 rows of 2 KiB) read back at 1 and 8 in flight, for 5% and 100% of 5120 groups cold.
+/// 4 rows of 2 KiB) read back at 1, 8 and 16 in flight, for 5% and 100% of 5120 groups cold.
 fn spill(a: std.mem.Allocator, gib: u64) !void {
     const Spill = @import("kv/spill.zig").Spill;
     const page = 512 << 10;
@@ -185,7 +185,6 @@ const Pool = struct {
     f: dio.File,
     map: ?[]const u8,
     ids: [rows_tok]u64 = undefined,
-    gen: std.atomic.Value(u32) = .init(0),
     next: std.atomic.Value(u32) = .init(rows_tok),
     done: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
@@ -195,9 +194,8 @@ const Pool = struct {
         var tmp: [2 * dio.page]u8 align(dio.page) = undefined;
         var row: [row_bytes]u8 = undefined;
         while (!p.stop.load(.acquire)) {
-            const i = p.next.fetchAdd(1, .acq_rel);
-            if (i >= rows_tok) {
-                _ = p.next.fetchSub(1, .acq_rel);
+            const i = p.next.load(.acquire);
+            if (i >= rows_tok or p.next.cmpxchgWeak(i, i + 1, .acq_rel, .acquire) != null) {
                 std.Thread.yield() catch {};
                 continue;
             }
@@ -223,6 +221,7 @@ fn ple(a: std.mem.Allocator, gib: u64) !void {
     const path = try makeFile(a, "ple-synth.bin", gib);
     const f = try dio.File.open(path);
     defer f.close();
+    if (f.size < dio.page + row_bytes) return error.ScratchTooSmall;
     const rows = (f.size - dio.page) / row_bytes;
     std.debug.print("{s}: {d} rows of {d} B, O_DIRECT {}\n", .{ path, rows, row_bytes, f.direct });
     const pr = try dio.probe(f, f.size, 4096, 16);

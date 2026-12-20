@@ -1,7 +1,8 @@
 //! Conversations on disk (docs/29): `<dir>/<id>.jsonl`, one record a line, appended with
 //! fsync; `<dir>/index.json` (atomic rewrite) lists them with titles, previews and search
 //! text. Records: {"t":"conv",id,created,title} first, {"t":"msg",msg:{id,role,...}} adds a
-//! message or replaces the one with its id, {"t":"drop",id}, {"t":"title",title}. A torn
+//! message or replaces the one with its id, {"t":"drop",id}, {"t":"title",title}, and the
+//! compaction pair {"t":"compact",rec} and {"t":"uncompact",id,hold_until?}. A torn
 //! or bad line is skipped. The index is a cache: entries whose file size changed are rebuilt.
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;

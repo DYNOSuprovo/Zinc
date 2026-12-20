@@ -13,7 +13,7 @@ fn note(kind: u8, s: []const u8) void {
 /// Skips the running test; the runner's summary prints the reason.
 pub fn skip(comptime fmt: []const u8, args: anytype) error{SkipZigTest} {
     var buf: [256]u8 = undefined;
-    note(0, std.fmt.bufPrint(&buf, fmt, args) catch buf[0..]);
+    note(0, std.fmt.bufPrint(&buf, fmt, args) catch "(reason too long)");
     return error.SkipZigTest;
 }
 
@@ -56,7 +56,7 @@ pub fn gpuRefused() void {
 /// Free VRAM on the current device is at least `mib` MiB, else noGpu (other processes hold it).
 pub fn needVram(mib: u64) !void {
     const m = @import("gpu/hal.zig").Backend.memInfo() orelse return noGpu("no memory info", .{});
-    if (m.free < mib << 20) return noGpu("VRAM short: {d} MiB free, the test needs {d}", .{ m.free >> 20, mib });
+    if (m.free < (std.math.mul(u64, mib, 1 << 20) catch std.math.maxInt(u64))) return noGpu("VRAM short: {d} MiB free, the test needs {d}", .{ m.free >> 20, mib });
 }
 
 /// The budget every GPU test may use (ZINC_TEST_VRAM_MIB, default 1024): with less free the
@@ -69,8 +69,9 @@ pub fn vramOk() bool {
 }
 
 /// Process-wide state the runner's env snapshot cannot see (tools/test_runner/runner.zig).
-/// `zinc_test_globals(i)` (weak, like `zinc_test_note`) yields {name, hash} for i < count,
-/// null past the end. A test that leaves one changed fails; set it, defer-restore it.
+/// `zinc_test_global(i, &name, &hash)` (weak in the runner, like `zinc_test_note`) yields
+/// {name, hash} for each i, false past the end. A test that leaves one changed fails; set it,
+/// defer-restore it.
 pub const Global = struct { name: [:0]const u8, hash: u64 };
 
 fn h64(h: *std.hash.Wyhash, v: u64) void {

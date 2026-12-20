@@ -33,7 +33,9 @@ pub const Spill = struct {
         if (fd < 0) return error.Open;
         _ = std.c.unlink(path);
         const pg = std.mem.alignForward(usize, page_bytes, dio.page);
+        errdefer _ = std.c.close(fd);
         const s = try gpa.create(Spill);
+        errdefer gpa.destroy(s);
         s.* = .{ .fd = fd, .f = .{ .fd = fd, .size = 0, .direct = direct }, .page_bytes = pg, .gpa = gpa, .bounce = try gpa.alignedAlloc(u8, .fromByteUnits(dio.page), pg) };
         return s;
     }

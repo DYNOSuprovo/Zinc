@@ -48,7 +48,11 @@ pub fn expectMatches(arena: std.mem.Allocator, c: Case, got: Got) !void {
         const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, have.arguments, .{});
         try std.testing.expectEqual(want.arguments.object.count(), args.object.count());
         var it = want.arguments.object.iterator();
-        while (it.next()) |kv| try std.testing.expectEqualStrings(kv.value_ptr.string, args.object.get(kv.key_ptr.*).?.string);
+        while (it.next()) |kv| {
+            const got_v = args.object.get(kv.key_ptr.*) orelse return error.MissingArgument;
+            try std.testing.expect(got_v == .string);
+            try std.testing.expectEqualStrings(kv.value_ptr.string, got_v.string);
+        }
     }
 }
 
