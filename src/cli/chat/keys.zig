@@ -147,7 +147,7 @@ pub const Parser = struct {
             0x20...0x7e => .{ .char = .{ .b = .{ b, 0, 0, 0 }, .n = 1 } },
             else => blk: {
                 const need = text.seqLen(b);
-                if (need < 2) break :blk null;
+                if (need < 2 or b & 0xc0 == 0x80) break :blk null;
                 p.u[0] = b;
                 p.un = 1;
                 p.uneed = @intCast(need);
