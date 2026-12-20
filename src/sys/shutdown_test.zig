@@ -33,7 +33,10 @@ pub fn waitExit(pid: c.pid_t, ms: u32) ?u8 {
 /// Quiet the child's stderr (the watchdog's notices).
 fn quiet() void {
     const nul = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    if (nul >= 0) _ = c.dup2(nul, 2);
+    if (nul >= 0) {
+        _ = c.dup2(nul, 2);
+        _ = c.close(nul);
+    }
 }
 
 test "a signal wakes poll on the self-pipe; the second one forces exit 130" {

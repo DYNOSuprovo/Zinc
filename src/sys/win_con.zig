@@ -51,7 +51,7 @@ pub fn rawIn() ?u32 {
 }
 
 pub fn width(fd: c_int) usize {
-    var i: [22]u8 = undefined;
+    var i: [22]u8 align(4) = undefined;
     if (k.GetConsoleScreenBufferInfo(std_handle(fd) orelse return 80, &i) == 0) return 80;
     const left = std.mem.readInt(i16, i[10..12], .little);
     const right = std.mem.readInt(i16, i[14..16], .little);
@@ -68,7 +68,7 @@ pub fn waitKey(ms: i32) bool {
         const left: i64 = if (ms < 0) -1 else ms - (@as(i64, @intCast(k.GetTickCount64())) - t0);
         if (ms >= 0 and left < 0) return false;
         if (k.WaitForSingleObject(h, if (left < 0) 0xFFFFFFFF else @intCast(left)) != 0) return false;
-        var r: [20]u8 = undefined;
+        var r: [20]u8 align(4) = undefined;
         var got: u32 = 0;
         if (k.PeekConsoleInputW(h, &r, 1, &got) == 0 or got == 0) continue;
         const key = std.mem.readInt(u16, r[0..2], .little) == 1;

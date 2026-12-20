@@ -977,7 +977,10 @@ const Streamer = struct {
             return;
         };
         defer s.ca.free(tr);
-        s.ids.appendSlice(s.ca, tr) catch {};
+        s.ids.appendSlice(s.ca, tr) catch {
+            s.fail();
+            return;
+        };
     }
 
     fn isBad(s: *Streamer) bool {
@@ -1340,7 +1343,6 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
                     e.dup_of = k;
                     break;
                 };
-                if (e.dup_of != null) e.search_norm = e.search_norm; // (kept for phase 3's text)
             }
         }
         const gated = try gateReason(a, o, t.name, obj);
