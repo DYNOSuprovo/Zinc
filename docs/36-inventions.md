@@ -388,7 +388,7 @@ Landed first default off (`ZINC_PLE_ROUND_AHEAD=1`):
 - Reads only, so rows and logits are unchanged. `ple_cache_test` checks that both branches'
   rows land, and that nothing is read with the switch off. No test runs a whole round
   with it on.
-- Not measured on the real model. MTP rounds are themselves off by default (`22`), so this
+- The landing tests were not on the real model; the real-model round numbers are above. MTP rounds are themselves off by default (`22`), so this
   matters once they pay.
 - `ple_ahead.zig` is also being changed on branch `worktree-agent-a53b20f0f0efb37bb` (direct
   I/O), so expect a small merge there.

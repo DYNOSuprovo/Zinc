@@ -5,7 +5,7 @@ simple hard fork of llama.cpp's UI that talks to the API below. Server and UI ar
 parallel against this file; change it only together.
 
 ## Access
-- Allowed without a key: loopback, admin included. Tailscale addresses (100.64.0.0/10,
+- Allowed without a key: loopback, admin included except `PUT /zinc/mcp` and `POST /zinc/admin/restart` (below). Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) chat without a key and need it for the rest (owner decision 2026-12-11):
   keyless they get the /v1 chat routes (`/v1/chat/completions`, `/v1/messages`,
   `/v1/responses`), `/v1/models`, `/health`, `/props` (the web UI chats; it shows them only the
@@ -516,7 +516,7 @@ With no explicit budget or effort (Auto included), the thinking time cap (`ZINC_
 thinking after about 90 s at the last measured decode rate (`think_req.TimeCap`: ~900 tokens
 at 10 tok/s, the level's cap from ~91 tok/s; none until a reply has been measured), closed as
 at a token cap so the model answers (owner decision 2026-12-11: 8,192 tokens is 11-17 min a
-tool round at 8-12 tok/s). Opt-in for now: the default is `0`, no time cap, until the
+tool round at 8-12 tok/s). On by default at 90 s (`think_seconds`); `ZINC_THINK_SECONDS=0` turns it off, until the
 tool-call eval A/B (docs/34) decides.
 
 Remote `zn chat` marks its `/v1/chat/completions` requests with `X-Zinc-Mode: harness`

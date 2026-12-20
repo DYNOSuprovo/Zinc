@@ -1,6 +1,6 @@
 # 04 — Quality pipeline
 
-**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16; not opt-in at runtime — `kv_room.zig` keeps BF16 while it fits, uses NVFP4 from the first token past `--kv-nvfp4-after` (131072) only when BF16 would not fit, and otherwise refuses the request; docs/22; its real-model KL is unmeasured, decision D6) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
+**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16; not opt-in at runtime — `kv_room.zig` keeps BF16 while it fits, uses NVFP4 from the first token past `--kv-nvfp4-after` (131072) only when BF16 would not fit, and otherwise refuses the request; docs/22; its real-model KL is unmeasured, decision D8) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
 
 ### Running the gate
 
@@ -209,7 +209,7 @@ for chunk in 1..4:
         x = y
 ```
 
-Block-major order ("train block 0 everywhere, then block 1") would require the teacher's block-0 output for all 1M tokens to be resident — 41 GB of activations — or 40 replays of the teacher. Chunk-major needs two 1 GB buffers.
+Block-major order ("train block 0 everywhere, then block 1") would require the teacher's block-0 output for all 1M tokens to be resident — 4 GB of activations (1M × 2048 × 2 B) — or 40 replays of the teacher. Chunk-major needs two 1 GB buffers.
 
 Because only one block is resident, peak memory is set by the block, not the 113 GB model. Our MoE block is 800M parameters, so it is further split into **4 expert groups of 64** (201M trainable parameters each) to fit 8 GB.
 
@@ -217,7 +217,7 @@ Because only one block is resident, peak memory is set by the block, not the 113
 
 **Why KL and not MSE.** MSE on the block output weights every dimension equally. What we care about is the next-token distribution. QUASAR (2026) shows loss-aware reconstruction reduces held-out KL by 29% at 2 bits and 10% at 3–4 bits versus MSE-based QAT, with the largest gains exactly where we live.
 
-**Why nobody trains the whole model.** Full QAT needs the whole model's gradients resident. Block-wise keeps QAT-grade adaptation at PTQ-grade memory — the EfficientQAT result (70B, 2-bit, 29.9 GB peak, 41 h on one A100). We have 1/12th of an A100's throughput but 1/40th of the parameters per block, which is how 11 minutes comes out.
+**Why nobody trains the whole model.** Full QAT needs the whole model's gradients resident. Block-wise keeps QAT-grade adaptation at PTQ-grade memory — the EfficientQAT result (70B, 2-bit, 29.9 GB peak, 41 h on one A100). We have 1/12th of an A100's throughput but 1/40th of the parameters per block, which is how 9:30 comes out.
 
 **Why one epoch is enough.** The calibration set is 1M tokens by default, and the model already routes them. Each expert sees ~31K of them (1M × 8 routes / 256 experts). That is a lot for a 3.1M-parameter function when the target is its own full-precision self, not a new task.
 
@@ -255,12 +255,12 @@ Gates are measured against the **BF16 teacher** on a held-out set, in the same s
 
 ### Ship gates
 
-The first six rows run in the **fast gate** at the end of the translation run (~2.5 min). The last four are marked † and run in the **separate verification step** (~15 min), because they require prefilling 256K–1M tokens and that cannot fit in the 30-minute budget.
+The five unmarked rows run in the **fast gate** at the end of the translation run (~2.5 min). The last four are marked † and run in the **separate verification step** (~15 min), because they require prefilling 256K–1M tokens and that cannot fit in the 30-minute budget.
 
 | Metric | Target | Hard fail | Rationale |
 |---|---|---|---|
 | Mean KLD | **≤ 0.040** | > 0.050 | Target = Q4_K_XL quality at 3.55 bpw. Hard fail = worse than IQ4_XS, which would mean the pipeline bought nothing. |
-| Top-1 agreement | **≥ 93.5%** | < 92.0% | Matches Q4_K_XL. |
+| Top-1 agreement | **≥ 93.5%** | < 92.0% | Stricter than Q4_K_XL (93.20%). |
 | Top-5 containment | **≥ 99.6%** | < 99.3% | This is the metric that matters for sampling. Strata Compact hits 99.5% at 2.13 bpw; we should beat it easily at 3.55. |
 | p99 per-token KLD | **≤ 0.50** | > 0.80 | Agentic sessions fail on rare bad tokens, not on the mean. A p99 blowup is invisible in mean KLD and fatal in a 200-step run. |
 | Code-slice KLD | **≤ 0.030** | > 0.040 | Your actual workload. Measured on a separate code-only held-out set. |

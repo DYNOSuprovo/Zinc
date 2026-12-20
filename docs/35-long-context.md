@@ -45,7 +45,7 @@ The columns are pure cases. The split the planner picks on the owner's card:
 
 The grant is lazy: startup plans as for 32K at any --ctx (short use keeps the expert cache
 and resident layers). When a conversation passes the 32K working context, the mirror takes
-all 10 layers' f32 index keys at the cap (`keysGrant`: 1.34 GiB at 1M) through the
+all 10 layers' f32 index keys at the cap (`keysGrant`: 1.25 GiB at 1M) through the
 adaptive VRAM planner (xpf.planner shrinks the cache / drops resident layers first), and
 gives it back when the next context is short or the conversation retires
 (`releaseLong`). **Opt-in until measured: off by default; `ZINC_LONG_KEYS=1` turns it on.**
@@ -113,9 +113,9 @@ What would make room, in order: FP8 index keys on the host too (-0.93 GiB; the C
 selection would change, so only with the GPU picking), a smaller reply horizon at the cap,
 `--ctx 786432` (5.3 GiB).
 
-VRAM at 1M on the 8 GB card: the grant holds all 10 layers' f32 keys (1.34 GiB) and leaves
+VRAM at 1M on the 8 GB card: the grant holds all 10 layers' f32 keys (1.25 GiB) and leaves
 ~64 MiB for gathered K/V. Prefill reuses the mirror's room (decode's mirror is dropped):
-pf_sel's 1.34 GiB of keys + 64 MB of scores fit just; if not, the CPU selects (no partial
+pf_sel's 1.25 GiB of keys + 64 MB of scores fit just; if not, the CPU selects (no partial
 fallback yet). The gathered K/V takes its share (`placement.gather_bytes`) and as much
 pageable RAM for staging, which kv_room counts as taken past 32K.
 

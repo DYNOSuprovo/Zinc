@@ -44,7 +44,7 @@ Then re-measure after a normal working day and pick a tier. *(Superseded 2026-12
 
 | Tier | Free RAM | Config | Decode |
 |---|---|---|---|
-| **L0** | ≥ 28 GB | full **1M ctx**: 16.1 GB pack, 4-bit KV (5.7 GB), 3 GB engram cache, 2.2 GB expert cache | 51 tok/s uncached → **76 at 55% hit** (at DDR5 6000 MT/s) |
+| **L0** | ≥ 28 GB | full **1M ctx**: 16.1 GB pack, 4-bit KV (5.7 GB), 3 GB engram cache (the 2.2 GB expert cache is VRAM, see the VRAM map) | 51 tok/s uncached → **76 at 55% hit** (at DDR5 6000 MT/s) |
 | **L0-768K** | 26–28 GB | **768K ctx**: 16.1 GB pack, **4-bit KV** (4.3 GB), 3 GB engram cache | preserves 4-bit KV quality without risking 2-bit cliff |
 | **L0-512K** | 24–26 GB | **512K ctx**: 16.1 GB pack, **4-bit KV** (2.9 GB), 3 GB engram cache (or 1M ctx w/o engram cache) | preserves 4-bit KV quality |
 | **L1** | 22–24 GB | **512K ctx** w/o engram cache (saves 3.0 GB) — or 1M ctx with 2-bit KV (behind flag) | 4-bit KV preferred over 2-bit KV |
@@ -118,7 +118,7 @@ The GPU's 608 GB/s is useless for data that has to cross PCIe first. This decide
 
 ## Why prefill runs on the GPU
 
-Prefill is compute-bound: 1M tokens × 2.2–3.8B active parameters × 2 FLOP ≈ 4.4–7.6 PFLOP (the release material counts ~3.8B including the four residual streams). The CPU at 1.8 T-MAC/s would take 40+ minutes. The GPU at 20–25 TFLOPS takes **4–6 minutes**.
+Prefill is compute-bound: 1M tokens × 2.2–3.8B active parameters × 2 FLOP ≈ 4.4–7.6 PFLOP (the release material counts ~3.8B including the four residual streams). The CPU at 1.8 T-MAC/s would take 20–35 minutes. The GPU at 20–25 TFLOPS takes **4–6 minutes**.
 
 ### The chunk-size result
 

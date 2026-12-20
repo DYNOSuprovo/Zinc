@@ -197,7 +197,7 @@ a 23.5 ms token (42.5 tok/s), every row of the table is 0.03% to 0.15%. A fused 
 could take the launches to one, but at this size it is not worth new PTX.
 
 C's cost on the real model, modelled and not measured: an expert there has H = 2048 and
-I = 512, so r = 16 is 90K values, 180 KiB in BF16, next to about 1.3 MiB of BP3/Q4 bitplanes.
+I = 512, so r = 16 is 90K values, 176 KiB in BF16, next to about 1.3 MiB of BP3/Q4 bitplanes.
 That is 13% more bytes on every corrected expert read, on the CPU expert path that bounds
 decode. The hottest quarter of the 10,240 experts at r = 16 is 460 MB of RAM and takes 81% of
 routes, so about 11% more expert bytes a token. It would also need hooks in the CPU bitplane

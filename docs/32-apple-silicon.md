@@ -248,7 +248,7 @@ again, or in another order, moves 20-30%, so the tables give the best of several
 | neon | 23.6 / 40.2 | 17.3 / 37.3 | 42.8 / 43.8 | 43.3 / 42.1 |
 | scalar | 1.8 | 2.5 | 6.8 | 2.3 |
 
-| Decode expert phase, 8 of 64 random experts (10.9 MB a layer) | 4 P threads | 10 threads |
+| Decode expert phase, 8 of 256 random experts (10.9 MB a layer) | 4 P threads | 10 threads |
 |---|---|---|
 | memory read alone | 72 GB/s | 100 GB/s |
 | i8mm or dot (the same gemv) | 270-345 µs a layer (11-14 ms a token) | 189-218 µs (7.6-8.7 ms) |

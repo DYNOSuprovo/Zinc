@@ -64,7 +64,7 @@ are a guess for the 16 GB box.
 
 | Box | Free VRAM | Trunk | Attention mirror | Resident expert layers | Expert cache |
 |---|---|---|---|---|---|
-| 3070 Ti, desktop at 3.5 GiB | ~4.5 GiB | int8 (2.21 GiB) | full 32K (0.83 GiB) | 2 | off (nothing left) |
+| 3070 Ti, desktop at 3.5 GiB | ~4.5 GiB | int8 (2.21 GiB) | full 40K (0.83 GiB) | 2 | off (nothing left) |
 | 3070 Ti, desktop at 2.4 GiB | ~5.6 GiB | bf16 (4.31 GiB) | ~32K tokens (short of the full 40K) | 0 | off |
 | 4070 Ti Super, guess ~1 GiB desktop | ~14.5 GiB | bf16 | full | ~22 of 40 | off |
 
@@ -85,7 +85,7 @@ been measured on the 16 GB box.
 | Session slots: RAM budget = half of free RAM after load, LRU eviction, refuse before evicting | `src/server/slots.zig` `defaultBudget` | built; `setBudget` lets the governor drop idle slots (§10) |
 | PLE row cache: default 512 MB, at most 1/8 of available RAM, committed a page at a time | `src/engine/ple_cache.zig`, `load.zig` `pleCache` | built; `setWays` shrinks and grows it by ways (§10) |
 | PLE read-ahead helpers (decode) and prefill warmers | `ple_ahead.zig`, `ple_warm.zig` | built |
-| VRAM expert cache, fills after the step (graph-stable) | `xcache.zig` | built; no resize |
+| VRAM expert cache, fills after the step (graph-stable) | `xcache.zig` | built; resizes with free VRAM (§11) |
 | Prefill experts streamed to the GPU; ring freed after each prefill and asked for again | `xpf.zig`, `xpf_stage.zig` (e73ab66) | built; the one existing case of VRAM given back |
 | Attention mirror grows with the context | `attn_dev.zig` | built; grows, never shrinks |
 | Cross-layer expert prefetch into L3 (router L+1 on x_L) | `prefetch.zig` (36e376f) | built, opt-in, no real-model figure |
@@ -103,7 +103,7 @@ been measured on the 16 GB box.
 
 | Idea | Section | Have it | Verdict |
 |---|---|---|---|
-| Resource planner from free VRAM/RAM, cgroups, measured bandwidth; `--vram-budget`, `--ram-budget` overrides; "replan on pressure at safe boundaries, shrink optional caches" | §7 VRAM-aware planning, HW-05 | Planner yes (`placement.zig`), cgroup headroom yes (`load.zig`). Replanning, live shrinking and budget flags: no | The replanning part is the core of §5 below |
+| Resource planner from free VRAM/RAM, cgroups, measured bandwidth; `--vram-budget`, `--ram-budget` overrides; "replan on pressure at safe boundaries, shrink optional caches" | §7 VRAM-aware planning, HW-05 | Planner yes (`placement.zig`), cgroup headroom yes (`load.zig`). Replanning and live shrinking: yes (§11, `xadapt.zig`); budget flags: no | The replanning part is the core of §5 below |
 | "Physical VRAM is not free VRAM" | §7 | yes: the planner reads free VRAM | Keep. It must also be re-read while running (§5.2) |
 | Bounded scheduler: per-request sessions, shared prefix pages, continuous batching, chunked prefill, cancellation, fairness, admission, backpressure | §10, PF-12 | Sessions, cancellation, queue caps: main (`22` API-03, API-04). Batching and prefix sharing: branch only | Take it, but continuous batching (lockstep) is not the first tool here (§6) |
 | Interleave decode with bounded prefill work, starve neither | PF-12 | branch: even time sharing (`owed`) | Refine with deadlines (§6.2) |
@@ -111,7 +111,7 @@ been measured on the 16 GB box.
 | Memory-aware chunk size; allocation failure shrinks the tile | PF-10 | no (fixed 256/512) | Cheap once a governor exists |
 | KV tiers host/GPU/NVMe with migration; "cold page eviction means moving it, not forgetting it" | §5 | host pages yes (KC-04); GPU mirror yes; NVMe tier no; `disk_cache` saves whole prompt states | Slot hibernation (§5.1) is the cheap version |
 | Inference on dedicated threads; CUDA context bound on every thread that calls in | MEM-12 | fixed (`22`, the `serve` row: each HAL entry binds the context per thread) | done; the conductor keeps all GPU work on one thread anyway |
-| VRAM reserve covering scratch, cache growth, graphs, desktop; retry a smaller plan on failure | GPU-09 | fixed reserve (`placement.headroom` 700 MiB) and a startup plan; no retry while running | the VRAM governor (§5.2) |
+| VRAM reserve covering scratch, cache growth, graphs, desktop; retry a smaller plan on failure | GPU-09 | fixed reserve (`placement.headroom` 700 MiB) and a startup plan; retry on a refused alloc while running (§11) | the VRAM governor (§5.2) |
 | Per-device, per-stream profiling state | GPU-15 | no (global `gpu_prof`) | needed only with a second device |
 | Double-buffered pinned staging, copy/compute overlap | PF-04 | yes: `xpf_stage.zig`, ~100% overlap in `zn bench experts --prefill-gpu` (`22`) | done |
 | Expert-cache quotas by latency saved; trace replay | Q-08 | planned (`01` D20) | after the bit-faithful kernel |
@@ -294,14 +294,14 @@ Constraints:
 ### 5.3 CPU threads
 
 Facts: 8 cores, siblings i/i+8, one CCD. Expert decode is near a bandwidth ceiling; the open
-question in `24` is whether that ceiling is DRAM or unpacking. Pinning stays opt-in, because a
+question in `24` is whether that ceiling is DRAM or unpacking. Pinning is on by default (§12); a
 pinned thread cannot leave a core the desktop is loading (`pool.zig`).
 
 | Role | Threads | Placement | Priority |
 |---|---|---|---|
 | Expert workers | as many as reach the bandwidth ceiling (8 today; measure 5-8, §8) | one per physical core; if pinned, to the core's sibling pair {i, i+8}, not one logical CPU | normal, process nice as today |
 | Conductor (GPU feeder) | 1 | its own core if 7 workers reach the ceiling; otherwise a sibling | normal; it waits on events, so it must not spin long on a worker's core |
-| PLE read-ahead | 1-2 | siblings | normal (critical path, mostly I/O wait) |
+| PLE read-ahead | 1-2 | siblings | helper (nice +10, §10); mostly I/O wait |
 | Prefetch, prefill warmers, xpf staging | as now | siblings | nice +10 |
 | Disk-cache writes, prefix inserts, stats | 1 | any | SCHED_IDLE (per thread via `sched_setattr`, no privilege needed) |
 | HTTP connection threads | per connection | any | normal; they only stream text |
@@ -531,12 +531,12 @@ has been measured on the real model yet.
 | Idle unlock | `src/gov/xlock.zig` | in locked mode only: `munlock` after `ZINC_GOV_IDLE_MIN` (10) idle minutes when the level is not ok; the next request runs `mlock2` ONFAULT before it starts, plus a SCHED_IDLE `MADV_WILLNEED` thread when the level is ok (docs/21: read-ahead hurts under pressure). While unlocked, the experts' bytes are subtracted from MemAvailable so the ladder does not regrow caches into RAM the relock needs. The "ram" copy mode is never touched |
 | Reporting | `/health` `"memory"`, `Governor.json` | level, raw level, rung, shrinks and grows, RAM and swap figures, PSI, rates, cgroup counts, PLE ways, experts locked/unlocked, idle seconds, free VRAM and its level. `Governor.json` is the hook for `/zinc/stats` |
 | Thread roles | `src/gov/prio.zig` | `prio.set(.helper)` (nice +10, never lowers) at the top of the PLE read-ahead, prefill warmer, L3 prefetch and xpf staging threads; `.background` (SCHED_IDLE) for WILLNEED. Step thread and pool workers unchanged. PLE read-ahead runs at +10, against §5.3's "normal": it is one line in `ple_ahead.zig` to flip if the model session shows decode waiting on it |
-| Pinning | `src/gov/topo.zig`, `pool.zig` | Default (`ZINC_PIN=0` off) pins pool worker i to physical core i's siblings (from `thread_siblings_list`); `ZINC_PIN=cpu` pins it to the first sibling only. `zn bench experts` has a pinned 8-thread row |
+| Pinning | `src/gov/topo.zig`, `pool.zig` | On by default (`ZINC_PIN=0` turns it off) pins pool worker i to physical core i's siblings (from `thread_siblings_list`); `ZINC_PIN=cpu` pins it to the first sibling only. `zn bench experts` has a pinned 8-thread row |
 
 Pin A/B (`zn bench experts`, 8 threads, 2 parts, best / median of 7 µs a layer). Two runs on the
 loaded desktop, with `zn chat` open and load average ~7, so noisy: unpinned 206 / 234, pinned
-197-208 / 213-218. Pinned has the same best time and a ~7% better median. That is not enough
-to make pinning the default.
+197-208 / 213-218. Pinned has the same best time and a ~7% better median. That was not enough
+to make pinning the default; §12 later made it the default.
 
 Not built:
 

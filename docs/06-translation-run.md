@@ -12,7 +12,7 @@ Block-wise training needs each block's **input**, which is the *previous teacher
 
 ```
 for chunk in 1..4:
-    x = embeddings(chunk)                        # ~1 GB fp32
+    x = embeddings(chunk)                        # ~1 GB bf16 (2 GB fp32)
     for block in 0..39:
         y = teacher_block(x)                     # streamed from NVMe, then discarded
         if chunk == 1: gptq_init(block, x)       # one-time initialisation
@@ -37,7 +37,7 @@ That is the whole trick. It is why 30 minutes is possible and 90 is not.
 | 3 | Repack | bitplane (experts), nibble (`down_proj`), bundled (trunk), checksums | — | 1:15 |
 | 4 | Autotune | 10 kernels × 12 tile shapes, oracle-diffed | 0.3 PFLOP | 3:00 |
 | 5 | **Fast gate** | KLD, top-1/5, p99 on 100K held-out tokens | 0.2 PFLOP | 2:30 |
-| | **Default total (no training)** | | | **≈ 10:55** |
+| | **Default total (no training)** | | | **≈ 10:59** |
 | | I/O and slack | 113 GB NVMe teacher, 16.1 GB pack writes | | +1:00 |
 | | **Wall clock** | | | **12–14 min** |
 

@@ -59,13 +59,13 @@ For one expert projection, one token:
 
 ```
 acc = 0
-for g in groups of 128:                      # 4 groups per 512-wide row
+for g in groups of 128:                      # 4 groups per 512-wide row; each dpbusd covers 64 weights, so 6 per group
     p0, p1, p2 = load 3 bitplanes (48 B total)
     t = dpbusd(a, p0) + 2*dpbusd(a, p1) + 4*dpbusd(a, p2)
     acc += scale[g] * (t + offset[g] * sum_a[g])
 ```
 
-Three `vpdpbusd` per 64 weights (128 weights = 48 B across 3 planes), no table, no dequantization, no branch. `sum_a` is computed once per token per group and reused across all 320 routed experts — that is the trick that makes the offset term free.
+Six `vpdpbusd` per 128 weights, three per 64-weight half (128 weights = 48 B across 3 planes), no table, no dequantization, no branch. `sum_a` is computed once per token per group and reused across all 320 routed experts — that is the trick that makes the offset term free.
 
 **Latency hiding.** A single expert row is 1.18 MB at 3 bits; there is zero reuse. So the loop is a pure streaming problem: 4 experts in flight per thread, software prefetch 8 lines ahead, non-temporal hints because the data will not be touched again this token.
 

@@ -166,8 +166,7 @@ The PLE tables are most of the size. `q8r64` pads each 128-wide row to 144 bytes
 (130 bytes) does not. Only `q4g32` (72 bytes) meets the 25-35 GB goal. Relative RMS error on
 4096 real PLE rows (near Gaussian, std 0.246): q8g128 0.65%, q4g32 8.1%; symmetric groups of
 32 beat asymmetric groups of 64 at the same size (8.6%). Any PLE codec needs a quality gate
-(KL against BF16 on the real model) before it ships, so they are opt-in and bf16 is the
-default. Reading: `rowq.Table.init(codec, rows, cols, entry bytes)`, then `Ple.tables`.
+(KL against BF16 on the real model) before it ships. `zir build` ships q8g32 by default (line 75); bf16 stays the checkpoint default. Reading: `rowq.Table.init(codec, rows, cols, entry bytes)`, then `Ple.tables`.
 
 ## Relation to `.qpk`
 
@@ -248,8 +247,7 @@ loads with vision absent and the same logits); MTP deleted too (through the CLI,
 with and without the flag).
 
 Open: `kld` numbers for `--ple-q8` and for q8r64 against
-bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert
-former GPU expert cache's 66-byte rows misalign its 8-byte loads. This does not affect the real model.
+bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert cache's 66-byte rows misalign its 8-byte loads. This does not affect the real model.
 
 ## Stage 3: today's formats, download, signing, publishing (built)
 

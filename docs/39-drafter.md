@@ -11,7 +11,7 @@ labelled as such.
 LookAtMyQuant ships a 52 MB 4-bit Eagle-3-style drafter (no licence, so it cannot
 be used) reported at 1.87 tokens per verify step (acceptance 60/38/22 % at steps
 1/2/3) with no MoE experts to run. Our MTP head (`src/engine/mtp.zig`) is a full
-extra decoder layer with routed experts — about 1.6 GB in BF16, read into RAM a
+extra decoder layer with routed experts — about 1.6 GiB (1.72 GB) in BF16, read into RAM a
 few experts a draft. A ~50 M-parameter *dense* drafter that reads the target's
 final hidden states would make drafting nearly free on an 8 GB card: the draft
 weights are tens of MB, read once a proposal from RAM (or kept resident in VRAM),
@@ -87,7 +87,7 @@ ZDD1 file: magic, JSON header `{w,h,hc,vocab,eps,n}`, then per record
 `u32 position, u32 token_t, u32 target_t1, f32 hidden[w]`. At `w = 8192` one
 record is ~32 KB; 2M records ≈ 64 GB — so dump *subsampled* runs or strip
 positions (the trainer reads whole records; a coordinator-side stride is a
-one-line filter, and §6 budgets disk for ~1M records ≈ 32 GB, or ~4 GB at
+one-line filter, and §6 budgets disk for ~1M records ≈ 32 GB, or ~16 GB at
 fp16 — not yet supported, see §7).
 
 **Objective.** Cross-entropy at every chain step k = 0..K−1 (K = 4 training

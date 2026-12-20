@@ -2,7 +2,7 @@
 
 Question this doc answers: **can this be optimised for CUDA and ROCm and compute in general, and what is the current approach?**
 
-Short answer: **CUDA now, ROCm as a port path, no general-purpose abstraction.** The format is already device-neutral and the CPU oracle is already the portable reference implementation, so about 80% of the project is portable today. The 20% that is not — six GPU kernels and the performance model — is exactly the 20% where portability costs speed. Keep it isolated behind a small HAL and a second backend is a fortnight, not a rewrite. Build a Vulkan/OpenCL abstraction now and it costs 2–4× on the hot path for a device you do not own.
+Short answer: **CUDA and Vulkan are built, ROCm is a port path, behind one HAL.** The format is already device-neutral and the CPU oracle is already the portable reference implementation, so about 80% of the project is portable today. The 20% that is not — six GPU kernels and the performance model — is exactly the 20% where portability costs speed. Keep it isolated behind a small HAL and a second backend is a fortnight, not a rewrite. Build a Vulkan/OpenCL abstraction now and it costs 2–4× on the hot path for a device you do not own.
 
 **Status 2026-12-07:** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`: compute 7.5+, and an sm_61 module for Pascal and old drivers, docs/31), with CUDA graphs and page-locked host buffers; no spinning host ring. A Vulkan backend (`vulkan_hal.c`, GLSL kernels in `src/gpu/vk` built to SPIR-V; `ZINC_GPU=vulkan`, the default without an NVIDIA driver) runs the same device step on AMD, Intel and any Vulkan 1.2 GPU (`libvulkan.so.1` or `vulkan-1.dll`; int8 dot products and cooperative matrices where the device has them), see `31` §4. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. One GPU at a time: a config that asks for several runs on one. No profile. The engine reads the safetensors checkpoint plus an experts file, or a ZIR package (docs/23), which is device-neutral and carries no tuning numbers. The VRAM table in §5 is the pre-code estimate.
 
@@ -77,7 +77,7 @@ Six kernels, and they are not equally hard:
 
 Then the part nobody budgets: **re-tuning**. Every tile shape, the chunk size, and the 2.2 GB cache size were chosen against 70 GB/s DDR5 and 608 GB/s GDDR6X. On a 16 GB AMD card with 900 GB/s, the optimal split is a different design point, and the first thing a port does is invalidate the throughput table.
 
-### Why not Vulkan
+### Why not Vulkan (original reasoning; Vulkan was built 2026-12-07/08, see the status line and `31` §4)
 
 It is the only thing that is genuinely "general compute", and it fails on the specifics this design depends on:
 
@@ -106,7 +106,7 @@ This is the part worth internalising: VRAM changes the *architecture*, not just 
 
 | VRAM | Expert cache | Slots/layer | Est. hit | Where the critical path sits | Decode |
 |---|---|---|---|---|---|
-| 8 GB (this box) | 2.2 GB | 40 of 256 | 50–60% | CPU misses | **76 tok/s** |
+| 8 GB (this box), planned | 2.2 GB | 40 of 256 | 50–60% planned (built: 3–4 per layer, 14–22% measured, `21`) | CPU misses | **76 tok/s** (planned) |
 | 12 GB | 6.2 GB | 113 | ~70% | CPU misses | ~87 |
 | 16 GB | 10.2 GB | 186 | ~85% | CPU misses, barely | ~93 |
 | 24 GB | 16.1 GB (whole pack) | 256 | 100% | GPU | ~175 |
