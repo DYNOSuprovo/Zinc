@@ -114,7 +114,7 @@ Their target is unified-memory Apple silicon with an SSD backing store. Ours is 
 
 1. **Expert cache hit rate on Qwen4.** Their 45–50% is Qwen3.6 on a 128-token trace with a 1 GiB cache. Ours is a different model and a 2.2 GB cache. Measure with the replay harness before quoting a throughput number.
 2. **GPU-resident expert speedup.** Their 0.96× is unified memory. Ours must be measured with the split dispatch in place.
-3. **Prefill FLOPs.** Their port plan says ~3.8B active parameters and four residual streams, which is ~73% more work than our 2.2B estimate. Prefill may be 5–6 min, not 3–4.
+3. **Prefill FLOPs.** Their port plan says ~3.8B active parameters and four residual streams, which is ~73% more work than our 2.2B estimate. Prefill may be 4–6 min (C11, unmeasured), not 3–4.
 
 ## New ideas in the same family — with numbers
 
