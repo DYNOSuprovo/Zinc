@@ -88,7 +88,7 @@ pub fn listenInode(tcp: []const u8, port: u16) ?[]const u8 {
     return null;
 }
 
-/// Who listens on 127.0.0.1:`port`: "pid N (exe)" for the listening socket's owner, else null.
+/// Who listens on `port`: "pid N (exe)" for the listening socket's owner, else null.
 /// Linux: /proc/net/tcp's inode, then a scan of /proc/<pid>/fd for `socket:[inode]` links.
 pub fn portOwner(a: std.mem.Allocator, port: u16) ?[]const u8 {
     // v4 and v6 tables: a dual-stack listener on :: shows only in tcp6

@@ -6,6 +6,7 @@ const text = @import("text.zig");
 pub fn truncate(buf: []u8, s: []const u8, width: usize) []const u8 {
     if (text.width(s) <= width) return s;
     if (width == 0) return "";
+    if (buf.len < 3) return "";
     var w: usize = 0;
     var i: usize = 0;
     while (i < s.len) {

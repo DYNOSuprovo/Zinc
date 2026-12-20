@@ -19,11 +19,9 @@ pub fn stats(r: *Remote, c: *Chat) !void {
     defer arena.deinit();
     const h = running.probe(arena.allocator(), r.port) orelse return c.fail("the server at port {d} does not answer", .{r.port});
     var live: usize = 0;
-    var mine: i64 = 0;
     if (h.get("sessions")) |s| if (s == .array) for (s.array.items) |x| {
         if (x != .object) continue;
         if (int(x.object, "tokens") > 0) live += 1;
-        if (int(x.object, "reused_tokens") > mine) mine = int(x.object, "reused_tokens");
     };
     try c.note("conversation: {d} messages · server: {d} conversations held, {d} tokens generated, {d} prefix reuses, {d:.1} tok/s last", .{
         c.convo.msgs.items.len, live, int(h, "tokens_generated"), int(h, "prefix_reuses"), rate(h),

@@ -161,7 +161,9 @@ pub const Remote = struct {
         r.last = s.stats;
         r.last.limit = r.n_ctx;
         r.last.max = r.answer();
-        return .{ .text = try s.out.toOwnedSlice(r.gpa), .reasoning = try s.think.toOwnedSlice(r.gpa), .stats = r.last };
+        const owned_text = try s.out.toOwnedSlice(r.gpa);
+        errdefer r.gpa.free(owned_text);
+        return .{ .text = owned_text, .reasoning = try s.think.toOwnedSlice(r.gpa), .stats = r.last };
     }
 
     fn fail(r: *Remote, comptime fmt: []const u8, args: anytype) error{Server} {
@@ -301,8 +303,8 @@ const Stream = struct {
         s.stats.reused = @intCast(int(t.get("cache_n")) orelse 0);
         s.stats.prompt = new + s.stats.reused;
         s.stats.tokens = @intCast(int(t.get("predicted_n")) orelse 0);
-        s.stats.prefill_ns = @intFromFloat(@max(0, (num(t.get("prompt_ms")) orelse 0) * 1e6));
-        s.stats.decode_ns = @intFromFloat(@max(0, (num(t.get("predicted_ms")) orelse 0) * 1e6));
+        s.stats.prefill_ns = @intFromFloat(std.math.clamp((num(t.get("prompt_ms")) orelse 0) * 1e6, 0, 1e18));
+        s.stats.decode_ns = @intFromFloat(std.math.clamp((num(t.get("predicted_ms")) orelse 0) * 1e6, 0, 1e18));
         s.stats.context = s.stats.prompt + s.stats.tokens;
     }
 };

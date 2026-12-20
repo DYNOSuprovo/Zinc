@@ -266,14 +266,21 @@ pub const Engine = struct {
         g.out.shrinkRetainingCapacity(text.completePrefix(g.out.items).len);
         g.think.shrinkRetainingCapacity(text.completePrefix(g.think.items).len);
         if (s.looping) try g.out.appendSlice(e.gpa, repeat_guard.loop_note);
-        return .{ .text = try g.out.toOwnedSlice(e.gpa), .reasoning = try g.think.toOwnedSlice(e.gpa), .stats = e.last };
+        const owned_text = try g.out.toOwnedSlice(e.gpa);
+        errdefer e.gpa.free(owned_text);
+        return .{ .text = owned_text, .reasoning = try g.think.toOwnedSlice(e.gpa), .stats = e.last };
     }
 
     /// A cut reply's prompt and tokens, for `cont` (empty `ids`: nothing to continue).
     /// `images` may alias `last_images` (a generation step passes its own): copy first.
     pub fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
         var saved: []Image = &.{};
-        if (images.len > 0) saved = e.gpa.dupe(Image, images) catch &.{};
+        if (images.len > 0) saved = e.gpa.dupe(Image, images) catch {
+            e.last_ids.clearRetainingCapacity();
+            e.gpa.free(e.last_images);
+            e.last_images = &.{};
+            return;
+        };
         e.last_ids.clearRetainingCapacity();
         e.gpa.free(e.last_images);
         e.last_images = &.{};

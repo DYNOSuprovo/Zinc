@@ -65,7 +65,7 @@ pub const Headless = struct {
     /// names of tool calls refused this run (approval needed / tainted gate)
     refused: std.ArrayList([]const u8) = .empty,
 
-    /// stream-json and json: like text, but each delta and tool step is one JSON line.
+    /// stream-json: like text, but each delta and tool step is one JSON line.
     pub fn sink(h: *Headless) loop.Sink {
         return .{ .ctx = h, .f = onEvent, .can_ask = false }; // headless: nobody can approve
     }

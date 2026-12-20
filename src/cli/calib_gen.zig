@@ -82,7 +82,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
                 missing_gate += 1;
                 continue;
             }
-            try out.print("zn calib-gen: cannot read '{s}'\n", .{p});
+            try out.print("zn calib-gen: cannot read '{s}': {s}\n", .{ p, @errorName(e) });
             return fail(out);
         };
         try excl.append(arena, t);

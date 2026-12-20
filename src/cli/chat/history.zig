@@ -19,7 +19,9 @@ pub const History = struct {
     pub fn add(h: *History, s: []const u8) !void {
         if (std.mem.trim(u8, s, " \t\n").len == 0) return;
         if (h.items.items.len > 0 and std.mem.eql(u8, h.items.getLast(), s)) return;
-        try h.items.append(h.gpa, try h.gpa.dupe(u8, s));
+        const d = try h.gpa.dupe(u8, s);
+        errdefer h.gpa.free(d);
+        try h.items.append(h.gpa, d);
         while (h.items.items.len > h.cap) h.gpa.free(h.items.orderedRemove(0));
     }
 

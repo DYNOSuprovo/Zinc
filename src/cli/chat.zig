@@ -564,8 +564,8 @@ fn remoteIgnored(o: Opts, buf: []u8) []const u8 {
 /// prompt, tools and guard exactly as for a local -p) in the chosen
 /// --output-format. The local project instructions fold into the turn's
 /// settings.instructions (same harness-only place the web UI puts them). The
-/// server's own tool approval mode decides; --allowed-tools cannot name tools
-/// the server does not offer, and the names it does are only ever offered.
+/// server's own tool approval mode decides; --allowed-tools and --max-turns are
+/// refused for a remote turn.
 fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     const a = x.arena;
     const io = x.io;
@@ -653,6 +653,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     var hl: headless_zig.Headless = .{ .fmt = x.o.out_format, .out = x.stdout, .gpa = x.gpa };
     defer hl.refused.deinit(x.gpa);
     var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io, .port = t.port, .key = t.key };
+    defer acc.deinit();
     acc.a = acc.arena_state.allocator();
     const body = blk: {
         var outer: std.json.ObjectMap = .empty;
@@ -680,7 +681,6 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
         if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, .{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens }, .error_reply) else try printAnswer(x.stdout, acc.text.items);
         return 1;
     };
-    defer acc.deinit();
     const oc: headless_zig.Outcome = if (deadline.expired(io)) .timeout else if (acc.truncated) .truncated else if (acc.failed) .error_reply else .ok;
     const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens, .prefill_ns = acc.prefill_ns, .decode_ns = acc.decode_ns, .truncated = oc == .truncated };
     if (hl.refused.items.len > 0) try hl.noteRefused(x.stderr);
@@ -841,7 +841,7 @@ const RemoteAcc = struct {
             }
             fn asUsize(v: ?std.json.Value) usize {
                 const x = f(v) orelse return 0;
-                return @intFromFloat(@max(0, x));
+                return @intFromFloat(std.math.clamp(x, 0, 1e18));
             }
         };
         const new: usize = num.asUsize(t.get("prompt_n"));
@@ -850,8 +850,8 @@ const RemoteAcc = struct {
         r.tokens = num.asUsize(t.get("predicted_n"));
         const pms = num.f(t.get("prompt_ms")) orelse 0;
         const dms = num.f(t.get("predicted_ms")) orelse 0;
-        r.prefill_ns = @intFromFloat(@max(0, pms * 1e6));
-        r.decode_ns = @intFromFloat(@max(0, dms * 1e6));
+        r.prefill_ns = @intFromFloat(std.math.clamp(pms * 1e6, 0, 1e18));
+        r.decode_ns = @intFromFloat(std.math.clamp(dms * 1e6, 0, 1e18));
     }
 };
 

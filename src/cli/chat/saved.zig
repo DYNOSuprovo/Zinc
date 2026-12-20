@@ -144,8 +144,9 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
             // instructions block: dropped) is the session's own; the instructions loaded now
             // join it, and the store keeps only the user part
             if (c.system_user.len == 0) try c.setSystemText(userPart(content)) else try c.convo.setSystem(content);
+            const sid = try c.gpa.dupe(u8, mid);
             if (c.saved_system) |x| c.gpa.free(x.id);
-            c.saved_system = .{ .id = try c.gpa.dupe(u8, mid), .hash = hashOf("system", content, "") };
+            c.saved_system = .{ .id = sid, .hash = hashOf("system", content, "") };
             continue;
         }
         if (o.get("settings")) |st| if (st == .object) if (cs.str(st.object, "thinking")) |t| {
@@ -161,7 +162,9 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
             }
         };
         try c.convo.add(msg);
-        try c.saved.append(c.gpa, .{ .id = try c.gpa.dupe(u8, mid), .hash = hashOf(role, msg.content, msg.reasoning) });
+        const mid_own = try c.gpa.dupe(u8, mid);
+        errdefer c.gpa.free(mid_own);
+        try c.saved.append(c.gpa, .{ .id = mid_own, .hash = hashOf(role, msg.content, msg.reasoning) });
     }
     c.conv_id = try c.gpa.dupe(u8, conv.id);
     c.conv_title = try c.gpa.dupe(u8, conv.title);

@@ -52,13 +52,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else return badFlag(out, a);
     }
     if (errors == null or budget == null or (sens_path != null and base_kl != null)) return bad(out);
-    // a usize of bytes: not negative, NaN, infinite or past 2^64
+    // a usize of bytes: not negative, NaN, infinite or past 2^63
     if (!(budget.? > 0 and budget.? < 1 << 33)) {
         try out.print("zn alloc: --budget-gib must be a positive number of GiB, under 2^33 (got {d})\n", .{budget.?});
         return bad(out);
     }
     const cwd = std.Io.Dir.cwd();
-    const t = xerr.parse(arena, try cwd.readFileAlloc(io, errors.?, arena, .limited(16 << 20))) catch {
+    const text = cwd.readFileAlloc(io, errors.?, arena, .limited(16 << 20)) catch |e| {
+        try out.print("zn alloc: cannot read '{s}': {s}\n", .{ errors.?, @errorName(e) });
+        return fail(out);
+    };
+    const t = xerr.parse(arena, text) catch {
         try out.print("zn alloc: '{s}' is not an error table\n", .{errors.?});
         return fail(out);
     };

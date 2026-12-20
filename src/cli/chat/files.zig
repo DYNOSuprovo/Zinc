@@ -7,7 +7,7 @@ pub fn atWord(line: []const u8, cur: usize) ?struct { start: usize, word: []cons
     while (i > 0) {
         i -= 1;
         const c = line[i];
-        if (c == '@') return .{ .start = i, .word = line[i + 1 .. cur] };
+        if (c == '@') return .{ .start = i, .word = line[i + 1 .. @min(cur, line.len)] };
         if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == '/')) return null;
     }
     return null;
@@ -30,6 +30,7 @@ pub fn listDir(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]u8 {
     var d = try std.Io.Dir.cwd().openDir(io, if (dir.len > 0) dir else ".", .{ .iterate = true });
     defer d.close(io);
     var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
     var it = d.iterate();
     while (try it.next(io)) |e| {
         if (e.name[0] == '.') continue;
@@ -64,8 +65,7 @@ pub fn completeWord(listing: []const u8, word: []const u8, buf: []u8, list: *std
     return try std.fmt.bufPrint(buf, "{s}{s}", .{ common, tail });
 }
 
-/// One line of approval input from the raw reader: bytes until y/n/always + Enter,
-/// echoed by the caller. `feed` is stateful via `state` (the poller's typeahead).
+/// One approval answer line, already read and echoed by the caller: classified as y/n/always.
 pub const Answer = enum { allow, deny, always };
 pub fn parseAnswer(s: []const u8) Answer {
     const t = std.mem.trim(u8, s, " \t\r\n");

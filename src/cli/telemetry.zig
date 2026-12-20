@@ -900,6 +900,7 @@ fn writeOutbox(io: std.Io, a: std.mem.Allocator, home: []const u8, body: []const
     var dirb: [640]u8 = undefined;
     const data = dataDir(io, home, &dirb) orelse return null;
     const dir = std.fmt.allocPrint(a, "{s}/telemetry/outbox", .{data}) catch return null;
+    defer a.free(dir);
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     // filename: the send time + a random tail (no host name, no pid in the report itself)
     var rnd: [4]u8 = undefined;
@@ -1083,8 +1084,8 @@ pub fn postReport(io: std.Io, a: std.mem.Allocator, url: []const u8, body: []con
     var sr = raw.reader(io, &rbuf);
     // the request head (Host carries the port only when the URL named one)
     var headbuf: [1024]u8 = undefined;
+    var pb: [512]u8 = undefined;
     const path = blk: {
-        var pb: [512]u8 = undefined;
         const p = uri.path.toRaw(&pb) catch break :blk "/";
         break :blk if (p.len == 0) "/" else p;
     };

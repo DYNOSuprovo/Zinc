@@ -460,6 +460,7 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
         for (pre, ids[0..prefill_n]) |*d, id| d.* = id;
         const dev = st.dev;
         st.dev = null;
+        errdefer st.dev = dev;
         const lg = (try model.prefill(st, pre, true, null)).?;
         st.dev = dev;
         if (dev) |d| try d.push(st);
@@ -646,7 +647,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
             var it = std.mem.splitScalar(u8, v, '-');
             xlayers[0] = std.fmt.parseInt(usize, it.first(), 10) catch return bad(out);
-            xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
+            xlayers[1] = 1 +| (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
             if (xlayers[0] >= xlayers[1]) return bad(out); // an empty or reversed range
         } else return badFlag(out, a);
     }
@@ -661,7 +662,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     dom.batch = batch;
     if (i != args.len) return badFlagFromArgs(out, args);
     if (dom.k == 0 or dom.window < 2) return bad(out);
-    if (o.model == null or (saving == comparing and !paired_mode) or tokens < 2 + skip or batch == 0 or batch > 256 or skipPrefillClash() or (topk_save and skip > 0)) return bad(out); // a saved window must cover the whole text
+    if (o.model == null or (saving == comparing and !paired_mode) or tokens < 2 +| skip or batch == 0 or batch > 256 or skipPrefillClash() or (topk_save and skip > 0)) return bad(out); // a saved window must cover the whole text
 
     var ckpt: engine.Checkpoint = undefined;
     load.ple_exact = saving; // a reference reads the exact PLE rows
@@ -965,7 +966,6 @@ fn pairedRun(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, ckpt:
 }
 
 fn bad(out: *std.Io.Writer) !u8 {
-    try out.writeAll(usage);
     try out.writeAll(usage);
     try out.flush();
     return 1;

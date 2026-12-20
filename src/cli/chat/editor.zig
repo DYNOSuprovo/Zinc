@@ -63,6 +63,7 @@ pub const Editor = struct {
 
     pub fn setLine(e: *Editor, s: []const u8) !void {
         e.buf.clearRetainingCapacity();
+        e.cur = 0;
         try e.buf.appendSlice(e.gpa, s);
         e.cur = s.len;
     }
@@ -154,7 +155,6 @@ pub const Editor = struct {
             .escape, .interrupt => {
                 e.searching = false;
                 try e.setLine(e.search_saved.items);
-                try e.search_saved.appendSlice(e.gpa, "");
                 return .search;
             },
             .enter, .newline, .newline_ctrl => {

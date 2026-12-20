@@ -54,15 +54,23 @@ pub fn oneLine(a: std.mem.Allocator, buf: []u8, name_in: []const u8, args: []con
         if (subj.len > 0) break :blk std.fmt.bufPrint(&main_buf, "{s} {s}", .{ verb(name), subj }) catch verb(name);
         break :blk verb(name);
     };
-    if (ok == null and ms == null) return std.fmt.bufPrint(buf, "{s}", .{main}) catch main[0..@min(main.len, buf.len)];
+    if (ok == null and ms == null) return std.fmt.bufPrint(buf, "{s}", .{main}) catch blk: {
+        const n = @min(main.len, buf.len);
+        @memcpy(buf[0..n], main[0..n]);
+        break :blk buf[0..n];
+    };
     const secs = (@as(f64, @floatFromInt(@max(ms orelse 0, 0))) / 1000.0);
     var suf_buf: [48]u8 = undefined;
     const suffix = if (ok) |o| std.fmt.bufPrint(&suf_buf, " · {s} {d:.1}s", .{ if (o) "ok" else "failed", secs }) catch "" else std.fmt.bufPrint(&suf_buf, " · {d:.1}s", .{secs}) catch "";
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ main, suffix }) catch main[0..@min(main.len, buf.len)];
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ main, suffix }) catch blk: {
+        const n = @min(main.len, buf.len);
+        @memcpy(buf[0..n], main[0..n]);
+        break :blk buf[0..n];
+    };
 }
 
 /// An edit result carrying both texts: `--- old` / `+++ new` blocks (the diff display
-/// parses this), or a bare `old`/`new` pair in preview text. Null: no diff to show.
+/// parses this). Null: no diff to show.
 pub const EditPair = struct { old: []const u8, new: []const u8 };
 
 pub fn editDiff(output: []const u8) ?EditPair {
@@ -126,7 +134,7 @@ pub fn renderDiff(w: *std.Io.Writer, old: []const u8, new: []const u8, color: bo
     for (o[o.len - suf ..]) |l| try w.print("{s}  {f}{s}\n", .{ ctx, text.safe(l), rst });
 }
 
-/// The inline approval question (one line, fits `width`).
+/// The inline approval question (one line; the bare question when the subject does not fit `width`).
 pub fn approvalLine(buf: []u8, name_in: []const u8, args: []const u8, width: usize) []const u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();

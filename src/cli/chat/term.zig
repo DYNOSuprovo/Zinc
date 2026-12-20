@@ -80,6 +80,7 @@ pub const Raw = struct {
         t.cc[@backingInt(posix.V.MIN)] = 1;
         t.cc[@backingInt(posix.V.TIME)] = 0;
         try shutdown.tcset(fd, t);
+        errdefer shutdown.tcset(fd, saved) catch {};
         shutdown.trackTerm(fd, saved); // put back on any exit, a forced one or a panic too
         // bracketed paste; modifyOtherKeys 1 so Shift+Enter is told from Enter (keys.zig)
         try out.writeAll("\x1b[?2004h\x1b[>4;1m");
@@ -344,7 +345,6 @@ test "approval line: bytes are echoed, Esc/Ctrl+C cancel to deny" {
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[0]);
-    defer _ = std.c.close(fds[1]);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     _ = std.c.write(fds[1], "always\n", 7);
