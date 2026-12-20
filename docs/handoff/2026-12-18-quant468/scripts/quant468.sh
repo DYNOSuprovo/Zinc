@@ -1,8 +1,8 @@
 #!/bin/bash
 # 6/8-bit expert pipeline: error tables -> uniform q6 base -> xsens -> alloc -> GPTQ build -> KL.
 # One stage a run:  ./quant468.sh errors|base|xsens|alloc|gptq|kl|all     (see quant468.md)
-# Every stage is resumable (a finished stage is skipped), logged to $R/quant468-<stage>.log, niced.
-# Trunk for every KL/xsens run: 6-bit (ZINC_TRUNK_Q6=1). If KL is an issue, revisit TRUNK_Q6.
+# Every stage is resumable (a finished stage is skipped), logged to $R/quant468-<stage>.log, not niced (NICE is empty, D14).
+# Trunk: 8-bit by default (TRUNK_Q6=0); TRUNK_Q6=1 selects the 6-bit trunk.
 set -u
 ZN=${ZN:-/mnt/AI_Drive/ZInC/wt/q468/zig-out/bin/zn}
 M=${M:-/mnt/AI_Drive/Models/ZInC/base-bf16}
